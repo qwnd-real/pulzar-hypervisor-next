@@ -10,6 +10,11 @@
 //! identity mapping can include a physical hole. Every piece therefore proves
 //! its host mapping before forming a pointer.
 
+use core::{
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
+
 use npt::Npt;
 use paging::{DirectMap, PagingError};
 use x86_64::PhysAddr;
@@ -148,6 +153,60 @@ impl<'a> Physical<'a> {
             left -= step;
         }
         Ok(true)
+    }
+
+    /// Reads a naturally aligned guest page-table entry without tearing.
+    pub(crate) fn table32(&self, gpa: PhysAddr) -> Result<u32, MemoryError> {
+        let pointer = self.table_pointer::<u32>(gpa, false)?;
+        // SAFETY: the pointer covers an aligned u32 in validated guest RAM.
+        // No host Rust reference aliases it; the atomic reference is confined
+        // to this access while guest processors may update the same entry.
+        Ok(unsafe { AtomicU32::from_ptr(pointer.as_ptr()) }.load(Ordering::Acquire))
+    }
+
+    /// Reads a naturally aligned guest page-table entry without tearing.
+    pub(crate) fn table64(&self, gpa: PhysAddr) -> Result<u64, MemoryError> {
+        let pointer = self.table_pointer::<u64>(gpa, false)?;
+        // SAFETY: the pointer covers an aligned u64 in validated guest RAM,
+        // with the same guest ownership and reference lifetime as table32.
+        Ok(unsafe { AtomicU64::from_ptr(pointer.as_ptr()) }.load(Ordering::Acquire))
+    }
+
+    /// Changes an entry only if it still describes the translation just
+    /// checked.
+    pub(crate) fn replace32(&self, gpa: PhysAddr, old: u32, new: u32) -> Result<bool, MemoryError> {
+        let pointer = self.table_pointer::<u32>(gpa, true)?;
+        // SAFETY: validated aligned guest RAM, writable through nested paging;
+        // no host reference aliases the atomic entry during this operation.
+        Ok(unsafe { AtomicU32::from_ptr(pointer.as_ptr()) }
+            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok())
+    }
+
+    /// Changes an entry only if it still describes the translation just
+    /// checked.
+    pub(crate) fn replace64(&self, gpa: PhysAddr, old: u64, new: u64) -> Result<bool, MemoryError> {
+        let pointer = self.table_pointer::<u64>(gpa, true)?;
+        // SAFETY: validated aligned guest RAM, writable through nested paging;
+        // no host reference aliases the atomic entry during this operation.
+        Ok(unsafe { AtomicU64::from_ptr(pointer.as_ptr()) }
+            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok())
+    }
+
+    fn table_pointer<T>(&self, gpa: PhysAddr, write: bool) -> Result<NonNull<T>, MemoryError> {
+        let there = self.translate(gpa)?;
+        let span = self.ram_span(gpa, there)?;
+        if write && !there.writable {
+            return Err(MemoryError::ReadOnlyPageTable { gpa: gpa.as_u64() });
+        }
+        if span < size_of::<T>() as u64 {
+            return Err(MemoryError::Range {
+                gpa: gpa.as_u64(),
+                bytes: size_of::<T>() as u64,
+            });
+        }
+        Ok(self.window.ptr(there.spa)?)
     }
 
     /// The direct map is built only over firmware-described RAM. Checking its

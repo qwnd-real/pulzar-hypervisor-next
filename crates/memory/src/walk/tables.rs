@@ -11,20 +11,30 @@ pub(super) trait Tables {
     fn read32(&self, address: PhysAddr) -> Result<u32, MemoryError>;
     /// Reads one PAE or long-mode paging entry.
     fn read64(&self, address: PhysAddr) -> Result<u64, MemoryError>;
+    /// Replaces an unchanged legacy entry atomically.
+    fn replace32(&self, address: PhysAddr, old: u32, new: u32) -> Result<bool, MemoryError>;
+    /// Replaces an unchanged PAE or long-mode entry atomically.
+    fn replace64(&self, address: PhysAddr, old: u64, new: u64) -> Result<bool, MemoryError>;
 }
 
 impl Tables for Physical<'_> {
     /// Reads one legacy paging entry.
     fn read32(&self, address: PhysAddr) -> Result<u32, MemoryError> {
-        let mut bytes = [0; 4];
-        self.read(address, &mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
+        self.table32(address)
     }
 
     /// Reads one PAE or long-mode paging entry.
     fn read64(&self, address: PhysAddr) -> Result<u64, MemoryError> {
-        let mut bytes = [0; 8];
-        self.read(address, &mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
+        self.table64(address)
+    }
+
+    /// Replaces an unchanged legacy entry atomically.
+    fn replace32(&self, address: PhysAddr, old: u32, new: u32) -> Result<bool, MemoryError> {
+        Self::replace32(self, address, old, new)
+    }
+
+    /// Replaces an unchanged PAE or long-mode entry atomically.
+    fn replace64(&self, address: PhysAddr, old: u64, new: u64) -> Result<bool, MemoryError> {
+        Self::replace64(self, address, old, new)
     }
 }

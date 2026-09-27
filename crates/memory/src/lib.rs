@@ -118,6 +118,13 @@ pub enum MemoryError {
         /// The guest physical address whose backing could not be validated.
         gpa: u64,
     },
+    /// Nested ownership does not permit the guest page-table update required
+    /// for an architectural access.
+    #[error("guest page table at {gpa:#x} is not writable through nested paging")]
+    ReadOnlyPageTable {
+        /// The guest physical address of the entry requiring an update.
+        gpa: u64,
+    },
     /// Nothing describes this guest physical address yet.
     ///
     /// Not a failure so much as a question this crate cannot answer: a guest's

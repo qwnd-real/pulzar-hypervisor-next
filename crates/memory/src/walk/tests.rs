@@ -350,6 +350,132 @@ fn privilege_is_forced_in_real_and_virtual_8086_modes() {
     assert_eq!(Addressing::from_save(&save).cpl(), 3);
 }
 
+#[test]
+fn actual_accesses_set_accessed_at_each_level_and_dirty_only_at_the_leaf() {
+    const ACCESSED: u64 = 1 << 5;
+    const DIRTY: u64 = 1 << 6;
+    for mode in [Mode::Legacy, Mode::Pae, Mode::Long, Mode::FiveLevel] {
+        let shifts: &[u32] = match mode {
+            Mode::Legacy => &[12, 22],
+            Mode::Pae => &[12, 21],
+            _ => &[12, 21, 30],
+        };
+        for &shift in shifts {
+            for access in [Access::Read, Access::Write, Access::Execute] {
+                let fixture = Fixture::new(mode, shift);
+                let before = fixture.tables.entries.borrow().clone();
+                fixture.perform(access).expect("guest access");
+                let after = fixture.tables.entries.borrow();
+                for (level, &address) in fixture.entries.iter().enumerate() {
+                    let expected = if mode == Mode::Pae && level == 0 {
+                        0
+                    } else {
+                        ACCESSED
+                            | if level + 1 == fixture.entries.len() && access == Access::Write {
+                                DIRTY
+                            } else {
+                                0
+                            }
+                    };
+                    assert_eq!(after[&address], before[&address] | expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn preflight_and_introspection_never_set_dirty_or_accessed() {
+    let fixture = Fixture::new(Mode::Long, 12);
+    let before = fixture.tables.entries.borrow().clone();
+    fixture.access(Access::Write).expect("preflight");
+    super::walk_tables(
+        &fixture.tables,
+        &fixture.addressing(),
+        fixture.linear,
+        None,
+        true,
+    )
+    .expect("introspection");
+    assert_eq!(*fixture.tables.entries.borrow(), before);
+}
+
+#[test]
+fn a_denied_or_missing_leaf_is_never_marked_dirty() {
+    const ACCESSED: u64 = 1 << 5;
+    const DIRTY: u64 = 1 << 6;
+    for present in [false, true] {
+        let mut fixture = Fixture::new(Mode::Long, 12);
+        fixture.save.cpl = 3;
+        let last = fixture.entries.len() - 1;
+        fixture.change(last, |entry| {
+            if present {
+                entry & !WRITE
+            } else {
+                entry & !PRESENT
+            }
+        });
+        let before = fixture.tables.entries.borrow()[&fixture.entries[last]];
+        assert_eq!(
+            fixture.perform(Access::Write),
+            Err(MemoryError::PageFault {
+                linear: fixture.linear,
+                error_code: if present { 7 } else { 6 },
+            })
+        );
+        let entries = fixture.tables.entries.borrow();
+        assert_eq!(entries[&fixture.entries[last]], before);
+        for &address in &fixture.entries[..last] {
+            assert_eq!(entries[&address] & (ACCESSED | DIRTY), ACCESSED);
+        }
+    }
+}
+
+#[test]
+fn changing_a_leaf_during_the_atomic_update_restarts_translation() {
+    let fixture = Fixture::new(Mode::Long, 12);
+    let leaf_address = *fixture.entries.last().expect("leaf");
+    let replacement = (TARGET + 0x1000) | PRESENT | WRITE | USER;
+    *fixture.tables.race.borrow_mut() = Some((leaf_address, replacement));
+    let mapped = fixture
+        .perform(Access::Write)
+        .expect("retry follows the new mapping");
+    assert_eq!(
+        mapped.gpa.as_u64(),
+        TARGET + 0x1000 + (fixture.linear & 0xFFF)
+    );
+    assert_eq!(
+        fixture.tables.entries.borrow()[&leaf_address],
+        replacement | (1 << 5) | (1 << 6)
+    );
+    assert_eq!(
+        fixture
+            .tables
+            .reads
+            .borrow()
+            .iter()
+            .filter(|&&address| address == leaf_address)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn revoking_a_mapping_during_an_update_preserves_the_new_entry_and_faults() {
+    let fixture = Fixture::new(Mode::Legacy, 12);
+    let leaf_address = *fixture.entries.last().expect("leaf");
+    let replacement = TARGET | USER;
+    *fixture.tables.race.borrow_mut() = Some((leaf_address, replacement));
+    assert_eq!(
+        fixture.perform(Access::Write),
+        Err(MemoryError::PageFault {
+            linear: fixture.linear,
+            error_code: 2
+        })
+    );
+    assert_eq!(fixture.tables.entries.borrow()[&leaf_address], replacement);
+}
+
 /// A complete single mapping with deterministic capabilities.
 struct Fixture {
     save: SaveArea,
@@ -407,7 +533,7 @@ impl Fixture {
             } else {
                 (table + 0x1000) | flags
             };
-            tables.entries.insert(slot, entry);
+            tables.entries.get_mut().insert(slot, entry);
             entries.push(slot);
             if shift == leaf_shift {
                 break;
@@ -433,6 +559,16 @@ impl Fixture {
         walk_tables(&self.tables, &self.addressing(), self.linear, Some(access))
     }
 
+    fn perform(&self, access: Access) -> Result<Mapped, MemoryError> {
+        super::walk_tables(
+            &self.tables,
+            &self.addressing(),
+            self.linear,
+            Some(access),
+            true,
+        )
+    }
+
     fn assert_fault(&self, access: Access, error_code: u32) {
         assert_eq!(
             self.access(access),
@@ -447,6 +583,7 @@ impl Fixture {
         let entry = self
             .tables
             .entries
+            .get_mut()
             .get_mut(&self.entries[level])
             .expect("fixture entry");
         *entry = change(*entry);
@@ -456,7 +593,8 @@ impl Fixture {
 /// The actual walker consumes these entries; no page-walk result is mocked.
 #[derive(Default)]
 struct Memory {
-    entries: BTreeMap<u64, u64>,
+    entries: RefCell<BTreeMap<u64, u64>>,
+    race: RefCell<Option<(u64, u64)>>,
     reads: RefCell<Vec<u64>>,
 }
 
@@ -469,7 +607,41 @@ impl Tables for Memory {
         self.reads.borrow_mut().push(address.as_u64());
         Ok(*self
             .entries
+            .borrow()
             .get(&address.as_u64())
             .expect("walker selected a fixture entry"))
     }
+
+    fn replace32(&self, address: PhysAddr, old: u32, new: u32) -> Result<bool, MemoryError> {
+        self.replace64(address, u64::from(old), u64::from(new))
+    }
+
+    fn replace64(&self, address: PhysAddr, old: u64, new: u64) -> Result<bool, MemoryError> {
+        let mut entries = self.entries.borrow_mut();
+        if self
+            .race
+            .borrow()
+            .as_ref()
+            .is_some_and(|(at, _)| *at == address.as_u64())
+        {
+            let (at, value) = self.race.borrow_mut().take().expect("matching race");
+            entries.insert(at, value);
+        }
+        let current = entries.get_mut(&address.as_u64()).expect("fixture entry");
+        if *current != old {
+            return Ok(false);
+        }
+        *current = new;
+        Ok(true)
+    }
+}
+
+/// Existing protection tests only preflight and must not mutate page tables.
+fn walk_tables(
+    tables: &impl Tables,
+    addressing: &Addressing,
+    linear: u64,
+    access: Option<Access>,
+) -> Result<Mapped, MemoryError> {
+    super::walk_tables(tables, addressing, linear, access, false)
 }

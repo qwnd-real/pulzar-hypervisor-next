@@ -36,8 +36,9 @@ pub(crate) fn walk(
     addressing: &Addressing,
     linear: u64,
     access: Option<Access>,
+    update: bool,
 ) -> Result<Mapped, MemoryError> {
-    walk_tables(&physical, addressing, linear, access)
+    walk_tables(&physical, addressing, linear, access, update)
 }
 
 fn walk_tables(
@@ -45,12 +46,30 @@ fn walk_tables(
     addressing: &Addressing,
     linear: u64,
     access: Option<Access>,
+    update: bool,
 ) -> Result<Mapped, MemoryError> {
+    loop {
+        match attempt(tables, addressing, linear, access, update) {
+            Ok(mapped) => return Ok(mapped),
+            Err(WalkError::Memory(error)) => return Err(error),
+            Err(WalkError::Retry) => {}
+        }
+    }
+}
+
+fn attempt(
+    tables: &impl Tables,
+    addressing: &Addressing,
+    linear: u64,
+    access: Option<Access>,
+    update: bool,
+) -> Result<Mapped, WalkError> {
     let mut walk = Walk {
         tables,
         addressing,
         linear,
         access,
+        update,
         permissions: Permissions::new(),
     };
     match addressing.mode() {
@@ -60,7 +79,7 @@ fn walk_tables(
         Mode::Long | Mode::FiveLevel => {
             let five_level = addressing.mode() == Mode::FiveLevel;
             if !addressing.canonical(linear) {
-                return Err(MemoryError::NonCanonical { linear });
+                return Err(MemoryError::NonCanonical { linear }.into());
             }
             long::walk(&mut walk, five_level)
         }
@@ -73,11 +92,12 @@ struct Walk<'a, T> {
     addressing: &'a Addressing,
     linear: u64,
     access: Option<Access>,
+    update: bool,
     permissions: Permissions,
 }
 
 impl<T: Tables> Walk<'_, T> {
-    fn entry64(&self, table: u64, index: u64) -> Result<u64, MemoryError> {
+    fn entry64(&self, table: u64, index: u64) -> Result<u64, WalkError> {
         let entry = self
             .tables
             .read64(PhysAddr::new_truncate(table + index * 8))?;
@@ -85,7 +105,7 @@ impl<T: Tables> Walk<'_, T> {
         Ok(entry)
     }
 
-    fn entry32(&self, table: u64, index: u64) -> Result<u32, MemoryError> {
+    fn entry32(&self, table: u64, index: u64) -> Result<u32, WalkError> {
         let entry = self
             .tables
             .read32(PhysAddr::new_truncate(table + index * 4))?;
@@ -93,42 +113,40 @@ impl<T: Tables> Walk<'_, T> {
         Ok(entry)
     }
 
-    fn present(&self, entry: u64) -> Result<(), MemoryError> {
+    fn present(&self, entry: u64) -> Result<(), WalkError> {
         if entry & PRESENT == 0 {
-            return Err(self.access.map_or(
-                MemoryError::Untranslated {
-                    linear: self.linear,
-                },
-                |access| {
-                    fault(
-                        self.addressing,
-                        self.linear,
-                        access,
-                        PageFaultErrorCode::empty(),
-                    )
-                },
-            ));
+            return Err(self
+                .access
+                .map_or(
+                    MemoryError::Untranslated {
+                        linear: self.linear,
+                    },
+                    |access| {
+                        fault(
+                            self.addressing,
+                            self.linear,
+                            access,
+                            PageFaultErrorCode::empty(),
+                        )
+                    },
+                )
+                .into());
         }
         Ok(())
     }
 
-    fn reserved(&self, entry: u64, mask: u64) -> Result<(), MemoryError> {
+    fn reserved(&self, entry: u64, mask: u64) -> Result<(), WalkError> {
         if let Some(access) = self.access
             && entry & mask != 0
         {
-            return Err(fault(
-                self.addressing,
-                self.linear,
-                access,
-                PROTECTION | RESERVED,
-            ));
+            return Err(fault(self.addressing, self.linear, access, PROTECTION | RESERVED).into());
         }
         Ok(())
     }
 
     /// Validates a regular PAE/long-mode entry. Legacy PAE pointers have their
     /// own format and deliberately do not pass through this path.
-    fn check64(&self, entry: u64, shift: u32, leaf: bool) -> Result<(), MemoryError> {
+    fn check64(&self, entry: u64, shift: u32, leaf: bool) -> Result<(), WalkError> {
         const NX: u64 = 1 << 63;
         const GLOBAL: u64 = 1 << 8;
         const HIGH: u64 = 0x7FF0_0000_0000_0000;
@@ -157,12 +175,63 @@ impl<T: Tables> Walk<'_, T> {
         (1 << self.addressing.physical_bits) - 1
     }
 
-    fn finish(&self, entry: u64, base: u64, shift: u32) -> Result<Mapped, MemoryError> {
+    fn mark64(&self, table: u64, index: u64, entry: u64, leaf: bool) -> Result<(), WalkError> {
+        let updated = entry | u64::from(self.update_bits(leaf));
+        if updated != entry
+            && !self
+                .tables
+                .replace64(PhysAddr::new_truncate(table + index * 8), entry, updated)?
+        {
+            return Err(WalkError::Retry);
+        }
+        Ok(())
+    }
+
+    fn mark32(&self, table: u64, index: u64, entry: u32, leaf: bool) -> Result<(), WalkError> {
+        let updated = entry | self.update_bits(leaf);
+        if updated != entry
+            && !self
+                .tables
+                .replace32(PhysAddr::new_truncate(table + index * 4), entry, updated)?
+        {
+            return Err(WalkError::Retry);
+        }
+        Ok(())
+    }
+
+    fn update_bits(&self, leaf: bool) -> u32 {
+        const ACCESSED: u32 = 1 << 5;
+        const DIRTY: u32 = 1 << 6;
+        if !self.update || self.access.is_none() {
+            return 0;
+        }
+        ACCESSED
+            | if leaf && self.access == Some(Access::Write) {
+                DIRTY
+            } else {
+                0
+            }
+    }
+
+    fn finish(&self, entry: u64, base: u64, shift: u32) -> Result<Mapped, WalkError> {
         if let Some(access) = self.access {
             self.permissions
                 .check(self.addressing, self.linear, access, entry)?;
         }
         Ok(region(base, self.linear, shift))
+    }
+}
+
+/// Entry replacement restarts the complete walk; it is never a guest fault.
+#[derive(Debug)]
+enum WalkError {
+    Memory(MemoryError),
+    Retry,
+}
+
+impl From<MemoryError> for WalkError {
+    fn from(error: MemoryError) -> Self {
+        Self::Memory(error)
     }
 }
 

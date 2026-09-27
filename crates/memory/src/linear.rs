@@ -54,7 +54,7 @@ impl<'a> Linear<'a> {
     /// describe, an address no walk is defined for, or a failure to read the
     /// tables themselves.
     pub fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError> {
-        Ok(walk::walk(self.physical, &self.addressing, linear, None)?.gpa)
+        Ok(walk::walk(self.physical, &self.addressing, linear, None, false)?.gpa)
     }
 
     /// Translates an instruction access after checking guest page permissions.
@@ -64,7 +64,27 @@ impl<'a> Linear<'a> {
     /// As [`Linear::translate`], or [`MemoryError::PageFault`] for an
     /// architectural permission or reserved-bit violation.
     pub fn translate_access(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
-        Ok(walk::walk(self.physical, &self.addressing, linear, Some(access))?.gpa)
+        Ok(walk::walk(self.physical, &self.addressing, linear, Some(access), false)?.gpa)
+    }
+
+    /// Records guest paging effects immediately before an emulated access.
+    /// Call this only after operand preflight, when the access will occur;
+    /// ordinary RAM reads and writes already perform these updates internally.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::translate_access`], or failure to update a guest page
+    /// table.
+    pub fn touch(&self, linear: u64, bytes: usize, access: Access) -> Result<(), MemoryError> {
+        let mut left = as_u64(bytes);
+        let mut at = linear;
+        while left != 0 {
+            let there = walk::walk(self.physical, &self.addressing, at, Some(access), true)?;
+            let step = there.span.min(left);
+            at = at.wrapping_add(step);
+            left -= step;
+        }
+        Ok(())
     }
 
     /// Reads instruction bytes using execute permissions at the guest's CPL.
@@ -117,7 +137,13 @@ impl<'a> Linear<'a> {
         let mut rest = from;
         let mut at = linear;
         while !rest.is_empty() {
-            let there = walk::walk(self.physical, &self.addressing, at, Some(Access::Write))?;
+            let there = walk::walk(
+                self.physical,
+                &self.addressing,
+                at,
+                Some(Access::Write),
+                true,
+            )?;
             let (piece, tail) = rest.split_at(reachable(there.span, rest.len()));
             self.physical.write(there.gpa, piece)?;
             at = at.wrapping_add(as_u64(piece.len()));
@@ -142,7 +168,13 @@ impl<'a> Linear<'a> {
         let mut left = as_u64(bytes);
         let mut at = linear;
         while left != 0 {
-            let there = walk::walk(self.physical, &self.addressing, at, Some(Access::Write))?;
+            let there = walk::walk(
+                self.physical,
+                &self.addressing,
+                at,
+                Some(Access::Write),
+                false,
+            )?;
             let step = there.span.min(left);
             if !self.physical.writable(there.gpa, as_usize(step))? {
                 return Ok(false);
@@ -161,7 +193,13 @@ impl<'a> Linear<'a> {
         let mut rest = into;
         let mut at = linear;
         while !rest.is_empty() {
-            let there = walk::walk(self.physical, &self.addressing, at, access)?;
+            let there = walk::walk(
+                self.physical,
+                &self.addressing,
+                at,
+                access,
+                access.is_some(),
+            )?;
             let (piece, tail) = rest.split_at_mut(reachable(there.span, rest.len()));
             self.physical.read(there.gpa, piece)?;
             at = at.wrapping_add(as_u64(piece.len()));
