@@ -1,131 +1,177 @@
-//! Walking a guest's own page tables.
+//! Guest page walks with optional architectural permission checking.
 //!
-//! Four shapes of translation, one answer. Which shape applies is
-//! [`Mode`]'s to say and the modules below are one apiece, sharing the pieces
-//! that really are shared — reading an entry, and what an entry that describes
-//! a region says about an address inside it — and nothing that is not.
-//!
-//! # A guest's tables are read like all its other memory
-//!
-//! Every entry read here goes through [`Physical`], so a guest's page tables
-//! are translated by the nested tables exactly like everything else the guest
-//! owns. Nothing assumes the identity relation those tables happen to describe
-//! today: a guest page table is at a guest physical address, and what that
-//! means is not this crate's to decide.
-//!
-//! # Nothing here checks a permission
-//!
-//! An entry is read for where it points and for whether it is present, and its
-//! writability, privilege and no-execute bits are not consulted. The reasoning
-//! is in the crate's own documentation; the short of it is that the processor
-//! has already walked these same tables for this same access, and a second
-//! opinion formed here could only contradict it.
+//! Introspection finds mappings without claiming an instruction access
+//! occurred. Guest accesses check every entry before using its address,
+//! accumulate rights, and preserve the original linear address and access in
+//! page-fault reports.
 
 mod legacy;
 mod long;
 mod pae;
+mod tables;
 
-use x86_64::PhysAddr;
+#[cfg(test)]
+mod tests;
 
-use crate::{Addressing, MemoryError, Mode, Physical};
+use x86_64::{PhysAddr, structures::idt::PageFaultErrorCode};
 
-/// Where a guest linear address lands, and how far the entry that put it there
-/// reaches past it.
+use self::tables::Tables;
+use crate::{
+    Access, Addressing, MemoryError, Mode, Physical,
+    access::{PROTECTION, Permissions, RESERVED, fault},
+};
+
+/// A translated guest page and its remaining extent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Mapped {
-    /// The guest physical address.
+    /// The translated guest physical address.
     pub(crate) gpa: PhysAddr,
-    /// Bytes from `gpa` still inside the same guest page.
+    /// Bytes remaining before the guest page mapping ends.
     pub(crate) span: u64,
 }
 
-/// Where a guest linear address lands.
-///
-/// # Errors
-///
-/// [`MemoryError::NonCanonical`] for an address no walk in the active mode
-/// defines, [`MemoryError::Untranslated`] if the guest's own tables do not
-/// describe the address, or anything [`Physical::read`] reports while the
-/// tables are read.
+/// Walks through nested-backed tables with optional guest access checks.
 pub(crate) fn walk(
     physical: Physical<'_>,
     addressing: &Addressing,
     linear: u64,
+    access: Option<Access>,
 ) -> Result<Mapped, MemoryError> {
+    walk_tables(&physical, addressing, linear, access)
+}
+
+fn walk_tables(
+    tables: &impl Tables,
+    addressing: &Addressing,
+    linear: u64,
+    access: Option<Access>,
+) -> Result<Mapped, MemoryError> {
+    let mut walk = Walk {
+        tables,
+        addressing,
+        linear,
+        access,
+        permissions: Permissions::new(),
+    };
     match addressing.mode() {
-        Mode::Unpaged => Ok(untranslated(linear)),
-        // A guest not in long mode computes addresses thirty-two bits wide, and
-        // anything above that in a value handed here is not part of the address.
-        Mode::Legacy => legacy::walk(physical, addressing, linear & LOW),
-        Mode::Pae => pae::walk(physical, addressing.root(), linear & LOW),
+        Mode::Unpaged => Ok(region(linear, linear, PAGE_SHIFT)),
+        Mode::Legacy => legacy::walk(&mut walk),
+        Mode::Pae => pae::walk(&mut walk),
         Mode::Long | Mode::FiveLevel => {
             let five_level = addressing.mode() == Mode::FiveLevel;
-            if !canonical(linear, five_level) {
+            if !addressing.canonical(linear) {
                 return Err(MemoryError::NonCanonical { linear });
             }
-            long::walk(physical, addressing.root(), linear, five_level)
+            long::walk(&mut walk, five_level)
         }
     }
 }
 
-/// Bit of an entry that says it describes anything at all.
-pub(super) const PRESENT: u64 = 1;
-
-/// Bit of an entry above the bottom level that says it describes a region
-/// rather than the table below it.
-///
-/// Only above the bottom level. In an entry of the lowest table the same
-/// position is a memory-type bit, so an entry read there and tested for this
-/// would be a page mistaken for a region on the strength of its cacheability.
-pub(super) const LARGE: u64 = 1 << 7;
-
-/// Bits of an eight-byte entry that are a physical address.
-pub(super) const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
-
-/// Bits of a linear address that are an offset within the smallest page.
-pub(super) const PAGE_SHIFT: u32 = 12;
-
-/// Bytes in the smallest page.
-pub(super) const PAGE: u64 = 1 << PAGE_SHIFT;
-
-/// Bits of a linear address that survive when the guest is not in long mode.
-const LOW: u64 = 0xFFFF_FFFF;
-
-/// One eight-byte entry of a guest's tables, provided it describes anything.
-pub(super) fn entry64(
-    physical: Physical<'_>,
-    table: u64,
-    index: u64,
+/// A single translation keeps its access context through all paging levels.
+struct Walk<'a, T> {
+    tables: &'a T,
+    addressing: &'a Addressing,
     linear: u64,
-) -> Result<u64, MemoryError> {
-    let mut bytes = [0; 8];
-    physical.read(PhysAddr::new_truncate(table + index * 8), &mut bytes)?;
-    let entry = u64::from_le_bytes(bytes);
-    (entry & PRESENT != 0)
-        .then_some(entry)
-        .ok_or(MemoryError::Untranslated { linear })
+    access: Option<Access>,
+    permissions: Permissions,
 }
 
-/// One four-byte entry of a guest's tables, provided it describes anything.
-pub(super) fn entry32(
-    physical: Physical<'_>,
-    table: u64,
-    index: u64,
-    linear: u64,
-) -> Result<u32, MemoryError> {
-    let mut bytes = [0; 4];
-    physical.read(PhysAddr::new_truncate(table + index * 4), &mut bytes)?;
-    let entry = u32::from_le_bytes(bytes);
-    (u64::from(entry) & PRESENT != 0)
-        .then_some(entry)
-        .ok_or(MemoryError::Untranslated { linear })
+impl<T: Tables> Walk<'_, T> {
+    fn entry64(&self, table: u64, index: u64) -> Result<u64, MemoryError> {
+        let entry = self
+            .tables
+            .read64(PhysAddr::new_truncate(table + index * 8))?;
+        self.present(entry)?;
+        Ok(entry)
+    }
+
+    fn entry32(&self, table: u64, index: u64) -> Result<u32, MemoryError> {
+        let entry = self
+            .tables
+            .read32(PhysAddr::new_truncate(table + index * 4))?;
+        self.present(u64::from(entry))?;
+        Ok(entry)
+    }
+
+    fn present(&self, entry: u64) -> Result<(), MemoryError> {
+        if entry & PRESENT == 0 {
+            return Err(self.access.map_or(
+                MemoryError::Untranslated {
+                    linear: self.linear,
+                },
+                |access| {
+                    fault(
+                        self.addressing,
+                        self.linear,
+                        access,
+                        PageFaultErrorCode::empty(),
+                    )
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn reserved(&self, entry: u64, mask: u64) -> Result<(), MemoryError> {
+        if let Some(access) = self.access
+            && entry & mask != 0
+        {
+            return Err(fault(
+                self.addressing,
+                self.linear,
+                access,
+                PROTECTION | RESERVED,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates a regular PAE/long-mode entry. Legacy PAE pointers have their
+    /// own format and deliberately do not pass through this path.
+    fn check64(&self, entry: u64, shift: u32, leaf: bool) -> Result<(), MemoryError> {
+        const NX: u64 = 1 << 63;
+        const GLOBAL: u64 = 1 << 8;
+        const HIGH: u64 = 0x7FF0_0000_0000_0000;
+        let mut reserved = ADDRESS & !self.physical_mask();
+        if !self.addressing.no_execute_enabled() {
+            reserved |= NX;
+        }
+        if self.addressing.mode() == Mode::Pae {
+            reserved |= HIGH;
+        }
+        if shift > 30 {
+            // AMD reserves both bits 7 and 8 in PML4 and PML5 entries.
+            reserved |= LARGE | GLOBAL;
+        } else if shift == 30 && !self.addressing.gib_pages {
+            reserved |= LARGE;
+        }
+        if leaf && shift != PAGE_SHIFT {
+            // Bit 12 is PAT in a large-page leaf; bits 13 through shift-1
+            // are reserved rather than silently rounded out of its address.
+            reserved |= ((1 << shift) - 1) & !((1 << 13) - 1);
+        }
+        self.reserved(entry, reserved)
+    }
+
+    fn physical_mask(&self) -> u64 {
+        (1 << self.addressing.physical_bits) - 1
+    }
+
+    fn finish(&self, entry: u64, base: u64, shift: u32) -> Result<Mapped, MemoryError> {
+        if let Some(access) = self.access {
+            self.permissions
+                .check(self.addressing, self.linear, access, entry)?;
+        }
+        Ok(region(base, self.linear, shift))
+    }
 }
 
-/// Where an address falls inside the region an entry describes.
-///
-/// `shift` is how many bits of the address the region spans, which is the whole
-/// of what distinguishes a gigabyte page from a four-kilobyte one here.
-pub(super) fn region(base: u64, linear: u64, shift: u32) -> Mapped {
+const PRESENT: u64 = 1;
+const LARGE: u64 = 1 << 7;
+const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+const PAGE_SHIFT: u32 = 12;
+
+fn region(base: u64, linear: u64, shift: u32) -> Mapped {
     let size = 1 << shift;
     let offset = linear & (size - 1);
     Mapped {
@@ -134,58 +180,10 @@ pub(super) fn region(base: u64, linear: u64, shift: u32) -> Mapped {
     }
 }
 
-/// Where an address falls inside the region an eight-byte entry describes.
-pub(super) fn leaf(entry: u64, linear: u64, shift: u32) -> Mapped {
-    region(entry & ADDRESS, linear, shift)
-}
-
-/// The nine bits of a linear address that index one table of eight-byte
-/// entries.
-pub(super) const fn index9(linear: u64, shift: u32) -> u64 {
+const fn index9(linear: u64, shift: u32) -> u64 {
     (linear >> shift) & 0x1FF
 }
 
-/// The ten bits of a linear address that index one table of four-byte entries.
-pub(super) const fn index10(linear: u64, shift: u32) -> u64 {
+const fn index10(linear: u64, shift: u32) -> u64 {
     (linear >> shift) & 0x3FF
-}
-
-/// What a guest that does not translate reaches.
-///
-/// The address is already physical, so there is nothing to walk. It is still
-/// answered a page at a time rather than all at once, because a caller copying
-/// across it has to ask the nested tables page by page regardless — and one
-/// shape of answer for every mode is worth more than saving a translation in
-/// the one mode a processor spends its first few instructions in.
-fn untranslated(linear: u64) -> Mapped {
-    region(linear, linear, PAGE_SHIFT)
-}
-
-/// Whether the upper bits of an address are the copy of its topmost meaningful
-/// bit that a 64-bit walk requires.
-fn canonical(linear: u64, five_level: bool) -> bool {
-    let sign = if five_level { 56 } else { 47 };
-    let upper = linear >> sign;
-    upper == 0 || upper == u64::MAX >> sign
-}
-
-#[cfg(test)]
-mod tests {
-    //! Address-width checks independent of the host's own paging mode.
-
-    use super::canonical;
-
-    #[test]
-    fn canonical_boundaries_follow_the_active_number_of_levels() {
-        for (five_level, sign) in [(false, 47), (true, 56)] {
-            let positive_end = (1_u64 << sign) - 1;
-            let negative_start = !positive_end;
-            assert!(canonical(positive_end, five_level));
-            assert!(canonical(negative_start, five_level));
-            assert!(!canonical(positive_end + 1, five_level));
-            assert!(!canonical(negative_start - 1, five_level));
-        }
-        assert!(canonical(0x0001_0000_0000_0000, true));
-        assert!(!canonical(0x0001_0000_0000_0000, false));
-    }
 }

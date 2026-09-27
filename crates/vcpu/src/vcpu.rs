@@ -69,6 +69,7 @@ use x86_64::{
 use crate::{
     Host, Invalid, Registers, VcpuError, invalid,
     invalid::AvicLimits,
+    protection,
     registers::{RAX, RSP},
     switch::{self, Block},
 };
@@ -557,6 +558,17 @@ impl Vcpu {
     /// Stores the guest's cumulative timestamp-counter adjustment.
     pub const fn set_tsc_adjust(&mut self, adjustment: u64) {
         self.tsc_adjust = adjustment;
+    }
+
+    /// The guest's live protection-key rights when its paging mode uses them.
+    ///
+    /// The world switch leaves `PKRU` in the processor. This reads it while
+    /// handling an exit on the processor that owns this virtual processor;
+    /// the host does not otherwise read or write the register. `None` means
+    /// the processor lacks protection keys or the guest has not enabled them.
+    #[must_use]
+    pub fn protection_key_rights(&self) -> Option<u32> {
+        protection::read(self.save())
     }
 
     /// Why the guest stopped, or `None` for a code the architecture does not

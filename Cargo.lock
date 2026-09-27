@@ -758,8 +758,10 @@ version = "0.1.0"
 dependencies = [
  "npt",
  "paging",
+ "processor",
  "svm",
  "thiserror",
+ "vcpu",
  "x86_64",
 ]
 

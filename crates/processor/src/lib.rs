@@ -101,6 +101,9 @@ bitflags! {
         /// processor reporting this is one whose controller may be asked and not
         /// one that necessarily has any given part.
         const EXTENDED_APIC_SPACE = 1 << 9;
+        /// User-page protection keys and the register holding their access
+        /// rights are implemented.
+        const PROTECTION_KEYS = 1 << 10;
     }
 }
 
@@ -176,6 +179,13 @@ impl Features {
             extended
                 .as_ref()
                 .is_some_and(ExtendedProcessorFeatureIdentifiers::has_ext_apic_space),
+        );
+        features.set(
+            Self::PROTECTION_KEYS,
+            cpuid
+                .get_extended_feature_info()
+                .as_ref()
+                .is_some_and(ExtendedFeatures::has_pku),
         );
         features
     }

@@ -100,7 +100,7 @@ fn serve(vcpu: &Vcpu, partition: &Partition, request: Request) -> Status {
 fn apic_dump(vcpu: &Vcpu, partition: &Partition, request: Request) -> Status {
     let snapshot = vlapic::snapshot().ok();
     let real = real();
-    partition.with_memory(Addressing::from_save(vcpu.save()), |guest| {
+    partition.with_memory(Addressing::from_vcpu(vcpu), |guest| {
         let buffer = Buffer {
             guest,
             at: request.buffer,

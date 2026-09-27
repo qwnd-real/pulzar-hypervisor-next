@@ -208,7 +208,7 @@ pub(crate) fn raise(vcpu: &mut Vcpu, fault: Fault, interrupts: &mut Pending) -> 
 /// has nothing to perform either. So the instruction is decoded for its length
 /// alone, whatever it moved is dropped, and the guest carries on after it.
 fn step_over(vcpu: &mut Vcpu, partition: &Partition, gpa: PhysAddr) -> Flow {
-    let addressing = Addressing::from_save(vcpu.save());
+    let addressing = Addressing::from_vcpu(vcpu);
     match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
         Ok(next) => {
             vcpu.save_mut().rip = next;

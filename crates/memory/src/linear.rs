@@ -13,7 +13,9 @@
 
 use x86_64::PhysAddr;
 
-use crate::{Addressing, MemoryError, Physical, Written, as_u64, as_usize, reachable, walk};
+use crate::{
+    Access, Addressing, MemoryError, Physical, Written, as_u64, as_usize, reachable, walk,
+};
 
 /// A guest's memory, at the addresses the guest uses for it.
 #[derive(Clone, Copy, Debug)]
@@ -44,7 +46,7 @@ impl<'a> Linear<'a> {
         &self.addressing
     }
 
-    /// Where a linear address lands in the guest's physical memory.
+    /// Where a linear address lands, for introspection without access checks.
     ///
     /// # Errors
     ///
@@ -52,7 +54,35 @@ impl<'a> Linear<'a> {
     /// describe, an address no walk is defined for, or a failure to read the
     /// tables themselves.
     pub fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError> {
-        Ok(walk::walk(self.physical, &self.addressing, linear)?.gpa)
+        Ok(walk::walk(self.physical, &self.addressing, linear, None)?.gpa)
+    }
+
+    /// Translates an instruction access after checking guest page permissions.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::translate`], or [`MemoryError::PageFault`] for an
+    /// architectural permission or reserved-bit violation.
+    pub fn translate_access(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
+        Ok(walk::walk(self.physical, &self.addressing, linear, Some(access))?.gpa)
+    }
+
+    /// Reads instruction bytes using execute permissions at the guest's CPL.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::read`].
+    pub fn fetch(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
+        self.read_access(linear, into, Some(Access::Execute))
+    }
+
+    /// Reads guest bytes for introspection without checking page permissions.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::translate`], or failures reaching the physical bytes.
+    pub fn inspect(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
+        self.read_access(linear, into, None)
     }
 
     /// Copies `into.len()` bytes of the guest's memory.
@@ -67,16 +97,7 @@ impl<'a> Linear<'a> {
     /// As [`Linear::translate`], and as [`Physical::read`] for the memory the
     /// walk arrives at.
     pub fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
-        let mut rest = into;
-        let mut at = linear;
-        while !rest.is_empty() {
-            let there = walk::walk(self.physical, &self.addressing, at)?;
-            let (piece, tail) = rest.split_at_mut(reachable(there.span, rest.len()));
-            self.physical.read(there.gpa, piece)?;
-            at = at.wrapping_add(as_u64(piece.len()));
-            rest = tail;
-        }
-        Ok(())
+        self.read_access(linear, into, Some(Access::Read))
     }
 
     /// Copies `from.len()` bytes into the guest's memory, or discards the write
@@ -96,7 +117,7 @@ impl<'a> Linear<'a> {
         let mut rest = from;
         let mut at = linear;
         while !rest.is_empty() {
-            let there = walk::walk(self.physical, &self.addressing, at)?;
+            let there = walk::walk(self.physical, &self.addressing, at, Some(Access::Write))?;
             let (piece, tail) = rest.split_at(reachable(there.span, rest.len()));
             self.physical.write(there.gpa, piece)?;
             at = at.wrapping_add(as_u64(piece.len()));
@@ -121,7 +142,7 @@ impl<'a> Linear<'a> {
         let mut left = as_u64(bytes);
         let mut at = linear;
         while left != 0 {
-            let there = walk::walk(self.physical, &self.addressing, at)?;
+            let there = walk::walk(self.physical, &self.addressing, at, Some(Access::Write))?;
             let step = there.span.min(left);
             if !self.physical.writable(there.gpa, as_usize(step))? {
                 return Ok(false);
@@ -130,5 +151,22 @@ impl<'a> Linear<'a> {
             left -= step;
         }
         Ok(true)
+    }
+    fn read_access(
+        &self,
+        linear: u64,
+        into: &mut [u8],
+        access: Option<Access>,
+    ) -> Result<(), MemoryError> {
+        let mut rest = into;
+        let mut at = linear;
+        while !rest.is_empty() {
+            let there = walk::walk(self.physical, &self.addressing, at, access)?;
+            let (piece, tail) = rest.split_at_mut(reachable(there.span, rest.len()));
+            self.physical.read(there.gpa, piece)?;
+            at = at.wrapping_add(as_u64(piece.len()));
+            rest = tail;
+        }
+        Ok(())
     }
 }

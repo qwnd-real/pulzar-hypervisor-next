@@ -212,7 +212,7 @@ impl Partition {
                 region: tag.number(),
             });
         }
-        let addressing = Addressing::from_save(vcpu.save());
+        let addressing = Addressing::from_vcpu(vcpu);
         let physical = Physical::new(&self.npt, self.npt.window());
         devices.dispatch(vcpu, Linear::new(physical, addressing), gpa, cause)
     }

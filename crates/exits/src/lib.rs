@@ -290,7 +290,7 @@ impl Exits {
         let _ = vlapic::avic_unpublish_running();
         self.interrupts.complete_iret(vcpu);
         let next_rip = if Pending::needs_next_rip(vcpu) {
-            let addressing = Addressing::from_save(vcpu.save());
+            let addressing = Addressing::from_vcpu(vcpu);
             match self
                 .partition
                 .with_memory(addressing, |guest| emulate::next_rip(vcpu, guest))
@@ -362,7 +362,7 @@ impl Exits {
 
     /// Computes the complete instruction length before any emulated effects.
     fn instruction(&mut self, vcpu: &mut Vcpu, code: ExitCode) -> Flow {
-        let addressing = Addressing::from_save(vcpu.save());
+        let addressing = Addressing::from_vcpu(vcpu);
         let completed = match self.partition.with_memory(addressing, |guest| {
             emulate::next_rip(vcpu, guest).map(Completion::new)
         }) {

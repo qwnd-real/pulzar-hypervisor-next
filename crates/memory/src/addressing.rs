@@ -1,20 +1,22 @@
 //! How a guest turns an address into a physical one.
 //!
-//! Five registers and six segment bases decide everything about a guest's
-//! translation: whether it translates at all, through how many levels, how wide
-//! its addresses are, and what a segment adds to one. They are gathered here
+//! Control registers, privilege, protection state and segment bases determine
+//! translation and access rights. They are gathered here
 //! rather than passed around individually because they are only meaningful
 //! together — paging enabled with the extension bit clear is a different
 //! machine from paging enabled with it set, and reading one without the other
 //! is how a walker ends up confidently walking the wrong shape of table.
 //!
-//! Nothing here reads them from anywhere. A running guest keeps them in its
-//! control block and firmware's are in the snapshot the loader captured, and
-//! both arrive through [`Addressing::from_save`] because both are a state-save
-//! area. That is the whole of this crate's relationship with the guest: it is
-//! handed the state, never asked to go and find it.
+//! [`Addressing::from_save`] accepts a saved control block or firmware
+//! snapshot. Runtime callers use [`Addressing::from_vcpu`] to include
+//! protection-key rights left live in the physical processor by the world
+//! switch.
 
 use svm::SaveArea;
+use x86_64::registers::{
+    control::{Cr0Flags, Cr4Flags, EferFlags},
+    rflags::RFlags,
+};
 
 /// Bit of `CR0` that turns the guest's own page tables on.
 const PG: u64 = 1 << 31;
@@ -38,6 +40,17 @@ pub struct Addressing {
     bases: [u64; 6],
     long: bool,
     default_size: bool,
+    /// Effective guest privilege for explicit memory accesses.
+    pub(crate) cpl: u8,
+    /// Guest flags, including the explicit-access SMAP override.
+    pub(crate) rflags: u64,
+    /// Implemented physical-address width, bounded by the paging format.
+    pub(crate) physical_bits: u8,
+    /// Whether the exposed processor supports 1 GiB leaves.
+    pub(crate) gib_pages: bool,
+    /// Captured live protection-key rights, absent for introspection-only
+    /// state.
+    pub(crate) pkru: Option<u32>,
 }
 
 impl Addressing {
@@ -59,7 +72,80 @@ impl Addressing {
             ],
             long: save.cs.attributes.long(),
             default_size: save.cs.attributes.default_size(),
+            cpl: if save.cr0 & Cr0Flags::PROTECTED_MODE_ENABLE.bits() == 0 {
+                0
+            } else if save.rflags & RFlags::VIRTUAL_8086_MODE.bits() != 0 {
+                3
+            } else {
+                save.cpl
+            },
+            rflags: save.rflags,
+            physical_bits: processor::physical_address_bits().min(52),
+            gib_pages: processor::features().contains(processor::Features::GIB_PAGES),
+            pkru: None,
         }
+    }
+
+    /// Captures addressing and live protection-key rights from the guest
+    /// currently assigned to this physical processor.
+    #[must_use]
+    pub fn from_vcpu(vcpu: &vcpu::Vcpu) -> Self {
+        let state = Self::from_save(vcpu.save());
+        vcpu.protection_key_rights()
+            .map_or(state, |rights| state.with_protection_key_rights(rights))
+    }
+
+    /// Adds the guest's live protection-key rights, which ordinary SVM state
+    /// saves do not contain. Callers must capture them before changing PKRU.
+    #[must_use]
+    pub const fn with_protection_key_rights(mut self, pkru: u32) -> Self {
+        self.pkru = Some(pkru);
+        self
+    }
+
+    /// The effective current privilege, including real and virtual-8086 modes.
+    #[must_use]
+    pub const fn cpl(&self) -> u8 {
+        self.cpl
+    }
+
+    /// Whether an address is canonical for the guest's active paging mode.
+    /// Legacy and unpaged address formation does not impose canonicality.
+    #[must_use]
+    pub const fn canonical(&self, linear: u64) -> bool {
+        let sign = match self.mode() {
+            Mode::Long => 47,
+            Mode::FiveLevel => 56,
+            _ => return true,
+        };
+        let upper = linear >> sign;
+        upper == 0 || upper == u64::MAX >> sign
+    }
+
+    /// Whether supervisor writes obey read-only page permissions.
+    pub(crate) const fn write_protected(&self) -> bool {
+        self.cr0 & Cr0Flags::WRITE_PROTECT.bits() != 0
+    }
+
+    /// Whether paging entries contain an active no-execute bit.
+    pub(crate) const fn no_execute_enabled(&self) -> bool {
+        self.cr4 & PAE != 0 && self.efer & EferFlags::NO_EXECUTE_ENABLE.bits() != 0
+    }
+
+    /// Whether supervisor instruction fetches from user pages are prohibited.
+    pub(crate) const fn supervisor_execution_prevented(&self) -> bool {
+        self.cr4 & Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION.bits() != 0
+    }
+
+    /// Whether explicit supervisor data accesses to user pages are prohibited.
+    pub(crate) const fn supervisor_access_prevented(&self) -> bool {
+        self.cr4 & Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION.bits() != 0
+            && self.rflags & RFlags::ALIGNMENT_CHECK.bits() == 0
+    }
+
+    /// Whether long-mode user pages use their protection-key field.
+    pub(crate) const fn protection_keys_enabled(&self) -> bool {
+        self.efer & LMA != 0 && self.cr4 & Cr4Flags::PROTECTION_KEY_USER.bits() != 0
     }
 
     /// Through what, if anything, this guest's addresses are translated.
@@ -109,9 +195,8 @@ impl Addressing {
     /// Whether a page directory entry of this guest may describe four
     /// megabytes.
     ///
-    /// Without the size extension the bit that would say so is reserved, so a
-    /// guest that set it anyway gets what the hardware gives it: a walk that
-    /// carries on to the table below.
+    /// Without the size extension, the directory page-size bit is ignored
+    /// and the entry continues to describe the next table.
     #[must_use]
     pub const fn large_pages(&self) -> bool {
         self.cr4 & PSE != 0

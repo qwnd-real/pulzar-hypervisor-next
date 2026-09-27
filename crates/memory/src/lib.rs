@@ -19,12 +19,10 @@
 //! the result through the window onto physical memory.
 //!
 //! [`Linear`] is the same with the guest's own translation on top, which needs
-//! to know how this guest is translating — [`Addressing`], which is `CR0`,
-//! `CR3`, `CR4`, `EFER` and the segment bases, and which comes from wherever
-//! the caller has them. A running guest's are in its control block; firmware's
-//! are in the snapshot the loader captured before it changed anything. Neither
-//! is this crate's business, which is why nothing here depends on there being a
-//! virtual processor at all.
+//! to know how this guest is translating and which accesses it may perform.
+//! [`Addressing`] holds its control registers, segment bases, privilege and
+//! protection state. Runtime capture also reads live protection-key rights;
+//! introspection can instead use a saved control block or firmware snapshot.
 //!
 //! # Why this is safe to call
 //!
@@ -42,23 +40,14 @@
 //! The shared page is not writable, and a write that ignored that would not
 //! corrupt one guest page but every page that shadows onto it at once.
 //!
-//! # What this deliberately does not do
-//!
-//! It performs no permission check and updates no accessed or dirty bit. An
-//! instruction being emulated has already completed its guest-level walk in
-//! hardware — that is the only way a fault at the *nested* level was reached at
-//! all — so the guest's own tables have already permitted the access and the
-//! processor has already done whatever it does to those bits. A check here
-//! could only disagree with the processor that just performed the walk.
-//!
-//! That argument is airtight for the address that faulted and weaker for one
-//! the hardware may never have reached: an instruction with two memory operands
-//! whose first faults may never have walked its second. Closing that gap means
-//! checking the guest's own permissions and raising `#PF` when they are broken,
-//! and nothing here raises anything.
+//! Guest instruction accesses and service buffers enforce page permissions
+//! from the supplied guest state. Introspection is explicit and does not claim
+//! that the guest could perform the same access. Architectural failures carry
+//! the access-specific page-fault code for the caller to inject or reject.
 
 #![no_std]
 
+mod access;
 mod addressing;
 mod linear;
 mod physical;
@@ -69,6 +58,7 @@ use paging::PagingError;
 use thiserror::Error;
 
 pub use crate::{
+    access::Access,
     addressing::{Addressing, Mode, Segment},
     linear::Linear,
     physical::{Physical, Written},
@@ -110,6 +100,17 @@ fn reachable(span: u64, left: usize) -> usize {
 /// Why a guest's memory could not be reached.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum MemoryError {
+    /// The attempted guest access violates its own paging architecture.
+    #[error("guest page fault at {linear:#x}, error code {error_code:#x}")]
+    PageFault {
+        /// The faulting linear address to report in CR2.
+        linear: u64,
+        /// Architectural P, W/R, U/S, RSVD, I/D and PK bits.
+        error_code: u32,
+    },
+    /// A protection-key access cannot be checked without the guest's live PKRU.
+    #[error("guest protection-key rights were not captured")]
+    ProtectionKeyState,
     /// Nothing describes this guest physical address yet.
     ///
     /// Not a failure so much as a question this crate cannot answer: a guest's

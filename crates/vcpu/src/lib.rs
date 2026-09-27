@@ -60,6 +60,7 @@ extern crate alloc;
 
 mod host;
 mod invalid;
+mod protection;
 mod registers;
 mod switch;
 mod vcpu;
