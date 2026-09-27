@@ -89,8 +89,8 @@ impl<'a> Physical<'a> {
         Ok(())
     }
 
-    /// Copies `from.len()` bytes into the guest's physical memory, or discards
-    /// the write if any of the range is not the guest's to write.
+    /// Copies `from.len()` bytes into guest physical memory, rejecting every
+    /// piece whose current nested translation is not writable.
     ///
     /// # Why writability is checked before anything is written
     ///
@@ -98,10 +98,11 @@ impl<'a> Physical<'a> {
     /// own memory, which the guest sees as zeroes and cannot change. The write
     /// simply does not happen, and saying so is the whole of the answer.
     ///
-    /// Which is why the whole range is checked first. Writing until the refusal
-    /// is met would leave the earlier bytes written and report that nothing
-    /// was, and a caller acting on that answer would be acting on a lie about
-    /// state it can no longer see.
+    /// The whole range is checked first, and each current translation is
+    /// checked again before its backing address is written. If mappings
+    /// change during the copy, a refusal after an already-written prefix
+    /// returns [`MemoryError::PartialWrite`]. [`Written::Discarded`] always
+    /// means that this call stored no bytes.
     ///
     /// # Errors
     ///
@@ -115,6 +116,9 @@ impl<'a> Physical<'a> {
         while !rest.is_empty() {
             let current = address(gpa, at, as_u64(rest.len()))?;
             let there = self.translate(current)?;
+            if !there.writable {
+                return crate::discarded_after(from.len() - rest.len());
+            }
             let span = self.ram_span(current, there)?;
             let (piece, tail) = rest.split_at(reachable(span, rest.len()));
             // SAFETY: as in `read`, and the range was just shown to be one the

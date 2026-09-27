@@ -120,12 +120,13 @@ impl<'a> Linear<'a> {
         self.read_access(linear, into, Some(Access::Read))
     }
 
-    /// Copies `from.len()` bytes into the guest's memory, or discards the write
-    /// if any of the range is not the guest's to write.
+    /// Copies `from.len()` bytes into the guest's memory, reporting a rejected
+    /// backing write instead of claiming the complete range was committed.
     ///
-    /// All of it or none of it, and for the reason [`Physical::write`] gives:
-    /// a partly completed write reported as no write at all is worse than
-    /// either honest answer.
+    /// Preflight rejects an unwritable range before copying. If the guest's
+    /// mappings change during the copy, a later error can leave an already-
+    /// written prefix. [`Written::Discarded`] always means no bytes were
+    /// stored.
     ///
     /// # Errors
     ///
@@ -145,7 +146,16 @@ impl<'a> Linear<'a> {
                 true,
             )?;
             let (piece, tail) = rest.split_at(reachable(there.span, rest.len()));
-            self.physical.write(there.gpa, piece)?;
+            match self.physical.write(there.gpa, piece) {
+                Ok(Written::Committed) => {}
+                Ok(Written::Discarded) => return crate::discarded_after(from.len() - rest.len()),
+                Err(MemoryError::PartialWrite { completed }) => {
+                    return Err(MemoryError::PartialWrite {
+                        completed: from.len() - rest.len() + completed,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
             at = at.wrapping_add(as_u64(piece.len()));
             rest = tail;
         }

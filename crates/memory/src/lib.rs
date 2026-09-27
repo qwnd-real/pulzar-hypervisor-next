@@ -97,9 +97,26 @@ fn reachable(span: u64, left: usize) -> usize {
     as_usize(span.min(as_u64(left)))
 }
 
+/// Preserves the zero-byte contract of `Discarded` when a later backing
+/// translation refuses a write after an earlier piece has already committed.
+fn discarded_after(completed: usize) -> Result<Written, MemoryError> {
+    if completed == 0 {
+        Ok(Written::Discarded)
+    } else {
+        Err(MemoryError::PartialWrite { completed })
+    }
+}
+
 /// Why a guest's memory could not be reached.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum MemoryError {
+    /// A changed backing mapping rejected a write after a prefix was stored.
+    /// This is a partial software operation, not an architectural guest fault.
+    #[error("guest write stopped after {completed} bytes were committed")]
+    PartialWrite {
+        /// Bytes already stored by the write call that returned this error.
+        completed: usize,
+    },
     /// The attempted guest access violates its own paging architecture.
     #[error("guest page fault at {linear:#x}, error code {error_code:#x}")]
     PageFault {
