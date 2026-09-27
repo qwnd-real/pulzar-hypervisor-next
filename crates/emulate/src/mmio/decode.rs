@@ -370,6 +370,26 @@ mod tests {
         let decoded = instruction(&long, &Memory::new(&long)).expect("long");
         assert_eq!(decoded.code(), Code::Mov_r64_rm64);
     }
+
+    #[test]
+    fn inactive_long_mode_decodes_legacy_opcodes_and_keeps_the_code_base() {
+        for (machine, expected) in [
+            (Machine::real(), Code::Inc_r16),
+            (Machine::protected(), Code::Inc_r32),
+        ] {
+            let mut machine = machine.at(0x1000);
+            machine.save_mut().cs.attributes = machine.save().cs.attributes.with_long(true);
+            machine.save_mut().cs.base = 0x2000;
+            let mut memory = Memory::new(&machine);
+            memory.fill(0x1000, &[0x90]);
+            // 40 is INC outside 64-bit code, rather than a REX prefix.
+            memory.fill(0x3000, &[0x40]);
+            let decoded = instruction(&machine, &memory).expect("legacy opcode at CS:RIP");
+            assert_eq!(decoded.code(), expected);
+            assert_eq!(decoded.len(), 1);
+            assert_eq!(memory.fetches(), [0x3000]);
+        }
+    }
     #[test]
     fn a_saved_nonzero_code_base_is_ignored_in_sixty_four_bit_code() {
         let mut machine = Machine::long_mode().at(0x1000);

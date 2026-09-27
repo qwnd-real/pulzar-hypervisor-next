@@ -176,12 +176,12 @@ impl Addressing {
         self.cr3
     }
 
-    /// Whether the guest is executing 64-bit code, which is the code segment's
-    /// long bit and not the mode alone — a long-mode guest running
-    /// compatibility code has this clear.
+    /// Whether the guest is executing 64-bit code: long mode must be active
+    /// and the cached code segment must select it. A compatibility segment
+    /// clears L, and a legacy guest ignores that cached attribute.
     #[must_use]
     pub const fn long_mode(&self) -> bool {
-        self.long
+        self.efer & LMA != 0 && self.long
     }
 
     /// Whether the code segment's default operand and address size is the wider
@@ -202,11 +202,10 @@ impl Addressing {
         self.cr4 & PSE != 0
     }
 
-    /// What this segment adds to an offset within it.
+    /// The saved hidden base of this segment.
     ///
-    /// In 64-bit mode four of the six are forced to zero and the other two are
-    /// not, and a state-save area already holds whichever of those is true — so
-    /// nothing here has a case for the mode.
+    /// The caller applies execution-mode rules when forming an address. A
+    /// saved base can remain nonzero even when 64-bit code ignores it.
     #[must_use]
     pub const fn base(&self, segment: Segment) -> u64 {
         self.bases[segment as usize]
@@ -260,3 +259,30 @@ const _: () = assert!(
     Segment::Es as usize == 0 && Segment::Gs as usize == 5,
     "the segments must index the array of bases in the architecture's own order",
 );
+
+#[cfg(test)]
+mod tests {
+    //! Execution width and paging shape are independent mode decisions.
+
+    use svm::SaveArea;
+    use x86_64::registers::control::Cr0Flags;
+
+    use super::{Addressing, LMA, Mode, PAE, PG};
+
+    #[test]
+    fn sixty_four_bit_code_requires_active_long_mode_and_the_code_attribute() {
+        for (active, code_long) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut save = SaveArea::zeroed();
+            save.cr0 = Cr0Flags::PROTECTED_MODE_ENABLE.bits() | PG;
+            save.cr4 = PAE;
+            save.efer = if active { LMA } else { 0 };
+            save.cs.attributes = save.cs.attributes.with_long(code_long);
+            let addressing = Addressing::from_save(&save);
+            assert_eq!(addressing.long_mode(), active && code_long);
+            assert_eq!(
+                addressing.mode(),
+                if active { Mode::Long } else { Mode::Pae }
+            );
+        }
+    }
+}

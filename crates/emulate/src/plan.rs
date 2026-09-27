@@ -613,13 +613,16 @@ fn pointer(addressing: &Addressing) -> Width {
 mod tests {
     use iced_x86::Register;
     use npt::RegionTag;
-    use svm::{SaveArea, SegmentAttributes};
+    use svm::SaveArea;
     use x86_64::PhysAddr;
 
     use super::{Direction, End, PAGE, Stride, after, translated};
     use crate::{
         EmulateError, Spanning,
-        machine::tests::{Machine, Memory},
+        machine::{
+            Cpu,
+            tests::{Machine, Memory},
+        },
         operand::Place,
         value::Width,
     };
@@ -627,8 +630,15 @@ mod tests {
     /// A save area in one of the three modes an instruction pointer has a width
     /// in.
     fn saved(long: bool, default_size: bool, rip: u64) -> SaveArea {
-        let mut save = SaveArea::zeroed();
-        save.cs.attributes = SegmentAttributes::new()
+        let machine = if long {
+            Machine::long_mode()
+        } else {
+            Machine::real()
+        };
+        let mut save = *machine.save();
+        save.cs.attributes = save
+            .cs
+            .attributes
             .with_long(long)
             .with_default_size(default_size);
         save.rip = rip;

@@ -36,7 +36,7 @@ pub(crate) fn check(
     };
     let code = cached.attributes.kind() & EXECUTABLE != 0;
     let expanding = !code && cached.attributes.kind() & EXPAND_DOWN != 0;
-    if save.cs.attributes.long() {
+    if save.efer & EferFlags::LONG_MODE_ACTIVE.bits() != 0 && save.cs.attributes.long() {
         // LMSLE is a deprecated, optional limit check for data accesses at
         // nonzero CPL. Its null/expand-down cases are architecturally undefined.
         if save.efer & EferFlags::LONG_MODE_SEGMENT_LIMIT_ENABLE.bits() != 0
@@ -178,6 +178,25 @@ mod tests {
             assert_eq!(
                 check(&save, segment, 0x1000, 0x1000, Width::Quad, Access::Write),
                 Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn inactive_long_mode_keeps_legacy_segment_limit_checks() {
+        for mut machine in [Machine::real(), Machine::protected()] {
+            machine.save_mut().cs.attributes = machine.save().cs.attributes.with_long(true);
+            machine.save_mut().ds.limit = 0x1000;
+            assert_eq!(
+                check(
+                    machine.save(),
+                    Segment::Ds,
+                    0x1001,
+                    0x1001,
+                    Width::Byte,
+                    Access::Read
+                ),
+                Err(Fault::protection())
             );
         }
     }
