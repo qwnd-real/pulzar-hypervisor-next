@@ -91,13 +91,22 @@ struct Progress {
     command: u32,
     /// Whether the command was a read, which is the only command that
     /// answers with data.
-    reading: bool,
+    operation: Operation,
     /// Which word is being served.
     word: usize,
     /// How many bits of it have been driven.
     served: u32,
     /// The bit the last clock drove.
     output: bool,
+}
+
+/// Whether a completed command supplies serial data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Operation {
+    /// No read command has been latched.
+    Silent,
+    /// The selected word is being shifted out.
+    Read,
 }
 
 impl Progress {
@@ -107,7 +116,7 @@ impl Progress {
         clock: false,
         latched: 0,
         command: 0,
-        reading: false,
+        operation: Operation::Silent,
         word: 0,
         served: 0,
         output: false,
@@ -169,7 +178,7 @@ impl Serial {
             if progress.latched == bits {
                 self.decode(&mut progress);
             }
-        } else if progress.reading {
+        } else if progress.operation == Operation::Read {
             // The bit a driver reads after this clock is the next bit of
             // the word, most significant first. Sixteen of them exhaust a
             // word; the real chip then serves the next address's, so an
@@ -178,7 +187,7 @@ impl Serial {
             progress.output = word >> (15 - progress.served.min(15)) & 1 == 1;
             progress.served += 1;
             if progress.served == 16 {
-                progress.word = progress.word + 1 & (self.words.len() - 1);
+                progress.word = (progress.word + 1) & (self.words.len() - 1);
                 progress.served = 0;
             }
         }
@@ -198,8 +207,12 @@ impl Serial {
 
     /// Latches the end of a command and begins answering it.
     fn decode(&self, progress: &mut Progress) {
-        let address = progress.command & (1 << self.address_bits) - 1;
-        progress.reading = progress.command >> self.address_bits & 0xF == READ;
+        let address = progress.command & ((1 << self.address_bits) - 1);
+        progress.operation = if progress.command >> self.address_bits & 0xF == READ {
+            Operation::Read
+        } else {
+            Operation::Silent
+        };
         progress.word = (address as usize) & (self.words.len() - 1);
         progress.served = 0;
         progress.output = false;

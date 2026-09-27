@@ -134,7 +134,7 @@ pub(crate) fn take(
         device: Box::new(File {
             mac: replacement,
             serial,
-            file: within,
+            offset: within,
         }),
     })
 }
@@ -178,14 +178,9 @@ unsafe fn read_mac(file: VirtAddr) -> mac::Mac {
         let high = (file + 4).as_u64() as *const u32;
         let low = low.read_volatile();
         let high = high.read_volatile();
-        mac::Mac::new([
-            low as u8,
-            (low >> 8) as u8,
-            (low >> 16) as u8,
-            (low >> 24) as u8,
-            high as u8,
-            (high >> 8) as u8,
-        ])
+        let low = low.to_le_bytes();
+        let high = high.to_le_bytes();
+        mac::Mac::new([low[0], low[1], low[2], low[3], high[0], high[1]])
     }
 }
 
@@ -232,7 +227,7 @@ struct File {
     /// The EEPROM the guest shifts words out of, if the hardware has one.
     serial: Option<eeprom::Serial>,
     /// Where the register file starts within this page.
-    file: u64,
+    offset: u64,
 }
 
 impl Device for File {
@@ -248,21 +243,21 @@ impl Device for File {
     }
 
     fn read(&self, access: Read<'_>) -> Data {
-        let address = self.file + ADDRESS;
+        let address = self.offset + ADDRESS;
         if (address..address + 8).contains(&access.offset()) {
             // The address registers: the replacement's six bytes where the
             // access touches them, and the hardware's two bytes of padding
             // that follow.
-            return overlaid(access, &self.mac.bytes(), address);
+            return overlaid(&access, &self.mac.bytes(), address);
         }
-        let control = self.file + CONTROL;
+        let control = self.offset + CONTROL;
         if access.offset() <= control && control < access.offset() + access.width().span() {
             // The control byte, with its data-out bit carrying what the
             // served EEPROM drives. While no transaction is under way the
             // bit is the hardware's own, which is the honest answer for a
             // chip that is not selected.
             if let Some(serial) = &self.serial {
-                return patched(access, control, serial.drives());
+                return patched(&access, control, serial.drives());
             }
         }
         // Everything else on the page — the interrupt, transmit and
@@ -274,10 +269,10 @@ impl Device for File {
     }
 
     fn write(&self, access: Write<'_>) -> Commit {
-        if let Some(serial) = &self.serial {
-            if let Some(byte) = names(&access, self.file + CONTROL) {
-                serial.wrote(byte);
-            }
+        if let Some(serial) = &self.serial
+            && let Some(byte) = names(&access, self.offset + CONTROL)
+        {
+            serial.wrote(byte);
         }
         // Everything the guest writes is the hardware's to take: the
         // address registers themselves when a driver programs the address
@@ -293,7 +288,7 @@ impl Device for File {
 ///
 /// The bit is the low bit of the control byte, wherever that byte falls
 /// inside the width the guest read.
-fn patched(access: Read<'_>, at: u64, driven: Option<bool>) -> Data {
+fn patched(access: &Read<'_>, at: u64, driven: Option<bool>) -> Data {
     let mut value = access.hardware().map_or(0, |real| real.as_u64());
     let bit = 1 << (8 * (at - access.offset()));
     match driven {
@@ -323,9 +318,11 @@ mod tests {
 
     #[test]
     fn the_identity_sits_inside_the_register_file() {
-        assert!(ADDRESS + 8 <= REGISTERS);
-        assert!(CONTROL < REGISTERS);
-        assert!(REGISTERS <= PAGE);
+        const {
+            assert!(ADDRESS + 8 <= REGISTERS);
+            assert!(CONTROL < REGISTERS);
+            assert!(REGISTERS <= PAGE);
+        }
     }
 
     #[test]
@@ -334,12 +331,14 @@ mod tests {
             crate::mac::Mac::new([1, 2, 3, 4, 5, 6]).nvm_words().len(),
             3
         );
-        assert!(IDENTITY + 3 <= 1 << NARROW);
-        assert!(IDENTITY + 3 <= 1 << WIDE);
+        const {
+            assert!(IDENTITY + 3 <= 1 << NARROW);
+            assert!(IDENTITY + 3 <= 1 << WIDE);
+        }
     }
 
     #[test]
     fn the_wider_addressing_covers_the_narrower_ones_words() {
-        assert!(WIDE > NARROW);
+        const { assert!(WIDE > NARROW) };
     }
 }

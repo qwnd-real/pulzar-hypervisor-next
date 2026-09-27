@@ -129,14 +129,9 @@ fn original(space: &mut AddressSpace, base: PhysAddr) -> Result<mac::Mac, Ethern
                 let high = (filters + ADDRESS + 4).as_u64() as *const u32;
                 let low = low.read_volatile();
                 let high = high.read_volatile();
-                mac::Mac::new([
-                    low as u8,
-                    (low >> 8) as u8,
-                    (low >> 16) as u8,
-                    (low >> 24) as u8,
-                    high as u8,
-                    (high >> 8) as u8,
-                ])
+                let low = low.to_le_bytes();
+                let high = high.to_le_bytes();
+                mac::Mac::new([low[0], low[1], low[2], low[3], high[0], high[1]])
             },
         )
     }
@@ -168,7 +163,7 @@ impl Device for Filters {
             // that follow — one of which is the pair's valid bit, which a
             // reset leaves set and a driver that wrote the pair left as it
             // willed.
-            return overlaid(access, &self.mac.bytes(), ADDRESS);
+            return overlaid(&access, &self.mac.bytes(), ADDRESS);
         }
         // Every other register on the page is the hardware's to answer: the
         // multicast and VLAN tables, the rest of the address array — none
@@ -193,7 +188,9 @@ mod tests {
 
     #[test]
     fn the_address_pair_is_inside_the_filters_page() {
-        assert!(ADDRESS + 8 <= PAGE);
-        assert!(FILTERS + PAGE > FILTERS + ADDRESS);
+        const {
+            assert!(ADDRESS + 8 <= PAGE);
+            assert!(FILTERS + PAGE > FILTERS + ADDRESS);
+        }
     }
 }
