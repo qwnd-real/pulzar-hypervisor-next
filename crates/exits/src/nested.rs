@@ -30,7 +30,7 @@ pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition, interrupts: &mut Pend
     };
     match partition.resolve(gpa, cause) {
         Ok(Outcome::Filled) => Flow::Resume,
-        Ok(Outcome::Refused) => step_over(vcpu, partition, gpa),
+        Ok(Outcome::Refused) => step_over(vcpu, partition, interrupts),
         Ok(Outcome::WalkRefused) => walk_refused(vcpu, gpa, interrupts),
         Ok(Outcome::Interposed { tag }) => interposed(vcpu, partition, tag, gpa, cause, interrupts),
         Ok(Outcome::Unaddressable) => unaddressable(reported),
@@ -67,7 +67,7 @@ fn interposed(
         // nothing from us.
         Ok(Performed::Stepped | Performed::Repeating) => Flow::Resume,
         Ok(Performed::Faulted(fault)) => raise(vcpu, fault, interrupts),
-        Err(error) => unserviceable(vcpu, partition, gpa, error),
+        Err(error) => unserviceable(vcpu, partition, gpa, error, interrupts),
     }
 }
 
@@ -155,7 +155,11 @@ pub(crate) fn unserviceable(
     partition: &Partition,
     gpa: PhysAddr,
     error: EmulateError,
+    interrupts: &mut Pending,
 ) -> Flow {
+    if let Some(fault) = error.guest_fault() {
+        return raise(vcpu, fault, interrupts);
+    }
     let seen = UNSERVICEABLE.fetch_add(1, Ordering::Relaxed) + 1;
     if seen.is_power_of_two() {
         error!(
@@ -164,7 +168,7 @@ pub(crate) fn unserviceable(
              when that doubles"
         );
     }
-    step_over(vcpu, partition, gpa)
+    step_over(vcpu, partition, interrupts)
 }
 
 /// How many accesses to a region this hypervisor answers for it has dropped
@@ -207,16 +211,13 @@ pub(crate) fn raise(vcpu: &mut Vcpu, fault: Fault, interrupts: &mut Pending) -> 
 /// write; and an access to a trapped region that no device can be asked about
 /// has nothing to perform either. So the instruction is decoded for its length
 /// alone, whatever it moved is dropped, and the guest carries on after it.
-fn step_over(vcpu: &mut Vcpu, partition: &Partition, gpa: PhysAddr) -> Flow {
+fn step_over(vcpu: &mut Vcpu, partition: &Partition, interrupts: &mut Pending) -> Flow {
     let addressing = Addressing::from_vcpu(vcpu);
     match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
         Ok(next) => {
             vcpu.save_mut().rip = next;
             Flow::Resume
         }
-        Err(error) => {
-            error!("exits: could not step past the access at {gpa:#x}: {error}");
-            Flow::Leave
-        }
+        Err(error) => crate::instruction::failed(vcpu, error, interrupts),
     }
 }

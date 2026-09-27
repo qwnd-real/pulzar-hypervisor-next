@@ -495,6 +495,23 @@ pub enum EmulateError {
     Mmio(#[from] MmioError),
 }
 
+impl EmulateError {
+    /// Returns the architectural fault represented by this error, if any.
+    ///
+    /// Emulator incapacity and host-memory failures have no invented guest
+    /// exception. Page-fault metadata comes from the access-aware guest walk.
+    #[must_use]
+    pub const fn guest_fault(&self) -> Option<Fault> {
+        match self {
+            Self::Fault(fault) => Some(*fault),
+            Self::Memory(MemoryError::PageFault { linear, error_code }) => {
+                Some(Fault::page(*linear, *error_code))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// What a decoder objected to.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum Undecodable {

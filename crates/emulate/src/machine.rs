@@ -30,7 +30,7 @@
 //! to read, and how much of it a move touches, is tested on the host without
 //! executing a vector instruction at all.
 
-use memory::{Addressing, MemoryError, Written};
+use memory::{Access, Addressing, MemoryError, Written};
 use npt::Answered;
 use svm::SaveArea;
 use x86_64::PhysAddr;
@@ -96,7 +96,7 @@ pub(crate) trait Guest {
     /// # Errors
     ///
     /// Whatever walking the guest's own tables reports.
-    fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError>;
+    fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError>;
 
     /// Copies `into.len()` bytes of the guest's memory.
     ///
@@ -175,8 +175,8 @@ impl Cpu for vcpu::Vcpu {
 }
 
 impl Guest for memory::Linear<'_> {
-    fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError> {
-        Self::translate(self, linear)
+    fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
+        Self::translate_access(self, linear, access)
     }
 
     fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
@@ -205,7 +205,7 @@ pub(crate) mod tests {
     use alloc::{collections::BTreeMap, vec, vec::Vec};
     use core::cell::{Cell, RefCell};
 
-    use memory::{Addressing, MemoryError, Written};
+    use memory::{Access, Addressing, MemoryError, Written};
     use svm::{SaveArea, SegmentAttributes};
     use x86_64::PhysAddr;
 
@@ -534,9 +534,18 @@ pub(crate) mod tests {
                 let at = linear.wrapping_add(offset);
                 let page = pages
                     .get(&(at / PAGE))
-                    .ok_or(MemoryError::Untranslated { linear: at })?;
+                    .ok_or_else(|| page_fault(self, at, Access::Write))?;
                 Ok(allowed && page.writable)
             })
+        }
+    }
+
+    /// An access-aware missing-page fault in the test memory model.
+    fn page_fault(memory: &Memory, linear: u64, access: Access) -> MemoryError {
+        MemoryError::PageFault {
+            linear,
+            error_code: if access == Access::Write { 2 } else { 0 }
+                | if memory.addressing().cpl() == 3 { 4 } else { 0 },
         }
     }
 
@@ -557,13 +566,18 @@ pub(crate) mod tests {
     }
 
     impl Guest for Memory {
-        fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError> {
+        fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
             self.walks.set(self.walks.get() + 1);
+            if !self.addressing().canonical(linear) {
+                return Err(MemoryError::NonCanonical { linear });
+            }
+            let error_code = if access == Access::Write { 2 } else { 0 }
+                | if self.addressing().cpl() == 3 { 4 } else { 0 };
             self.pages
                 .borrow()
                 .get(&(linear / PAGE))
                 .map(|page| PhysAddr::new(page.gpa + linear % PAGE))
-                .ok_or(MemoryError::Untranslated { linear })
+                .ok_or(MemoryError::PageFault { linear, error_code })
         }
 
         fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
@@ -572,7 +586,7 @@ pub(crate) mod tests {
                 let at = linear.wrapping_add(offset as u64);
                 let page = pages
                     .get(&(at / PAGE))
-                    .ok_or(MemoryError::Untranslated { linear: at })?;
+                    .ok_or_else(|| page_fault(self, at, Access::Read))?;
                 *byte = page.bytes[as_usize(at % PAGE)];
             }
             Ok(())
@@ -589,7 +603,7 @@ pub(crate) mod tests {
                 let at = linear.wrapping_add(offset as u64);
                 let page = pages
                     .get_mut(&(at / PAGE))
-                    .ok_or(MemoryError::Untranslated { linear: at })?;
+                    .ok_or_else(|| page_fault(self, at, Access::Write))?;
                 page.bytes[as_usize(at % PAGE)] = *byte;
             }
             Ok(Written::Committed)

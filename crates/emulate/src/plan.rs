@@ -34,7 +34,7 @@
 //! now says.
 
 use iced_x86::Instruction;
-use memory::{Addressing, Mode};
+use memory::{Access, Addressing, Mode};
 use svm::{SaveArea, exit::NestedPageFault};
 use x86_64::PhysAddr;
 
@@ -60,6 +60,14 @@ pub(crate) enum Direction {
 }
 
 impl Direction {
+    /// The guest access whose page permissions this operand must satisfy.
+    pub(crate) const fn access(self) -> Access {
+        match self {
+            Self::Read => Access::Read,
+            Self::Write => Access::Write,
+        }
+    }
+
     /// What to call this in a diagnostic.
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -177,6 +185,26 @@ impl Plan {
             }
         }
         Ok(())
+    }
+
+    /// Checks ordinary alignment checking against each operand's access width.
+    pub(crate) fn alignment_fault(&self, cpu: &impl Cpu, guest: &impl Guest) -> Option<Fault> {
+        use x86_64::registers::{control::Cr0Flags, rflags::RFlags};
+
+        if guest.addressing().cpl() != 3
+            || cpu.save().cr0 & Cr0Flags::ALIGNMENT_MASK.bits() == 0
+            || cpu.save().rflags & RFlags::ALIGNMENT_CHECK.bits() == 0
+        {
+            return None;
+        }
+        [self.from, self.to]
+            .into_iter()
+            .any(|end| {
+                end.place
+                    .linear()
+                    .is_some_and(|linear| !linear.is_multiple_of(end.width.span()))
+            })
+            .then(Fault::alignment)
     }
 
     /// Confirms that this plan accounts for the fault the hardware reported,
@@ -324,6 +352,16 @@ impl Fault {
         }
     }
 
+    /// An alignment-check fault with a zero error code.
+    #[must_use]
+    pub const fn alignment() -> Self {
+        Self {
+            vector: ALIGNMENT_CHECK,
+            code: 0,
+            address: None,
+        }
+    }
+
     /// A page fault at this address, with this error code.
     ///
     /// The address is what the handler reads out of `CR2`, and is the linear
@@ -363,6 +401,8 @@ const STACK_FAULT: u8 = 12;
 const GENERAL_PROTECTION: u8 = 13;
 /// Vector of the page-fault exception.
 const PAGE_FAULT: u8 = 14;
+/// Vector of the ordinary alignment-check exception.
+const ALIGNMENT_CHECK: u8 = 17;
 
 /// What the hardware said about the fault that caused this exit.
 ///
@@ -496,6 +536,7 @@ pub(crate) fn translated(
     guest: &impl Guest,
     linear: u64,
     width: Width,
+    direction: Direction,
 ) -> Result<(PhysAddr, PhysAddr), EmulateError> {
     let wraps = || EmulateError::Span {
         linear,
@@ -503,7 +544,7 @@ pub(crate) fn translated(
         reason: Spanning::Wraps,
     };
     let end = linear.checked_add(width.span() - 1).ok_or_else(wraps)?;
-    let first = guest.translate(linear)?;
+    let first = guest.translate(linear, direction.access())?;
     let last = if linear / PAGE == end / PAGE {
         PhysAddr::try_new(
             first
@@ -514,7 +555,7 @@ pub(crate) fn translated(
         .map_err(|_| wraps())?
     } else {
         let boundary = end / PAGE * PAGE;
-        let tail = guest.translate(boundary)?;
+        let tail = guest.translate(boundary, direction.access())?;
         PhysAddr::try_new(
             tail.as_u64()
                 .checked_add(end - boundary)
@@ -647,7 +688,8 @@ mod tests {
         let machine = Machine::long_mode();
         let mut memory = Memory::new(&machine);
         memory.map(0x1000);
-        let base = translated(&memory, 0x1000, Width::Quad).expect("one page is contiguous");
+        let base = translated(&memory, 0x1000, Width::Quad, Direction::Read)
+            .expect("one page is contiguous");
         assert_eq!(base.0.as_u64(), memory.gpa_of(0x1000));
     }
 
@@ -656,7 +698,8 @@ mod tests {
         let machine = Machine::long_mode();
         let mut memory = Memory::new(&machine);
         memory.map(0x1000).map(0x2000);
-        let (first, last) = translated(&memory, 0x1FFE, Width::Long).expect("both pages exist");
+        let (first, last) =
+            translated(&memory, 0x1FFE, Width::Long, Direction::Read).expect("both pages exist");
         assert_eq!(first.as_u64(), memory.gpa_of(0x1FFE));
         assert_eq!(last.as_u64(), memory.gpa_of(0x2001));
         assert_ne!(last.as_u64(), first.as_u64() + 3);
@@ -669,7 +712,8 @@ mod tests {
         // Placed so that the second page really is the physical page after the
         // first, which is the only shape a single transaction can describe.
         memory.map_at(0x1000, 0x8000).map_at(0x2000, 0x8000 + PAGE);
-        let base = translated(&memory, 0x1FFC, Width::Quad).expect("physically contiguous");
+        let base = translated(&memory, 0x1FFC, Width::Quad, Direction::Read)
+            .expect("physically contiguous");
         assert_eq!(base, (PhysAddr::new(0x8FFC), PhysAddr::new(0x9003)));
     }
 
@@ -678,8 +722,8 @@ mod tests {
         let machine = Machine::long_mode();
         let mut memory = Memory::new(&machine);
         memory.map(0x1000);
-        let error =
-            translated(&memory, 0xFFE, Width::Long).expect_err("the second page is not described");
+        let error = translated(&memory, 0xFFE, Width::Long, Direction::Read)
+            .expect_err("the second page is not described");
         assert!(
             matches!(error, EmulateError::Memory(_)),
             "an undescribed page is a translation failure, not a span failure: {error:?}"
@@ -690,7 +734,7 @@ mod tests {
     fn an_access_that_leaves_the_address_space_is_refused_before_translating() {
         let machine = Machine::long_mode();
         let memory = Memory::new(&machine);
-        let error = translated(&memory, u64::MAX - 2, Width::Quad)
+        let error = translated(&memory, u64::MAX - 2, Width::Quad, Direction::Read)
             .expect_err("the arithmetic leaves the address space");
         assert!(matches!(
             error,

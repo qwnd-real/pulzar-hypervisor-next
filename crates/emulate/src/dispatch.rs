@@ -1080,8 +1080,8 @@ mod tests {
         );
         assert_eq!(
             fault.code(),
-            0,
-            "present bit clear, and nothing claimed beyond that"
+            2,
+            "the missing destination is a supervisor write"
         );
         // Nothing completed, so nothing moved, and the instruction is re-executed
         // once the guest has mapped the page.
@@ -1611,6 +1611,225 @@ mod tests {
                 offset: 1,
                 width: Width::Byte
             }]
+        );
+    }
+    #[test]
+    fn alignment_checks_precede_device_access_for_scalar_and_vector_moves() {
+        use x86_64::registers::{control::Cr0Flags, rflags::RFlags};
+
+        for bytes in [
+            &[0x66, 0x8B, 0x07][..],
+            &[0x8B, 0x07][..],
+            &[0x48, 0x8B, 0x07][..],
+            &[0x66, 0x0F, 0x6E, 0x07][..],
+            &[0xF3, 0x0F, 0x10, 0x07][..],
+            &[0xF2, 0x0F, 0x10, 0x07][..],
+            &[0xF3, 0x0F, 0x7E, 0x07][..],
+            &[0xF3, 0x0F, 0x6F, 0x07][..],
+            &[0x66, 0x0F, 0x10, 0x07][..],
+            &[0x0F, 0x10, 0x07][..],
+            &[0x0F, 0xB7, 0x07][..],
+        ] {
+            let mut machine = Machine::long_mode().at(RIP).with_fetched(bytes);
+            machine.save_mut().cr0 |= Cr0Flags::ALIGNMENT_MASK.bits();
+            machine.save_mut().rflags = RFlags::ALIGNMENT_CHECK.bits() | RFlags::CARRY_FLAG.bits();
+            machine.save_mut().cpl = 3;
+            let mut fixture = Fixture::for_machine(machine, Recorder::new());
+            fixture.machine.set_gpr(RDI, DEVICE_LINEAR + 1);
+            fixture.machine.set_gpr(0, 0x55);
+            let flags = fixture.machine.save().rflags;
+            assert_eq!(
+                fixture.run(false, 1).expect("alignment fault"),
+                Outcome::Faulted(crate::Fault::alignment())
+            );
+            assert_eq!(fixture.machine.gpr(0), 0x55);
+            assert_eq!(fixture.machine.gpr(RDI), DEVICE_LINEAR + 1);
+            assert_eq!(fixture.machine.save().rflags, flags);
+            assert_eq!(fixture.machine.save().rip, RIP);
+            assert_eq!(fixture.events(), []);
+        }
+    }
+
+    #[test]
+    fn alignment_check_uses_actual_source_width_and_preserves_required_vector_alignment() {
+        use x86_64::registers::{control::Cr0Flags, rflags::RFlags};
+
+        for (bytes, expected) in [
+            (&[0x0F, 0xB6, 0x07][..], Outcome::Stepped),
+            (
+                &[0x0F, 0x28, 0x07][..],
+                Outcome::Faulted(crate::Fault::protection()),
+            ),
+        ] {
+            let mut machine = Machine::long_mode().at(RIP).with_fetched(bytes);
+            machine.save_mut().cr0 |= Cr0Flags::ALIGNMENT_MASK.bits();
+            machine.save_mut().rflags = RFlags::ALIGNMENT_CHECK.bits();
+            machine.save_mut().cpl = 3;
+            let mut fixture =
+                Fixture::for_machine(machine, Recorder::new().reads(Answer::Invented(0xA5)));
+            fixture.machine.set_gpr(RDI, DEVICE_LINEAR + 1);
+            assert_eq!(
+                fixture.run(false, 1).expect("architectural result"),
+                expected
+            );
+            if expected == Outcome::Stepped {
+                assert_eq!(fixture.machine.gpr(0), 0xA5);
+                assert_eq!(fixture.machine.save().rip, RIP + 3);
+                assert_eq!(
+                    fixture.events(),
+                    [Event::Read {
+                        offset: 1,
+                        width: Width::Byte
+                    }]
+                );
+            } else {
+                assert_eq!(fixture.machine.save().rip, RIP);
+                assert_eq!(fixture.events(), []);
+            }
+        }
+    }
+
+    #[test]
+    fn string_alignment_checks_require_all_controls_in_each_code_mode() {
+        use x86_64::registers::{control::Cr0Flags, rflags::RFlags};
+
+        let mut protected16 = Machine::protected();
+        protected16.save_mut().cs.attributes =
+            protected16.save().cs.attributes.with_default_size(false);
+        let mut compatibility = Machine::long_mode();
+        compatibility.save_mut().cs.attributes = compatibility
+            .save()
+            .cs
+            .attributes
+            .with_long(false)
+            .with_default_size(true);
+        for machine in alloc::vec![
+            Machine::real(),
+            protected16,
+            Machine::protected(),
+            compatibility,
+            Machine::long_mode(),
+        ] {
+            for controls in 0..8 {
+                let bytes = if machine.save().cs.attributes.default_size()
+                    || machine.save().cs.attributes.long()
+                {
+                    &[0x66, 0xF3, 0xA5][..]
+                } else {
+                    &[0xF3, 0xA5][..]
+                };
+                let mut machine = machine.clone().at(RIP).with_fetched(bytes);
+                if controls & 1 != 0 {
+                    machine.save_mut().cr0 |= Cr0Flags::ALIGNMENT_MASK.bits();
+                }
+                if controls & 2 != 0 {
+                    machine.save_mut().rflags |= RFlags::ALIGNMENT_CHECK.bits();
+                }
+                machine.save_mut().cpl = if controls & 4 != 0 { 3 } else { 0 };
+                let fault = controls == 7
+                    && machine.save().cr0 & Cr0Flags::PROTECTED_MODE_ENABLE.bits() != 0;
+                let mut fixture = Fixture::for_machine(machine, Recorder::new());
+                fixture.memory.fill(0x2001, &[0x12, 0x34]);
+                fixture.machine.set_gpr(RSI, 0x2001);
+                fixture.machine.set_gpr(RDI, DEVICE_LINEAR);
+                fixture.machine.set_gpr(RCX, 1);
+                let flags = fixture.machine.save().rflags;
+                let expected = if fault {
+                    Outcome::Faulted(crate::Fault::alignment())
+                } else {
+                    Outcome::Stepped
+                };
+                assert_eq!(fixture.run(true, 0).expect("alignment controls"), expected);
+                assert_eq!(fixture.machine.save().rflags, flags);
+                assert_eq!(
+                    fixture.machine.gpr(RSI),
+                    if fault { 0x2001 } else { 0x2003 }
+                );
+                assert_eq!(
+                    fixture.machine.gpr(RDI),
+                    DEVICE_LINEAR + if fault { 0 } else { 2 }
+                );
+                assert_eq!(fixture.machine.gpr(RCX), u64::from(fault));
+                assert_eq!(fixture.events().len(), if fault { 0 } else { 2 });
+                assert_eq!(
+                    fixture.machine.save().rip,
+                    RIP + if fault { 0 } else { crate::as_u64(bytes.len()) }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn missing_ordinary_string_pages_report_the_attempted_access_and_privilege() {
+        for cpl in [0, 3] {
+            for write in [false, true] {
+                let mut machine = Machine::long_mode().at(RIP).with_fetched(&REP_MOVSB);
+                machine.save_mut().cpl = cpl;
+                let mut fixture = Fixture::for_machine(machine, Recorder::new());
+                let (source, destination) = if write {
+                    (DEVICE_LINEAR, 0x2000)
+                } else {
+                    (0x2000, DEVICE_LINEAR)
+                };
+                fixture.machine.set_gpr(RSI, source);
+                fixture.machine.set_gpr(RDI, destination);
+                fixture.machine.set_gpr(RCX, 1);
+                let Outcome::Faulted(fault) = fixture.run(!write, 0).expect("guest fault") else {
+                    panic!("missing page");
+                };
+                assert_eq!(fault.vector(), 14);
+                assert_eq!(
+                    fault.code(),
+                    if write { 2 } else { 0 } | if cpl == 3 { 4 } else { 0 }
+                );
+                assert_eq!(fault.address(), Some(0x2000));
+                assert_eq!(fixture.machine.gpr(RSI), source);
+                assert_eq!(fixture.machine.gpr(RDI), destination);
+                assert_eq!(fixture.machine.gpr(RCX), 1);
+                assert_eq!(fixture.machine.save().rip, RIP);
+                assert_eq!(fixture.events(), []);
+            }
+        }
+    }
+
+    #[test]
+    fn noncanonical_scalar_operands_report_the_selected_segments_exception() {
+        for (bytes, register, expected) in [
+            (&[0x48, 0x8B, 0x07][..], RDI, crate::Fault::protection()),
+            (&[0x48, 0x8B, 0x45, 0][..], 5, crate::Fault::stack()),
+        ] {
+            let mut fixture = Fixture::new(bytes, Recorder::new());
+            fixture.machine.set_gpr(register, 0x0000_8000_0000_0000);
+            fixture.machine.set_gpr(0, 0x55);
+            assert_eq!(
+                fixture.run(false, 0).expect("noncanonical operand"),
+                Outcome::Faulted(expected)
+            );
+            assert_eq!(fixture.machine.gpr(0), 0x55);
+            assert_eq!(fixture.machine.save().rip, RIP);
+            assert_eq!(fixture.events(), []);
+        }
+    }
+
+    #[test]
+    fn typed_page_faults_keep_protection_reserved_and_access_bits() {
+        for error_code in [0, 2, 4, 6, 7, 15, 23, 39] {
+            let error = EmulateError::Memory(memory::MemoryError::PageFault {
+                linear: 0x1234,
+                error_code,
+            });
+            let fault = error.guest_fault().expect("typed guest fault");
+            assert_eq!(fault.vector(), 14);
+            assert_eq!(fault.code(), error_code);
+            assert_eq!(fault.address(), Some(0x1234));
+        }
+        assert_eq!(
+            EmulateError::Unsupported {
+                rip: RIP,
+                instruction: "test"
+            }
+            .guest_fault(),
+            None
         );
     }
 }

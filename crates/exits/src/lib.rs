@@ -367,10 +367,7 @@ impl Exits {
             emulate::next_rip(vcpu, guest).map(Completion::new)
         }) {
             Ok(completed) => completed,
-            Err(error) => {
-                error!("exits: could not determine the next instruction address: {error}");
-                return Flow::Leave;
-            }
+            Err(error) => return instruction::failed(vcpu, error, &mut self.interrupts),
         };
         match code {
             ExitCode::CPUID => cpuid::exit(vcpu, completed),

@@ -57,7 +57,7 @@ use crate::{
     machine::{Cpu, Guest},
     mmio::Mmio,
     operand::{self, DESTINATION, Place, SOURCE},
-    plan::{self, Plan, Reported},
+    plan::{Plan, Reported},
     value::{Data, Width},
 };
 
@@ -167,6 +167,10 @@ pub(crate) fn perform(
             planned
         };
 
+        if let Some(fault) = plan.alignment_fault(cpu, guest) {
+            return Ok(Outcome::Faulted(fault));
+        }
+
         if plan.from.interposed()
             && !operand::infallible(plan.to.place)
             && let Err(error) = preflight(mmio, guest, &plan)
@@ -225,7 +229,7 @@ pub(crate) fn perform(
 /// this is: the architecture keeps it in the index and count registers, which
 /// are already where they should be, so the same outcome serves both cases.
 fn stop(done: u32, error: EmulateError) -> Result<Outcome, EmulateError> {
-    if let Some(fault) = guest_fault(&error) {
+    if let Some(fault) = error.guest_fault() {
         return Ok(Outcome::Faulted(fault));
     }
     // The hypervisor's own failure. With nothing committed it stands as it is and
@@ -259,30 +263,6 @@ const fn describe(error: &EmulateError) -> &'static str {
         EmulateError::WidthMismatch { .. } => "two ends disagreed about the width",
         EmulateError::NoDevice { .. } => "nothing answers for the region",
         _ => "the instruction could not be carried on",
-    }
-}
-
-/// The exception a guest is owed for this failure, if a real processor would
-/// have raised one rather than the hypervisor having simply failed.
-///
-/// A guest whose page tables do not describe an address it named takes a page
-/// fault; that is not a hypervisor failure, it is the ordinary way a
-/// demand-paged operating system grows its address space. Everything else here
-/// — a device that cannot answer, a region that vanished, a span nothing can
-/// describe — is this hypervisor being unable to do something, and inventing a
-/// guest exception for one of those would tell the guest about a fault in its
-/// own code that does not exist.
-fn guest_fault(error: &EmulateError) -> Option<plan::Fault> {
-    match error {
-        EmulateError::Fault(fault) => Some(*fault),
-        EmulateError::Memory(memory::MemoryError::Untranslated { linear }) => {
-            // Present bit clear, and the error code says no more than that: the
-            // hypervisor is not in a position to know whether the access was a
-            // user-mode one or what the guest's own permissions were, and a code
-            // that claimed to would be a code the guest could not trust.
-            Some(plan::Fault::page(*linear, 0))
-        }
-        _ => None,
     }
 }
 
@@ -425,7 +405,7 @@ fn address_width(instruction: &Instruction) -> Option<Width> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Budget, REPETITIONS, TRANSACTIONS, guest_fault};
+    use super::{Budget, REPETITIONS, TRANSACTIONS};
     use crate::{EmulateError, plan::Fault};
 
     #[test]
@@ -449,11 +429,14 @@ mod tests {
     }
 
     #[test]
-    fn an_untranslated_address_is_a_page_fault_the_guest_is_owed() {
+    fn an_access_fault_keeps_its_page_fault_code() {
         // The case that must not stop the hypervisor: a demand-paged guest hits
         // this constantly and a real processor simply faults into its handler.
-        let error = EmulateError::Memory(memory::MemoryError::Untranslated { linear: 0x1234 });
-        assert_eq!(guest_fault(&error), Some(Fault::page(0x1234, 0)));
+        let error = EmulateError::Memory(memory::MemoryError::PageFault {
+            linear: 0x1234,
+            error_code: 6,
+        });
+        assert_eq!(error.guest_fault(), Some(Fault::page(0x1234, 6)));
     }
 
     #[test]
@@ -475,7 +458,7 @@ mod tests {
             EmulateError::Memory(memory::MemoryError::Undescribed { gpa: 0x2000 }),
         ] {
             assert_eq!(
-                guest_fault(&error),
+                error.guest_fault(),
                 None,
                 "{error:?} is the hypervisor failing, not the guest faulting"
             );

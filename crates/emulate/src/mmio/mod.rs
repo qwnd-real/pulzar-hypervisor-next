@@ -809,18 +809,27 @@ impl Mmio {
             // the guest is executing from, which is not this crate's to put right.
             return Err(EmulateError::FetchFault { gpa: gpa.as_u64() });
         }
-        let instruction = decode::instruction(cpu, guest)?;
+        let instruction = match decode::instruction(cpu, guest) {
+            Ok(instruction) => instruction,
+            Err(error) => {
+                return error
+                    .guest_fault()
+                    .map(crate::Outcome::Faulted)
+                    .ok_or(error);
+            }
+        };
         let reported = crate::plan::Reported { gpa, cause };
         let outcome = if let Some(width) = crate::mov::string(instruction.code()) {
             crate::string::perform(self, cpu, guest, &instruction, width, reported)
         } else {
             crate::mov::perform(self, cpu, guest, &instruction, reported)
         };
-        let outcome = match outcome {
-            Ok(outcome) => outcome,
-            Err(EmulateError::Fault(fault)) => crate::Outcome::Faulted(fault),
-            Err(error) => return Err(error),
-        };
+        let outcome = outcome.or_else(|error| {
+            error
+                .guest_fault()
+                .map(crate::Outcome::Faulted)
+                .ok_or(error)
+        })?;
         // Only a completed instruction moves the guest past it. A batch with
         // repetitions left has to execute again, and one that owes a fault has to
         // execute again after the fault is delivered — in both cases from the

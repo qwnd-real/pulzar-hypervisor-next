@@ -134,7 +134,7 @@ pub(crate) fn place(
     let linear = checked_address(cpu, guest, instruction, operand, width, direction)?;
     // Translate both pages before classifying an operand that crosses a page
     // boundary. Ordinary memory need not have adjacent physical backing.
-    let (first, last) = plan::translated(guest, linear, width)?;
+    let (first, last) = plan::translated(guest, linear, width, direction)?;
     mmio::classify(guest, first, last, width, linear)
 }
 
@@ -320,6 +320,14 @@ pub(crate) fn checked_address(
     let linear = linear(guest.addressing(), segment, offset);
     crate::segment::check(cpu.save(), segment, offset, linear, width, direction)
         .map_err(EmulateError::Fault)?;
+    let last = linear.wrapping_add(width.span() - 1);
+    if !guest.addressing().canonical(linear) || !guest.addressing().canonical(last) {
+        return Err(EmulateError::Fault(if segment == Segment::Ss {
+            plan::Fault::stack()
+        } else {
+            plan::Fault::protection()
+        }));
+    }
     Ok(linear)
 }
 

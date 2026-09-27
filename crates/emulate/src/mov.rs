@@ -331,7 +331,7 @@ pub(crate) fn perform(
     )?;
     // Before anything is read and before any callback runs: an instruction the
     // hardware would have refused must not reach a device at all.
-    if let Some(fault) = misaligned(&plan, form) {
+    if let Some(fault) = misaligned(&plan, form).or_else(|| plan.alignment_fault(cpu, guest)) {
         return Ok(Outcome::Faulted(fault));
     }
     plan.authenticate(rip, fault.gpa, fault.cause)?;
