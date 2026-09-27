@@ -18,11 +18,9 @@
 //! Classifying an access by its first byte answers all of those the same way
 //! and is wrong in each of them differently: it routes somebody else's bytes to
 //! a device, or writes half a value to hardware and half to memory, or reads a
-//! device that the guest's access never reached. So a plan requires the span to
-//! be one contiguous piece of one thing, and refuses what it cannot describe
-//! rather than approximating it. A refusal costs the guest an unimplemented
-//! access it can be told about; an approximation costs it a wrong value it
-//! cannot.
+//! device that the guest's access never reached. A plan translates each page
+//! independently. Ordinary RAM can have scattered physical backing; a device
+//! access must remain one contiguous span of the same interposed region.
 //!
 //! # Why the plan is checked against the fault
 //!
@@ -439,57 +437,51 @@ impl Stride {
     }
 }
 
-/// The guest physical addresses a linear range maps to, if it maps to one
-/// contiguous run of them.
+/// Translates the first and last bytes of an operand independently.
 ///
-/// This is what makes an access describable at all. A range that translates
-/// contiguously can be one transaction against one thing; a range that does not
-/// is two accesses against two things, and which two is not something the
-/// instruction says.
+/// Every supported operand is at most sixteen bytes and therefore touches at
+/// most two pages. The registered device regions are page aligned, so these
+/// two translations account for every page and region the operand touches.
+/// Physical adjacency is a device-transaction requirement, not a RAM one.
 ///
 /// # Errors
 ///
-/// [`EmulateError::Span`] if the bytes do not translate to consecutive
-/// addresses or the arithmetic leaves the address space, or
-/// [`EmulateError::Memory`] if some byte of the range cannot be translated at
-/// all.
-pub(crate) fn contiguous(
+/// [`EmulateError::Span`] if the address arithmetic leaves the address space,
+/// or [`EmulateError::Memory`] if either page cannot be translated.
+pub(crate) fn translated(
     guest: &impl Guest,
     linear: u64,
     width: Width,
-) -> Result<PhysAddr, EmulateError> {
-    let span = |reason| EmulateError::Span {
+) -> Result<(PhysAddr, PhysAddr), EmulateError> {
+    let wraps = || EmulateError::Span {
         linear,
         bytes: width.bytes(),
-        reason,
+        reason: Spanning::Wraps,
     };
-    let end = linear
-        .checked_add(width.span() - 1)
-        .ok_or_else(|| span(Spanning::Wraps))?;
-    let base = guest.translate(linear)?;
-    // Only the bytes that could land elsewhere are checked, which for an access
-    // inside one page is none of them: the first and last byte of a range within a
-    // page translate through the same entry by construction, so the single-page
-    // case costs exactly the one translation above and no comparison at all.
-    //
-    // Where the range does cross a boundary, the walk starts at the *second* page.
-    // Checking the first would re-translate the page `base` already came from and
-    // compare it against itself — a guaranteed-true answer bought with a full page
-    // walk. Every page after it is checked rather than only the last, because a
-    // three-page range can be contiguous at both ends and not in the middle.
-    //
-    // Counted in pages rather than in addresses, because a range that ends at the
-    // top of the address space has no "next page" address to compute: one past its
-    // last page overflows, where one past its last page *number* is simply outside
-    // the loop.
-    for page in (linear / PAGE + 1)..=(end / PAGE) {
-        let at = page * PAGE;
-        if guest.translate(at)? != base + (at - linear) {
-            return Err(span(Spanning::Discontiguous));
-        }
-    }
-    Ok(base)
+    let end = linear.checked_add(width.span() - 1).ok_or_else(wraps)?;
+    let first = guest.translate(linear)?;
+    let last = if linear / PAGE == end / PAGE {
+        PhysAddr::try_new(
+            first
+                .as_u64()
+                .checked_add(width.span() - 1)
+                .ok_or_else(wraps)?,
+        )
+        .map_err(|_| wraps())?
+    } else {
+        let boundary = end / PAGE * PAGE;
+        let tail = guest.translate(boundary)?;
+        PhysAddr::try_new(
+            tail.as_u64()
+                .checked_add(end - boundary)
+                .ok_or_else(wraps)?,
+        )
+        .map_err(|_| wraps())?
+    };
+    Ok((first, last))
 }
+
+const _: () = assert!(Width::Vector.span() <= PAGE);
 
 /// Where the guest resumes after an instruction of this length, at the width
 /// the mode makes the instruction pointer.
@@ -550,7 +542,7 @@ mod tests {
     use svm::{SaveArea, SegmentAttributes};
     use x86_64::PhysAddr;
 
-    use super::{Direction, End, PAGE, Stride, after, contiguous};
+    use super::{Direction, End, PAGE, Stride, after, translated};
     use crate::{
         EmulateError, Spanning,
         machine::tests::{Machine, Memory},
@@ -623,27 +615,19 @@ mod tests {
         let machine = Machine::long_mode();
         let mut memory = Memory::new(&machine);
         memory.map(0x1000);
-        let base = contiguous(&memory, 0x1000, Width::Quad).expect("one page is contiguous");
-        assert_eq!(base.as_u64(), memory.gpa_of(0x1000));
+        let base = translated(&memory, 0x1000, Width::Quad).expect("one page is contiguous");
+        assert_eq!(base.0.as_u64(), memory.gpa_of(0x1000));
     }
 
     #[test]
-    fn an_access_crossing_into_a_page_that_does_not_follow_is_refused() {
-        // The fake scatters pages deliberately, so two neighbouring linear pages
-        // are not neighbouring physical ones — which is the case a real guest
-        // can arrange and which byte-zero classification gets wrong.
+    fn scattered_pages_keep_both_physical_addresses() {
         let machine = Machine::long_mode();
         let mut memory = Memory::new(&machine);
         memory.map(0x1000).map(0x2000);
-        let error = contiguous(&memory, 0x1FFE, Width::Long)
-            .expect_err("a span across scattered pages is not one access");
-        assert!(matches!(
-            error,
-            EmulateError::Span {
-                reason: Spanning::Discontiguous,
-                ..
-            }
-        ));
+        let (first, last) = translated(&memory, 0x1FFE, Width::Long).expect("both pages exist");
+        assert_eq!(first.as_u64(), memory.gpa_of(0x1FFE));
+        assert_eq!(last.as_u64(), memory.gpa_of(0x2001));
+        assert_ne!(last.as_u64(), first.as_u64() + 3);
     }
 
     #[test]
@@ -653,8 +637,8 @@ mod tests {
         // Placed so that the second page really is the physical page after the
         // first, which is the only shape a single transaction can describe.
         memory.map_at(0x1000, 0x8000).map_at(0x2000, 0x8000 + PAGE);
-        let base = contiguous(&memory, 0x1FFC, Width::Quad).expect("physically contiguous");
-        assert_eq!(base.as_u64(), 0x8FFC);
+        let base = translated(&memory, 0x1FFC, Width::Quad).expect("physically contiguous");
+        assert_eq!(base, (PhysAddr::new(0x8FFC), PhysAddr::new(0x9003)));
     }
 
     #[test]
@@ -663,7 +647,7 @@ mod tests {
         let mut memory = Memory::new(&machine);
         memory.map(0x1000);
         let error =
-            contiguous(&memory, 0xFFE, Width::Long).expect_err("the second page is not described");
+            translated(&memory, 0xFFE, Width::Long).expect_err("the second page is not described");
         assert!(
             matches!(error, EmulateError::Memory(_)),
             "an undescribed page is a translation failure, not a span failure: {error:?}"
@@ -674,7 +658,7 @@ mod tests {
     fn an_access_that_leaves_the_address_space_is_refused_before_translating() {
         let machine = Machine::long_mode();
         let memory = Memory::new(&machine);
-        let error = contiguous(&memory, u64::MAX - 2, Width::Quad)
+        let error = translated(&memory, u64::MAX - 2, Width::Quad)
             .expect_err("the arithmetic leaves the address space");
         assert!(matches!(
             error,

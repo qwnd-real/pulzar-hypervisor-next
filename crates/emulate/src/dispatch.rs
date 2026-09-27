@@ -1391,4 +1391,93 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn string_elements_cross_scattered_ram_pages_in_both_directions() {
+        for (width, bytes) in [
+            (Width::Word, &[0x66, 0xA5][..]),
+            (Width::Long, &[0xA5][..]),
+            (Width::Quad, &[0x48, 0xA5][..]),
+        ] {
+            for split in 1..width.span() {
+                for ram_source in [false, true] {
+                    let value = Data::from_u64(0x1122_3344_5566_7788, width);
+                    let mut fixture = Fixture::new(
+                        bytes,
+                        Recorder::new().reads(Answer::Invented(value.as_u64())),
+                    );
+                    let linear = 0x3000 - split;
+                    fixture.memory.map(0x2000).map(0x3000);
+                    if ram_source {
+                        fixture.memory.fill(linear, value.bytes());
+                    }
+                    let (source, destination) = if ram_source {
+                        (linear, DEVICE_LINEAR)
+                    } else {
+                        (DEVICE_LINEAR, linear)
+                    };
+                    fixture.machine.set_gpr(RSI, source);
+                    fixture.machine.set_gpr(RDI, destination);
+                    fixture.machine.save_mut().rflags = 2;
+                    assert_eq!(
+                        fixture.run(ram_source, 0).expect("both RAM pages exist"),
+                        Outcome::Stepped
+                    );
+                    assert_eq!(fixture.machine.gpr(RSI), source + width.span());
+                    assert_eq!(fixture.machine.gpr(RDI), destination + width.span());
+                    assert_eq!(fixture.machine.save().rip, RIP + bytes.len() as u64);
+                    assert_eq!(fixture.machine.save().rflags, 2);
+                    if ram_source {
+                        assert_eq!(
+                            fixture.events(),
+                            [
+                                Event::Write { offset: 0, value },
+                                Event::Hardware { offset: 0, width }
+                            ]
+                        );
+                    } else {
+                        assert_eq!(fixture.memory.peek(linear, width.bytes()), value.bytes());
+                        assert_eq!(fixture.events(), [Event::Read { offset: 0, width }]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_second_ram_page_faults_before_the_device_is_consumed() {
+        let mut fixture = Fixture::new(&[0x48, 0xA5], Recorder::new().reads(Answer::Invented(1)));
+        fixture.memory.map(0x2000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2FFC);
+        let Outcome::Faulted(fault) = fixture.run(false, 0).expect("guest page fault") else {
+            panic!("the missing second page must fault");
+        };
+        assert_eq!(fault.vector(), 14);
+        assert_eq!(fault.address(), Some(0x3000));
+        assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR);
+        assert_eq!(fixture.machine.gpr(RDI), 0x2FFC);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(fixture.memory.peek(0x2FFC, 4), [0; 4]);
+        assert_eq!(fixture.events(), []);
+    }
+
+    #[test]
+    fn a_nonwritable_second_ram_page_is_found_before_the_device_is_consumed() {
+        let mut fixture = Fixture::new(&[0x48, 0xA5], Recorder::new().reads(Answer::Invented(1)));
+        fixture.memory.map(0x2000).map_read_only(0x3000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2FFC);
+        assert!(matches!(
+            fixture.run(false, 0),
+            Err(EmulateError::Discarded {
+                linear: 0x2FFC,
+                bytes: 8
+            })
+        ));
+        assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR);
+        assert_eq!(fixture.machine.gpr(RDI), 0x2FFC);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(fixture.memory.peek(0x2FFC, 8), [0; 8]);
+        assert_eq!(fixture.events(), []);
+    }
 }

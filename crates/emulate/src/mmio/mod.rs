@@ -853,16 +853,15 @@ impl core::fmt::Debug for Mmio {
 
 /// Which region an access falls in, with every byte of it accounted for.
 ///
-/// `gpa` is where the access begins and `width` is how long it is, and both
-/// matter: an access that begins in a region and ends outside it belongs to
-/// neither, and one that begins in ordinary memory and ends in a region is not
-/// ordinary memory.
+/// `gpa` and `last` are the independently translated endpoints; `width` is how
+/// long the access is. An access that begins in a region and ends outside it
+/// belongs to neither, and one that begins in ordinary memory and ends in a
+/// region is not ordinary memory.
 ///
 /// Both questions are asked of the nested tables rather than of the set of
 /// devices, because the tables hold the one record of where a region is. An
-/// access wholly inside one costs a single search of that record; every other
-/// shape costs two, which is what establishing that no byte of an access is in
-/// a region takes.
+/// operand touches at most two pages, and the regions are page aligned, so the
+/// two endpoints identify every region it can touch.
 ///
 /// # Errors
 ///
@@ -871,6 +870,7 @@ impl core::fmt::Debug for Mmio {
 pub(crate) fn classify(
     guest: &impl Guest,
     gpa: PhysAddr,
+    last: PhysAddr,
     width: Width,
     linear: u64,
 ) -> Result<Place, EmulateError> {
@@ -879,49 +879,23 @@ pub(crate) fn classify(
         bytes: width.bytes(),
         reason,
     };
-    // The last byte rather than one past the end, and as an integer rather than
-    // an address: an access that ends where the physical address space does has
-    // no one-past-the-end address, and constructing one panics.
-    let last = gpa
-        .as_u64()
-        .checked_add(width.span() - 1)
-        .ok_or_else(|| span(Spanning::Wraps))?;
-    match guest.region(gpa) {
-        // Wholly inside one region, which is the only shape a single device
-        // transaction describes.
-        Some(region) if region.range.contains(last) => Ok(Place::Device {
-            tag: region.tag,
-            offset: gpa.as_u64() - region.range.base().as_u64(),
-            gpa,
-            linear,
-        }),
-        // It begins in a region and ends somewhere else. Whether that somewhere
-        // is another region or ordinary memory changes the diagnostic and
-        // nothing else: either way the access is partly a device transaction
-        // and partly not, and which bytes go where is not something the
-        // instruction says.
-        Some(_) => Err(span(if ends_inside(guest, last) {
-            Spanning::TwoRegions
-        } else {
-            Spanning::Straddles
-        })),
-        // It begins outside every region. If it ends inside one it still
-        // straddles; if it does not, nothing interposes on any byte of it and it
-        // is the guest's own memory.
-        None if ends_inside(guest, last) => Err(span(Spanning::Straddles)),
-        None => Ok(Place::Memory(linear)),
+    match (guest.region(gpa), guest.region(last)) {
+        // RAM is copied page by page, so physically scattered backing is valid.
+        (None, None) => Ok(Place::Memory(linear)),
+        (Some(region), Some(end)) if region.tag == end.tag => {
+            if last.as_u64().checked_sub(gpa.as_u64()) != Some(width.span() - 1) {
+                return Err(span(Spanning::Discontiguous));
+            }
+            Ok(Place::Device {
+                tag: region.tag,
+                offset: gpa.as_u64() - region.range.base().as_u64(),
+                gpa,
+                linear,
+            })
+        }
+        (Some(_), Some(_)) => Err(span(Spanning::TwoRegions)),
+        (Some(_), None) | (None, Some(_)) => Err(span(Spanning::Straddles)),
     }
-}
-
-/// Whether the last byte of an access is inside a region something other than
-/// the hardware answers for.
-///
-/// Takes the address as an integer, because the last byte of an access may be
-/// the last byte of the physical address space — which is a number but not a
-/// [`PhysAddr`] that can be constructed. One that is not an address is in no
-/// region, the tables answering for nothing above the address space.
-fn ends_inside(guest: &impl Guest, last: u64) -> bool {
-    PhysAddr::try_new(last).is_ok_and(|end| guest.region(end).is_some())
 }
 
 /// One region's registration, taken back out of the set.
@@ -1157,6 +1131,7 @@ mod tests {
             classify(
                 &untouched,
                 x86_64::PhysAddr::new(APERTURE),
+                x86_64::PhysAddr::new(APERTURE + Width::Long.span() - 1),
                 Width::Long,
                 0x8000
             ),
@@ -1186,6 +1161,7 @@ mod tests {
         let place = classify(
             &guest,
             x86_64::PhysAddr::new(APERTURE + 8),
+            x86_64::PhysAddr::new(APERTURE + 8 + Width::Long.span() - 1),
             Width::Long,
             0x8000,
         )
@@ -1224,7 +1200,13 @@ mod tests {
             (APERTURE - 2, Spanning::Straddles),
         ] {
             assert_eq!(
-                classify(&guest, x86_64::PhysAddr::new(gpa), Width::Long, 0x8000),
+                classify(
+                    &guest,
+                    x86_64::PhysAddr::new(gpa),
+                    x86_64::PhysAddr::new(gpa + Width::Long.span() - 1),
+                    Width::Long,
+                    0x8000
+                ),
                 Err(EmulateError::Span {
                     linear: 0x8000,
                     bytes: Width::Long.bytes(),

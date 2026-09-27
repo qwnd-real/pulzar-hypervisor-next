@@ -57,8 +57,8 @@ pub(crate) enum Place {
     /// A value encoded in the instruction, already widened however its encoding
     /// says.  Only ever a source.
     Immediate(u64),
-    /// The guest's own memory, at a linear address whose whole span has been
-    /// shown to translate contiguously.
+    /// The guest's own memory, at a linear address whose pages have each been
+    /// translated and classified as ordinary memory.
     Memory(u64),
     /// A region something answers for instead of the hardware.
     Device {
@@ -102,7 +102,7 @@ impl Place {
 /// [`EmulateError::Operand`] for an operand kind no move this crate performs
 /// has, [`EmulateError::Address`] if the effective address cannot be computed
 /// from the registers the guest stopped with, [`EmulateError::Span`] if the
-/// operand's bytes do not lie in one contiguous piece of one region, or
+/// device operand's bytes do not lie in one contiguous piece of one region, or
 /// [`EmulateError::Memory`] if the guest's own tables do not translate it.
 pub(crate) fn place(
     cpu: &impl Cpu,
@@ -132,10 +132,10 @@ pub(crate) fn place(
 
     let linear = address(instruction, operand, cpu, guest.addressing())
         .ok_or(EmulateError::Address { rip, operand })?;
-    // The whole span, not its first byte: this is what establishes that one
-    // access can describe the operand at all.
-    let gpa = plan::contiguous(guest, linear, width)?;
-    mmio::classify(guest, gpa, width, linear)
+    // Translate both pages before classifying an operand that crosses a page
+    // boundary. Ordinary memory need not have adjacent physical backing.
+    let (first, last) = plan::translated(guest, linear, width)?;
+    mmio::classify(guest, first, last, width, linear)
 }
 
 /// What is at one end of a move now.
