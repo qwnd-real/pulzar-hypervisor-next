@@ -1832,4 +1832,79 @@ mod tests {
             None
         );
     }
+    #[test]
+    fn every_cached_rep_device_access_records_its_paging_effects() {
+        for write in [false, true] {
+            let mut fixture =
+                Fixture::new(&REP_MOVSB, Recorder::new().reads(Answer::Invented(0x5A)));
+            fixture.memory.fill(0x2000, &[0x5A; 3]);
+            let (source, destination) = if write {
+                (0x2000, DEVICE_LINEAR)
+            } else {
+                (DEVICE_LINEAR, 0x2000)
+            };
+            fixture.machine.set_gpr(RSI, source);
+            fixture.machine.set_gpr(RDI, destination);
+            fixture.machine.set_gpr(RCX, 3);
+            assert_eq!(
+                fixture.run(write, 0).expect("three accesses"),
+                Outcome::Stepped
+            );
+            let access = if write {
+                memory::Access::Write
+            } else {
+                memory::Access::Read
+            };
+            assert_eq!(
+                fixture.memory.touches(),
+                [
+                    (DEVICE_LINEAR, Width::Byte, access),
+                    (DEVICE_LINEAR + 1, Width::Byte, access),
+                    (DEVICE_LINEAR + 2, Width::Byte, access),
+                ]
+            );
+            assert_eq!(fixture.machine.gpr(RCX), 0);
+            assert_eq!(fixture.machine.gpr(RSI), source + 3);
+            assert_eq!(fixture.machine.gpr(RDI), destination + 3);
+            assert_eq!(fixture.machine.save().rip, RIP + 2);
+            assert_eq!(fixture.events().len(), if write { 6 } else { 3 });
+            assert_eq!(fixture.memory.peek(0x2000, 3), [0x5A; 3]);
+        }
+    }
+
+    #[test]
+    fn a_failed_paging_effect_never_reaches_a_device_or_completes_the_instruction() {
+        let mut fixture = Fixture::new(&LOAD_EAX, Recorder::new());
+        fixture.machine.set_gpr(0, 0x1234);
+        fixture.memory.refuse_touch(DEVICE_LINEAR, 5);
+        assert_eq!(
+            fixture.run(false, 0).expect("typed guest fault"),
+            Outcome::Faulted(crate::Fault::page(DEVICE_LINEAR, 5))
+        );
+        assert_eq!(fixture.machine.gpr(0), 0x1234);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(fixture.events(), []);
+    }
+
+    #[test]
+    fn refused_device_shapes_and_destination_preflight_have_no_paging_effects() {
+        let mut fixture = Fixture::new(
+            &LOAD_EAX,
+            Recorder::new().answering(Capability::only(Width::Byte)),
+        );
+        assert!(fixture.run(false, 0).is_err());
+        assert_eq!(fixture.memory.touches(), []);
+        assert_eq!(fixture.events(), []);
+
+        let mut fixture = Fixture::new(&REP_MOVSB, Recorder::new());
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2000);
+        fixture.machine.set_gpr(RCX, 1);
+        assert_eq!(
+            fixture.run(false, 0).expect("destination missing"),
+            Outcome::Faulted(crate::Fault::page(0x2000, 2))
+        );
+        assert_eq!(fixture.memory.touches(), []);
+        assert_eq!(fixture.events(), []);
+    }
 }

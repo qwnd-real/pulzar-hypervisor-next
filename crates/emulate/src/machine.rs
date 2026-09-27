@@ -98,6 +98,10 @@ pub(crate) trait Guest {
     /// Whatever walking the guest's own tables reports.
     fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError>;
 
+    /// Records guest paging effects immediately before a device access.
+    /// Ordinary memory reads and writes already record their own effects.
+    fn touch(&self, linear: u64, width: Width, access: Access) -> Result<(), MemoryError>;
+
     /// Copies `into.len()` bytes of the guest's memory.
     ///
     /// # Errors
@@ -177,6 +181,10 @@ impl Cpu for vcpu::Vcpu {
 impl Guest for memory::Linear<'_> {
     fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
         Self::translate_access(self, linear, access)
+    }
+
+    fn touch(&self, linear: u64, width: Width, access: Access) -> Result<(), MemoryError> {
+        Self::touch(self, linear, width.bytes(), access)
     }
 
     fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
@@ -422,6 +430,8 @@ pub(crate) mod tests {
         /// repeated instruction must not pay per element. Counting them
         /// is what lets a test assert that it does not.
         walks: Cell<usize>,
+        touches: RefCell<Vec<(u64, Width, Access)>>,
+        refused_touch: Option<(u64, u32)>,
     }
 
     /// One page of a guest's memory: where it really is, what is in it, and
@@ -442,6 +452,8 @@ pub(crate) mod tests {
                 addressing: Some(machine.addressing()),
                 regions: Vec::new(),
                 walks: Cell::new(0),
+                touches: RefCell::new(Vec::new()),
+                refused_touch: None,
             }
         }
 
@@ -522,6 +534,16 @@ pub(crate) mod tests {
             self.walks.get()
         }
 
+        /// The paging effects requested before actual device transactions.
+        pub(crate) fn touches(&self) -> Vec<(u64, Width, Access)> {
+            self.touches.borrow().clone()
+        }
+
+        /// Makes a paging-effect update fail with architectural metadata.
+        pub(crate) fn refuse_touch(&mut self, linear: u64, error_code: u32) {
+            self.refused_touch = Some((linear, error_code));
+        }
+
         /// Forgets the count, so a test can measure one phase of a run.
         pub(crate) fn forget_walks(&self) {
             self.walks.set(0);
@@ -578,6 +600,16 @@ pub(crate) mod tests {
                 .get(&(linear / PAGE))
                 .map(|page| PhysAddr::new(page.gpa + linear % PAGE))
                 .ok_or(MemoryError::PageFault { linear, error_code })
+        }
+
+        fn touch(&self, linear: u64, width: Width, access: Access) -> Result<(), MemoryError> {
+            self.touches.borrow_mut().push((linear, width, access));
+            if let Some((refused, error_code)) = self.refused_touch
+                && refused == linear
+            {
+                return Err(MemoryError::PageFault { linear, error_code });
+            }
+            Ok(())
         }
 
         fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {

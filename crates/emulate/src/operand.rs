@@ -188,8 +188,15 @@ pub(crate) fn load(
             })
         }
         Place::Device {
-            tag, offset, gpa, ..
-        } => mmio.read(tag, offset, gpa, width),
+            tag,
+            offset,
+            gpa,
+            linear,
+        } => {
+            mmio.admits(tag, offset, gpa, width)?;
+            guest.touch(linear, width, memory::Access::Read)?;
+            mmio.read(tag, offset, gpa, width)
+        }
     }
 }
 
@@ -229,8 +236,15 @@ pub(crate) fn store(
             }),
         },
         Place::Device {
-            tag, offset, gpa, ..
-        } => mmio.write(tag, offset, gpa, value),
+            tag,
+            offset,
+            gpa,
+            linear,
+        } => {
+            mmio.admits(tag, offset, gpa, value.width())?;
+            guest.touch(linear, value.width(), memory::Access::Write)?;
+            mmio.write(tag, offset, gpa, value)
+        }
     }
 }
 
