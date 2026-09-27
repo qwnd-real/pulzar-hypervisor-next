@@ -2,38 +2,39 @@
 //!
 //! # Where the bytes come from
 //!
-//! Usually from the control block. On a nested page fault the processor has
-//! already fetched the instruction and leaves it there, which is both free and
-//! authoritative — it is what the processor decoded, not what is at that
-//! address now.
+//! Prefer the bytes hardware supplies in the control block for data page
+//! faults. Decode assistance records up to fifteen bytes from guest CS:RIP,
+//! stopping early on a fetch fault. Using them avoids another software read
+//! after the exit; instruction-fetch faults do not supply this assistance.
 //!
 //! When it has not, the bytes come out of the guest at the instruction's
 //! linear address. The CS base contributes outside 64-bit code and is ignored
-//! in 64-bit code, even if a preceding mode left a nonzero hidden base. Two
-//! things about that read are deliberate. It stops at a page boundary and then
-//! tries to carry on, because an instruction may straddle one and the far side
-//! may not be mapped — a guest can perfectly well have a page there and not the
-//! next. And it reports what it got rather than insisting on fifteen bytes: an
-//! instruction is at most fifteen bytes but is usually far fewer, and refusing
-//! to decode two bytes because thirteen more were unreadable would refuse most
-//! instructions near the top of a page.
+//! in 64-bit code, even if a preceding mode left a nonzero hidden base. Each
+//! fallback byte is fetched only after the decoder says it needs more input.
+//! Its code-segment bounds, canonicality, and execute permissions are checked
+//! before the read. A complete instruction never asks about the next byte;
+//! a fault on a required byte is retained with its architectural metadata.
 //!
-//! # What the fallback cannot promise
+//! # Instruction-byte stability
 //!
 //! Bytes read back out of the guest are not a snapshot of the instruction the
 //! processor executed. Nothing here stops the other processors, and nothing
 //! here stops a device writing the page — so between the fault and this read,
-//! the bytes may have changed, and an instruction that straddles a page
-//! boundary is read in two pieces that may not have coexisted.
+//! the bytes may have changed. Separately read bytes may not have coexisted.
 //!
 //! [`Provenance`](crate::Provenance) checks that the decoded access agrees with
 //! the reported fault address and direction. That agreement does not establish
 //! instruction identity: another encoding can access the same byte with a
 //! different destination register or length. Stopping other processors after
-//! the exit cannot recover bytes already overwritten. This fallback therefore
-//! requires the intercepted instruction bytes to remain unchanged until its
-//! emulation completes; only valid hardware decode assistance supplies the
-//! original instruction snapshot.
+//! the exit cannot recover bytes already overwritten. Software fallback
+//! therefore requires stable instruction bytes until emulation completes.
+//! Hardware assistance avoids that later read, but its documented format does
+//! not promise an atomic snapshot relative to concurrent code modification.
+//! Incomplete assistance remains a decode failure; combining it with newer
+//! software-fetched bytes would not establish the original instruction.
+//! The decoder can request additional bytes for an already-invalid opcode.
+//! Those requests do not establish hardware exception priority for malformed
+//! or concurrently modified fallback bytes.
 //!
 //! # Why the tables are built before any guest runs
 //!
@@ -46,19 +47,15 @@
 //! reason.
 
 use iced_x86::{Decoder, DecoderError, DecoderOptions, Instruction};
-use memory::{Addressing, Segment};
+use memory::{Access, Addressing, Segment};
 
 use crate::{
-    EmulateError, Undecodable, as_u64, as_usize,
+    EmulateError, Undecodable, as_u64,
     machine::{Cpu, Guest},
 };
 
 /// Bytes in the longest instruction the architecture allows.
 const LONGEST: usize = 15;
-
-/// Bytes in the smallest page, which is where a fetch from the guest stops and
-/// asks again.
-const PAGE: u64 = 4096;
 
 /// An instruction the decoder is certain about, so that the tables behind it
 /// exist before anything time-critical needs them.
@@ -96,19 +93,35 @@ pub(crate) fn warm() -> Result<usize, EmulateError> {
 ///
 /// [`EmulateError::Undecodable`] if the bytes available are not a complete
 /// instruction, or [`EmulateError::Memory`] if they could not be read out of
-/// the guest at all.
+/// the guest at all. Segment and canonical-address violations return
+/// [`EmulateError::Fault`].
 pub(crate) fn instruction(cpu: &impl Cpu, guest: &impl Guest) -> Result<Instruction, EmulateError> {
-    let mut buffer = [0; LONGEST];
-    let bytes = fetch(cpu, guest, &mut buffer)?;
+    let fetched = cpu.fetched();
     let rip = cpu.save().rip;
-    let mut decoder = Decoder::with_ip(
-        bitness(guest.addressing()),
-        bytes,
-        rip,
-        DecoderOptions::NONE,
-    );
-    let mut instruction = Instruction::default();
-    decoder.decode_out(&mut instruction);
+    let bitness = bitness(guest.addressing());
+    if !fetched.is_empty() {
+        return decoded(bitness, &fetched[..fetched.len().min(LONGEST)], rip);
+    }
+
+    let mut buffer = [0; LONGEST];
+    let mut taken = 0;
+    loop {
+        fetch(cpu, guest, as_u64(taken), &mut buffer[taken..=taken])?;
+        taken += 1;
+        match decoded(bitness, &buffer[..taken], rip) {
+            Err(EmulateError::Undecodable {
+                reason: Undecodable::Incomplete,
+                ..
+            }) if taken < LONGEST => {}
+            result => return result,
+        }
+    }
+}
+
+/// Decodes only the bytes already supplied, retaining the decoder's complaint.
+fn decoded(bitness: u32, bytes: &[u8], rip: u64) -> Result<Instruction, EmulateError> {
+    let mut decoder = Decoder::with_ip(bitness, bytes, rip, DecoderOptions::NONE);
+    let instruction = decoder.decode();
     if decoder.last_error() != DecoderError::None {
         return Err(EmulateError::Undecodable {
             rip,
@@ -157,36 +170,35 @@ fn bitness(addressing: &Addressing) -> u32 {
     }
 }
 
-/// The instruction's bytes, from the control block if the processor left them
-/// there and from the guest otherwise.
-fn fetch<'a>(
+/// Fetches one required code byte with its segment and paging semantics.
+fn fetch(
     cpu: &impl Cpu,
     guest: &impl Guest,
-    buffer: &'a mut [u8; LONGEST],
-) -> Result<&'a [u8], EmulateError> {
-    let fetched = cpu.fetched();
-    if !fetched.is_empty() {
-        let taken = fetched.len().min(LONGEST);
-        buffer[..taken].copy_from_slice(&fetched[..taken]);
-        return Ok(&buffer[..taken]);
+    index: u64,
+    into: &mut [u8],
+) -> Result<(), EmulateError> {
+    let addressing = guest.addressing();
+    let offset = cpu.save().rip.wrapping_add(index);
+    let linear = crate::operand::base(addressing, Segment::Cs).wrapping_add(offset);
+    let linear = if addressing.long_mode() {
+        linear
+    } else {
+        linear & u64::from(u32::MAX)
+    };
+    crate::segment::check(
+        cpu.save(),
+        Segment::Cs,
+        offset,
+        linear,
+        crate::Width::Byte,
+        Access::Execute,
+    )
+    .map_err(EmulateError::Fault)?;
+    if !addressing.canonical(linear) {
+        return Err(EmulateError::Fault(crate::Fault::protection()));
     }
-
-    let at = crate::operand::base(guest.addressing(), Segment::Cs).wrapping_add(cpu.save().rip);
-    // As far as the end of the page and no further, because that much has to be
-    // there — the guest is executing out of it — and the next page need not be.
-    let head = as_usize(PAGE - at % PAGE).min(LONGEST);
-    guest.read(at, &mut buffer[..head])?;
-    if head == LONGEST {
-        return Ok(buffer);
-    }
-    // The rest, if the guest has it. An instruction that really does straddle the
-    // boundary needs these bytes and one that does not will never look at them, so
-    // failing here is only worth reporting if the decode also fails.
-    let rest = at.wrapping_add(as_u64(head));
-    if guest.read(rest, &mut buffer[head..]).is_ok() {
-        return Ok(buffer);
-    }
-    Ok(&buffer[..head])
+    guest.fetch(linear, into)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -265,28 +277,21 @@ mod tests {
         memory.fill(0xFFF, &[0x90]);
         let decoded = instruction(&machine, &memory).expect("a one-byte instruction fits");
         assert_eq!(decoded.len(), 1);
-        assert!(decoded.is_invalid() || decoded.code() == Code::Nopd || decoded.len() == 1);
+        assert_eq!(decoded.code(), Code::Nopd);
+        assert_eq!(memory.fetches(), [0xFFF]);
     }
 
     #[test]
-    fn an_instruction_running_off_the_readable_bytes_reports_incompleteness() {
+    fn a_required_instruction_byte_keeps_its_page_fault() {
         let machine = Machine::long_mode().at(0xFFF);
         let mut memory = Memory::new(&machine);
         memory.map(0);
         // A REX prefix at the last byte of the page, with the next page absent:
         // the instruction continues where nothing can be read.
         memory.fill(0xFFF, &[0x48]);
-        let error = instruction(&machine, &memory).expect_err("the instruction is cut off");
-        assert!(
-            matches!(
-                error,
-                EmulateError::Undecodable {
-                    reason: Undecodable::Incomplete,
-                    ..
-                }
-            ),
-            "a truncated instruction is incomplete input, not a bad encoding: {error:?}"
-        );
+        let error = instruction(&machine, &memory).expect_err("the next byte faults");
+        assert_eq!(error.guest_fault(), Some(crate::Fault::page(0x1000, 0)));
+        assert_eq!(memory.fetches(), [0xFFF, 0x1000]);
     }
 
     #[test]
@@ -390,5 +395,145 @@ mod tests {
         assert_eq!(decoded.code(), Code::Mov_r32_rm32);
         assert_eq!(decoded.op0_register(), Register::EAX);
         assert_eq!(decoded.len(), 2);
+    }
+    #[test]
+    fn fallback_fetch_checks_only_required_bytes_at_a_code_segment_end() {
+        let mut protected16 = Machine::protected();
+        protected16.save_mut().cs.attributes =
+            protected16.save().cs.attributes.with_default_size(false);
+        let mut compatibility = Machine::long_mode();
+        compatibility.save_mut().cs.attributes = compatibility
+            .save()
+            .cs
+            .attributes
+            .with_long(false)
+            .with_default_size(true);
+        for machine in [
+            Machine::real(),
+            protected16,
+            Machine::protected(),
+            compatibility,
+        ] {
+            let mut machine = machine.at(0xFFF);
+            machine.save_mut().cs.limit = 0xFFF;
+            let mut memory = Memory::new(&machine);
+            memory.fill(0xFFF, &[0x90]);
+            assert_eq!(
+                instruction(&machine, &memory).expect("one byte fits").len(),
+                1
+            );
+            assert_eq!(memory.fetches(), [0xFFF]);
+
+            memory.fill(0xFFF, &[0x66]);
+            let error = instruction(&machine, &memory).expect_err("the second byte exceeds CS");
+            assert_eq!(error.guest_fault(), Some(crate::Fault::protection()));
+            assert_eq!(memory.fetches(), [0xFFF, 0xFFF]);
+        }
+    }
+
+    #[test]
+    fn fallback_fetch_accepts_execute_only_code_without_granting_data_reads() {
+        use memory::{Access, Segment};
+
+        let mut compatibility = Machine::long_mode();
+        compatibility.save_mut().cs.attributes = compatibility
+            .save()
+            .cs
+            .attributes
+            .with_long(false)
+            .with_default_size(true);
+        for machine in [Machine::protected(), compatibility] {
+            let mut machine = machine.at(0x1000);
+            machine.save_mut().cs.attributes = machine.save().cs.attributes.with_kind(9);
+            let mut memory = Memory::new(&machine);
+            memory.fill(0x1000, &[0x90]);
+            assert_eq!(
+                instruction(&machine, &memory)
+                    .expect("execute-only CS")
+                    .code(),
+                Code::Nopd
+            );
+            assert_eq!(memory.fetches(), [0x1000]);
+            assert_eq!(
+                crate::segment::check(
+                    machine.save(),
+                    Segment::Cs,
+                    0x1000,
+                    0x1000,
+                    crate::Width::Byte,
+                    Access::Read
+                ),
+                Err(crate::Fault::protection())
+            );
+        }
+    }
+
+    #[test]
+    fn required_second_page_execute_faults_keep_the_fetch_code_and_address() {
+        use x86_64::registers::model_specific::EferFlags;
+
+        for present in [false, true] {
+            let mut machine = Machine::long_mode().at(0xFFF);
+            machine.save_mut().efer |= EferFlags::NO_EXECUTE_ENABLE.bits();
+            machine.save_mut().cpl = 3;
+            let mut memory = Memory::new(&machine);
+            memory.fill(0xFFF, &[0x48]);
+            if present {
+                memory.fill(0x1000, &[0x8B, 0x07]);
+                memory.no_execute(0x1000);
+            }
+            let error = instruction(&machine, &memory).expect_err("required fetch faults");
+            assert_eq!(
+                error.guest_fault(),
+                Some(crate::Fault::page(0x1000, if present { 21 } else { 20 }))
+            );
+            assert_eq!(memory.fetches(), [0xFFF, 0x1000]);
+            assert_eq!(machine.save().rip, 0xFFF);
+            assert_eq!(machine.save().rax, 0);
+        }
+    }
+
+    #[test]
+    fn fallback_fetch_applies_legacy_linear_base_wrapping() {
+        let mut machine = Machine::protected().at(0xFFF);
+        machine.save_mut().cs.base = 0xFFFF_F000;
+        let mut memory = Memory::new(&machine);
+        memory.fill(0xFFFF_FFFF, &[0x66]);
+        memory.fill(0, &[0x90]);
+        assert_eq!(
+            instruction(&machine, &memory)
+                .expect("wrapped linear sum")
+                .len(),
+            2
+        );
+        assert_eq!(memory.fetches(), [0xFFFF_FFFF, 0]);
+    }
+
+    #[test]
+    fn a_required_noncanonical_code_byte_faults_without_a_memory_read() {
+        let machine = Machine::long_mode().at(0x0000_7FFF_FFFF_FFFF);
+        let mut memory = Memory::new(&machine);
+        memory.fill(0x0000_7FFF_FFFF_FFFF, &[0x48]);
+        let error = instruction(&machine, &memory).expect_err("canonical boundary");
+        assert_eq!(error.guest_fault(), Some(crate::Fault::protection()));
+        assert_eq!(memory.fetches(), [0x0000_7FFF_FFFF_FFFF]);
+    }
+
+    #[test]
+    fn a_complete_invalid_fallback_encoding_stops_before_the_next_byte() {
+        let machine = Machine::long_mode().at(0xFFE);
+        let mut memory = Memory::new(&machine);
+        // FF /7 is invalid once its ModRM byte has been consumed.
+        memory.fill(0xFFE, &[0xFF, 0xFF]);
+        let error = instruction(&machine, &memory).expect_err("invalid group encoding");
+        assert!(matches!(
+            error,
+            EmulateError::Undecodable {
+                reason: Undecodable::Invalid,
+                bytes: 2,
+                ..
+            }
+        ));
+        assert_eq!(memory.fetches(), [0xFFE, 0xFFF]);
     }
 }

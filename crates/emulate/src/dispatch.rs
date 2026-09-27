@@ -1832,6 +1832,40 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn required_fetch_faults_leave_instruction_effects_and_devices_untouched() {
+        use x86_64::registers::{model_specific::EferFlags, rflags::RFlags};
+
+        for present in [false, true] {
+            let mut machine = Machine::long_mode().at(0xFFF);
+            machine.save_mut().efer |= EferFlags::NO_EXECUTE_ENABLE.bits();
+            machine.save_mut().cpl = 3;
+            machine.save_mut().rflags = (RFlags::CARRY_FLAG | RFlags::RESUME_FLAG).bits();
+            let mut fixture = Fixture::for_machine(machine, Recorder::new());
+            fixture.memory.fill(0xFFF, &[0x48]);
+            if present {
+                fixture.memory.fill(0x1000, &[0x8B, 0x07]);
+                fixture.memory.no_execute(0x1000);
+            }
+            fixture.machine.set_gpr(RDI, DEVICE_LINEAR);
+            fixture.machine.set_gpr(0, 0x55);
+            let flags = fixture.machine.save().rflags;
+            assert_eq!(
+                fixture
+                    .run(false, 0)
+                    .expect("required instruction byte faults"),
+                Outcome::Faulted(crate::Fault::page(0x1000, if present { 21 } else { 20 }))
+            );
+            assert_eq!(fixture.machine.save().rip, 0xFFF);
+            assert_eq!(fixture.machine.gpr(RDI), DEVICE_LINEAR);
+            assert_eq!(fixture.machine.gpr(0), 0x55);
+            assert_eq!(fixture.machine.save().rflags, flags);
+            assert_eq!(fixture.memory.fetches(), [0xFFF, 0x1000]);
+            assert_eq!(fixture.events(), []);
+            assert_eq!(fixture.transactions(), 0);
+        }
+    }
     #[test]
     fn every_cached_rep_device_access_records_its_paging_effects() {
         for write in [false, true] {

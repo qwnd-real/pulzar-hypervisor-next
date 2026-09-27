@@ -1,26 +1,23 @@
-//! Cached segment checks for software-executed memory operands.
+//! Cached segment checks for software memory operands and instruction fetches.
 //!
 //! Segment registers already contain expanded limits and attributes. Accesses
 //! validate that cached state; they do not reload descriptors or reproduce the
 //! selector-load exceptions that hardware has already handled.
 
-use memory::Segment;
+use memory::{Access, Segment};
 use svm::SaveArea;
 use x86_64::registers::{control::Cr0Flags, model_specific::EferFlags, rflags::RFlags};
 
-use crate::{
-    plan::{Direction, Fault},
-    value::Width,
-};
+use crate::{plan::Fault, value::Width};
 
-/// Validates the entire operand before translation or device side effects.
+/// Validates the requested span before translation or device side effects.
 pub(crate) fn check(
     save: &SaveArea,
     segment: Segment,
     offset: u64,
     linear: u64,
     width: Width,
-    direction: Direction,
+    access: Access,
 ) -> Result<(), Fault> {
     let cached = match segment {
         Segment::Es => &save.es,
@@ -67,9 +64,10 @@ pub(crate) fn check(
             return Err(fault());
         }
         let readable_or_writable = cached.attributes.kind() & READ_WRITE != 0;
-        if match direction {
-            Direction::Read => code && !readable_or_writable,
-            Direction::Write => code || !readable_or_writable,
+        if match access {
+            Access::Read => code && !readable_or_writable,
+            Access::Write => code || !readable_or_writable,
+            Access::Execute => false,
         } {
             return Err(fault());
         }
@@ -111,13 +109,13 @@ const TOP_FOUR_GIB: u64 = 0xFFFF_FFFF_0000_0000;
 mod tests {
     //! Cached-limit and mode-specific segment-access regressions.
 
-    use memory::Segment;
+    use memory::{Access, Segment};
     use x86_64::registers::model_specific::EferFlags;
 
     use super::check;
     use crate::{
         machine::{Cpu, tests::Machine},
-        plan::{Direction, Fault},
+        plan::Fault,
         value::Width,
     };
 
@@ -151,7 +149,7 @@ mod tests {
                         offset,
                         offset,
                         width,
-                        Direction::Read
+                        Access::Read
                     ),
                     expected
                 );
@@ -178,14 +176,7 @@ mod tests {
             save.gs = svm::Segment::null();
             save.cs.limit = 0;
             assert_eq!(
-                check(
-                    &save,
-                    segment,
-                    0x1000,
-                    0x1000,
-                    Width::Quad,
-                    Direction::Write
-                ),
+                check(&save, segment, 0x1000, 0x1000, Width::Quad, Access::Write),
                 Ok(())
             );
         }
@@ -206,7 +197,7 @@ mod tests {
                 at,
                 at,
                 Width::Byte,
-                Direction::Read
+                Access::Read
             ),
             Ok(())
         );
@@ -217,7 +208,7 @@ mod tests {
                 at,
                 at,
                 Width::Word,
-                Direction::Read
+                Access::Read
             ),
             Err(Fault::protection())
         );
@@ -228,7 +219,7 @@ mod tests {
                 at,
                 at,
                 Width::Word,
-                Direction::Read
+                Access::Read
             ),
             Ok(())
         );
@@ -240,7 +231,7 @@ mod tests {
                 at,
                 at,
                 Width::Word,
-                Direction::Read
+                Access::Read
             ),
             Ok(())
         );

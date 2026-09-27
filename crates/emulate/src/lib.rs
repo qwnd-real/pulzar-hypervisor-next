@@ -110,15 +110,6 @@ const fn as_u64(value: usize) -> u64 {
     value as u64
 }
 
-/// A length as `usize`.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "usize is 64 bits wide on this crate's only target, asserted above"
-)]
-const fn as_usize(value: u64) -> usize {
-    value as usize
-}
-
 /// Prepares this processor to emulate, and says what it found.
 ///
 /// Two things, both of which have to happen before a guest exists. The

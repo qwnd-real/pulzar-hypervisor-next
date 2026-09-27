@@ -109,6 +109,9 @@ pub(crate) trait Guest {
     /// As [`Guest::translate`], and whatever reaching the memory reports.
     fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError>;
 
+    /// Fetches only instruction bytes, checking execute permissions.
+    fn fetch(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError>;
+
     /// Copies `from.len()` bytes into the guest's memory.
     ///
     /// # Errors
@@ -189,6 +192,10 @@ impl Guest for memory::Linear<'_> {
 
     fn read(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
         Self::read(self, linear, into)
+    }
+
+    fn fetch(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
+        Self::fetch(self, linear, into)
     }
 
     fn write(&self, linear: u64, from: &[u8]) -> Result<Written, MemoryError> {
@@ -430,6 +437,8 @@ pub(crate) mod tests {
         /// repeated instruction must not pay per element. Counting them
         /// is what lets a test assert that it does not.
         walks: Cell<usize>,
+        fetches: RefCell<Vec<u64>>,
+        fetch_fault_bit: u32,
         touches: RefCell<Vec<(u64, Width, Access)>>,
         refused_touch: Option<(u64, u32)>,
     }
@@ -441,6 +450,7 @@ pub(crate) mod tests {
         gpa: u64,
         bytes: Vec<u8>,
         writable: bool,
+        executable: bool,
     }
 
     impl Memory {
@@ -452,6 +462,19 @@ pub(crate) mod tests {
                 addressing: Some(machine.addressing()),
                 regions: Vec::new(),
                 walks: Cell::new(0),
+                fetches: RefCell::new(Vec::new()),
+                fetch_fault_bit: {
+                    use x86_64::registers::{control::Cr4Flags, model_specific::EferFlags};
+                    let save = machine.save();
+                    if save.cr4 & Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION.bits() != 0
+                        || (save.cr4 & Cr4Flags::PHYSICAL_ADDRESS_EXTENSION.bits() != 0
+                            && save.efer & EferFlags::NO_EXECUTE_ENABLE.bits() != 0)
+                    {
+                        16
+                    } else {
+                        0
+                    }
+                },
                 touches: RefCell::new(Vec::new()),
                 refused_touch: None,
             }
@@ -483,6 +506,7 @@ pub(crate) mod tests {
                     gpa,
                     bytes: vec![0; as_usize(PAGE)],
                     writable: true,
+                    executable: true,
                 },
             );
             self
@@ -495,6 +519,20 @@ pub(crate) mod tests {
                 page.writable = false;
             }
             self
+        }
+
+        /// Denies instruction fetches from an already-described page.
+        pub(crate) fn no_execute(&mut self, linear: u64) {
+            self.pages
+                .borrow_mut()
+                .get_mut(&(linear / PAGE))
+                .expect("described code page")
+                .executable = false;
+        }
+
+        /// The addresses actually requested by the fallback instruction fetch.
+        pub(crate) fn fetches(&self) -> Vec<u64> {
+            self.fetches.borrow().clone()
         }
 
         /// Puts bytes in the guest's memory, describing whatever pages they
@@ -619,6 +657,26 @@ pub(crate) mod tests {
                 let page = pages
                     .get(&(at / PAGE))
                     .ok_or_else(|| page_fault(self, at, Access::Read))?;
+                *byte = page.bytes[as_usize(at % PAGE)];
+            }
+            Ok(())
+        }
+
+        fn fetch(&self, linear: u64, into: &mut [u8]) -> Result<(), MemoryError> {
+            let pages = self.pages.borrow();
+            for (offset, byte) in into.iter_mut().enumerate() {
+                let at = linear.wrapping_add(offset as u64);
+                self.fetches.borrow_mut().push(at);
+                let fault = |present| MemoryError::PageFault {
+                    linear: at,
+                    error_code: u32::from(present)
+                        | self.fetch_fault_bit
+                        | if self.addressing().cpl() == 3 { 4 } else { 0 },
+                };
+                let page = pages.get(&(at / PAGE)).ok_or_else(|| fault(false))?;
+                if !page.executable {
+                    return Err(fault(true));
+                }
                 *byte = page.bytes[as_usize(at % PAGE)];
             }
             Ok(())
