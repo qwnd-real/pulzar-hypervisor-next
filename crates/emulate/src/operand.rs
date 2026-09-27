@@ -323,7 +323,7 @@ pub(crate) fn address(
 /// per-thread storage — go on contributing. Handing back a saved base for the
 /// other four would let a value the guest itself last loaded displace every
 /// address the instruction computes.
-fn base(addressing: &Addressing, segment: Segment) -> u64 {
+pub(crate) fn base(addressing: &Addressing, segment: Segment) -> u64 {
     if addressing.long_mode() && !matches!(segment, Segment::Fs | Segment::Gs) {
         return 0;
     }

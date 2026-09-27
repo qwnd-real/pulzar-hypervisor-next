@@ -7,8 +7,9 @@
 //! authoritative — it is what the processor decoded, not what is at that
 //! address now.
 //!
-//! When it has not, the bytes come out of the guest at `CS.base + RIP`, which
-//! is a guest linear address like any other and is read like any other. Two
+//! When it has not, the bytes come out of the guest at the instruction's
+//! linear address. The CS base contributes outside 64-bit code and is ignored
+//! in 64-bit code, even if a preceding mode left a nonzero hidden base. Two
 //! things about that read are deliberate. It stops at a page boundary and then
 //! tries to carry on, because an instruction may straddle one and the far side
 //! may not be mapped — a guest can perfectly well have a page there and not the
@@ -25,14 +26,14 @@
 //! the bytes may have changed, and an instruction that straddles a page
 //! boundary is read in two pieces that may not have coexisted.
 //!
-//! That is not something this module can close: doing so needs every other
-//! processor stopped, which is a decision about the whole machine rather than
-//! about one exit. What it can do is not pretend otherwise —
-//! [`Provenance`](crate::Provenance) is checked against the decode afterwards,
-//! so a decode that came out differently from what faulted is caught by
-//! disagreeing with the fault rather than by being trusted. An instruction that
-//! agrees with the reported address, direction and width is the instruction
-//! that trapped, on any reading of those bytes.
+//! [`Provenance`](crate::Provenance) checks that the decoded access agrees with
+//! the reported fault address and direction. That agreement does not establish
+//! instruction identity: another encoding can access the same byte with a
+//! different destination register or length. Stopping other processors after
+//! the exit cannot recover bytes already overwritten. This fallback therefore
+//! requires the intercepted instruction bytes to remain unchanged until its
+//! emulation completes; only valid hardware decode assistance supplies the
+//! original instruction snapshot.
 //!
 //! # Why the tables are built before any guest runs
 //!
@@ -170,10 +171,7 @@ fn fetch<'a>(
         return Ok(&buffer[..taken]);
     }
 
-    let at = guest
-        .addressing()
-        .base(Segment::Cs)
-        .wrapping_add(cpu.save().rip);
+    let at = crate::operand::base(guest.addressing(), Segment::Cs).wrapping_add(cpu.save().rip);
     // As far as the end of the page and no further, because that much has to be
     // there — the guest is executing out of it — and the next page need not be.
     let head = as_usize(PAGE - at % PAGE).min(LONGEST);
@@ -366,5 +364,31 @@ mod tests {
         let long = Machine::long_mode().at(0x100).with_fetched(&MOV_RAX_MEM);
         let decoded = instruction(&long, &Memory::new(&long)).expect("long");
         assert_eq!(decoded.code(), Code::Mov_r64_rm64);
+    }
+    #[test]
+    fn a_saved_nonzero_code_base_is_ignored_in_sixty_four_bit_code() {
+        let mut machine = Machine::long_mode().at(0x1000);
+        machine.save_mut().cs.base = 0x2_0000;
+        let mut memory = Memory::new(&machine);
+        memory.fill(0x1000, &MOV_RAX_MEM);
+        memory.fill(0x2_1000, &[0x90]);
+        let decoded = instruction(&machine, &memory).expect("RIP is the linear fetch address");
+        assert_eq!(decoded.code(), Code::Mov_r64_rm64);
+        assert_eq!(decoded.op0_register(), Register::RAX);
+        assert_eq!(decoded.len(), MOV_RAX_MEM.len());
+    }
+
+    #[test]
+    fn compatibility_code_keeps_its_code_segment_base() {
+        let mut machine = Machine::long_mode().at(0x1000);
+        machine.save_mut().cs.attributes = svm::SegmentAttributes::new().with_default_size(true);
+        machine.save_mut().cs.base = 0x2_0000;
+        let mut memory = Memory::new(&machine);
+        memory.fill(0x1000, &[0x90]);
+        memory.fill(0x2_1000, &[0x8B, 0x02]);
+        let decoded = instruction(&machine, &memory).expect("compatibility fetch adds the base");
+        assert_eq!(decoded.code(), Code::Mov_r32_rm32);
+        assert_eq!(decoded.op0_register(), Register::EAX);
+        assert_eq!(decoded.len(), 2);
     }
 }
