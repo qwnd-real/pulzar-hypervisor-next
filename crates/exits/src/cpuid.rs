@@ -4,11 +4,7 @@ use log::error;
 use vcpu::{Flow, Vcpu};
 use x86_64::registers::control::Cr4Flags;
 
-use crate::advance;
-
-/// Bytes in `CPUID`, for a processor that does not report the address after an
-/// intercepted instruction.
-const BYTES: u64 = 2;
+use crate::instruction::Completion;
 
 /// The standard feature leaf, whose ECX word advertises hypervisor presence
 /// to software that checks before it goes looking for the hypervisor leaves.
@@ -94,7 +90,7 @@ const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 /// accounting for or silence a vector the host has just given back. The guest's
 /// emulated controller answers the whole range as reserved, and clearing this
 /// bit is what stops software looking there in the first place.
-pub(crate) fn exit(vcpu: &mut Vcpu) -> Flow {
+pub(crate) fn exit(vcpu: &mut Vcpu, completed: Completion) -> Flow {
     let leaf = low(vcpu.save().rax);
     let subleaf = low(vcpu.registers().rcx);
     let mut result = processor::cpuid(leaf, subleaf);
@@ -157,7 +153,7 @@ pub(crate) fn exit(vcpu: &mut Vcpu) -> Flow {
     registers.rbx = u64::from(result.ebx);
     registers.rcx = u64::from(result.ecx);
     registers.rdx = u64::from(result.edx);
-    advance(vcpu, BYTES);
+    completed.apply(vcpu);
     Flow::Resume
 }
 

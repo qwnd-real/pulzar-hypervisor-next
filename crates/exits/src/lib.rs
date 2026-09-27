@@ -68,6 +68,7 @@ mod cpuid;
 mod firmware;
 mod hidden_svm;
 mod hypercall;
+mod instruction;
 mod msr;
 pub mod mtrr;
 mod nested;
@@ -75,6 +76,7 @@ mod nested;
 use core::convert::Infallible;
 
 use inject::{Injected, Pending};
+use instruction::Completion;
 use log::{error, info, trace};
 use partition::{Addressing, Partition};
 use portal::Portal;
@@ -311,10 +313,9 @@ impl Exits {
             firmware.retire(vcpu, self.partition);
         }
         let flow = match code {
-            ExitCode::CPUID => cpuid::exit(vcpu),
-            ExitCode::MSR => self
-                .virtualization
-                .exit(vcpu, &mut self.mtrrs, &mut self.interrupts),
+            ExitCode::CPUID | ExitCode::MSR | ExitCode::VMMCALL | ExitCode::HLT => {
+                self.instruction(vcpu, code)
+            }
             ExitCode::NPF => nested::exit(vcpu, self.partition, &mut self.interrupts),
             ExitCode::AVIC_INCOMPLETE_IPI => avic::incomplete_ipi(vcpu, &mut self.census),
             ExitCode::AVIC_NOACCEL => avic::unaccelerated_access(
@@ -323,14 +324,6 @@ impl Exits {
                 &mut self.interrupts,
                 &mut self.census,
             ),
-            // Two users of one instruction, told apart by the command register:
-            // a word carrying this hypervisor's own selector is a hypercall from
-            // somewhere inside the guest, at any privilege level, and anything
-            // else is the portal telling the host how far firmware has got.
-            ExitCode::VMMCALL => match hypercall::exit(vcpu, self.partition) {
-                Some(flow) => flow,
-                None => self.notified(vcpu),
-            },
             ExitCode::VMRUN
             | ExitCode::VMLOAD
             | ExitCode::VMSAVE
@@ -348,10 +341,6 @@ impl Exits {
             // whichever controller it was for, and the exit itself carries
             // nothing further.
             ExitCode::VINTR | ExitCode::INTR | ExitCode::NMI => Flow::Resume,
-            // The guest asked to be woken by an interrupt. What it is owed is in
-            // software, so this is where the processor is parked rather than
-            // inside a guest nothing would re-enter.
-            ExitCode::HLT => self.halted(vcpu),
             // The guest left an interrupt handler, which ends the window during
             // which it takes no further non-maskable interrupt.
             ExitCode::IRET => {
@@ -371,6 +360,33 @@ impl Exits {
         Flow::Resume
     }
 
+    /// Computes the complete instruction length before any emulated effects.
+    fn instruction(&mut self, vcpu: &mut Vcpu, code: ExitCode) -> Flow {
+        let addressing = Addressing::from_save(vcpu.save());
+        let completed = match self.partition.with_memory(addressing, |guest| {
+            emulate::next_rip(vcpu, guest).map(Completion::new)
+        }) {
+            Ok(completed) => completed,
+            Err(error) => {
+                error!("exits: could not determine the next instruction address: {error}");
+                return Flow::Leave;
+            }
+        };
+        match code {
+            ExitCode::CPUID => cpuid::exit(vcpu, completed),
+            ExitCode::MSR => {
+                self.virtualization
+                    .exit(vcpu, &mut self.mtrrs, &mut self.interrupts, completed)
+            }
+            ExitCode::VMMCALL => match hypercall::exit(vcpu, self.partition, completed) {
+                Some(flow) => flow,
+                None => self.notified(vcpu, completed),
+            },
+            ExitCode::HLT => self.halted(vcpu, completed),
+            _ => Flow::Leave,
+        }
+    }
+
     /// Acts on one of the portal's two notifications, if this processor is the
     /// one that has a portal.
     ///
@@ -378,14 +394,14 @@ impl Exits {
     /// hypercalls: [`hypercall::exit`] decides that, by a selector no
     /// notification marker can be mistaken for, and answers the ones that
     /// are.
-    fn notified(&mut self, vcpu: &mut Vcpu) -> Flow {
+    fn notified(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
         let Some(firmware) = &mut self.firmware else {
             // The instruction is intercepted for the portal's sake alone, and
             // only the processor the guest was entered on ever goes through one.
             error!("exits: a processor with no portal issued VMMCALL");
             return Flow::Leave;
         };
-        firmware.notified(vcpu, self.partition)
+        firmware.notified(vcpu, self.partition, completed)
     }
 
     /// Decides what the guest takes on its way back in, or that there is no
@@ -550,8 +566,8 @@ impl Exits {
     /// read-modify-write on a line every sender's hardware reads, bought for
     /// nothing; `vlapic` states the ordering both halves need where the bit is
     /// withdrawn.
-    fn halted(&mut self, vcpu: &mut Vcpu) -> Flow {
-        advance(vcpu, HLT_LENGTH);
+    fn halted(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
+        completed.apply(vcpu);
         let vcpu = &*vcpu;
         if self.wakeable(vcpu) {
             return Flow::Resume;
@@ -742,26 +758,6 @@ pub enum ExitError {
     /// could say whether its guest should be running at all.
     #[error(transparent)]
     Vlapic(#[from] VlapicError),
-}
-
-/// How long the halt instruction is, for a processor that does not report the
-/// address of the one after it.
-const HLT_LENGTH: u64 = 1;
-
-/// Moves the guest past an intercepted instruction the host has completed.
-///
-/// The processor reports the address of the following instruction where it can,
-/// which costs nothing and is right for every encoding. `fallback` is the
-/// instruction's length on a processor that does not — every instruction
-/// intercepted here has exactly one encoding, so its length is a constant
-/// rather than something that has to be decoded.
-fn advance(vcpu: &mut Vcpu, fallback: u64) {
-    let next = vcpu.control().next_rip;
-    vcpu.save_mut().rip = if next == 0 {
-        vcpu.save().rip.wrapping_add(fallback)
-    } else {
-        next
-    };
 }
 
 #[cfg(test)]

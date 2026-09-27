@@ -12,14 +12,7 @@ use portal::{Notification, Portal};
 use vcpu::{Flow, Vcpu};
 use x86_64::PhysAddr;
 
-use crate::advance;
-
-/// Bytes in `VMMCALL`, for a processor that does not report the address after
-/// an intercepted instruction.
-///
-/// Both users of the instruction step over it with this: the portal's
-/// notifications here, and the hypercalls [`crate::hypercall`] answers.
-pub(crate) const VMMCALL_BYTES: u64 = 3;
+use crate::instruction::Completion;
 
 /// What the host does once firmware's services are gone.
 ///
@@ -83,12 +76,17 @@ impl Firmware {
     }
 
     /// Acts on one of the portal's notifications.
-    pub(crate) fn notified(&mut self, vcpu: &mut Vcpu, partition: &'static Partition) -> Flow {
+    pub(crate) fn notified(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &'static Partition,
+        completed: Completion,
+    ) -> Flow {
         let marker = vcpu.registers().rdx;
         match Notification::from_bits(marker) {
-            Some(Notification::LoaderUnloaded) => self.loader(vcpu, true),
-            Some(Notification::LoaderSkipped) => self.loader(vcpu, false),
-            Some(Notification::ExitSucceeded) => self.handed(vcpu, partition),
+            Some(Notification::LoaderUnloaded) => self.loader(vcpu, true, completed),
+            Some(Notification::LoaderSkipped) => self.loader(vcpu, false, completed),
+            Some(Notification::ExitSucceeded) => self.handed(vcpu, partition, completed),
             Some(Notification::StartReturned) => {
                 error!(
                     "exits: firmware StartImage returned status {:#x}",
@@ -109,7 +107,7 @@ impl Firmware {
 
     /// Records the first EBS hook and removes the loader's contents after
     /// firmware has released its image pages.
-    fn loader(&mut self, vcpu: &mut Vcpu, unloaded: bool) -> Flow {
+    fn loader(&mut self, vcpu: &mut Vcpu, unloaded: bool, completed: Completion) -> Flow {
         if self.stage != Stage::Portal {
             error!("exits: duplicate or out-of-order loader notification");
             return Flow::Leave;
@@ -140,7 +138,7 @@ impl Firmware {
             return Flow::Leave;
         }
         self.stage = Stage::LoaderHandled;
-        advance(vcpu, VMMCALL_BYTES);
+        completed.apply(vcpu);
         Flow::Resume
     }
 
@@ -208,7 +206,12 @@ impl Firmware {
     /// guest's memory and maps the doorbells behind them, whose barriers
     /// cost one interprocessor interrupt per processor once they are running
     /// and nothing at all while this is the only one.
-    fn handed(&mut self, vcpu: &mut Vcpu, partition: &'static Partition) -> Flow {
+    fn handed(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &'static Partition,
+        completed: Completion,
+    ) -> Flow {
         if self.stage == Stage::Portal {
             error!("exits: ExitBootServices succeeded before the loader transition");
             return Flow::Leave;
@@ -272,7 +275,7 @@ impl Firmware {
             error!("exits: duplicate or out-of-order successful ExitBootServices notification");
             return Flow::Leave;
         }
-        advance(vcpu, VMMCALL_BYTES);
+        completed.apply(vcpu);
         Flow::Resume
     }
 }

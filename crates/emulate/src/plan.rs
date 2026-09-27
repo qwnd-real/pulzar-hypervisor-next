@@ -527,18 +527,14 @@ pub(crate) fn translated(
 
 const _: () = assert!(Width::Vector.span() <= PAGE);
 
-/// Where the guest resumes after an instruction of this length, at the width
-/// the mode makes the instruction pointer.
+/// Computes the completion address used by software length decoding.
 ///
-/// A 16-bit guest's pointer is `IP` and a 32-bit guest's is `EIP`, and neither
-/// carries into the half above it: an instruction ending at `0xFFFF` in real
-/// mode resumes at zero, not at `0x10000`. Adding at sixty-four bits and
-/// storing the result is correct only in long mode, and silently plausible
-/// everywhere else — the guest carries on executing at an address one wrap away
-/// from where it should be.
+/// This fallback uses the saved code segment's default width outside 64-bit
+/// code. Hardware-supplied nRIP bypasses this calculation. Boundary behavior
+/// for legacy code segments with offsets beyond their default address width
+/// still requires processor validation; the fallback does not establish it.
 ///
-/// `None` if the length is not one an instruction can have, which is a decode
-/// that went wrong rather than an address to compute.
+/// `None` means the length is not one an x86 instruction can have.
 pub(crate) fn after(save: &SaveArea, length: usize) -> Option<u64> {
     /// Bytes in the longest instruction the architecture allows.
     const LONGEST: usize = 15;
@@ -548,20 +544,13 @@ pub(crate) fn after(save: &SaveArea, length: usize) -> Option<u64> {
     let addressing = Addressing::from_save(save);
     let next = save.rip.wrapping_add(as_u64(length));
     Some(match pointer(&addressing) {
-        // The whole register, and the only case where a carry out of the low
-        // half is a real carry.
         Width::Quad => next,
-        // The low half of the register, with the upper half of the *old* value
-        // kept: the architecture wraps the pointer within its width rather than
-        // widening it.
+        // Retain the fallback's existing upper bits when applying its width.
         width => (save.rip & !width.mask()) | (next & width.mask()),
     })
 }
 
-/// How wide the instruction pointer is in this mode.
-///
-/// Not the operand size and not the address size: the pointer's own width,
-/// which is what an instruction's length is added to.
+/// The width currently used by the software completion-address fallback.
 fn pointer(addressing: &Addressing) -> Width {
     if addressing.long_mode() {
         return Width::Quad;
@@ -619,11 +608,10 @@ mod tests {
 
     #[test]
     fn a_sixteen_bit_pointer_wraps_at_sixteen_bits() {
-        // IP 0xFFFE plus a two-byte instruction resumes at zero, not 0x10000.
+        // The fallback currently masks the increment to its selected width.
         assert_eq!(after(&saved(false, false, 0xFFFE), 2), Some(0));
         assert_eq!(after(&saved(false, false, 0xFFFF), 2), Some(1));
-        // And the upper bits of the register are preserved rather than cleared,
-        // which is what wrapping within a width means.
+        // Its current policy also retains the original upper register bits.
         assert_eq!(
             after(&saved(false, false, 0xDEAD_0000_FFFE), 2),
             Some(0xDEAD_0000_0000)

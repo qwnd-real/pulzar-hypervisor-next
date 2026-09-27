@@ -73,7 +73,7 @@ use vcpu::{Flow, Vcpu};
 use x86_64::registers::{control::Cr0Flags, model_specific::EferFlags};
 
 use crate::{
-    advance,
+    instruction::Completion,
     mtrr::{self, Mtrrs},
 };
 
@@ -120,6 +120,7 @@ impl Virtualization {
         vcpu: &mut Vcpu,
         mtrrs: &mut Mtrrs,
         interrupts: &mut Pending,
+        completed: Completion,
     ) -> Flow {
         #[expect(
             clippy::cast_possible_truncation,
@@ -127,13 +128,13 @@ impl Virtualization {
         )]
         let msr = vcpu.registers().rcx as u32;
         if let Some(register) = Timestamp::of(msr) {
-            return timestamp(vcpu, register, interrupts);
+            return timestamp(vcpu, register, interrupts, completed);
         }
         if vlapic::claims(msr) {
-            return controller(vcpu, msr, interrupts);
+            return controller(vcpu, msr, interrupts, completed);
         }
         if mtrr::claims(msr) {
-            return ranges(vcpu, mtrrs, msr, interrupts);
+            return ranges(vcpu, mtrrs, msr, interrupts, completed);
         }
         if msr == AVIC_DOORBELL {
             // A write would poke whichever physical processor the guest named,
@@ -151,7 +152,7 @@ impl Virtualization {
                 error!("exits: unexpected intercepted MSR {msr:#x}");
                 return Flow::Leave;
             }
-            return passthrough(vcpu, msr, interrupts);
+            return passthrough(vcpu, msr, interrupts, completed);
         };
         let answered = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
             MsrAccess::Read => {
@@ -163,7 +164,7 @@ impl Virtualization {
         };
         match answered {
             Ok(()) => {
-                advance(vcpu, BYTES);
+                completed.apply(vcpu);
                 Flow::Resume
             }
             Err(Fault) => refuse(vcpu, interrupts),
@@ -258,14 +259,19 @@ impl Timestamp {
 }
 
 /// Answers an intercepted access to the guest's timestamp-counter state.
-fn timestamp(vcpu: &mut Vcpu, register: Timestamp, interrupts: &mut Pending) -> Flow {
+fn timestamp(
+    vcpu: &mut Vcpu,
+    register: Timestamp,
+    interrupts: &mut Pending,
+    completed: Completion,
+) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
         MsrAccess::Read => read_timestamp(vcpu, register).map(|value| answer(vcpu, value)),
         MsrAccess::Write => write_timestamp(vcpu, register, written(vcpu)),
     };
     match outcome {
         Ok(()) => {
-            advance(vcpu, BYTES);
+            completed.apply(vcpu);
             Flow::Resume
         }
         Err(TimestampError::Fault) => refuse(vcpu, interrupts),
@@ -368,11 +374,6 @@ impl Hidden {
         }
     }
 }
-
-/// Bytes in `RDMSR` and in `WRMSR`, for a processor that does not report the
-/// address after an intercepted instruction. The same length for both, which is
-/// why one constant answers for either direction.
-const BYTES: u64 = 2;
 
 /// What the guest reads from [`VmCr`] before it has written anything, and what
 /// it reads for the rest of its life through the two bits that matter.
@@ -490,14 +491,14 @@ fn write_pat(vcpu: &mut Vcpu, value: u64) -> Result<(), Fault> {
 /// raised had no hypervisor been there. Which of the two an index is cannot be
 /// decided here — only the processor knows — so the access is attempted and its
 /// refusal is caught rather than predicted.
-fn passthrough(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending) -> Flow {
+fn passthrough(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: Completion) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
         MsrAccess::Read => probe::read(msr).map(|value| answer(vcpu, value)),
         MsrAccess::Write => probe::write(msr, written(vcpu)),
     };
     match outcome {
         Ok(()) => {
-            advance(vcpu, BYTES);
+            completed.apply(vcpu);
             Flow::Resume
         }
         Err(fault) => {
@@ -513,7 +514,7 @@ fn passthrough(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending) -> Flow {
 /// refuses — a reserved index, a read of a write-only register, a reserved bit
 /// written non-zero — because that is what the access would have raised on real
 /// hardware, and a guest probing its controller relies on being told no.
-fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending) -> Flow {
+fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: Completion) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
         MsrAccess::Read => {
             vlapic::read_msr(msr, vcpu.tsc_offset()).map(|value| answer(vcpu, value))
@@ -522,7 +523,7 @@ fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending) -> Flow {
     };
     match outcome {
         Ok(()) => {
-            advance(vcpu, BYTES);
+            completed.apply(vcpu);
             Flow::Resume
         }
         Err(vlapic::VlapicError::Fault) => refuse(vcpu, interrupts),
@@ -543,7 +544,13 @@ fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending) -> Flow {
 ///
 /// The virtual `SYSCFG` switch for the routing bits is read here, once per
 /// access, because a guest may change it between one access and the next.
-fn ranges(vcpu: &mut Vcpu, mtrrs: &mut Mtrrs, msr: u32, interrupts: &mut Pending) -> Flow {
+fn ranges(
+    vcpu: &mut Vcpu,
+    mtrrs: &mut Mtrrs,
+    msr: u32,
+    interrupts: &mut Pending,
+    completed: Completion,
+) -> Flow {
     let routing = mtrrs.routing();
     let answered = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
         MsrAccess::Read => mtrrs.read(msr, routing).map(|value| answer(vcpu, value)),
@@ -553,7 +560,7 @@ fn ranges(vcpu: &mut Vcpu, mtrrs: &mut Mtrrs, msr: u32, interrupts: &mut Pending
         trace!("exits: refusing the guest's access to memory-type register {msr:#x}");
         return refuse(vcpu, interrupts);
     };
-    advance(vcpu, BYTES);
+    completed.apply(vcpu);
     Flow::Resume
 }
 

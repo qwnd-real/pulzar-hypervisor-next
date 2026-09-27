@@ -167,9 +167,14 @@ pub fn next_rip(vcpu: &Vcpu, guest: Linear<'_>) -> Result<u64, EmulateError> {
     if let Some(supplied) = supplied(vcpu) {
         return Ok(supplied);
     }
-    let instruction = mmio::decode::instruction(vcpu, &guest)?;
-    plan::after(vcpu.save(), instruction.len()).ok_or(EmulateError::Undecodable {
-        rip: vcpu.save().rip,
+    decoded_next(vcpu, &guest)
+}
+
+/// Decodes the complete instruction before calculating its sequential pointer.
+fn decoded_next(cpu: &impl machine::Cpu, guest: &impl machine::Guest) -> Result<u64, EmulateError> {
+    let instruction = mmio::decode::instruction(cpu, guest)?;
+    plan::after(cpu.save(), instruction.len()).ok_or(EmulateError::Undecodable {
+        rip: cpu.save().rip,
         bytes: instruction.len(),
         reason: Undecodable::Overlong,
     })
@@ -234,44 +239,76 @@ impl Mmio {
 
 /// The address after the instruction, where the processor supplied one.
 fn supplied(vcpu: &Vcpu) -> Option<u64> {
-    if !nrip_valid(vcpu.reason()?) {
-        return None;
-    }
-    if !processor::svm()?.features.contains(SvmFeatures::NEXT_RIP) {
-        return None;
-    }
-    let next = vcpu.control().next_rip;
-    // A copy of the instruction pointer is what the field holds when something
-    // wrote it for an instruction that is not this one, which is not an address
-    // after anything. Zero is accepted: for the classes that fill the field in,
-    // zero is where a legacy-mode instruction at the top of the address space
-    // really does resume.
-    (next != vcpu.save().rip).then_some(next)
+    supplied_value(
+        vcpu.reason()?,
+        processor::svm()?.features.contains(SvmFeatures::NEXT_RIP),
+        vcpu.control().next_rip,
+    )
 }
 
-/// Whether the architecture fills in the next-instruction field for this class
-/// of exit.
+/// Uses capability and exit class, never an address value, to validate nRIP.
+fn supplied_value(reason: Reason, supported: bool, next_rip: u64) -> Option<u64> {
+    (supported && nrip_valid(reason)).then_some(next_rip)
+}
+
+/// Whether this exit class always supplies nRIP when the feature is present.
 ///
-/// The field is only meaningful for intercepts of instructions the processor
-/// decoded — and is explicitly reset to zero for the fault-like classes, of
-/// which a nested page fault is one. Believing it there would resume the guest
-/// at zero, or at whatever a previous exit left behind on a processor that does
-/// not reset it.
+/// Exception exits supply nRIP only for specific encodings such as INT3,
+/// INTO, and BOUND. An exception vector alone does not identify the encoding,
+/// so that case conservatively uses full decoding. Hardware-completed traps
+/// and asynchronous events do not supply a new completion address here.
 const fn nrip_valid(reason: Reason) -> bool {
-    !matches!(
+    matches!(
         reason,
-        Reason::NestedPageFault
-            | Reason::Exception(_)
-            | Reason::Interrupt
-            | Reason::Nmi
-            | Reason::Smi
-            | Reason::Init
-            | Reason::VirtualInterrupt
-            | Reason::Shutdown
-            | Reason::Invalid
-            | Reason::Busy
-            | Reason::IdleRequired
-            | Reason::InvalidPmc
+        Reason::ReadControlRegister(_)
+            | Reason::WriteControlRegister(_)
+            | Reason::ReadDebugRegister(_)
+            | Reason::WriteDebugRegister(_)
+            | Reason::SelectiveControlRegisterWrite
+            | Reason::ReadIdtr
+            | Reason::ReadGdtr
+            | Reason::ReadLdtr
+            | Reason::ReadTr
+            | Reason::WriteIdtr
+            | Reason::WriteGdtr
+            | Reason::WriteLdtr
+            | Reason::WriteTr
+            | Reason::Rdtsc
+            | Reason::Rdpmc
+            | Reason::Pushf
+            | Reason::Popf
+            | Reason::Cpuid
+            | Reason::Rsm
+            | Reason::Iret
+            | Reason::SoftwareInterrupt
+            | Reason::Invd
+            | Reason::Pause
+            | Reason::Hlt
+            | Reason::IdleHlt
+            | Reason::Invlpg
+            | Reason::Invlpga
+            | Reason::PortAccess
+            | Reason::MsrAccess
+            | Reason::Vmrun
+            | Reason::Vmmcall
+            | Reason::Vmload
+            | Reason::Vmsave
+            | Reason::Stgi
+            | Reason::Clgi
+            | Reason::Skinit
+            | Reason::Rdtscp
+            | Reason::Icebp
+            | Reason::Wbinvd
+            | Reason::Monitor
+            | Reason::Mwait
+            | Reason::MwaitArmed
+            | Reason::Xsetbv
+            | Reason::Rdpru
+            | Reason::Invlpgb
+            | Reason::InvlpgbIllegal
+            | Reason::Invpcid
+            | Reason::Mcommit
+            | Reason::Tlbsync
     )
 }
 
@@ -557,7 +594,56 @@ pub enum Spanning {
 mod tests {
     use svm::Reason;
 
-    use super::nrip_valid;
+    use super::{decoded_next, nrip_valid, supplied_value};
+    use crate::machine::{
+        Cpu,
+        tests::{Machine, Memory},
+    };
+
+    #[test]
+    fn a_valid_hardware_next_pointer_of_zero_is_authoritative() {
+        assert_eq!(supplied_value(Reason::Cpuid, true, 0), Some(0));
+        assert_eq!(supplied_value(Reason::MsrAccess, true, 0), Some(0));
+        assert_eq!(supplied_value(Reason::Cpuid, false, 0), None);
+        assert_eq!(supplied_value(Reason::NestedPageFault, true, 0x1234), None);
+    }
+
+    #[test]
+    fn fallback_advancement_decodes_all_prefix_bytes_in_each_code_mode() {
+        let mut compatibility = Machine::long_mode();
+        compatibility.save_mut().cs.attributes =
+            svm::SegmentAttributes::new().with_default_size(true);
+        for machine in [
+            Machine::real(),
+            Machine::protected(),
+            compatibility,
+            Machine::long_mode(),
+        ] {
+            for bytes in [
+                &[0x66, 0x67, 0x0f, 0xa2][..],
+                &[0x66, 0x67, 0x0f, 0x32][..],
+                &[0x66, 0x67, 0x0f, 0x30][..],
+                &[0x66, 0x67, 0xf4][..],
+                &[0x66, 0x67, 0x0f, 0x01, 0xd9][..],
+            ] {
+                let cpu = machine.clone().at(0x1000).with_fetched(bytes);
+                let memory = Memory::new(&cpu);
+                assert_eq!(
+                    decoded_next(&cpu, &memory).expect("valid intercepted encoding"),
+                    0x1000 + super::as_u64(bytes.len())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failing_fallback_decode_preserves_register_state() {
+        let cpu = Machine::long_mode().at(0x1000).with_fetched(&[0x66]);
+        let memory = Memory::new(&cpu);
+        assert!(decoded_next(&cpu, &memory).is_err());
+        assert_eq!(cpu.save().rip, 0x1000);
+        assert_eq!(cpu.save().rax, 0);
+    }
 
     #[test]
     fn the_fault_like_exit_classes_supply_no_next_instruction_address() {
@@ -574,6 +660,11 @@ mod tests {
             Reason::VirtualInterrupt,
             Reason::Shutdown,
             Reason::Invalid,
+            Reason::TaskSwitch,
+            Reason::WriteControlRegisterTrap(0),
+            Reason::WriteEferTrap,
+            Reason::AvicIncompleteIpi,
+            Reason::AvicUnacceleratedAccess,
         ] {
             assert!(
                 !nrip_valid(reason),
@@ -587,6 +678,7 @@ mod tests {
         for reason in [
             Reason::Cpuid,
             Reason::Hlt,
+            Reason::IdleHlt,
             Reason::MsrAccess,
             Reason::PortAccess,
             Reason::Vmmcall,

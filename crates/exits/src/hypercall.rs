@@ -51,7 +51,7 @@ use partition::{Addressing, Partition};
 use vcpu::{Flow, Vcpu};
 use vlapic::{Acceleration, Face, Ledger, Snapshot, StartupPhase, State, Timing};
 
-use crate::{advance, firmware::VMMCALL_BYTES};
+use crate::instruction::Completion;
 
 /// Answers an intercepted `VMMCALL` that is one of this hypervisor's own
 /// hypercalls, or says that it is not one.
@@ -60,7 +60,7 @@ use crate::{advance, firmware::VMMCALL_BYTES};
 /// carries no selector of this interface, and it is not a refusal: it says the
 /// exit belongs to somebody else, and the caller goes on to whatever else in
 /// the guest issues the instruction.
-pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition) -> Option<Flow> {
+pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition, completed: Completion) -> Option<Flow> {
     let (command, first, second) = (vcpu.save().rax, vcpu.registers().rdi, vcpu.registers().rsi);
     let status = match hypercall::decode(command, first, second) {
         Decoded::Foreign => return None,
@@ -74,7 +74,7 @@ pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition) -> Option<Flow> {
     // machine-wide serial lock.
     trace!("exits: a guest hypercall {command:#018x} was answered with {status:?}");
     vcpu.save_mut().rax = status.word();
-    advance(vcpu, VMMCALL_BYTES);
+    completed.apply(vcpu);
     Some(Flow::Resume)
 }
 
