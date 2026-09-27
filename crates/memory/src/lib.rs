@@ -111,6 +111,13 @@ pub enum MemoryError {
     /// A protection-key access cannot be checked without the guest's live PKRU.
     #[error("guest protection-key rights were not captured")]
     ProtectionKeyState,
+    /// The address does not have ordinary RAM backing in the host direct map.
+    /// This is an access-policy failure, not an invented guest exception.
+    #[error("guest physical {gpa:#x} is not backed by direct-mapped RAM")]
+    NonRam {
+        /// The guest physical address whose backing could not be validated.
+        gpa: u64,
+    },
     /// Nothing describes this guest physical address yet.
     ///
     /// Not a failure so much as a question this crate cannot answer: a guest's

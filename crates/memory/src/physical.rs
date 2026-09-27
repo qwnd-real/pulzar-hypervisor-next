@@ -5,16 +5,13 @@
 //! memory. Everything above it — the guest's own page tables, and whatever
 //! computed the address in the first place — ends up here.
 //!
-//! # Nothing is copied a page at a time unless it has to be
-//!
-//! A translation says how far the entry behind it reaches, so a copy inside a
-//! 1 GiB identity page is one translation and one move rather than a quarter of
-//! a million of each. The loops below advance by whatever the last translation
-//! promised, which makes the common case — an operand that fits in one page —
-//! exactly one translation.
+//! Each copied piece stops at a direct-map page boundary. Nested translation
+//! alone does not establish that the next host page contains RAM: even a large
+//! identity mapping can include a physical hole. Every piece therefore proves
+//! its host mapping before forming a pointer.
 
 use npt::Npt;
-use paging::DirectMap;
+use paging::{DirectMap, PagingError};
 use x86_64::PhysAddr;
 
 use crate::{MemoryError, as_u64, reachable};
@@ -71,12 +68,15 @@ impl<'a> Physical<'a> {
         let mut rest = into;
         let mut at = gpa.as_u64();
         while !rest.is_empty() {
-            let there = self.translate(address(gpa, at, as_u64(rest.len()))?)?;
-            let (piece, tail) = rest.split_at_mut(reachable(there.span, rest.len()));
+            let current = address(gpa, at, as_u64(rest.len()))?;
+            let there = self.translate(current)?;
+            let span = self.ram_span(current, there)?;
+            let (piece, tail) = rest.split_at_mut(reachable(span, rest.len()));
             // SAFETY: the address came from the nested tables, which describe a
             // guest's memory and the shared page of zeroes and nothing else — so
             // it cannot name anything the hypervisor holds a reference to, and
-            // `piece` is a distinct borrow of the caller's buffer.
+            // `piece` is a distinct borrow of the caller's buffer. `ram_span`
+            // also proved this piece has a RAM mapping, excluding MMIO holes.
             unsafe { self.window.read(there.spa, piece) }?;
             at += as_u64(piece.len());
             rest = tail;
@@ -108,11 +108,14 @@ impl<'a> Physical<'a> {
         let mut rest = from;
         let mut at = gpa.as_u64();
         while !rest.is_empty() {
-            let there = self.translate(address(gpa, at, as_u64(rest.len()))?)?;
-            let (piece, tail) = rest.split_at(reachable(there.span, rest.len()));
+            let current = address(gpa, at, as_u64(rest.len()))?;
+            let there = self.translate(current)?;
+            let span = self.ram_span(current, there)?;
+            let (piece, tail) = rest.split_at(reachable(span, rest.len()));
             // SAFETY: as in `read`, and the range was just shown to be one the
             // nested tables let the guest write — so it is the guest's memory
-            // rather than the shared page of zeroes standing in for ours.
+            // rather than the shared page of zeroes standing in for ours. Its
+            // direct-map membership was checked for this entire piece.
             unsafe { self.window.write(there.spa, piece) }?;
             at += as_u64(piece.len());
             rest = tail;
@@ -134,16 +137,53 @@ impl<'a> Physical<'a> {
         let mut left = as_u64(bytes);
         let mut at = gpa.as_u64();
         while left != 0 {
-            let there = self.translate(address(gpa, at, left)?)?;
+            let current = address(gpa, at, left)?;
+            let there = self.translate(current)?;
+            let span = self.ram_span(current, there)?;
             if !there.writable {
                 return Ok(false);
             }
-            let step = there.span.min(left);
+            let step = span.min(left);
             at += step;
             left -= step;
         }
         Ok(true)
     }
+
+    /// The direct map is built only over firmware-described RAM. Checking its
+    /// actual host mapping distinguishes backing memory from numeric holes and
+    /// passthrough apertures, even if an identity NPT entry already exists.
+    fn ram_span(&self, gpa: PhysAddr, there: npt::Translation) -> Result<u64, MemoryError> {
+        checked_ram_span(self.window, gpa, there, |virt| {
+            paging::with(|space| {
+                if space.direct_map() != self.window {
+                    return Ok(None);
+                }
+                match space.translate(virt) {
+                    Ok(physical) => Ok(Some(physical)),
+                    Err(PagingError::NotMapped { .. }) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })?
+        })
+    }
+}
+
+/// Validates a host mapping before a direct-map pointer is formed. The result
+/// stops at a 4 KiB boundary because the adjacent page may be an unmapped hole.
+fn checked_ram_span(
+    window: DirectMap,
+    gpa: PhysAddr,
+    there: npt::Translation,
+    lookup: impl FnOnce(x86_64::VirtAddr) -> Result<Option<PhysAddr>, PagingError>,
+) -> Result<u64, MemoryError> {
+    const PAGE: u64 = 4096;
+    let non_ram = MemoryError::NonRam { gpa: gpa.as_u64() };
+    let virt = window.virt(there.spa).ok_or(non_ram)?;
+    if lookup(virt)? != Some(there.spa) {
+        return Err(non_ram);
+    }
+    Ok(there.span.min(PAGE - (there.spa.as_u64() & (PAGE - 1))))
 }
 
 /// What became of a write to a guest.
@@ -168,4 +208,63 @@ fn address(start: PhysAddr, at: u64, bytes: u64) -> Result<PhysAddr, MemoryError
         gpa: start.as_u64(),
         bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The direct-map proof is checked before any host pointer is dereferenced.
+
+    use x86_64::VirtAddr;
+
+    use super::*;
+
+    #[test]
+    fn mapped_ram_is_clipped_before_a_possible_adjacent_hole() {
+        let window = DirectMap::new(VirtAddr::new(0x1000_0000), 0x10_0000).expect("window");
+        let gpa = PhysAddr::new(0x3FFC);
+        let there = npt::Translation {
+            spa: PhysAddr::new(0x5FFC),
+            writable: true,
+            span: 0x20_0000,
+        };
+        assert_eq!(
+            checked_ram_span(window, gpa, there, |virt| {
+                assert_eq!(virt.as_u64(), 0x1000_5FFC);
+                Ok(Some(there.spa))
+            }),
+            Ok(4)
+        );
+    }
+
+    #[test]
+    fn an_identity_nested_mapping_does_not_prove_ram_membership() {
+        let window = DirectMap::new(VirtAddr::new(0x1000_0000), 0x10_0000).expect("window");
+        let gpa = PhysAddr::new(0x8000);
+        let there = npt::Translation {
+            spa: gpa,
+            writable: true,
+            span: 4096,
+        };
+        for host_mapping in [None, Some(PhysAddr::new(0x9000))] {
+            assert_eq!(
+                checked_ram_span(window, gpa, there, |_| Ok(host_mapping)),
+                Err(MemoryError::NonRam { gpa: 0x8000 })
+            );
+        }
+    }
+
+    #[test]
+    fn an_aperture_above_ram_is_rejected_before_a_host_lookup() {
+        let window = DirectMap::new(VirtAddr::new(0x1000_0000), 0x10_0000).expect("window");
+        let gpa = PhysAddr::new(0x1_0000_0000);
+        let there = npt::Translation {
+            spa: gpa,
+            writable: true,
+            span: 4096,
+        };
+        assert_eq!(
+            checked_ram_span(window, gpa, there, |_| panic!("outside the numeric window")),
+            Err(MemoryError::NonRam { gpa: gpa.as_u64() })
+        );
+    }
 }
