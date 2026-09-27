@@ -230,13 +230,26 @@ impl Plan {
     /// either carries the whole plan or ends the batch — and the caller
     /// answers `None` by returning to the guest with its progress in the
     /// index registers.
-    pub(crate) fn stepped(&self, by: i64) -> Option<Self> {
-        let from = Stride::new(self.from)?.step(by)?;
-        let to = Stride::new(self.to)?.step(by)?;
-        Some(Self {
-            from: from.end(),
-            to: to.end(),
-        })
+    pub(crate) fn stepped(
+        &self,
+        by: i64,
+        cpu: &impl Cpu,
+        guest: &impl Guest,
+        instruction: &Instruction,
+    ) -> Option<Self> {
+        let from = Stride::new(self.from)?.step(by)?.end();
+        let to = Stride::new(self.to)?.step(by)?.end();
+        // A narrow index can wrap without crossing a linear page boundary when
+        // its segment base is not page aligned. Recompute only the addresses,
+        // using the updated registers, before reusing either translation.
+        for (operand, end) in [(operand::SOURCE, from), (operand::DESTINATION, to)] {
+            if let Some(linear) = end.place.linear()
+                && operand::address(instruction, operand, cpu, guest.addressing()) != Some(linear)
+            {
+                return None;
+            }
+        }
+        Some(Self { from, to })
     }
 }
 

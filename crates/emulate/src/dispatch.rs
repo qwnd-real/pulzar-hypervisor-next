@@ -218,8 +218,12 @@ impl Fixture {
     /// memory, which is where a nested page fault really leaves it, and the
     /// aperture is mapped into the guest's linear space at `linear`.
     pub(crate) fn new(bytes: &[u8], recorder: Recorder) -> Self {
+        Self::for_machine(Machine::long_mode().at(RIP).with_fetched(bytes), recorder)
+    }
+
+    /// A guest in a chosen execution mode, with the standard device aperture.
+    pub(crate) fn for_machine(machine: Machine, recorder: Recorder) -> Self {
         let log = recorder.log();
-        let machine = Machine::long_mode().at(RIP).with_fetched(bytes);
         let mut memory = Memory::new(&machine);
         // The guest reaches the device at this linear address, and its page
         // translates to the aperture.
@@ -295,7 +299,7 @@ mod tests {
     };
     use crate::{
         Capability, Data, EmulateError, Inadmissible, Outcome, Provenance, Spanning, Width,
-        machine::Cpu,
+        machine::{Cpu, tests::Machine},
     };
 
     /// `mov eax, [rip+...]` reaching the device page, in the fixture's layout.
@@ -1311,5 +1315,80 @@ mod tests {
             "the register holds what the device answered"
         );
         assert_eq!(fixture.machine.save().rip, RIP + LOAD_RAX_MEM.len() as u64);
+    }
+    #[test]
+    fn repeated_indices_stop_before_reusing_a_translation_across_a_narrow_wrap() {
+        for (wide, width, opcode) in [
+            (false, Width::Byte, &[0xF3, 0xA4][..]),
+            (false, Width::Word, &[0xF3, 0xA5][..]),
+            (false, Width::Long, &[0xF3, 0x66, 0xA5][..]),
+            (true, Width::Byte, &[0xF3, 0x64, 0x67, 0xA4][..]),
+            (true, Width::Word, &[0xF3, 0x64, 0x67, 0x66, 0xA5][..]),
+            (true, Width::Long, &[0xF3, 0x64, 0x67, 0xA5][..]),
+            (true, Width::Quad, &[0xF3, 0x64, 0x67, 0x48, 0xA5][..]),
+        ] {
+            for backwards in [false, true] {
+                let mut machine = if wide {
+                    Machine::long_mode()
+                } else {
+                    Machine::real()
+                };
+                machine = machine.at(RIP).with_fetched(opcode);
+                if backwards {
+                    machine = machine.backwards();
+                }
+                let base = 0x10;
+                if wide {
+                    machine.save_mut().fs.base = base;
+                } else {
+                    machine.save_mut().ds.base = base;
+                }
+                let mask = if wide {
+                    u64::from(u32::MAX)
+                } else {
+                    u64::from(u16::MAX)
+                };
+                let index = if backwards {
+                    0
+                } else {
+                    mask - width.span() + 1
+                };
+                let linear = base + index;
+                let offset = linear % super::PAGE;
+                let mut fixture =
+                    Fixture::for_machine(machine, Recorder::new().reads(Answer::Invented(0x55)));
+                fixture.memory.map_at(linear, APERTURE).map(0x2080);
+                fixture.machine.set_gpr(RSI, index);
+                fixture.machine.set_gpr(RDI, 0x2080);
+                fixture.machine.set_gpr(RCX, 2);
+                assert_eq!(
+                    fixture.run(false, offset).expect("first element"),
+                    Outcome::Repeating
+                );
+                assert_eq!(fixture.machine.gpr(RCX), 1);
+                assert_eq!(
+                    fixture.machine.gpr(RSI),
+                    if backwards {
+                        mask - width.span() + 1
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(
+                    fixture.machine.gpr(RDI),
+                    if backwards {
+                        0x2080 - width.span()
+                    } else {
+                        0x2080 + width.span()
+                    }
+                );
+                assert_eq!(fixture.machine.save().rip, RIP);
+                assert_eq!(
+                    fixture.memory.peek(0x2080, width.bytes()),
+                    Data::from_u64(0x55, width).bytes()
+                );
+                assert_eq!(fixture.events(), [Event::Read { offset, width }]);
+            }
+        }
     }
 }

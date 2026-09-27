@@ -295,7 +295,7 @@ pub(crate) const fn immediate(kind: OpKind) -> bool {
 
 /// The linear address an operand names, out of the registers the guest stopped
 /// with.
-fn address(
+pub(crate) fn address(
     instruction: &Instruction,
     operand: u32,
     cpu: &impl Cpu,

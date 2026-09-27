@@ -197,7 +197,7 @@ pub(crate) fn perform(
         // translate somewhere unrelated, be answered for by a different device, or
         // not be described at all — so the guest re-executes the instruction and
         // the next exit resolves it afresh.
-        walk = plan.stepped(by);
+        walk = plan.stepped(by, cpu, guest, instruction);
         if walk.is_none() {
             return Ok(Outcome::Repeating);
         }
