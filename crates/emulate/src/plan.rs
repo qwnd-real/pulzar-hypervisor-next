@@ -134,17 +134,49 @@ impl Plan {
         let (source, destination) = operands;
         let (from, to) = (
             End {
-                place: operand::place(cpu, guest, instruction, source, widths.0)?,
+                place: operand::place(cpu, guest, instruction, source, widths.0, Direction::Read)?,
                 width: widths.0,
                 direction: Direction::Read,
             },
             End {
-                place: operand::place(cpu, guest, instruction, destination, widths.1)?,
+                place: operand::place(
+                    cpu,
+                    guest,
+                    instruction,
+                    destination,
+                    widths.1,
+                    Direction::Write,
+                )?,
                 width: widths.1,
                 direction: Direction::Write,
             },
         );
         Ok(Self { from, to })
+    }
+
+    /// Revalidates cached operands against the current string indices.
+    pub(crate) fn validate(
+        &self,
+        cpu: &impl Cpu,
+        guest: &impl Guest,
+        instruction: &Instruction,
+    ) -> Result<(), EmulateError> {
+        for (operand, end) in [
+            (operand::SOURCE, self.from),
+            (operand::DESTINATION, self.to),
+        ] {
+            if end.place.linear().is_some() {
+                operand::checked_address(
+                    cpu,
+                    guest,
+                    instruction,
+                    operand,
+                    end.width,
+                    end.direction,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Confirms that this plan accounts for the fault the hardware reported,
@@ -282,6 +314,16 @@ impl Fault {
         }
     }
 
+    /// A stack-segment access fault with a zero error code.
+    #[must_use]
+    pub const fn stack() -> Self {
+        Self {
+            vector: STACK_FAULT,
+            code: 0,
+            address: None,
+        }
+    }
+
     /// A page fault at this address, with this error code.
     ///
     /// The address is what the handler reads out of `CR2`, and is the linear
@@ -315,6 +357,8 @@ impl Fault {
     }
 }
 
+/// Vector of the stack exception.
+const STACK_FAULT: u8 = 12;
 /// Vector of the general-protection exception.
 const GENERAL_PROTECTION: u8 = 13;
 /// Vector of the page-fault exception.

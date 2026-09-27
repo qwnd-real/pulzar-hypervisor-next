@@ -110,6 +110,7 @@ pub(crate) fn place(
     instruction: &Instruction,
     operand: u32,
     width: Width,
+    direction: plan::Direction,
 ) -> Result<Place, EmulateError> {
     let rip = cpu.save().rip;
     let kind = instruction.op_kind(operand);
@@ -130,8 +131,7 @@ pub(crate) fn place(
         return Err(EmulateError::Operand { rip, operand });
     }
 
-    let linear = address(instruction, operand, cpu, guest.addressing())
-        .ok_or(EmulateError::Address { rip, operand })?;
+    let linear = checked_address(cpu, guest, instruction, operand, width, direction)?;
     // Translate both pages before classifying an operand that crosses a page
     // boundary. Ordinary memory need not have adjacent physical backing.
     let (first, last) = plan::translated(guest, linear, width)?;
@@ -293,26 +293,57 @@ pub(crate) const fn immediate(kind: OpKind) -> bool {
     )
 }
 
-/// The linear address an operand names, out of the registers the guest stopped
-/// with.
+/// The linear address an operand names, out of the current registers.
 pub(crate) fn address(
     instruction: &Instruction,
     operand: u32,
     cpu: &impl Cpu,
     addressing: &Addressing,
 ) -> Option<u64> {
-    instruction.virtual_address(operand, 0, |register, _, _| {
-        // A segment register is asked about for its base rather than its value,
-        // which is what a state-save area holds and what an offset is added to.
+    let (segment, offset) = effective(instruction, operand, cpu)?;
+    Some(linear(addressing, segment, offset))
+}
+
+/// The same address, with the complete operand checked against its segment.
+pub(crate) fn checked_address(
+    cpu: &impl Cpu,
+    guest: &impl Guest,
+    instruction: &Instruction,
+    operand: u32,
+    width: Width,
+    direction: plan::Direction,
+) -> Result<u64, EmulateError> {
+    let (segment, offset) = effective(instruction, operand, cpu).ok_or(EmulateError::Address {
+        rip: cpu.save().rip,
+        operand,
+    })?;
+    let linear = linear(guest.addressing(), segment, offset);
+    crate::segment::check(cpu.save(), segment, offset, linear, width, direction)
+        .map_err(EmulateError::Fault)?;
+    Ok(linear)
+}
+
+/// Uses iced-x86 for offset arithmetic while retaining the selected segment.
+fn effective(instruction: &Instruction, operand: u32, cpu: &impl Cpu) -> Option<(Segment, u64)> {
+    let mut selected = None;
+    let offset = instruction.virtual_address(operand, 0, |register, _, _| {
         if let Some(segment) = segment(register) {
-            return Some(base(addressing, segment));
+            selected = Some(segment);
+            return Some(0);
         }
-        // Anything else is a general-purpose register. A vector one would be a
-        // gathering or scattering instruction, which this crate does not perform
-        // — and answering `None` is how it declines to compute an address for one
-        // rather than computing a wrong one.
         gpr::read(cpu, register).ok().map(|value| value.as_u64())
-    })
+    })?;
+    Some((selected?, offset))
+}
+
+/// Applies the mode's linear-address width after adding the segment base.
+fn linear(addressing: &Addressing, segment: Segment, offset: u64) -> u64 {
+    let linear = base(addressing, segment).wrapping_add(offset);
+    if addressing.long_mode() {
+        linear
+    } else {
+        linear & u64::from(u32::MAX)
+    }
 }
 
 /// What a segment contributes to an address in the mode the guest is in.

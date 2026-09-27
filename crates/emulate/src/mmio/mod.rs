@@ -812,9 +812,14 @@ impl Mmio {
         let instruction = decode::instruction(cpu, guest)?;
         let reported = crate::plan::Reported { gpa, cause };
         let outcome = if let Some(width) = crate::mov::string(instruction.code()) {
-            crate::string::perform(self, cpu, guest, &instruction, width, reported)?
+            crate::string::perform(self, cpu, guest, &instruction, width, reported)
         } else {
-            crate::mov::perform(self, cpu, guest, &instruction, reported)?
+            crate::mov::perform(self, cpu, guest, &instruction, reported)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(EmulateError::Fault(fault)) => crate::Outcome::Faulted(fault),
+            Err(error) => return Err(error),
         };
         // Only a completed instruction moves the guest past it. A batch with
         // repetitions left has to execute again, and one that owes a fault has to

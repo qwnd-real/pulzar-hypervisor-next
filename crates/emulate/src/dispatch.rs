@@ -1480,4 +1480,137 @@ mod tests {
         assert_eq!(fixture.memory.peek(0x2FFC, 8), [0; 8]);
         assert_eq!(fixture.events(), []);
     }
+    #[test]
+    fn repeated_moves_fault_at_an_in_page_segment_boundary_after_exactly_one_element() {
+        let mut protected_16 = Machine::protected();
+        protected_16.save_mut().cs.attributes =
+            protected_16.save().cs.attributes.with_default_size(false);
+        let mut compatibility = Machine::long_mode();
+        compatibility.save_mut().cs.attributes = compatibility
+            .save()
+            .cs
+            .attributes
+            .with_long(false)
+            .with_default_size(true);
+        for machine in [
+            Machine::real(),
+            protected_16,
+            Machine::protected(),
+            compatibility,
+        ] {
+            let mut machine = machine.at(RIP).with_fetched(&REP_MOVSB);
+            machine.save_mut().es.limit = 0x2000;
+            let mut fixture =
+                Fixture::for_machine(machine, Recorder::new().reads(Answer::Invented(0x55)));
+            fixture.memory.map(0x2000);
+            fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+            fixture.machine.set_gpr(RDI, 0x2000);
+            fixture.machine.set_gpr(RCX, 2);
+            assert_eq!(
+                fixture.run(false, 0).expect("segment violation"),
+                Outcome::Faulted(crate::Fault::protection())
+            );
+            assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR + 1);
+            assert_eq!(fixture.machine.gpr(RDI), 0x2001);
+            assert_eq!(fixture.machine.gpr(RCX), 1);
+            assert_eq!(fixture.machine.save().rip, RIP);
+            assert_eq!(fixture.memory.peek(0x2000, 2), [0x55, 0]);
+            assert_eq!(
+                fixture.events(),
+                [Event::Read {
+                    offset: 0,
+                    width: Width::Byte
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn a_whole_string_element_must_fit_the_destination_segment() {
+        let mut machine = Machine::protected().at(RIP).with_fetched(&[0xA5]);
+        machine.save_mut().es.limit = 0x2001;
+        let mut fixture = Fixture::for_machine(machine, Recorder::new());
+        fixture.memory.map(0x2000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2000);
+        assert_eq!(
+            fixture.run(false, 0).expect("segment fault"),
+            Outcome::Faulted(crate::Fault::protection())
+        );
+        assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR);
+        assert_eq!(fixture.machine.gpr(RDI), 0x2000);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(fixture.events(), []);
+    }
+
+    #[test]
+    fn unusable_and_read_only_destinations_fault_before_consuming_a_device_read() {
+        for present in [false, true] {
+            let mut machine = Machine::protected().at(RIP).with_fetched(&[0xA4]);
+            machine.save_mut().es.attributes = machine
+                .save()
+                .es
+                .attributes
+                .with_present(present)
+                .with_kind(1);
+            let mut fixture = Fixture::for_machine(machine, Recorder::new());
+            fixture.memory.map(0x2000);
+            fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+            fixture.machine.set_gpr(RDI, 0x2000);
+            assert_eq!(
+                fixture.run(false, 0).expect("segment fault"),
+                Outcome::Faulted(crate::Fault::protection())
+            );
+            assert_eq!(fixture.machine.save().rip, RIP);
+            assert_eq!(fixture.events(), []);
+        }
+    }
+
+    #[test]
+    fn an_ss_selected_source_owes_a_stack_fault_for_its_limit_violation() {
+        let mut machine = Machine::protected().at(RIP).with_fetched(&[0x36, 0xA4]);
+        machine.save_mut().ss.limit = 0x7FFF;
+        let mut fixture = Fixture::for_machine(machine, Recorder::new());
+        fixture.memory.map(0x2000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2000);
+        assert_eq!(
+            fixture.run(false, 0).expect("stack fault"),
+            Outcome::Faulted(crate::Fault::stack())
+        );
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(fixture.events(), []);
+    }
+
+    #[test]
+    fn a_backward_rep_stops_at_an_expand_down_limit_inside_one_page() {
+        let mut machine = Machine::protected()
+            .at(RIP)
+            .with_fetched(&REP_MOVSB)
+            .backwards();
+        machine.save_mut().es.attributes = machine.save().es.attributes.with_kind(7);
+        machine.save_mut().es.limit = 0x2080;
+        let mut fixture =
+            Fixture::for_machine(machine, Recorder::new().reads(Answer::Invented(0x55)));
+        fixture.memory.map(0x2000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR + 1);
+        fixture.machine.set_gpr(RDI, 0x2081);
+        fixture.machine.set_gpr(RCX, 2);
+        assert_eq!(
+            fixture.run(false, 1).expect("segment fault"),
+            Outcome::Faulted(crate::Fault::protection())
+        );
+        assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR);
+        assert_eq!(fixture.machine.gpr(RDI), 0x2080);
+        assert_eq!(fixture.machine.gpr(RCX), 1);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(fixture.memory.peek(0x2080, 2), [0, 0x55]);
+        assert_eq!(
+            fixture.events(),
+            [Event::Read {
+                offset: 1,
+                width: Width::Byte
+            }]
+        );
+    }
 }

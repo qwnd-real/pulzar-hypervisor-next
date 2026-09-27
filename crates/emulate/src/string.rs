@@ -129,7 +129,7 @@ pub(crate) fn perform(
     };
     // Both ends, resolved once. They are stepped from here rather than re-resolved,
     // and rebuilt only when a batch's page-bounded invariant stops holding.
-    let mut walk = None;
+    let mut walk: Option<Plan> = None;
 
     while budget.left() {
         if repeated && left(cpu, counting) == 0 {
@@ -142,6 +142,9 @@ pub(crate) fn perform(
         // nothing to step only if a previous step left the page it was licensed
         // for, which is also where the batch is about to stop.
         let plan = if let Some(stepped) = walk {
+            if let Err(error) = stepped.validate(cpu, guest, instruction) {
+                return stop(done, error);
+            }
             stepped
         } else {
             let planned = match Plan::moving(
@@ -271,6 +274,7 @@ const fn describe(error: &EmulateError) -> &'static str {
 /// own code that does not exist.
 fn guest_fault(error: &EmulateError) -> Option<plan::Fault> {
     match error {
+        EmulateError::Fault(fault) => Some(*fault),
         EmulateError::Memory(memory::MemoryError::Untranslated { linear }) => {
             // Present bit clear, and the error code says no more than that: the
             // hypervisor is not in a position to know whether the access was a

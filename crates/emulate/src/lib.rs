@@ -75,6 +75,7 @@ mod mmio;
 mod mov;
 mod operand;
 mod plan;
+mod segment;
 mod string;
 mod value;
 mod xmm;
@@ -282,6 +283,9 @@ const fn nrip_valid(reason: Reason) -> bool {
 /// one message is a diagnostic that will be misread.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum EmulateError {
+    /// A guest architectural fault discovered before the access completed.
+    #[error("the guest instruction owes {0:?}")]
+    Fault(Fault),
     /// The processor will not execute the vector instructions a sixteen-byte
     /// move needs.
     #[error("this processor is set to trap vector instructions rather than execute them")]

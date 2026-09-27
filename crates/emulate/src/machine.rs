@@ -242,7 +242,25 @@ pub(crate) mod tests {
         fn default() -> Self {
             Self {
                 registers: [0; 16],
-                save: SaveArea::zeroed(),
+                save: {
+                    let mut save = SaveArea::zeroed();
+                    let data = svm::Segment {
+                        selector: 0,
+                        attributes: SegmentAttributes::new()
+                            .with_kind(3)
+                            .with_descriptor(true)
+                            .with_present(true),
+                        limit: u32::from(u16::MAX),
+                        base: 0,
+                    };
+                    save.cs = data;
+                    save.ds = data;
+                    save.es = data;
+                    save.ss = data;
+                    save.fs = data;
+                    save.gs = data;
+                    save
+                },
                 vectors: [[0; WIDEST]; 16],
                 fetched: Vec::new(),
             }
@@ -254,8 +272,8 @@ pub(crate) mod tests {
         /// every test wants and none of them should have to spell.
         pub(crate) fn long_mode() -> Self {
             let mut machine = Self::default();
-            machine.save.cs.attributes = SegmentAttributes::new().with_long(true);
-            machine.save.cr0 = PG;
+            machine.save.cs.attributes = machine.save.cs.attributes.with_kind(11).with_long(true);
+            machine.save.cr0 = PG | PE;
             machine.save.cr4 = PAE;
             machine.save.efer = LMA;
             machine
@@ -264,8 +282,23 @@ pub(crate) mod tests {
         /// A machine executing 32-bit protected-mode code with paging on.
         pub(crate) fn protected() -> Self {
             let mut machine = Self::default();
-            machine.save.cs.attributes = SegmentAttributes::new().with_default_size(true);
-            machine.save.cr0 = PG;
+            machine.save.cs.attributes = machine
+                .save
+                .cs
+                .attributes
+                .with_kind(11)
+                .with_default_size(true);
+            for segment in [
+                &mut machine.save.cs,
+                &mut machine.save.ds,
+                &mut machine.save.es,
+                &mut machine.save.ss,
+                &mut machine.save.fs,
+                &mut machine.save.gs,
+            ] {
+                segment.limit = u32::MAX;
+            }
+            machine.save.cr0 = PG | PE;
             machine
         }
 
@@ -306,6 +339,8 @@ pub(crate) mod tests {
         }
     }
 
+    /// Bit of `CR0` that enables protected mode.
+    const PE: u64 = 1;
     /// Bit of `CR0` that turns the guest's own page tables on.
     const PG: u64 = 1 << 31;
     /// Bit of `CR4` that widens a page table entry and adds a level.
