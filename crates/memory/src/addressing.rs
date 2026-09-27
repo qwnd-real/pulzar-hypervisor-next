@@ -145,8 +145,8 @@ pub enum Mode {
     /// Four levels of eight-byte entries: four kilobytes, two megabytes or one
     /// gigabyte.
     Long,
-    /// Five levels. Nothing here walks them, and nothing here runs under them
-    /// either — the hypervisor refuses to boot on a machine already using them.
+    /// Five levels, with 57-bit canonical linear addresses. The host's own
+    /// address space remains independent of the guest's paging mode.
     FiveLevel,
 }
 

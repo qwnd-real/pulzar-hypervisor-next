@@ -43,10 +43,10 @@ pub(crate) struct Mapped {
 ///
 /// # Errors
 ///
-/// [`MemoryError::NonCanonical`] for an address no 64-bit walk is defined for,
-/// [`MemoryError::FiveLevelGuest`] for a guest translating through five levels,
-/// [`MemoryError::Untranslated`] if the guest's own tables do not describe the
-/// address, or anything [`Physical::read`] reports while the tables are read.
+/// [`MemoryError::NonCanonical`] for an address no walk in the active mode
+/// defines, [`MemoryError::Untranslated`] if the guest's own tables do not
+/// describe the address, or anything [`Physical::read`] reports while the
+/// tables are read.
 pub(crate) fn walk(
     physical: Physical<'_>,
     addressing: &Addressing,
@@ -58,9 +58,13 @@ pub(crate) fn walk(
         // anything above that in a value handed here is not part of the address.
         Mode::Legacy => legacy::walk(physical, addressing, linear & LOW),
         Mode::Pae => pae::walk(physical, addressing.root(), linear & LOW),
-        Mode::Long if !canonical(linear) => Err(MemoryError::NonCanonical { linear }),
-        Mode::Long => long::walk(physical, addressing.root(), linear),
-        Mode::FiveLevel => Err(MemoryError::FiveLevelGuest),
+        Mode::Long | Mode::FiveLevel => {
+            let five_level = addressing.mode() == Mode::FiveLevel;
+            if !canonical(linear, five_level) {
+                return Err(MemoryError::NonCanonical { linear });
+            }
+            long::walk(physical, addressing.root(), linear, five_level)
+        }
     }
 }
 
@@ -159,8 +163,29 @@ fn untranslated(linear: u64) -> Mapped {
 
 /// Whether the upper bits of an address are the copy of its topmost meaningful
 /// bit that a 64-bit walk requires.
-fn canonical(linear: u64) -> bool {
-    /// Bits above the widest linear address four levels of table describe.
-    const SIGN: u32 = 47;
-    matches!(linear >> SIGN, 0 | 0x1_FFFF)
+fn canonical(linear: u64, five_level: bool) -> bool {
+    let sign = if five_level { 56 } else { 47 };
+    let upper = linear >> sign;
+    upper == 0 || upper == u64::MAX >> sign
+}
+
+#[cfg(test)]
+mod tests {
+    //! Address-width checks independent of the host's own paging mode.
+
+    use super::canonical;
+
+    #[test]
+    fn canonical_boundaries_follow_the_active_number_of_levels() {
+        for (five_level, sign) in [(false, 47), (true, 56)] {
+            let positive_end = (1_u64 << sign) - 1;
+            let negative_start = !positive_end;
+            assert!(canonical(positive_end, five_level));
+            assert!(canonical(negative_start, five_level));
+            assert!(!canonical(positive_end + 1, five_level));
+            assert!(!canonical(negative_start - 1, five_level));
+        }
+        assert!(canonical(0x0001_0000_0000_0000, true));
+        assert!(!canonical(0x0001_0000_0000_0000, false));
+    }
 }
