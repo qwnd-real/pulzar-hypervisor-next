@@ -13,5 +13,8 @@ spin = { workspace = true }
 thiserror = { workspace = true }
 x86_64 = { workspace = true }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true }
+
 [lints]
 workspace = true

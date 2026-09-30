@@ -867,6 +867,7 @@ dependencies = [
  "processor",
  "spin 0.12.2",
  "thiserror",
+ "windows-sys 0.61.2",
  "x86_64",
 ]
 

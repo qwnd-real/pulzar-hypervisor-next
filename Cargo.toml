@@ -179,6 +179,10 @@ ovmf-prebuilt = "0.2.9"
 sha2 = "0.11"
 ureq = "3.3"
 
+# Native tests map foreign RAM without introducing Rust allocations, matching
+# guest memory's raw-access boundary. No Windows API reaches firmware builds.
+windows-sys = { version = "0.61.2", features = ["Win32_System_Memory"] }
+
 # Zero-warnings policy: every rustc warning and all of
 # clippy::pedantic are hard errors. Exceptions only as narrowly scoped
 # `#[expect(..., reason = "...")]` attributes — never blanket downgrades.

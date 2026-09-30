@@ -5,8 +5,8 @@
 //! it is for — quick reads and in-place edits of arbitrary physical memory —
 //! and it is deliberately *not* how memory that gets used repeatedly should be
 //! reached: those want a real mapping with their own protection and cache type,
-//! from `AddressSpace::map_physical`. The direct map is fixed at read-write,
-//! no-execute, write-back for everything it covers.
+//! from `AddressSpace::map_physical`. The direct map starts read-write,
+//! no-execute and write-back; selected ranges can later become read-only.
 //!
 //! It covers RAM and nothing else. Device apertures are excluded on both
 //! counts: they can sit terabytes above the last byte of RAM, so reaching them
@@ -43,12 +43,17 @@
 //! that trusted the start alone would run off the end of the mapping into
 //! whatever the next region is.
 //!
-//! None of them says anything about concurrency. The window is a shared,
-//! always-present alias of all of physical memory; two processors reaching the
-//! same physical address through it get exactly what two processors writing the
-//! same memory get. Whoever forms a reference through it owns the exclusion.
+//! Naturally aligned scalar reads and writes of 1, 2, 4, or 8 bytes are
+//! indivisible. Misaligned words and doublewords contained in one aligned
+//! quadword are also indivisible. Other copies can tear. These accesses use
+//! opaque assembly, including the copy fallback: guest RAM can be shared with
+//! processors using overlapping access widths, which Rust atomics forbid.
+//! Shared guest RAM remains foreign memory, outside Rust allocations; only
+//! raw pointers reach it and no ordinary Rust access or reference aliases it.
+//! Assembly retains its memory effects so the compiler cannot cache or elide
+//! accesses. It does not make races on Rust allocations valid.
 
-use core::ptr::{self, NonNull};
+use core::{arch::asm, ptr::NonNull};
 
 use x86_64::{
     PhysAddr, VirtAddr,
@@ -192,20 +197,81 @@ impl DirectMap {
     ///
     /// The range must be RAM the caller is entitled to read — never a device
     /// aperture, which this window's write-back type would be a conflicting
-    /// alias of — and none of it may alias anything the hypervisor holds a Rust
-    /// reference to. A range something else is writing at the same time yields
-    /// what a non-atomic copy of it would, which is the answer the hardware
-    /// gives too.
+    /// alias of — and none of it may overlap an incompatible live Rust
+    /// reference. Concurrent writes are permitted only for foreign RAM outside
+    /// Rust allocations, accessed exclusively through this opaque boundary or
+    /// equivalent foreign-memory operations. These calls do not permit races
+    /// on a Rust allocation, even after its references have expired.
+    ///
+    /// Naturally aligned scalar accesses of 1, 2, 4, or 8 bytes are
+    /// indivisible, as are misaligned words and doublewords wholly within
+    /// one aligned quadword. Other ranges may tear. Accesses preserve
+    /// compiler-visible memory effects; hardware ordering follows cacheable
+    /// x86 memory.
     pub unsafe fn read(&self, phys: PhysAddr, into: &mut [u8]) -> Result<(), PagingError> {
         if into.is_empty() {
             return Ok(());
         }
         let from = self.reach(phys, as_u64(into.len()))?;
+        // A single MOV preserves every architectural scalar atomicity case.
+        // Scalar operands contained in an aligned quadword cross no page, so
+        // the memory views above preserve their full width in this slice.
+        let scalar = match into.len() {
+            BYTE_BYTES => {
+                let value: u8;
+                // SAFETY: `reach` covers this readable RAM byte and the caller
+                // excludes incompatible Rust references. One byte MOV is atomic and
+                // requires no write permission or typed reference to the RAM.
+                unsafe {
+                    asm!("mov {value}, byte ptr [{address}]", value = out(reg_byte) value,
+                    address = in(reg) from.as_ptr::<u8>(), options(nostack, preserves_flags));
+                }
+                Some(u64::from(value))
+            }
+            WORD_BYTES => {
+                let value: u16;
+                // SAFETY: `reach` covers exactly these readable RAM bytes;
+                // the caller excludes incompatible references and ordinary
+                // racing accesses. MOV needs no writable or aligned reference.
+                unsafe {
+                    asm!("mov {value:x}, word ptr [{address}]", value = out(reg) value,
+                    address = in(reg) from.as_ptr::<u8>(), options(nostack, preserves_flags));
+                }
+                Some(u64::from(value))
+            }
+            DWORD_BYTES => {
+                let value: u32;
+                // SAFETY: the caller permits reads of this complete RAM range
+                // and excludes incompatible references and ordinary racing
+                // accesses. The MOV reads no bytes outside the checked range.
+                unsafe {
+                    asm!("mov {value:e}, dword ptr [{address}]", value = out(reg) value,
+                    address = in(reg) from.as_ptr::<u8>(), options(nostack, preserves_flags));
+                }
+                Some(u64::from(value))
+            }
+            QWORD_BYTES => {
+                let value: u64;
+                // SAFETY: `reach` covers exactly this readable RAM quadword;
+                // the caller excludes incompatible references and ordinary
+                // racing accesses. MOV needs no write permission or alignment.
+                unsafe {
+                    asm!("mov {value}, qword ptr [{address}]", value = out(reg) value,
+                    address = in(reg) from.as_ptr::<u8>(), options(nostack, preserves_flags));
+                }
+                Some(value)
+            }
+            _ => None,
+        };
+        if let Some(value) = scalar {
+            into.copy_from_slice(&value.to_le_bytes()[..into.len()]);
+            return Ok(());
+        }
         // SAFETY: `reach` proved every byte of the source lies inside the window,
         // so it is valid for `into.len()` bytes. The caller guarantees the range
-        // is theirs to read and aliases no live reference, which is what rules
+        // is theirs to read and aliases no incompatible reference, which is what rules
         // out the destination overlapping it.
-        unsafe { ptr::copy_nonoverlapping(from.as_ptr::<u8>(), into.as_mut_ptr(), into.len()) };
+        unsafe { copy_foreign(from.as_ptr::<u8>(), into.as_mut_ptr(), into.len()) };
         Ok(())
     }
 
@@ -225,13 +291,160 @@ impl DirectMap {
             return Ok(());
         }
         let into = self.reach(phys, as_u64(from.len()))?;
-        // SAFETY: as in `read`, with the roles reversed: the destination is the
-        // range `reach` checked, and the caller guarantees it is theirs to write
-        // and aliases nothing.
-        unsafe { ptr::copy_nonoverlapping(from.as_ptr(), into.as_mut_ptr::<u8>(), from.len()) };
+        match from {
+            [byte0] => {
+                // SAFETY: the caller permits writes to this RAM byte and
+                // excludes incompatible references and ordinary racing access.
+                unsafe {
+                    asm!("mov byte ptr [{address}], {value}",
+                        address = in(reg) into.as_mut_ptr::<u8>(), value = in(reg_byte) *byte0,
+                        options(nostack, preserves_flags));
+                }
+            }
+            [byte0, byte1] => {
+                let value = u16::from_le_bytes([*byte0, *byte1]);
+                // SAFETY: `reach` covers these writable RAM bytes and the
+                // caller excludes incompatible aliases. MOV forms no reference
+                // and neither widens the access nor requires alignment.
+                unsafe {
+                    asm!("mov word ptr [{address}], {value:x}",
+                        address = in(reg) into.as_mut_ptr::<u8>(), value = in(reg) value,
+                        options(nostack, preserves_flags));
+                }
+            }
+            [byte0, byte1, byte2, byte3] => {
+                let value = u32::from_le_bytes([*byte0, *byte1, *byte2, *byte3]);
+                // SAFETY: the caller permits writes to these four RAM bytes
+                // and excludes incompatible aliases and ordinary racing access.
+                // One MOV writes exactly the checked range.
+                unsafe {
+                    asm!("mov dword ptr [{address}], {value:e}",
+                        address = in(reg) into.as_mut_ptr::<u8>(), value = in(reg) value,
+                        options(nostack, preserves_flags));
+                }
+            }
+            [byte0, byte1, byte2, byte3, byte4, byte5, byte6, byte7] => {
+                let value = u64::from_le_bytes([
+                    *byte0, *byte1, *byte2, *byte3, *byte4, *byte5, *byte6, *byte7,
+                ]);
+                // SAFETY: the caller permits writes to this RAM quadword and
+                // excludes incompatible aliases and ordinary racing access.
+                // The single MOV accesses exactly the range checked by `reach`.
+                unsafe {
+                    asm!("mov qword ptr [{address}], {value}",
+                        address = in(reg) into.as_mut_ptr::<u8>(), value = in(reg) value,
+                        options(nostack, preserves_flags));
+                }
+            }
+            _ => {
+                // SAFETY: both buffers are valid for the complete length,
+                // `reach` checked the destination, and the caller excludes
+                // overlapping buffers or incompatible Rust references.
+                unsafe { copy_foreign(from.as_ptr(), into.as_mut_ptr::<u8>(), from.len()) };
+            }
+        }
         Ok(())
     }
+
+    /// Replaces one aligned doubleword only if it still equals `old`.
+    ///
+    /// The comparison and optional write are a single locked operation, even
+    /// when foreign processors access overlapping bytes with other widths.
+    ///
+    /// # Errors
+    ///
+    /// [`PagingError::Unreachable`] if the range leaves the window, or
+    /// [`PagingError::BadPointer`] if the resulting address is not aligned.
+    ///
+    /// # Safety
+    ///
+    /// The whole doubleword must satisfy the RAM, writability and aliasing
+    /// requirements of [`DirectMap::write`], including on comparison failure.
+    pub unsafe fn replace32(
+        &self,
+        phys: PhysAddr,
+        old: u32,
+        new: u32,
+    ) -> Result<bool, PagingError> {
+        let into = self.aligned(phys, DWORD_BYTES)?;
+        let observed: u32;
+        // SAFETY: the caller permits reads and writes of this RAM doubleword;
+        // `aligned` covers and aligns its complete range. No Rust reference is
+        // formed, and the locked instruction preserves concurrent replacements.
+        unsafe {
+            asm!("lock cmpxchg dword ptr [{address}], {new:e}",
+                address = in(reg) into.as_mut_ptr::<u8>(), new = in(reg) new,
+                inout("eax") old => observed, options(nostack));
+        }
+        Ok(observed == old)
+    }
+
+    /// Replaces one aligned quadword only if it still equals `old`.
+    ///
+    /// # Errors
+    ///
+    /// As [`DirectMap::replace32`], for one quadword.
+    ///
+    /// # Safety
+    ///
+    /// As [`DirectMap::replace32`], for the entire quadword.
+    pub unsafe fn replace64(
+        &self,
+        phys: PhysAddr,
+        old: u64,
+        new: u64,
+    ) -> Result<bool, PagingError> {
+        let into = self.aligned(phys, QWORD_BYTES)?;
+        let observed: u64;
+        // SAFETY: the caller permits reads and writes of this RAM quadword;
+        // `aligned` covers and aligns its complete range. The locked operation
+        // accesses no adjacent memory and introduces no Rust reference.
+        unsafe {
+            asm!("lock cmpxchg qword ptr [{address}], {new}",
+                address = in(reg) into.as_mut_ptr::<u8>(), new = in(reg) new,
+                inout("rax") old => observed, options(nostack));
+        }
+        Ok(observed == old)
+    }
+
+    fn aligned(&self, phys: PhysAddr, bytes: usize) -> Result<VirtAddr, PagingError> {
+        let address = self.reach(phys, as_u64(bytes))?;
+        if !address.as_u64().is_multiple_of(as_u64(bytes)) {
+            return Err(PagingError::BadPointer {
+                phys: phys.as_u64(),
+                bytes,
+            });
+        }
+        Ok(address)
+    }
 }
+
+/// Copies foreign memory without exposing its bytes to Rust's access model.
+///
+/// # Safety
+///
+/// Both ranges must be accessible and nonoverlapping for `bytes` bytes, with
+/// `into` writable. Neither may have incompatible Rust aliases; concurrently
+/// accessed bytes must be foreign memory as required by `DirectMap::read`.
+unsafe fn copy_foreign(from: *const u8, into: *mut u8, bytes: usize) {
+    // SAFETY: the caller provides the complete nonoverlapping ranges and owns
+    // the Rust-aliasing boundary. DF is clear on entry by Rust's x86 assembly
+    // contract; MOVSB leaves it and every status flag unchanged. No vector
+    // register or bytes outside the given ranges are touched.
+    unsafe {
+        asm!("rep movsb", inout("rsi") from => _, inout("rdi") into => _,
+            inout("rcx") bytes => _, options(nostack, preserves_flags));
+    }
+}
+
+/// Scalar sizes with an architectural aligned-access atomicity guarantee.
+const BYTE_BYTES: usize = size_of::<u8>();
+/// Bytes in an atomic word.
+const WORD_BYTES: usize = size_of::<u16>();
+/// Bytes in an atomic doubleword.
+const DWORD_BYTES: usize = size_of::<u32>();
+/// Bytes in an atomic quadword.
+const QWORD_BYTES: usize = size_of::<u64>();
 
 /// The capability to walk a page-table hierarchy through a window onto physical
 /// memory.
@@ -299,6 +512,306 @@ unsafe impl PageTableFrameMapping for PageTables {
                  window does not cover ({error}); the hierarchy is corrupt",
                 phys.as_u64()
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Host concurrency checks for the ordinary-RAM scalar primitive.
+
+    extern crate std;
+
+    #[cfg(windows)]
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(windows)]
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    use x86_64::{PhysAddr, VirtAddr};
+
+    use self::std::boxed::Box;
+    #[cfg(windows)]
+    use self::std::{sync::Barrier, thread};
+    use super::DirectMap;
+
+    #[test]
+    fn scalar_loads_accept_immutable_storage_without_a_writable_reference() {
+        static SOURCE: u64 = 0x8877_6655_4433_2211;
+        let window = DirectMap::new(VirtAddr::from_ptr(core::ptr::addr_of!(SOURCE)), 8)
+            .expect("immutable scalar");
+        for length in [1, 2, 4, 8] {
+            let mut bytes = [0; 8];
+            // SAFETY: the immutable static is live, aligned and readable for
+            // the complete range. The output is disjoint stack storage; all
+            // accesses to the static are compatible reads.
+            unsafe { window.read(PhysAddr::zero(), &mut bytes[..length]) }
+                .expect("readable storage needs no write permission");
+            assert_eq!(&bytes[..length], &SOURCE.to_le_bytes()[..length]);
+        }
+    }
+
+    #[test]
+    fn aligned_scalar_copies_preserve_width_and_surrounding_bytes() {
+        let allocation = Box::into_raw(Box::new([0_u64; 2]));
+        let window = DirectMap::new(VirtAddr::from_ptr(allocation), 16).expect("test allocation");
+        for length in [1, 2, 4, 8] {
+            let pattern = [0xA5; 8];
+            // SAFETY: the live allocation is unaliased and the reset covers
+            // exactly its full size before any scalar access.
+            unsafe { window.write(PhysAddr::zero(), &[0xCC; 16]) }.expect("reset allocation");
+            // SAFETY: the allocation is live, aligned, unaliased RAM. Both
+            // buffers are separate stack storage, and the checked range fits.
+            unsafe { window.write(PhysAddr::zero(), &pattern[..length]) }.expect("scalar store");
+            let mut read = [0; 8];
+            // SAFETY: the same allocation remains live and has no live Rust
+            // reference, and the destination is disjoint stack storage.
+            unsafe { window.read(PhysAddr::zero(), &mut read[..length]) }.expect("scalar load");
+            assert_eq!(&read[..length], &pattern[..length]);
+            let mut whole = [0; 16];
+            // SAFETY: the whole allocation remains live and is disjoint from
+            // the independent output buffer.
+            unsafe { window.read(PhysAddr::zero(), &mut whole) }.expect("surrounding bytes");
+            assert_eq!(&whole[..length], &pattern[..length]);
+            assert!(whole[length..].iter().all(|byte| *byte == 0xCC));
+        }
+        // SAFETY: all window accesses have ended and ownership is reclaimed once.
+        drop(unsafe { Box::from_raw(allocation) });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_aligned_quadword_loads_never_observe_a_torn_store() {
+        let allocation = Foreign::new(8);
+        let window = allocation.0;
+        let start = Barrier::new(2);
+        let finished = AtomicBool::new(false);
+        let patterns = [0xAAAA_AAAA_AAAA_AAAA_u64, 0x5555_5555_5555_5555_u64];
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for index in 0..100_000 {
+                    let bytes = patterns[index % patterns.len()].to_le_bytes();
+                    // SAFETY: this OS mapping has never been a Rust allocation;
+                    // both threads access it only through the foreign-memory
+                    // boundary, with separate stack buffers.
+                    unsafe { window.write(PhysAddr::zero(), &bytes) }.expect("atomic store");
+                }
+                finished.store(true, Ordering::Release);
+            });
+            start.wait();
+            loop {
+                let mut bytes = [0; 8];
+                // SAFETY: the allocation outlives both threads and their only
+                // shared accesses are aligned atomic quadwords.
+                unsafe { window.read(PhysAddr::zero(), &mut bytes) }.expect("atomic load");
+                let value = u64::from_le_bytes(bytes);
+                assert!(
+                    value == 0 || patterns.contains(&value),
+                    "torn value {value:#x}"
+                );
+                if finished.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+        drop(allocation);
+    }
+    #[test]
+    fn misaligned_scalar_accesses_preserve_their_exact_memory_ranges() {
+        let allocation = Box::into_raw(Box::new([0_u64; 2]));
+        let window = DirectMap::new(VirtAddr::from_ptr(allocation), 16).expect("test allocation");
+        for length in [2, 4] {
+            for offset in 0..=8 - length {
+                let address = PhysAddr::new(offset as u64);
+                // SAFETY: all accesses fit this live allocation, no Rust
+                // reference aliases it, and the stack buffers are disjoint.
+                unsafe { window.write(PhysAddr::zero(), &[0xCC; 16]) }.expect("reset allocation");
+                // SAFETY: the requested scalar lies entirely within the first
+                // quadword of the same live, exclusively accessed allocation.
+                unsafe { window.write(address, &[0xA5; 4][..length]) }.expect("scalar store");
+                let mut value = [0; 4];
+                // SAFETY: the same checked scalar range is readable and the
+                // output is independent stack storage.
+                unsafe { window.read(address, &mut value[..length]) }.expect("scalar load");
+                assert_eq!(&value[..length], &[0xA5; 4][..length]);
+                let mut whole = [0; 16];
+                // SAFETY: the entire live allocation is readable into this
+                // separate stack buffer and no concurrent access is present.
+                unsafe { window.read(PhysAddr::zero(), &mut whole) }.expect("whole allocation");
+                assert!(whole[..offset].iter().all(|byte| *byte == 0xCC));
+                assert!(
+                    whole[offset..offset + length]
+                        .iter()
+                        .all(|byte| *byte == 0xA5)
+                );
+                assert!(whole[offset + length..].iter().all(|byte| *byte == 0xCC));
+            }
+        }
+        // SAFETY: every window access ended and ownership is reclaimed once.
+        drop(unsafe { Box::from_raw(allocation) });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn contained_misaligned_scalar_stores_do_not_tear_under_concurrent_loads() {
+        for (offset, length) in [(1_u64, 2), (3, 2), (5, 2), (1, 4), (3, 4)] {
+            let allocation = Foreign::new(8);
+            let window = allocation.0;
+            let address = PhysAddr::new(offset);
+            let start = Barrier::new(2);
+            let finished = AtomicBool::new(false);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    for index in 0..100_000 {
+                        let bytes = [if index % 2 == 0 { 0xAA } else { 0x55 }; 4];
+                        // SAFETY: this OS mapping has never been a Rust
+                        // allocation; both threads use only foreign-memory
+                        // operations, with disjoint stack buffers.
+                        unsafe { window.write(address, &bytes[..length]) }.expect("atomic store");
+                    }
+                    finished.store(true, Ordering::Release);
+                });
+                start.wait();
+                loop {
+                    let mut bytes = [0; 4];
+                    // SAFETY: the allocation outlives both threads and the
+                    // only shared accesses use the same scalar range and width.
+                    unsafe { window.read(address, &mut bytes[..length]) }.expect("atomic load");
+                    let value = &bytes[..length];
+                    assert!(
+                        value == &[0; 4][..length]
+                            || value == &[0xAA; 4][..length]
+                            || value == &[0x55; 4][..length],
+                        "torn value {value:?}"
+                    );
+                    if finished.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+            drop(allocation);
+        }
+    }
+
+    #[test]
+    fn compare_exchange_preserves_replacements_and_neighboring_bytes() {
+        let allocation = Box::into_raw(Box::new([0_u64; 2]));
+        let window = DirectMap::new(VirtAddr::from_ptr(allocation), 16).expect("test allocation");
+        // SAFETY: this unaliased allocation is accessed only on this thread;
+        // all checked operations stay inside its two aligned quadwords.
+        unsafe {
+            window.write(PhysAddr::zero(), &[0xCC; 16]).expect("reset");
+            assert!(
+                window
+                    .replace64(PhysAddr::zero(), 0xCCCC_CCCC_CCCC_CCCC, 1)
+                    .expect("replace")
+            );
+            assert!(!window.replace64(PhysAddr::zero(), 0, 2).expect("mismatch"));
+            assert!(
+                window
+                    .replace32(PhysAddr::new(4), 0, 0xAABB_CCDD)
+                    .expect("replace upper")
+            );
+            assert!(
+                !window
+                    .replace32(PhysAddr::new(4), 0, 0)
+                    .expect("mismatch upper")
+            );
+            let mut bytes = [0; 16];
+            window
+                .read(PhysAddr::zero(), &mut bytes)
+                .expect("read result");
+            assert_eq!(&bytes[..8], &0xAABB_CCDD_0000_0001_u64.to_le_bytes());
+            assert_eq!(&bytes[8..], &[0xCC; 8]);
+        }
+        // SAFETY: every access has ended; ownership is reclaimed once.
+        drop(unsafe { Box::from_raw(allocation) });
+    }
+
+    #[test]
+    fn compare_exchange_rejects_misaligned_and_incomplete_ranges() {
+        let allocation = Box::into_raw(Box::new([0_u64; 4]));
+        let window = DirectMap::new(VirtAddr::from_ptr(allocation), 16).expect("test allocation");
+        // SAFETY: the live unaliased allocation covers even the range beyond
+        // this smaller window. Invalid window ranges and alignment are checked
+        // before the first memory instruction executes.
+        unsafe {
+            assert!(window.replace32(PhysAddr::new(1), 0, 1).is_err());
+            assert!(window.replace64(PhysAddr::new(4), 0, 1).is_err());
+            assert!(window.replace64(PhysAddr::new(12), 0, 1).is_err());
+        }
+        // SAFETY: no operation remains in flight and ownership returns once.
+        drop(unsafe { Box::from_raw(allocation) });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn overlapping_access_widths_keep_contained_loads_indivisible() {
+        let allocation = Foreign::new(8);
+        let window = allocation.0;
+        let start = Barrier::new(2);
+        let finished = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for index in 0..100_000 {
+                    let bytes = [if index % 2 == 0 { 0xAA } else { 0x55 }; 8];
+                    // SAFETY: this OS mapping is outside Rust allocations;
+                    // every participant uses the opaque foreign-memory boundary.
+                    unsafe { window.write(PhysAddr::zero(), &bytes) }.expect("quadword store");
+                }
+                finished.store(true, Ordering::Release);
+            });
+            start.wait();
+            loop {
+                for (offset, length) in [(1, 2), (3, 4)] {
+                    let mut bytes = [0; 4];
+                    // SAFETY: the foreign mapping is live; this contained
+                    // scalar intentionally overlaps the wider foreign stores.
+                    unsafe { window.read(PhysAddr::new(offset), &mut bytes[..length]) }
+                        .expect("contained scalar load");
+                    assert!(bytes[..length].iter().all(|byte| *byte == bytes[0]));
+                    assert!([0, 0xAA, 0x55].contains(&bytes[0]));
+                }
+                if finished.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// OS-owned pages never exposed through Rust references or ordinary loads.
+    #[cfg(windows)]
+    struct Foreign(DirectMap);
+
+    #[cfg(windows)]
+    impl Foreign {
+        fn new(bytes: usize) -> Self {
+            // SAFETY: a null hint requests fresh OS pages of this nonzero size;
+            // the flags request committed, zeroed, readable and writable RAM.
+            let pointer = unsafe {
+                VirtualAlloc(
+                    core::ptr::null_mut(),
+                    bytes,
+                    MEM_COMMIT | MEM_RESERVE,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!pointer.is_null(), "allocate foreign RAM");
+            Self(DirectMap::new(VirtAddr::from_ptr(pointer), bytes as u64).expect("foreign window"))
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Foreign {
+        fn drop(&mut self) {
+            // SAFETY: the original reservation is released once after every
+            // scoped access has ended, with the zero size required by Windows.
+            let released = unsafe { VirtualFree(self.0.base().as_mut_ptr(), 0, MEM_RELEASE) };
+            assert_ne!(released, 0);
         }
     }
 }
