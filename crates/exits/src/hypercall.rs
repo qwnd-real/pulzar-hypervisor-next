@@ -45,6 +45,7 @@ use hypercall::{
     EmulatedFlags, Header, LOGICAL_ENTRIES, LVT_ENTRIES, Mode, PAGE_BYTES, PHYSICAL_ENTRIES,
     Present, Real, RealFlags, Request, SOURCES, SourceState, Startup, Status, TimerMode, Wire,
 };
+use inject::Pending;
 use log::trace;
 use memory::{Linear, Written};
 use partition::{Addressing, Partition};
@@ -60,7 +61,12 @@ use crate::instruction::Completion;
 /// carries no selector of this interface, and it is not a refusal: it says the
 /// exit belongs to somebody else, and the caller goes on to whatever else in
 /// the guest issues the instruction.
-pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition, completed: Completion) -> Option<Flow> {
+pub(crate) fn exit(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    interrupts: &mut Pending,
+    completed: Completion,
+) -> Option<Flow> {
     let (command, first, second) = (vcpu.save().rax, vcpu.registers().rdi, vcpu.registers().rsi);
     let status = match hypercall::decode(command, first, second) {
         Decoded::Foreign => return None,
@@ -74,7 +80,7 @@ pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition, completed: Completion
     // machine-wide serial lock.
     trace!("exits: a guest hypercall {command:#018x} was answered with {status:?}");
     vcpu.save_mut().rax = status.word();
-    completed.apply(vcpu);
+    completed.apply(vcpu, interrupts);
     Some(Flow::Resume)
 }
 

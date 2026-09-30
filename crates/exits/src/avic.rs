@@ -212,6 +212,7 @@ fn emulate(
     };
     match partition.dispatch(vcpu, region.tag, gpa, cause) {
         Ok(Outcome::Stepped | Outcome::Repeating) => Flow::Resume,
+        Ok(Outcome::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, interrupts),
         Ok(Outcome::Faulted(fault)) => nested::raise(vcpu, fault, interrupts),
         Err(error) => nested::unserviceable(vcpu, partition, gpa, error, interrupts),
     }

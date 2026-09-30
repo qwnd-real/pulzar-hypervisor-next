@@ -116,6 +116,7 @@ pub(crate) fn perform(
         operand: DESTINATION,
     })?;
 
+    let mut retirement = crate::retire::Retirement::capture(cpu);
     let mut budget = Budget::new();
     // What the architecture keeps of this instruction's progress, so that a
     // failure part-way through can say exactly how much of it happened.
@@ -133,7 +134,7 @@ pub(crate) fn perform(
 
     while budget.left() {
         if repeated && left(cpu, counting) == 0 {
-            return Ok(Outcome::Stepped);
+            return Ok(retirement.finish(cpu, true));
         }
 
         // Resolving is the expensive part — a walk of the guest's page tables per
@@ -191,12 +192,13 @@ pub(crate) fn perform(
         advance(cpu, instruction, width, backwards, counting)?;
         done += 1;
 
-        if !repeated {
-            return Ok(Outcome::Stepped);
+        if repeated {
+            decrement(cpu, counting)?;
         }
-        decrement(cpu, counting)?;
-        if left(cpu, counting) == 0 {
-            return Ok(Outcome::Stepped);
+        retirement.record(&plan);
+        let completed = !repeated || left(cpu, counting) == 0;
+        if completed || retirement.traps(false) {
+            return Ok(retirement.finish(cpu, completed));
         }
         // Both ends move together or the batch ends. A step that leaves the page
         // its translation was established for is exactly the point at which nothing
@@ -206,10 +208,10 @@ pub(crate) fn perform(
         // the next exit resolves it afresh.
         walk = plan.stepped(by, cpu, guest, instruction);
         if walk.is_none() {
-            return Ok(Outcome::Repeating);
+            return Ok(retirement.finish(cpu, false));
         }
     }
-    Ok(Outcome::Repeating)
+    Ok(retirement.finish(cpu, false))
 }
 
 /// What a failure means, given that `done` repetitions are already complete.

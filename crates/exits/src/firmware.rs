@@ -6,6 +6,7 @@
 //! the portal for good. Each transition arrives here as a notification, and
 //! each is the moment something the host was waiting to do becomes possible.
 
+use inject::Pending;
 use log::{error, info, warn};
 use partition::Partition;
 use portal::{Notification, Portal};
@@ -80,13 +81,16 @@ impl Firmware {
         &mut self,
         vcpu: &mut Vcpu,
         partition: &'static Partition,
+        interrupts: &mut Pending,
         completed: Completion,
     ) -> Flow {
         let marker = vcpu.registers().rdx;
         match Notification::from_bits(marker) {
-            Some(Notification::LoaderUnloaded) => self.loader(vcpu, true, completed),
-            Some(Notification::LoaderSkipped) => self.loader(vcpu, false, completed),
-            Some(Notification::ExitSucceeded) => self.handed(vcpu, partition, completed),
+            Some(Notification::LoaderUnloaded) => self.loader(vcpu, true, interrupts, completed),
+            Some(Notification::LoaderSkipped) => self.loader(vcpu, false, interrupts, completed),
+            Some(Notification::ExitSucceeded) => {
+                self.handed(vcpu, partition, interrupts, completed)
+            }
             Some(Notification::StartReturned) => {
                 error!(
                     "exits: firmware StartImage returned status {:#x}",
@@ -107,7 +111,13 @@ impl Firmware {
 
     /// Records the first EBS hook and removes the loader's contents after
     /// firmware has released its image pages.
-    fn loader(&mut self, vcpu: &mut Vcpu, unloaded: bool, completed: Completion) -> Flow {
+    fn loader(
+        &mut self,
+        vcpu: &mut Vcpu,
+        unloaded: bool,
+        interrupts: &mut Pending,
+        completed: Completion,
+    ) -> Flow {
         if self.stage != Stage::Portal {
             error!("exits: duplicate or out-of-order loader notification");
             return Flow::Leave;
@@ -138,7 +148,7 @@ impl Firmware {
             return Flow::Leave;
         }
         self.stage = Stage::LoaderHandled;
-        completed.apply(vcpu);
+        completed.apply(vcpu, interrupts);
         Flow::Resume
     }
 
@@ -210,6 +220,7 @@ impl Firmware {
         &mut self,
         vcpu: &mut Vcpu,
         partition: &'static Partition,
+        interrupts: &mut Pending,
         completed: Completion,
     ) -> Flow {
         if self.stage == Stage::Portal {
@@ -275,7 +286,7 @@ impl Firmware {
             error!("exits: duplicate or out-of-order successful ExitBootServices notification");
             return Flow::Leave;
         }
-        completed.apply(vcpu);
+        completed.apply(vcpu, interrupts);
         Flow::Resume
     }
 }

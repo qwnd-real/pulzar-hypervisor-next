@@ -343,6 +343,7 @@ pub(crate) fn perform(
         preflight(mmio, guest, &plan)?;
     }
 
+    let mut retirement = crate::retire::Retirement::capture(cpu);
     let value = operand::load(mmio, cpu, guest, plan.from.place, source)?;
     let value = match form.widen {
         Some(Widen::Zero) => value.extended(form.width, false),
@@ -361,7 +362,8 @@ pub(crate) fn perform(
         Destination::Exact | Destination::ZeroFill => value,
     };
     commit(mmio, cpu, guest, &plan, value)?;
-    Ok(Outcome::Stepped)
+    retirement.record(&plan);
+    Ok(retirement.finish(cpu, true))
 }
 
 /// How much a widening move reads, which is its source operand's own width.

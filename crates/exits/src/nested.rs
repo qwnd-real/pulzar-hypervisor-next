@@ -66,6 +66,7 @@ fn interposed(
         // the guest's own registers. Either way the guest resumes and needs
         // nothing from us.
         Ok(Performed::Stepped | Performed::Repeating) => Flow::Resume,
+        Ok(Performed::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, interrupts),
         Ok(Performed::Faulted(fault)) => raise(vcpu, fault, interrupts),
         Err(error) => unserviceable(vcpu, partition, gpa, error, interrupts),
     }

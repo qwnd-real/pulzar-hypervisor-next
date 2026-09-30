@@ -75,6 +75,7 @@ mod mmio;
 mod mov;
 mod operand;
 mod plan;
+mod retire;
 mod segment;
 mod string;
 mod value;
@@ -93,6 +94,7 @@ pub use crate::{
         Capability, Commit, Device, Hardware, Mmio, MmioError, Read, Region, Retired, Trap, Write,
     },
     plan::Fault,
+    retire::Retirement,
     value::{Data, Width},
 };
 
@@ -194,6 +196,12 @@ pub enum Outcome {
     /// delivering the fault and later resuming re-executes exactly what is
     /// left.
     Faulted(Fault),
+    /// Committed instruction or REP-element effects owe a debug trap. RIP is
+    /// advanced only when `completed` is true; partial REP retains its address.
+    DebugTrap {
+        /// Whether the entire instruction, rather than one element, completed.
+        completed: bool,
+    },
 }
 
 impl Mmio {

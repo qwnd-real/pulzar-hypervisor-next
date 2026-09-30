@@ -72,6 +72,12 @@ pub(crate) trait Cpu {
     /// does next.
     fn fetched(&self) -> &[u8];
 
+    /// Debug controls not saved by the ordinary SVM context switch.
+    fn debug_state(&self) -> crate::retire::DebugState;
+
+    /// Publishes interruptibility and debug changes made at retirement.
+    fn retired(&mut self, completed: bool, debug: bool);
+
     /// What the guest has in one of its vector registers.
     fn vector(&self, register: Vector) -> [u8; WIDEST];
 
@@ -169,6 +175,14 @@ impl Cpu for vcpu::Vcpu {
         self.control().fetched_instruction()
     }
 
+    fn debug_state(&self) -> crate::retire::DebugState {
+        crate::retire::state(self)
+    }
+
+    fn retired(&mut self, completed: bool, debug: bool) {
+        crate::retire::published(self, completed, debug);
+    }
+
     /// Straight out of the processor, because that is where the guest's vector
     /// state still is — nothing saved it on the way out of the guest.
     fn vector(&self, register: Vector) -> [u8; WIDEST] {
@@ -242,6 +256,8 @@ pub(crate) mod tests {
         save: SaveArea,
         vectors: [[u8; WIDEST]; 16],
         fetched: Vec<u8>,
+        /// Test debug state, standing in for the live processor registers.
+        pub(crate) debug: crate::retire::DebugState,
     }
 
     /// Which encoded number the accumulator is, being one of the two the save
@@ -278,6 +294,7 @@ pub(crate) mod tests {
                 },
                 vectors: [[0; WIDEST]; 16],
                 fetched: Vec::new(),
+                debug: crate::retire::DebugState::default(),
             }
         }
     }
@@ -392,6 +409,16 @@ pub(crate) mod tests {
 
         fn fetched(&self) -> &[u8] {
             &self.fetched
+        }
+
+        fn debug_state(&self) -> crate::retire::DebugState {
+            self.debug
+        }
+
+        fn retired(&mut self, completed: bool, _debug: bool) {
+            if completed {
+                self.debug.shadow = false;
+            }
         }
 
         fn vector(&self, register: Vector) -> [u8; WIDEST] {

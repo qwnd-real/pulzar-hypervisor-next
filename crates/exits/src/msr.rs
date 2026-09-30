@@ -164,7 +164,7 @@ impl Virtualization {
         };
         match answered {
             Ok(()) => {
-                completed.apply(vcpu);
+                completed.apply(vcpu, interrupts);
                 Flow::Resume
             }
             Err(Fault) => refuse(vcpu, interrupts),
@@ -271,7 +271,7 @@ fn timestamp(
     };
     match outcome {
         Ok(()) => {
-            completed.apply(vcpu);
+            completed.apply(vcpu, interrupts);
             Flow::Resume
         }
         Err(TimestampError::Fault) => refuse(vcpu, interrupts),
@@ -498,7 +498,7 @@ fn passthrough(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: C
     };
     match outcome {
         Ok(()) => {
-            completed.apply(vcpu);
+            completed.apply(vcpu, interrupts);
             Flow::Resume
         }
         Err(fault) => {
@@ -523,7 +523,7 @@ fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: Co
     };
     match outcome {
         Ok(()) => {
-            completed.apply(vcpu);
+            completed.apply(vcpu, interrupts);
             Flow::Resume
         }
         Err(vlapic::VlapicError::Fault) => refuse(vcpu, interrupts),
@@ -560,7 +560,7 @@ fn ranges(
         trace!("exits: refusing the guest's access to memory-type register {msr:#x}");
         return refuse(vcpu, interrupts);
     };
-    completed.apply(vcpu);
+    completed.apply(vcpu, interrupts);
     Flow::Resume
 }
 

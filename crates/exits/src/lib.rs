@@ -364,21 +364,23 @@ impl Exits {
     fn instruction(&mut self, vcpu: &mut Vcpu, code: ExitCode) -> Flow {
         let addressing = Addressing::from_vcpu(vcpu);
         let completed = match self.partition.with_memory(addressing, |guest| {
-            emulate::next_rip(vcpu, guest).map(Completion::new)
+            emulate::next_rip(vcpu, guest).map(|next_rip| Completion::new(vcpu, next_rip))
         }) {
             Ok(completed) => completed,
             Err(error) => return instruction::failed(vcpu, error, &mut self.interrupts),
         };
         match code {
-            ExitCode::CPUID => cpuid::exit(vcpu, completed),
+            ExitCode::CPUID => cpuid::exit(vcpu, &mut self.interrupts, completed),
             ExitCode::MSR => {
                 self.virtualization
                     .exit(vcpu, &mut self.mtrrs, &mut self.interrupts, completed)
             }
-            ExitCode::VMMCALL => match hypercall::exit(vcpu, self.partition, completed) {
-                Some(flow) => flow,
-                None => self.notified(vcpu, completed),
-            },
+            ExitCode::VMMCALL => {
+                match hypercall::exit(vcpu, self.partition, &mut self.interrupts, completed) {
+                    Some(flow) => flow,
+                    None => self.notified(vcpu, completed),
+                }
+            }
             ExitCode::HLT => self.halted(vcpu, completed),
             _ => Flow::Leave,
         }
@@ -398,7 +400,7 @@ impl Exits {
             error!("exits: a processor with no portal issued VMMCALL");
             return Flow::Leave;
         };
-        firmware.notified(vcpu, self.partition, completed)
+        firmware.notified(vcpu, self.partition, &mut self.interrupts, completed)
     }
 
     /// Decides what the guest takes on its way back in, or that there is no
@@ -564,7 +566,7 @@ impl Exits {
     /// nothing; `vlapic` states the ordering both halves need where the bit is
     /// withdrawn.
     fn halted(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
-        completed.apply(vcpu);
+        completed.apply(vcpu, &mut self.interrupts);
         let vcpu = &*vcpu;
         if self.wakeable(vcpu) {
             return Flow::Resume;
@@ -603,7 +605,9 @@ impl Exits {
     /// state into the model, and an entry that clears the enable bit
     /// instead is one after which this is not asked again.
     fn wakeable(&self, vcpu: &Vcpu) -> bool {
-        self.interrupts.owed()
+        // A directly queued exception lives in EVENTINJ rather than Pending.
+        vcpu.control().event_injection.valid()
+            || self.interrupts.owed()
             || !vlapic::running().unwrap_or(true)
             || (inject::interrupts_unmasked(vcpu)
                 && (vlapic::nominate().unwrap_or_default().deliverable.is_some()

@@ -1941,4 +1941,167 @@ mod tests {
         assert_eq!(fixture.memory.touches(), []);
         assert_eq!(fixture.events(), []);
     }
+    #[test]
+    fn scalar_retirement_publishes_single_step_after_all_effects() {
+        use x86_64::registers::{debug::Dr6Flags, rflags::RFlags};
+
+        let mut fixture = Fixture::new(&LOAD_EAX, Recorder::new().reads(Answer::Invented(0x1234)));
+        fixture.machine.save_mut().rflags =
+            (RFlags::TRAP_FLAG | RFlags::RESUME_FLAG | RFlags::CARRY_FLAG).bits();
+        fixture.machine.debug.shadow = true;
+        assert_eq!(
+            fixture.run(false, 0).expect("completed load"),
+            Outcome::DebugTrap { completed: true }
+        );
+        assert_eq!(fixture.machine.gpr(0), 0x1234);
+        assert_eq!(
+            fixture.machine.save().rip,
+            RIP + crate::as_u64(LOAD_EAX.len())
+        );
+        assert_eq!(
+            fixture.machine.save().rflags,
+            (RFlags::TRAP_FLAG | RFlags::CARRY_FLAG).bits()
+        );
+        assert_eq!(
+            fixture.machine.save().dr6 & Dr6Flags::STEP.bits(),
+            Dr6Flags::STEP.bits()
+        );
+        assert!(!fixture.machine.debug.shadow);
+        assert_eq!(
+            fixture.events(),
+            [Event::Read {
+                offset: 0,
+                width: Width::Long
+            }]
+        );
+    }
+
+    #[test]
+    fn rep_single_steps_publish_each_completed_element_and_only_finish_the_last() {
+        use x86_64::registers::{debug::Dr6Flags, rflags::RFlags};
+
+        let mut fixture = Fixture::new(&REP_MOVSB, Recorder::new().reads(Answer::Invented(0x5A)));
+        fixture.memory.map(0x2000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2000);
+        fixture.machine.set_gpr(RCX, 3);
+        fixture.machine.save_mut().rflags = (RFlags::TRAP_FLAG | RFlags::RESUME_FLAG).bits();
+        for completed in 1..=3 {
+            let last = completed == 3;
+            assert_eq!(
+                fixture.run(false, completed - 1).expect("one element"),
+                Outcome::DebugTrap { completed: last }
+            );
+            assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR + completed);
+            assert_eq!(fixture.machine.gpr(RDI), 0x2000 + completed);
+            assert_eq!(fixture.machine.gpr(RCX), 3 - completed);
+            assert_eq!(fixture.machine.save().rip, RIP + if last { 2 } else { 0 });
+            assert_eq!(
+                fixture.machine.save().rflags & RFlags::RESUME_FLAG.bits() == 0,
+                last
+            );
+            assert_ne!(fixture.machine.save().dr6 & Dr6Flags::STEP.bits(), 0);
+            let bytes = usize::try_from(completed).expect("at most three completed elements");
+            assert_eq!(fixture.events().len(), bytes);
+            assert_eq!(fixture.memory.peek(0x2000, bytes), alloc::vec![0x5A; bytes]);
+        }
+    }
+
+    #[test]
+    fn faulted_instructions_preserve_debug_flags_and_interrupt_shadow() {
+        use x86_64::registers::rflags::RFlags;
+
+        let mut fixture = Fixture::new(&REP_MOVSB, Recorder::new());
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2000);
+        fixture.machine.set_gpr(RCX, 1);
+        let flags = (RFlags::TRAP_FLAG | RFlags::RESUME_FLAG).bits();
+        fixture.machine.save_mut().rflags = flags;
+        fixture.machine.save_mut().dr6 = 0xFF;
+        fixture.machine.debug.shadow = true;
+        assert_eq!(
+            fixture.run(false, 0).expect("guest fault"),
+            Outcome::Faulted(crate::Fault::page(0x2000, 2))
+        );
+        assert_eq!(fixture.machine.save().rflags, flags);
+        assert_eq!(fixture.machine.save().dr6, 0xFF);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert!(fixture.machine.debug.shadow);
+        assert_eq!(fixture.events(), []);
+    }
+
+    #[test]
+    fn data_breakpoints_trap_after_device_effects_even_with_resume_flag_set() {
+        use x86_64::registers::{
+            debug::{
+                BreakpointCondition, BreakpointSize, DebugAddressRegisterNumber, Dr6Flags,
+                Dr7Flags, Dr7Value,
+            },
+            rflags::RFlags,
+        };
+
+        let mut fixture = Fixture::new(&LOAD_EAX, Recorder::new().reads(Answer::Invented(0xA5)));
+        let register = DebugAddressRegisterNumber::Dr0;
+        let mut control = Dr7Value::from(Dr7Flags::LOCAL_BREAKPOINT_0_ENABLE);
+        control.set_condition(register, BreakpointCondition::DataReadsWrites);
+        control.set_size(register, BreakpointSize::Length4B);
+        fixture.machine.save_mut().dr7 = control.bits();
+        fixture.machine.debug.addresses[0] = DEVICE_LINEAR;
+        fixture.machine.save_mut().rflags = RFlags::RESUME_FLAG.bits();
+        assert_eq!(
+            fixture.run(false, 0).expect("data breakpoint"),
+            Outcome::DebugTrap { completed: true }
+        );
+        assert_eq!(
+            fixture.machine.save().dr6 & Dr6Flags::TRAP.bits(),
+            Dr6Flags::TRAP0.bits()
+        );
+        assert_eq!(fixture.machine.gpr(0), 0xA5);
+        assert_eq!(
+            fixture.machine.save().rip,
+            RIP + crate::as_u64(LOAD_EAX.len())
+        );
+        assert_eq!(
+            fixture.events(),
+            [Event::Read {
+                offset: 0,
+                width: Width::Long
+            }]
+        );
+    }
+
+    #[test]
+    fn rep_write_watchpoint_stops_after_the_matching_destination_is_written() {
+        use x86_64::registers::debug::{
+            BreakpointCondition, BreakpointSize, DebugAddressRegisterNumber, Dr6Flags, Dr7Flags,
+            Dr7Value,
+        };
+
+        let mut fixture = Fixture::new(&REP_MOVSB, Recorder::new().reads(Answer::Invented(0xA5)));
+        fixture.memory.map(0x2000);
+        fixture.machine.set_gpr(RSI, DEVICE_LINEAR);
+        fixture.machine.set_gpr(RDI, 0x2000);
+        fixture.machine.set_gpr(RCX, 4);
+        let register = DebugAddressRegisterNumber::Dr0;
+        let mut control = Dr7Value::from(Dr7Flags::LOCAL_BREAKPOINT_0_ENABLE);
+        control.set_condition(register, BreakpointCondition::DataWrites);
+        control.set_size(register, BreakpointSize::Length1B);
+        fixture.machine.save_mut().dr7 = control.bits();
+        fixture.machine.debug.addresses[0] = 0x2001;
+
+        assert_eq!(
+            fixture.run(false, 0).expect("data breakpoint"),
+            Outcome::DebugTrap { completed: false }
+        );
+        assert_eq!(fixture.machine.gpr(RSI), DEVICE_LINEAR + 2);
+        assert_eq!(fixture.machine.gpr(RDI), 0x2002);
+        assert_eq!(fixture.machine.gpr(RCX), 2);
+        assert_eq!(fixture.machine.save().rip, RIP);
+        assert_eq!(
+            fixture.machine.save().dr6 & (Dr6Flags::TRAP | Dr6Flags::STEP).bits(),
+            Dr6Flags::TRAP0.bits()
+        );
+        assert_eq!(fixture.events().len(), 2);
+        assert_eq!(fixture.memory.peek(0x2000, 4), [0xA5, 0xA5, 0, 0]);
+    }
 }

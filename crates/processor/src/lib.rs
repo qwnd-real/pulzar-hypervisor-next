@@ -104,6 +104,12 @@ bitflags! {
         /// User-page protection keys and the register holding their access
         /// rights are implemented.
         const PROTECTION_KEYS = 1 << 10;
+        /// AMD's breakpoint-address mask registers are implemented; DR0's
+        /// mask also applies to data breakpoints.
+        const BREAKPOINT_ADDRESS_MASK = 1 << 11;
+        /// The address-mask extension applies to data breakpoints in all four
+        /// debug-address registers.
+        const EXTENDED_BREAKPOINT_ADDRESS_MASK = 1 << 12;
     }
 }
 
@@ -186,6 +192,18 @@ impl Features {
                 .get_extended_feature_info()
                 .as_ref()
                 .is_some_and(ExtendedFeatures::has_pku),
+        );
+        features.set(
+            Self::BREAKPOINT_ADDRESS_MASK,
+            extended
+                .as_ref()
+                .is_some_and(ExtendedProcessorFeatureIdentifiers::has_data_access_bkpt_extension),
+        );
+        features.set(
+            Self::EXTENDED_BREAKPOINT_ADDRESS_MASK,
+            extended
+                .as_ref()
+                .is_some_and(ExtendedProcessorFeatureIdentifiers::has_addr_mask_extension),
         );
         features
     }

@@ -1,5 +1,6 @@
 //! What the guest is told about the processor it runs on.
 
+use inject::Pending;
 use log::error;
 use vcpu::{Flow, Vcpu};
 use x86_64::registers::control::Cr4Flags;
@@ -90,7 +91,7 @@ const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 /// accounting for or silence a vector the host has just given back. The guest's
 /// emulated controller answers the whole range as reserved, and clearing this
 /// bit is what stops software looking there in the first place.
-pub(crate) fn exit(vcpu: &mut Vcpu, completed: Completion) -> Flow {
+pub(crate) fn exit(vcpu: &mut Vcpu, interrupts: &mut Pending, completed: Completion) -> Flow {
     let leaf = low(vcpu.save().rax);
     let subleaf = low(vcpu.registers().rcx);
     let mut result = processor::cpuid(leaf, subleaf);
@@ -153,7 +154,7 @@ pub(crate) fn exit(vcpu: &mut Vcpu, completed: Completion) -> Flow {
     registers.rbx = u64::from(result.ebx);
     registers.rcx = u64::from(result.ecx);
     registers.rdx = u64::from(result.edx);
-    completed.apply(vcpu);
+    completed.apply(vcpu, interrupts);
     Flow::Resume
 }
 

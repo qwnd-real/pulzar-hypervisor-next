@@ -834,7 +834,10 @@ impl Mmio {
         // repetitions left has to execute again, and one that owes a fault has to
         // execute again after the fault is delivered — in both cases from the
         // instruction itself, with the progress so far already in the registers.
-        if outcome == crate::Outcome::Stepped {
+        if matches!(
+            outcome,
+            crate::Outcome::Stepped | crate::Outcome::DebugTrap { completed: true }
+        ) {
             let next = crate::plan::after(cpu.save(), instruction.len()).ok_or(
                 EmulateError::Undecodable {
                     rip: cpu.save().rip,
