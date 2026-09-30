@@ -155,12 +155,44 @@ fn generate(include: &Path, clang_target: &str) {
         .prepend_enum_name(false)
         .derive_debug(true)
         .derive_copy(true)
+        .parse_callbacks(Box::new(HeaderComments))
         .generate()
         .expect("uACPI's headers describe a C interface bindgen can read");
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR for a build script"));
     bindings
         .write_to_file(out.join("bindings.rs"))
         .expect("the output directory is writable");
+}
+
+/// Preserves indented C examples and prose as verbatim documentation.
+///
+/// The source headers contain no Rust examples. Leaving their indented blocks
+/// unmarked makes rustdoc try to compile C and ordinary prose as Rust tests.
+#[derive(Debug)]
+struct HeaderComments;
+
+impl bindgen::callbacks::ParseCallbacks for HeaderComments {
+    fn process_comment(&self, comment: &str) -> Option<String> {
+        let mut output = String::new();
+        let mut verbatim = false;
+        for line in comment.lines() {
+            let indented = line.starts_with("    ");
+            if !line.trim().is_empty() && indented != verbatim {
+                if verbatim {
+                    output.push_str("```\n");
+                } else {
+                    output.push_str("\n```text\n");
+                }
+                verbatim = indented;
+            }
+            output.push_str(line);
+            output.push('\n');
+        }
+        if verbatim {
+            output.push_str("```\n");
+        }
+        Some(output)
+    }
 }
 
 /// The workspace's copy of uACPI, or a refusal naming what to do about it.
