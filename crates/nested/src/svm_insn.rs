@@ -1,0 +1,231 @@
+//! The extension's instructions, executed by the guest.
+//!
+//! What the guest runs as a hypervisor is the instructions of the extension,
+//! and each of them reaches here when the processor cannot run it for the
+//! guest: because the guest has not enabled the extension, which makes every
+//! one of them an invalid opcode, or because the processor has no way to run it
+//! on the guest's behalf, which leaves it to be performed here exactly as the
+//! processor would perform it.
+//!
+//! # The faults come first
+//!
+//! Each instruction checks the same things before it does anything, in the
+//! architecture's order: the extension must be enabled and the processor in
+//! protected mode, or it is an invalid opcode; an operand naming a control
+//! block must be page aligned and inside the physical address width, or it is a
+//! general protection fault. The privilege check that comes between them is
+//! the processor's, which raises it before it ever exits.
+//!
+//! # What an operand names is the guest's memory
+//!
+//! An address in the accumulator is one the guest calls physical, and it is
+//! only ever reached through the nested tables, the way the guest's own access
+//! would reach it. Where that is not ordinary memory — the hypervisor's own,
+//! which the guest sees as zeroes, a device this hypervisor answers for, or
+//! nothing at all — a read finds zeroes and a write is dropped. That is what
+//! the guest's own access finds in the hypervisor's memory, and the closest a
+//! control block can come to what a device or a hole would answer.
+
+use core::mem::offset_of;
+
+use descriptors::Vector;
+use memory::{MemoryError, Written};
+use partition::Partition;
+use svm::{
+    Event, SaveArea, Vmcb,
+    exit::NestedPageFault,
+    save::{VMLOAD_SET, copy_vmload_set},
+};
+use vcpu::Vcpu;
+use x86_64::{PhysAddr, registers::control::Cr0Flags};
+
+use crate::{Nested, NestedError};
+
+/// One of the extension's instructions, as the guest executed it, with the
+/// operands it named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Instruction {
+    /// `VMLOAD` of the control block at this guest physical address.
+    Vmload(u64),
+    /// `VMSAVE` into the control block at this guest physical address.
+    Vmsave(u64),
+}
+
+/// What became of one of the extension's instructions.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Performed {
+    /// It completed, and the guest resumes after it.
+    Completed,
+    /// It raised this exception instead, which the guest takes at the
+    /// instruction.
+    Raised(Event),
+}
+
+impl Nested {
+    /// Performs one of the extension's instructions the guest executed, on
+    /// `vcpu`, whose own block is the guest's.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError::Memory`] or [`NestedError::Partition`] if the guest's
+    /// memory could not be reached for a reason other than what the guest named
+    /// not being ordinary memory — which is not the guest's to be told about,
+    /// because nothing it did caused it.
+    pub fn execute(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        instruction: Instruction,
+    ) -> Result<Performed, NestedError> {
+        if let Some(refused) = self.unusable(vcpu) {
+            return Ok(Performed::Raised(refused));
+        }
+        match instruction {
+            Instruction::Vmload(address) => {
+                let block = match control_block(address) {
+                    Ok(block) => block,
+                    Err(fault) => return Ok(Performed::Raised(fault)),
+                };
+                vmload(vcpu, partition, block)?;
+            }
+            Instruction::Vmsave(address) => {
+                let block = match control_block(address) {
+                    Ok(block) => block,
+                    Err(fault) => return Ok(Performed::Raised(fault)),
+                };
+                vmsave(vcpu, partition, block)?;
+            }
+        }
+        Ok(Performed::Completed)
+    }
+
+    /// Whether the processor runs the guest's `VMLOAD` and `VMSAVE` itself,
+    /// without an exit.
+    ///
+    /// Where it does, an operand that is not ordinary memory comes back as a
+    /// nested page fault on the guest's own block rather than as the
+    /// instruction, and [`Nested::unreached`] is what answers it.
+    #[must_use]
+    pub fn runs_vmload(&self, vcpu: &Vcpu) -> bool {
+        self.svm.enabled()
+            && vcpu
+                .primary_control()
+                .virtualization_control
+                .vmsave_vmload()
+    }
+
+    /// Completes a `VMLOAD` or `VMSAVE` the processor ran for the guest whose
+    /// operand turned out not to be ordinary memory.
+    ///
+    /// The same answer an emulated one gets: a load finds zeroes, and a save is
+    /// dropped.
+    pub fn unreached(&self, vcpu: &mut Vcpu, load: bool) -> Performed {
+        if load {
+            copy_vmload_set(&SaveArea::zeroed(), vcpu.primary_save_mut());
+        }
+        Performed::Completed
+    }
+
+    /// The exception an instruction of the extension raises before anything
+    /// else, if it raises one: the invalid opcode of an extension the guest has
+    /// not enabled, or of a processor outside protected mode.
+    fn unusable(&self, vcpu: &Vcpu) -> Option<Event> {
+        let protected = Cr0Flags::from_bits_retain(vcpu.primary_save().cr0)
+            .contains(Cr0Flags::PROTECTED_MODE_ENABLE);
+        (!self.svm.enabled() || !protected).then(|| Event::exception(Vector::INVALID_OPCODE))
+    }
+}
+
+/// The control block an operand names, or the general protection fault an
+/// operand the architecture refuses earns: one not page aligned, or beyond the
+/// physical address width.
+fn control_block(address: u64) -> Result<PhysAddr, Event> {
+    let width = processor::physical_address_bits();
+    if !address.is_multiple_of(PAGE) || address >> width != 0 {
+        return Err(Event::exception_with_code(Vector::GENERAL_PROTECTION, 0));
+    }
+    Ok(PhysAddr::new_truncate(address))
+}
+
+/// Loads the guest's own block's share of the state `VMLOAD` carries from the
+/// control block at `block`.
+///
+/// Into the guest's own block, whatever is running: that block is where the
+/// world switch loads the processor's copies of these registers from before
+/// every entry, so it is where the guest's live values are kept.
+fn vmload(vcpu: &mut Vcpu, partition: &Partition, block: PhysAddr) -> Result<(), NestedError> {
+    let mut image = SaveArea::zeroed();
+    for run in VMLOAD_SET {
+        read(
+            partition,
+            block + saved(run.start),
+            &mut image.as_bytes_mut()[run],
+        )?;
+    }
+    copy_vmload_set(&image, vcpu.primary_save_mut());
+    Ok(())
+}
+
+/// Saves the guest's share of the state `VMSAVE` carries into the control
+/// block at `block`, and not one byte besides.
+fn vmsave(vcpu: &Vcpu, partition: &Partition, block: PhysAddr) -> Result<(), NestedError> {
+    for run in VMLOAD_SET {
+        write(
+            partition,
+            block + saved(run.start),
+            &vcpu.primary_save().as_bytes()[run],
+        )?;
+    }
+    Ok(())
+}
+
+/// Where in a control block the save area's byte `offset` is.
+const fn saved(offset: usize) -> u64 {
+    (offset_of!(Vmcb, save) + offset) as u64
+}
+
+/// Reads guest physical memory the way the guest's own access would, with
+/// whatever is not ordinary memory reading as zeroes.
+fn read(partition: &Partition, gpa: PhysAddr, into: &mut [u8]) -> Result<(), NestedError> {
+    described(partition, gpa, false)?;
+    match partition.with_physical(|memory| memory.read(gpa, into)) {
+        Ok(()) => Ok(()),
+        Err(MemoryError::NonRam { .. } | MemoryError::Undescribed { .. }) => {
+            into.fill(0);
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Writes guest physical memory the way the guest's own access would, with a
+/// write to whatever is not ordinary memory dropped.
+fn write(partition: &Partition, gpa: PhysAddr, from: &[u8]) -> Result<(), NestedError> {
+    described(partition, gpa, true)?;
+    match partition.with_physical(|memory| memory.write(gpa, from)) {
+        Ok(Written::Committed | Written::Discarded)
+        | Err(MemoryError::NonRam { .. } | MemoryError::Undescribed { .. }) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Has the nested tables describe the page `gpa` is in, as the guest's own
+/// access to it would.
+///
+/// Memory the guest has not touched yet is described when it is first
+/// touched, and an access made on the guest's behalf has to find it described
+/// — or an ordinary page would read as though there were nothing there. A
+/// region this hypervisor answers for is left undescribed, as it always is,
+/// and so is an address beyond the machine.
+fn described(partition: &Partition, gpa: PhysAddr, write: bool) -> Result<(), NestedError> {
+    let access = NestedPageFault::new()
+        .with_write(write)
+        .with_final_address(true);
+    partition.resolve(gpa, access)?;
+    Ok(())
+}
+
+/// Bytes in a page, which is what a control block's address has to be aligned
+/// to.
+const PAGE: u64 = 4096;

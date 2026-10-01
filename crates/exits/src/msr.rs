@@ -183,14 +183,13 @@ impl Virtualization {
             }
             return passthrough(vcpu, msr, interrupts, completed);
         };
-        let svm = nested.map(Nested::svm_mut);
         let answered = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
             MsrAccess::Read => {
-                let value = self.read(vcpu, register, svm.as_deref());
+                let value = self.read(vcpu, register, nested.as_deref().map(Nested::svm));
                 answer(vcpu, value);
                 Ok(())
             }
-            MsrAccess::Write => self.write(vcpu, register, written(vcpu), svm),
+            MsrAccess::Write => self.write(vcpu, register, written(vcpu), nested),
         };
         match answered {
             Ok(()) => {
@@ -204,10 +203,10 @@ impl Virtualization {
     /// What the guest reads from one of them.
     ///
     /// None of the five can fault a read. Three are the emulated answer and
-    /// nothing else — `svm`'s where the guest may run guests of its own, this
-    /// type's where it may not; the other two are the guest's own registers
-    /// out of its save area, the extended feature register with its enable bit
-    /// replaced by the guest's own copy of it.
+    /// nothing else — the guest's copies in `svm` where it may run guests of
+    /// its own, this type's where it may not; the other two are the guest's
+    /// own registers out of its save area, the extended feature register
+    /// with its enable bit replaced by the guest's own copy of it.
     fn read(self, vcpu: &Vcpu, register: Hidden, svm: Option<&VirtualSvm>) -> u64 {
         match (register, svm) {
             (Hidden::VmCr, Some(svm)) => svm.read(Register::VmCr),
@@ -232,17 +231,20 @@ impl Virtualization {
         }
     }
 
-    /// What a write of one of them does.
+    /// What a write of one of them does: to the guest's copies in `nested`
+    /// where it may run guests of its own, to this type's where it may not.
     fn write(
         &mut self,
         vcpu: &mut Vcpu,
         register: Hidden,
         value: u64,
-        svm: Option<&mut VirtualSvm>,
+        nested: Option<&mut Nested>,
     ) -> Result<(), Fault> {
         let bits = processor::physical_address_bits();
-        match (register, svm) {
-            (Hidden::VmCr, Some(svm)) => Ok(svm.write(Register::VmCr, value, bits)?),
+        match (register, nested) {
+            (Hidden::VmCr, Some(nested)) => {
+                Ok(nested.svm_mut().write(Register::VmCr, value, bits)?)
+            }
             (Hidden::VmCr, None) => self.write_vm_cr(value),
             // Dropped, and this is the register where dropping matters most: the
             // guest's write would land on the machine's own key, storing one
@@ -253,9 +255,11 @@ impl Virtualization {
                 trace!("exits: dropped the guest's write of the extension's key register");
                 Ok(())
             }
-            (Hidden::HostSave, Some(svm)) => Ok(svm.write(Register::HostSave, value, bits)?),
+            (Hidden::HostSave, Some(nested)) => {
+                Ok(nested.svm_mut().write(Register::HostSave, value, bits)?)
+            }
             (Hidden::HostSave, None) => self.write_host_save(value),
-            (Hidden::Efer, svm) => self.write_efer(vcpu, value, svm),
+            (Hidden::Efer, nested) => self.write_efer(vcpu, value, nested),
             (Hidden::Pat, _) => write_pat(vcpu, value),
         }
     }
@@ -274,8 +278,9 @@ impl Virtualization {
     /// The long-mode-active bit is the processor's report rather than a
     /// request, and a write that disagrees with it is refused rather than
     /// believed. And the extension cannot be enabled while `VM_CR` disables it:
-    /// where the guest may run guests of its own, `svm` is its copy of both and
-    /// judges the write; where it may not, the disable reads set for good.
+    /// where the guest may run guests of its own, `nested` holds its copies of
+    /// both and judges the write; where it may not, the disable reads set for
+    /// good.
     ///
     /// What is stored then differs from what was written in one bit: the
     /// virtualization-enable bit is forced on, without which the next entry is
@@ -285,7 +290,7 @@ impl Virtualization {
         &self,
         vcpu: &mut Vcpu,
         value: u64,
-        svm: Option<&mut VirtualSvm>,
+        nested: Option<&mut Nested>,
     ) -> Result<(), Fault> {
         if value & EFER_RESERVED != 0 {
             return Err(Fault);
@@ -300,8 +305,8 @@ impl Virtualization {
         }
         // Last, because the guest's copy of the enable bit is the one thing
         // here that is stored as well as judged.
-        match svm {
-            Some(svm) => svm.write_efer(value)?,
+        match nested {
+            Some(nested) => nested.write_efer(vcpu, value)?,
             None if value & SVME != 0 && self.vm_cr.svm_disabled() => return Err(Fault),
             None => {}
         }

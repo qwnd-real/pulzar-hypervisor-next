@@ -69,6 +69,7 @@
 mod avic;
 mod census;
 mod cpuid;
+mod extension;
 mod firmware;
 mod hidden_svm;
 mod hypercall;
@@ -262,7 +263,7 @@ impl Exits {
         self.interrupts.reset(vcpu);
         self.virtualization.reset();
         if let Some(nested) = &mut self.nested {
-            nested.reset();
+            nested.reset(vcpu);
         }
     }
 
@@ -344,7 +345,12 @@ impl Exits {
             ExitCode::CPUID | ExitCode::MSR | ExitCode::VMMCALL | ExitCode::HLT => {
                 self.instruction(vcpu, code)
             }
-            ExitCode::NPF => npf::exit(vcpu, self.partition, &mut self.interrupts),
+            ExitCode::NPF => npf::exit(
+                vcpu,
+                self.partition,
+                self.nested.as_ref(),
+                &mut self.interrupts,
+            ),
             ExitCode::AVIC_INCOMPLETE_IPI => avic::incomplete_ipi(vcpu, &mut self.census),
             ExitCode::AVIC_NOACCEL => avic::unaccelerated_access(
                 vcpu,
@@ -352,6 +358,9 @@ impl Exits {
                 &mut self.interrupts,
                 &mut self.census,
             ),
+            ExitCode::VMLOAD | ExitCode::VMSAVE if let Some(nested) = &mut self.nested => {
+                extension::operand(vcpu, self.partition, nested, code, &mut self.interrupts)
+            }
             ExitCode::VMRUN
             | ExitCode::VMLOAD
             | ExitCode::VMSAVE

@@ -43,6 +43,8 @@
 //! describes that packing and the rules that come with it, and is worth reading
 //! before writing a single segment.
 
+use core::{mem::offset_of, ops::Range};
+
 /// Bytes the state-save area occupies.
 ///
 /// Fixed by where it sits rather than by what is defined in it: it begins a
@@ -469,6 +471,41 @@ impl SaveArea {
     }
 }
 
+impl SaveArea {
+    /// The area's bytes, in the order a control block holds them.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; SAVE_AREA_BYTES] {
+        // SAFETY: every field of the area is an integer, an array of integers
+        // or a bit-field over one, and the layout assertions place each of them
+        // and fix the total at exactly these bytes with nothing between — so
+        // every byte is an initialized byte of some field, and the array has the
+        // alignment of a byte, which the area exceeds.
+        unsafe { &*(&raw const *self).cast::<[u8; SAVE_AREA_BYTES]>() }
+    }
+
+    /// The area's bytes, for writing.
+    pub const fn as_bytes_mut(&mut self) -> &mut [u8; SAVE_AREA_BYTES] {
+        // SAFETY: as in `as_bytes`, and in the other direction every bit pattern
+        // of every field is a valid value of it, so no write through the bytes
+        // can leave the area holding something its type does not allow.
+        unsafe { &mut *(&raw mut *self).cast::<[u8; SAVE_AREA_BYTES]>() }
+    }
+}
+
+/// Where in a save area the state `VMLOAD` and `VMSAVE` carry lies: four runs
+/// of bytes, which are `FS` and `GS` together, `LDTR`, `TR`, and `STAR` through
+/// the three `SYSENTER` registers with `KernelGsBase` among them.
+///
+/// What an emulation of either instruction reads or writes in a control block
+/// somebody else's memory holds, where [`copy_vmload_set`] cannot reach: the
+/// same twelve items, and not one byte between them.
+pub const VMLOAD_SET: [Range<usize>; 4] = [
+    offset_of!(SaveArea, fs)..offset_of!(SaveArea, gdtr),
+    offset_of!(SaveArea, ldtr)..offset_of!(SaveArea, idtr),
+    offset_of!(SaveArea, tr)..offset_of!(SaveArea, reserved_0x0a0),
+    offset_of!(SaveArea, star)..offset_of!(SaveArea, cr2),
+];
+
 /// Copies the state `VMLOAD` and `VMSAVE` carry from one save area into
 /// another, and nothing else.
 ///
@@ -844,7 +881,7 @@ mod tests {
 
     use core::mem::{offset_of, size_of, transmute};
 
-    use super::{SAVE_AREA_BYTES, SaveArea, copy_vmload_set};
+    use super::{SAVE_AREA_BYTES, SaveArea, VMLOAD_SET, copy_vmload_set};
 
     /// A save area holding `pattern` in every byte.
     fn filled(pattern: impl Fn(usize) -> u8) -> SaveArea {
@@ -882,6 +919,21 @@ mod tests {
             // KernelGsBase among them.
             offset_of!(SaveArea, star)..offset_of!(SaveArea, cr2),
         ];
+        let runs: usize = VMLOAD_SET.iter().map(ExactSizeIterator::len).sum();
+        assert_eq!(
+            runs,
+            moved.iter().map(ExactSizeIterator::len).sum::<usize>(),
+            "the runs an emulation moves through memory are the bytes the copy moves"
+        );
+        assert!(VMLOAD_SET.iter().all(|run| {
+            run.clone()
+                .all(|index| moved.iter().any(|range| range.contains(&index)))
+        }));
+        assert_eq!(
+            &bytes(&to),
+            to.as_bytes(),
+            "the byte view is the area's own bytes"
+        );
         let (from, to) = (bytes(&from), bytes(&to));
         for index in 0..SAVE_AREA_BYTES {
             let expected = if moved.iter().any(|range| range.contains(&index)) {

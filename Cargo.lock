@@ -790,10 +790,12 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "descriptors",
+ "memory",
  "partition",
  "processor",
  "svm",
  "thiserror",
+ "vcpu",
  "x86_64",
 ]
 

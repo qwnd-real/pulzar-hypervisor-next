@@ -391,6 +391,12 @@ impl Intercepts2 {
         Self(self.0 | flags.bits())
     }
 
+    /// The same set with these flags taken away, and every write trap kept.
+    #[must_use]
+    pub const fn without_flags(self, flags: Intercepts2Flags) -> Self {
+        Self(self.0 & !flags.bits())
+    }
+
     /// The same set, also trapping writes of this control register after they
     /// take effect.
     ///
@@ -714,5 +720,14 @@ mod tests {
         assert!(!bitmap.intercepts(ExitCode::CPUID));
         assert!(!bitmap.intercepts(ExitCode::NPF));
         assert!(!bitmap.intercepts(ExitCode::INVALID));
+    }
+
+    #[test]
+    fn taking_flags_away_leaves_the_write_traps() {
+        let vector = Intercepts2::from_flags(Intercepts2Flags::VMLOAD | Intercepts2Flags::VMRUN)
+            .with_write_trap(4);
+        let taken = vector.without_flags(Intercepts2Flags::VMLOAD | Intercepts2Flags::STGI);
+        assert_eq!(taken.flags(), Intercepts2Flags::VMRUN);
+        assert!(taken.traps_write(4));
     }
 }

@@ -60,6 +60,7 @@ use paging::{AddressSpace, Existing, PagingError, chunk};
 use partition::Partition;
 use pci::Pci;
 use portal::Portal;
+use processor::SvmFeatures;
 use snapshot::FirmwareContext;
 use spin::Once;
 use svm::intercept::{Intercepts1, Intercepts2Flags};
@@ -653,6 +654,18 @@ fn virtualize(space: &mut AddressSpace) -> Result<Vcpu, CoreError> {
     // set per core, shared with the sibling thread — so guest writes must not
     // reach the host's copies.
     vcpu.intercept_msrs(window, exits::mtrr::intercepted())?;
+    // A guest that runs guests of its own saves and loads the state a world
+    // switch leaves to software around every one of their exits. Where the
+    // processor can do that for the guest without an exit it is asked to, and
+    // the two instructions stay intercepted for as long as the guest has not
+    // enabled the extension — the guest's share of it moves them from there.
+    if config::NESTED
+        && processor::svm()
+            .is_some_and(|svm| svm.features.contains(SvmFeatures::VMSAVE_VIRTUALIZATION))
+    {
+        let control = vcpu.primary_control_mut();
+        control.virtualization_control = control.virtualization_control.with_vmsave_vmload(true);
+    }
     Ok(vcpu)
 }
 

@@ -69,6 +69,7 @@ extern crate alloc;
 
 #[cfg(test)]
 mod dispatch;
+mod extension;
 mod gpr;
 mod machine;
 mod mmio;
@@ -90,6 +91,7 @@ use vcpu::Vcpu;
 use x86_64::PhysAddr;
 
 pub use crate::{
+    extension::{AddressSize, Extension, Operation, extension},
     mmio::{
         Capability, Commit, Device, Hardware, Mmio, MmioError, Read, Region, Retired, Trap, Write,
     },

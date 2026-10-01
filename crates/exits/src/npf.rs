@@ -6,6 +6,7 @@ use descriptors::Vector;
 use emulate::{EmulateError, Fault, Outcome as Performed};
 use inject::Pending;
 use log::error;
+use nested::Nested;
 use npt::{Outcome, RegionTag};
 use partition::{Addressing, Partition};
 use svm::{CleanBits, Event, exit::NestedPageFault};
@@ -18,7 +19,19 @@ use x86_64::PhysAddr;
 /// A fault here is ordinary: a guest's memory is described as it is touched, so
 /// most of these are the guest reaching a region for the first time and the
 /// answer is to describe it and resume.
-pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition, interrupts: &mut Pending) -> Flow {
+///
+/// `nested` is this processor's share of the guest's own guests, where the
+/// image lets it run any. A guest that does may be executing `VMLOAD` or
+/// `VMSAVE` without an exit, and an operand of either that reaches a region
+/// nothing describes as memory faults here rather than exiting as the
+/// instruction — so that is asked before the region is handed to whatever
+/// answers for it, which could not perform either instruction.
+pub(crate) fn exit(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    nested: Option<&Nested>,
+    interrupts: &mut Pending,
+) -> Flow {
     let cause = NestedPageFault::from_bits(vcpu.control().exit_info_1);
     let reported = vcpu.control().exit_info_2;
     // Not folded into an address the machine has. A guest physical address with
@@ -26,19 +39,33 @@ pub(crate) fn exit(vcpu: &mut Vcpu, partition: &Partition, interrupts: &mut Pend
     // truncating it would answer for a different page — which is a guest told
     // that an address it cannot have is ordinary memory.
     let Ok(gpa) = PhysAddr::try_new(reported) else {
-        return unaddressable(reported);
+        return unreached(vcpu, partition, nested, interrupts)
+            .unwrap_or_else(|| unaddressable(reported));
     };
     match partition.resolve(gpa, cause) {
         Ok(Outcome::Filled) => Flow::Resume,
         Ok(Outcome::Refused) => step_over(vcpu, partition, interrupts),
         Ok(Outcome::WalkRefused) => walk_refused(vcpu, gpa, interrupts),
-        Ok(Outcome::Interposed { tag }) => interposed(vcpu, partition, tag, gpa, cause, interrupts),
-        Ok(Outcome::Unaddressable) => unaddressable(reported),
+        Ok(Outcome::Interposed { tag }) => unreached(vcpu, partition, nested, interrupts)
+            .unwrap_or_else(|| interposed(vcpu, partition, tag, gpa, cause, interrupts)),
+        Ok(Outcome::Unaddressable) => unreached(vcpu, partition, nested, interrupts)
+            .unwrap_or_else(|| unaddressable(reported)),
         Err(error) => {
             error!("exits: nested fault at {gpa:#x} could not be resolved: {error}");
             Flow::Leave
         }
     }
+}
+
+/// Completes the guest's `VMLOAD` or `VMSAVE` whose operand is not ordinary
+/// memory, or answers `None` where the guest was not executing one.
+fn unreached(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    nested: Option<&Nested>,
+    interrupts: &mut Pending,
+) -> Option<Flow> {
+    crate::extension::unreached(vcpu, partition, nested?, interrupts)
 }
 
 /// Lets whatever answers for a region answer this access.

@@ -20,22 +20,33 @@
 //!   from a table composed when the guest's guest is entered.
 //! - [`asid`] is how the address-space identifiers the guest hands its own
 //!   guests become identifiers the processor tags translations with.
+//! - [`svm_insn`] performs the extension's instructions the guest executes
+//!   where the processor does not.
 //!
-//! Every module is a pure function of its inputs: nothing there reads a
-//! register, touches a control block or allocates. Which is what lets every
-//! rule be tested on the host where the rest of the hypervisor cannot run.
+//! Every module but the last is a pure function of its inputs: nothing there
+//! reads a register, touches a control block or allocates. Which is what lets
+//! every rule be tested on the host where the rest of the hypervisor cannot
+//! run.
 
 #![no_std]
 
 pub mod advertise;
 pub mod asid;
 pub mod route;
+pub mod svm_insn;
 pub mod virtual_svm;
 
-use partition::Partition;
+use memory::MemoryError;
+use partition::{Partition, PartitionError};
+use svm::{CleanBits, intercept::Intercepts2Flags};
 use thiserror::Error;
+use vcpu::{BlockId, Vcpu};
 
-use crate::{advertise::Advertised, asid::AsidMap, virtual_svm::VirtualSvm};
+use crate::{
+    advertise::Advertised,
+    asid::AsidMap,
+    virtual_svm::{Fault, VirtualSvm},
+};
 
 /// One processor's share of a guest that runs guests of its own.
 ///
@@ -81,10 +92,31 @@ impl Nested {
         })
     }
 
-    /// The guest's copies of the extension's registers on this processor, for
-    /// an access that may write one of them.
+    /// The guest's copies of the extension's registers on this processor.
+    #[must_use]
+    pub const fn svm(&self) -> &VirtualSvm {
+        &self.svm
+    }
+
+    /// The same, for an access that writes one of them.
+    ///
+    /// Not the extended feature register's enable bit, whose write moves more
+    /// than the register: that is [`Nested::write_efer`].
     pub const fn svm_mut(&mut self) -> &mut VirtualSvm {
         &mut self.svm
+    }
+
+    /// Records the enable bit of a write of the extended feature register, and
+    /// moves the intercepts that follow it.
+    ///
+    /// # Errors
+    ///
+    /// [`Fault`] where the processor faults the write, which leaves both the
+    /// bit and the intercepts as they were.
+    pub fn write_efer(&mut self, vcpu: &mut Vcpu, value: u64) -> Result<(), Fault> {
+        self.svm.write_efer(value)?;
+        self.intercept(vcpu);
+        Ok(())
     }
 
     /// What the guest is told the extension can do.
@@ -100,9 +132,39 @@ impl Nested {
     }
 
     /// Puts this processor's share back the way a processor coming out of reset
-    /// has it, which is what `INIT` and a startup message leave.
-    pub const fn reset(&mut self) {
+    /// has it, which is what `INIT` and a startup message leave — the guest's
+    /// own block intercepting what an extension that is not enabled has to.
+    pub fn reset(&mut self, vcpu: &mut Vcpu) {
         self.svm.reset();
+        self.intercept(vcpu);
+    }
+
+    /// Brings the guest's own block's intercepts of the extension's
+    /// instructions into line with whether the guest has enabled it.
+    ///
+    /// Where the processor runs an instruction for the guest without an exit,
+    /// it runs it whatever the guest's enable bit says — the bit the processor
+    /// sees is the one it insists on, not the guest's. So the instruction is
+    /// intercepted exactly while the guest's own bit is clear, where it is an
+    /// invalid opcode only this hypervisor can raise, and runs without an exit
+    /// once the guest has enabled the extension. An instruction the processor
+    /// cannot run for the guest stays intercepted whatever the bit says.
+    fn intercept(&self, vcpu: &mut Vcpu) {
+        let control = vcpu.primary_control();
+        if !control.virtualization_control.vmsave_vmload() {
+            return;
+        }
+        let run = Intercepts2Flags::VMLOAD | Intercepts2Flags::VMSAVE;
+        let intercepts = if self.svm.enabled() {
+            control.intercept_2.without_flags(run)
+        } else {
+            control.intercept_2.with_flags(run)
+        };
+        if intercepts == control.intercept_2 {
+            return;
+        }
+        vcpu.primary_control_mut().intercept_2 = intercepts;
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
     }
 }
 
@@ -124,4 +186,11 @@ pub enum NestedError {
         /// How many it holds.
         count: u32,
     },
+    /// The guest's memory could not be reached for a reason that has nothing to
+    /// do with what the guest named.
+    #[error(transparent)]
+    Memory(#[from] MemoryError),
+    /// The guest's memory could not be described.
+    #[error(transparent)]
+    Partition(#[from] PartitionError),
 }
