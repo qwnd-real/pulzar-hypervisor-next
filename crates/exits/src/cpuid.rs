@@ -2,6 +2,7 @@
 
 use inject::Pending;
 use log::error;
+use nested::advertise::Advertised;
 use vcpu::{Flow, Vcpu};
 use x86_64::registers::control::Cr4Flags;
 
@@ -67,20 +68,25 @@ const HYPERVISOR_LEAF_BASE: u32 = 0x4000_0000;
 /// than just the one or two leaves any particular hypervisor happens to use.
 const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 
-/// Answers the guest with the machine's own answer, less the virtualization
-/// extension, the extended APIC register space, the hypervisor-present bit,
-/// and anything in the hypervisor leaf range.
+/// Answers the guest with the machine's own answer, less the extended APIC
+/// register space, the hypervisor-present bit, and anything in the hypervisor
+/// leaf range — and with the virtualization extension as `nested` describes
+/// it.
 ///
-/// Hiding these is not concealment for its own sake. Every attempt the guest
-/// makes to use the virtualization extension is intercepted, because a guest
-/// running a guest of its own would be running one on a control block this
-/// hypervisor never inspected — so a guest that was told the extension
-/// exists, or went looking for a hypervisor to cooperate with, would be told
-/// a thing it cannot act on, and would fail somewhere further away than
-/// here. The hypervisor leaves get the same treatment as the bit that
-/// announces them: a guest that skips the check and probes the range
-/// directly should find it as empty as one that trusted the bit would have
-/// expected.
+/// The extension itself is reported either way, because the machine has it.
+/// Where the image lets the guest run guests of its own, `nested` is the view
+/// the guest is told, and its leaves are rewritten into that: the features
+/// carried out for the guest's guests, and none of encrypting them. Where it
+/// does not, `nested` is `None` and the leaves are the machine's — which is
+/// what a machine whose firmware disabled the extension reports, the disable
+/// being `VM_CR`'s to say rather than this leaf's.
+///
+/// Hiding the rest is not concealment for its own sake. A guest that went
+/// looking for a hypervisor to cooperate with would be told a thing it cannot
+/// act on, and would fail somewhere further away than here. The hypervisor
+/// leaves get the same treatment as the bit that announces them: a guest that
+/// skips the check and probes the range directly should find it as empty as
+/// one that trusted the bit would have expected.
 ///
 /// The extended APIC register space is hidden for a sharper reason than the
 /// other two. Two of its registers are how the hypervisor settles what real
@@ -91,7 +97,12 @@ const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 /// accounting for or silence a vector the host has just given back. The guest's
 /// emulated controller answers the whole range as reserved, and clearing this
 /// bit is what stops software looking there in the first place.
-pub(crate) fn exit(vcpu: &mut Vcpu, interrupts: &mut Pending, completed: Completion) -> Flow {
+pub(crate) fn exit(
+    vcpu: &mut Vcpu,
+    nested: Option<&Advertised>,
+    interrupts: &mut Pending,
+    completed: Completion,
+) -> Flow {
     let leaf = low(vcpu.save().rax);
     let subleaf = low(vcpu.registers().rcx);
     let mut result = processor::cpuid(leaf, subleaf);
@@ -148,6 +159,9 @@ pub(crate) fn exit(vcpu: &mut Vcpu, interrupts: &mut Pending, completed: Complet
         result.ebx = 0;
         result.ecx = 0;
         result.edx = 0;
+    }
+    if let Some(view) = nested {
+        view.answer(leaf, &mut result);
     }
     vcpu.save_mut().rax = u64::from(result.eax);
     let registers = vcpu.registers_mut();

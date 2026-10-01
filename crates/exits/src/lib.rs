@@ -6,8 +6,10 @@
 //!
 //! # What is answered, and how
 //!
-//! - `CPUID`, answered with the machine's own answer less the virtualization
-//!   extension, so the guest does not discover the hypervisor underneath it.
+//! - `CPUID`, answered with the machine's own answer less what would let the
+//!   guest discover the hypervisor underneath it, and with the virtualization
+//!   extension as the guest is to see it: the machine's where the guest may not
+//!   use it, and the view it is told where it may run guests of its own.
 //! - The model-specific registers that decide whether that extension may be
 //!   used, answered consistently with that — and the extended feature register
 //!   whose enable bit would otherwise contradict it, and the host save address,
@@ -396,7 +398,12 @@ impl Exits {
             Err(error) => return instruction::failed(vcpu, error, &mut self.interrupts),
         };
         match code {
-            ExitCode::CPUID => cpuid::exit(vcpu, &mut self.interrupts, completed),
+            ExitCode::CPUID => cpuid::exit(
+                vcpu,
+                self.nested.as_ref().map(Nested::view),
+                &mut self.interrupts,
+                completed,
+            ),
             ExitCode::MSR => {
                 self.virtualization
                     .exit(vcpu, &mut self.mtrrs, &mut self.interrupts, completed)

@@ -7,6 +7,11 @@
 //! the guest must be able to live without, which is a far better failure than a
 //! feature it was told of and does not get.
 //!
+//! The same goes for the extension that encrypts guests' memory, which sits
+//! beside this one: a guest told of it would build encrypted guests of its own,
+//! and none of that is carried out for them. What survives is the one feature
+//! that encrypts the guest's own memory rather than its guests'.
+//!
 //! The answer is computed once, from the machine's own, and depends on nothing
 //! that changes while the guest runs.
 
@@ -36,6 +41,21 @@ pub const EXTENDED_FEATURES_LEAF: u32 = 0x8000_0001;
 /// guest is never told of: the launch hands the machine to a measured image,
 /// which no guest may do.
 pub const SKINIT: u32 = 1 << 12;
+
+/// The `CPUID` leaf describing memory encryption.
+pub const MEMORY_ENCRYPTION_LEAF: u32 = 0x8000_001F;
+
+/// The bit of [`MEMORY_ENCRYPTION_LEAF`]'s `EAX` announcing encryption of the
+/// guest's own memory, which is the only one of that register's features the
+/// guest keeps: every other is a feature of encrypted guests, or of the
+/// hypervisor that runs them.
+pub const SME: u32 = 1 << 0;
+
+/// The fields of [`MEMORY_ENCRYPTION_LEAF`]'s `EBX` the guest keeps: which
+/// page-table bit marks a page encrypted, and how much of the physical address
+/// width encryption takes away. Both describe the guest's own memory. The
+/// fields above them count the privilege levels inside an encrypted guest.
+pub const ENCRYPTION_ADDRESSING: u32 = 0xFFF;
 
 /// The guest's view of the extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,8 +96,11 @@ impl Advertised {
     /// guest's identifier count, no feature in its count register — the
     /// extended interrupt controller's and the ones that follow it are not
     /// offered — and the guest's features in its feature register. The
-    /// extended features lose the measured launch. Every other leaf is left
-    /// as the machine answered it.
+    /// extended features lose the measured launch. The memory-encryption leaf
+    /// keeps encryption of the guest's own memory and how it is addressed, and
+    /// loses encrypted guests altogether: no feature of theirs, no count of
+    /// them, and no first identifier they may be given. Every other leaf is
+    /// left as the machine answered it.
     pub fn answer(&self, leaf: u32, answer: &mut CpuidResult) {
         match leaf {
             SVM_LEAF => {
@@ -89,6 +112,14 @@ impl Advertised {
                 };
             }
             EXTENDED_FEATURES_LEAF => answer.ecx &= !SKINIT,
+            MEMORY_ENCRYPTION_LEAF => {
+                *answer = CpuidResult {
+                    eax: answer.eax & SME,
+                    ebx: answer.ebx & ENCRYPTION_ADDRESSING,
+                    ecx: 0,
+                    edx: 0,
+                };
+            }
             _ => {}
         }
     }
@@ -118,7 +149,10 @@ mod tests {
 
     use processor::{CpuidResult, MemoryEncryption, Svm, SvmFeatures};
 
-    use super::{ADVERTISABLE, Advertised, EXTENDED_FEATURES_LEAF, SKINIT, SVM_LEAF};
+    use super::{
+        ADVERTISABLE, Advertised, ENCRYPTION_ADDRESSING, EXTENDED_FEATURES_LEAF,
+        MEMORY_ENCRYPTION_LEAF, SKINIT, SME, SVM_LEAF,
+    };
 
     /// A machine with revision 1, 32 768 identifiers and these features.
     fn machine(features: SvmFeatures) -> Svm {
@@ -185,5 +219,36 @@ mod tests {
         let mut answer = FULL;
         advertised.answer(1, &mut answer);
         assert_eq!(answer, FULL);
+    }
+
+    #[test]
+    fn only_encryption_of_the_guests_own_memory_survives() {
+        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16);
+        let mut answer = FULL;
+        advertised.answer(MEMORY_ENCRYPTION_LEAF, &mut answer);
+        assert_eq!(
+            answer,
+            CpuidResult {
+                eax: SME,
+                ebx: ENCRYPTION_ADDRESSING,
+                ecx: 0,
+                edx: 0,
+            }
+        );
+        assert_eq!(answer.eax & 0b1_1110, 0, "no encrypted guest of any kind");
+        assert_eq!(answer.ebx & 0xF000, 0, "no privilege levels inside one");
+
+        let mut answer = CpuidResult {
+            eax: 0,
+            ebx: 0x0000_016F,
+            ecx: 0,
+            edx: 0,
+        };
+        advertised.answer(MEMORY_ENCRYPTION_LEAF, &mut answer);
+        assert_eq!(
+            (answer.eax, answer.ebx),
+            (0, 0x16F),
+            "a machine without the feature keeps its own answer"
+        );
     }
 }
