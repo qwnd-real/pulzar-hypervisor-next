@@ -469,6 +469,30 @@ impl SaveArea {
     }
 }
 
+/// Copies the state `VMLOAD` and `VMSAVE` carry from one save area into
+/// another, and nothing else.
+///
+/// Twelve items: `FS`, `GS`, `TR` and `LDTR` whole — the hidden base, limit
+/// and attributes along with the selector — and `KernelGsBase`, `STAR`,
+/// `LSTAR`, `CSTAR`, `SFMASK` and the three `SYSENTER` registers. That is what
+/// the two instructions move between a control block and the processor, so it
+/// is what an emulation of either moves between two save areas; every other
+/// byte of `to` is left as it was, because the instructions leave it alone.
+pub const fn copy_vmload_set(from: &SaveArea, to: &mut SaveArea) {
+    to.fs = from.fs;
+    to.gs = from.gs;
+    to.tr = from.tr;
+    to.ldtr = from.ldtr;
+    to.kernel_gs_base = from.kernel_gs_base;
+    to.star = from.star;
+    to.lstar = from.lstar;
+    to.cstar = from.cstar;
+    to.sfmask = from.sfmask;
+    to.sysenter_cs = from.sysenter_cs;
+    to.sysenter_esp = from.sysenter_esp;
+    to.sysenter_eip = from.sysenter_eip;
+}
+
 /// The code segment's selector at the reset vector, which is its base's top
 /// sixteen bits.
 const RESET_SELECTOR: u16 = 0xF000;
@@ -810,4 +834,62 @@ layout! {
     LbrEntry, size = 2 * size_of::<u64>(),
     0x0 => from,
     0x8 => to,
+}
+
+#[cfg(test)]
+mod tests {
+    //! The emulation of `VMLOAD` and `VMSAVE` is this one copy, and a byte too
+    //! many is a register the guest never asked to move — so the test compares
+    //! every byte of the area rather than the fields it means to copy.
+
+    use core::mem::{offset_of, size_of, transmute};
+
+    use super::{SAVE_AREA_BYTES, SaveArea, copy_vmload_set};
+
+    /// A save area holding `pattern` in every byte.
+    fn filled(pattern: impl Fn(usize) -> u8) -> SaveArea {
+        let bytes: [u8; SAVE_AREA_BYTES] = core::array::from_fn(pattern);
+        // SAFETY: every field of the area is an integer, an array of integers
+        // or a bit-field over one, so every bit pattern is a valid value, and
+        // the layout assertions fix its size to exactly these bytes.
+        unsafe { transmute(bytes) }
+    }
+
+    /// The bytes of a save area.
+    fn bytes(save: &SaveArea) -> [u8; SAVE_AREA_BYTES] {
+        // SAFETY: as in `filled`, in the other direction: the area has no
+        // padding, so every byte of it is initialized.
+        unsafe { transmute(*save) }
+    }
+
+    #[test]
+    fn exactly_the_twelve_items_move() {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the pattern only needs to differ between neighbouring bytes"
+        )]
+        let from = filled(|index| index as u8 | 1);
+        let mut to = filled(|_| 0);
+        copy_vmload_set(&from, &mut to);
+
+        let segment = size_of::<super::Segment>();
+        let moved = [
+            offset_of!(SaveArea, fs)..offset_of!(SaveArea, fs) + segment,
+            offset_of!(SaveArea, gs)..offset_of!(SaveArea, gs) + segment,
+            offset_of!(SaveArea, ldtr)..offset_of!(SaveArea, ldtr) + segment,
+            offset_of!(SaveArea, tr)..offset_of!(SaveArea, tr) + segment,
+            // STAR through the three SYSENTER registers are contiguous, with
+            // KernelGsBase among them.
+            offset_of!(SaveArea, star)..offset_of!(SaveArea, cr2),
+        ];
+        let (from, to) = (bytes(&from), bytes(&to));
+        for index in 0..SAVE_AREA_BYTES {
+            let expected = if moved.iter().any(|range| range.contains(&index)) {
+                from[index]
+            } else {
+                0
+            };
+            assert_eq!(to[index], expected, "byte {index:#x}");
+        }
+    }
 }

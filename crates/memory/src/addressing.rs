@@ -88,9 +88,16 @@ impl Addressing {
 
     /// Captures addressing and live protection-key rights from the guest
     /// currently assigned to this physical processor.
+    ///
+    /// The `FS` and `GS` bases come from where the virtual processor keeps the
+    /// registers `VMLOAD` carries, which is the same place whichever control
+    /// block it is running; everything else from the guest that exited.
     #[must_use]
     pub fn from_vcpu(vcpu: &vcpu::Vcpu) -> Self {
-        let state = Self::from_save(vcpu.save());
+        let mut state = Self::from_save(vcpu.save());
+        let vmload = vcpu.vmload_set();
+        state.bases[Segment::Fs as usize] = vmload.fs().base;
+        state.bases[Segment::Gs as usize] = vmload.gs().base;
         vcpu.protection_key_rights()
             .map_or(state, |rights| state.with_protection_key_rights(rights))
     }

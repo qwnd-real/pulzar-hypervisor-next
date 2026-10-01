@@ -94,7 +94,7 @@ impl Firmware {
             Some(Notification::StartReturned) => {
                 error!(
                     "exits: firmware StartImage returned status {:#x}",
-                    vcpu.save().rax
+                    vcpu.primary_save().rax
                 );
                 Flow::Leave
             }
@@ -122,7 +122,7 @@ impl Firmware {
             error!("exits: duplicate or out-of-order loader notification");
             return Flow::Leave;
         }
-        let status = vcpu.save().rax;
+        let status = vcpu.primary_save().rax;
         let wiped = if unloaded {
             match self.portal.wipe_loader() {
                 Ok(()) => {
@@ -165,7 +165,7 @@ impl Firmware {
     /// boot-services table is gone along with the pointer the wrapper was
     /// installed in, and nothing else in the guest knows the address.
     pub(crate) fn retire(&mut self, vcpu: &mut Vcpu, partition: &Partition) {
-        if self.stage != Stage::Handed || self.portal.holds(vcpu.save().rip) {
+        if self.stage != Stage::Handed || self.portal.holds(vcpu.primary_save().rip) {
             return;
         }
         // Moved whatever comes of the attempt. A portal that could not be taken

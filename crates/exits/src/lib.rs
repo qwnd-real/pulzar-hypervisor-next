@@ -10,7 +10,9 @@
 //!   extension, so the guest does not discover the hypervisor underneath it.
 //! - The model-specific registers that decide whether that extension may be
 //!   used, answered consistently with that — and the extended feature register
-//!   whose enable bit would otherwise contradict it.
+//!   whose enable bit would otherwise contradict it, and the host save address,
+//!   which the guest is given a value of its own for rather than the machine's
+//!   register.
 //! - The memory-type range registers, answered out of a copy of this
 //!   processor's own. They decide nothing about a guest's memory under nested
 //!   paging and everything about the host's, so a guest write must reach the
@@ -71,7 +73,7 @@ mod hypercall;
 mod instruction;
 mod msr;
 pub mod mtrr;
-mod nested;
+mod npf;
 
 use core::convert::Infallible;
 
@@ -82,7 +84,7 @@ use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, ExitCode};
 use thiserror::Error;
-use vcpu::{Flow, RunPhase, Vcpu, VcpuError};
+use vcpu::{BlockId, Flow, RunPhase, Vcpu, VcpuError};
 use vlapic::{Resumption, VlapicError};
 use x86_64::instructions::interrupts;
 
@@ -261,7 +263,7 @@ impl Exits {
     /// What the decoded form is for is the codes that carry a register number
     /// or a vector, and nothing here answers one of those.
     fn exit(&mut self, vcpu: &mut Vcpu) -> Flow {
-        let code = vcpu.control().exit_code;
+        let code = vcpu.primary_control().exit_code;
         // First, and one relaxed store: a change to the guest's memory makes
         // every processor inside the guest leave it and waits for each of them,
         // so a processor that has left and not said so is one such a change
@@ -274,7 +276,7 @@ impl Exits {
         // answers what the next entry will try to arrange.
         vlapic::observe_task_priority(
             vlapic::avic_accelerated(vcpu),
-            vcpu.control().interrupt_control.virtual_tpr(),
+            vcpu.primary_control().interrupt_control.virtual_tpr(),
         );
         // This processor is out of the guest and consults its controller below
         // before going back in, so nothing needs to interrupt it to make it
@@ -316,7 +318,7 @@ impl Exits {
             ExitCode::CPUID | ExitCode::MSR | ExitCode::VMMCALL | ExitCode::HLT => {
                 self.instruction(vcpu, code)
             }
-            ExitCode::NPF => nested::exit(vcpu, self.partition, &mut self.interrupts),
+            ExitCode::NPF => npf::exit(vcpu, self.partition, &mut self.interrupts),
             ExitCode::AVIC_INCOMPLETE_IPI => avic::incomplete_ipi(vcpu, &mut self.census),
             ExitCode::AVIC_NOACCEL => avic::unaccelerated_access(
                 vcpu,
@@ -504,7 +506,7 @@ impl Exits {
             trace!(
                 "exits: entering with candidate {candidate:?}, blocked {blocked:?}, injected \
                  {injected:?}, virtual tpr {:#x}",
-                vcpu.control().interrupt_control.virtual_tpr()
+                vcpu.primary_control().interrupt_control.virtual_tpr()
             );
         } else {
             trace!(
@@ -606,7 +608,7 @@ impl Exits {
     /// instead is one after which this is not asked again.
     fn wakeable(&self, vcpu: &Vcpu) -> bool {
         // A directly queued exception lives in EVENTINJ rather than Pending.
-        vcpu.control().event_injection.valid()
+        vcpu.primary_control().event_injection.valid()
             || self.interrupts.owed()
             || !vlapic::running().unwrap_or(true)
             || (inject::interrupts_unmasked(vcpu)
@@ -652,12 +654,12 @@ impl Exits {
             return;
         };
         let class = priority.class();
-        if vcpu.control().interrupt_control.virtual_tpr() == class {
+        if vcpu.primary_control().interrupt_control.virtual_tpr() == class {
             return;
         }
-        let control = vcpu.control_mut();
+        let control = vcpu.primary_control_mut();
         control.interrupt_control = control.interrupt_control.with_virtual_tpr(class);
-        vcpu.soil(CleanBits::INTERRUPT);
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
     }
 }
 

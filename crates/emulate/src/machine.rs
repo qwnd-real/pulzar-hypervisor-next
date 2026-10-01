@@ -30,7 +30,7 @@
 //! to read, and how much of it a move touches, is tested on the host without
 //! executing a vector instruction at all.
 
-use memory::{Access, Addressing, MemoryError, Written};
+use memory::{Access, Addressing, MemoryError, Segment, Written};
 use npt::Answered;
 use svm::SaveArea;
 use x86_64::PhysAddr;
@@ -64,6 +64,15 @@ pub(crate) trait Cpu {
 
     /// The same, to write.
     fn save_mut(&mut self) -> &mut SaveArea;
+
+    /// The cached register an access through `segment` is checked against.
+    ///
+    /// Out of the saved state unless an implementation keeps some of them
+    /// elsewhere — which the hypervisor's does for `FS` and `GS`, two of the
+    /// registers `VMLOAD` carries.
+    fn segment(&self, segment: Segment) -> &svm::Segment {
+        crate::segment::cached(self.save(), segment)
+    }
 
     /// The instruction bytes the processor already fetched, if it left them.
     ///
@@ -169,6 +178,17 @@ impl Cpu for vcpu::Vcpu {
 
     fn save_mut(&mut self) -> &mut SaveArea {
         Self::save_mut(self)
+    }
+
+    /// `FS` and `GS` out of the virtual processor's own block, where the
+    /// registers `VMLOAD` carries live whichever block is running; the rest
+    /// out of the saved state of the guest that exited.
+    fn segment(&self, segment: Segment) -> &svm::Segment {
+        match segment {
+            Segment::Fs => self.vmload_set().fs(),
+            Segment::Gs => self.vmload_set().gs(),
+            _ => crate::segment::cached(self.save(), segment),
+        }
     }
 
     fn fetched(&self) -> &[u8] {

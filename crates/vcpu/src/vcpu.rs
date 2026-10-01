@@ -36,6 +36,31 @@
 //! goes back to costing nothing, because the field is not one the processor
 //! caches.
 //!
+//! # More than one control block
+//!
+//! A virtual processor whose guest runs guests of its own enters those through
+//! control blocks of their own, which [`Vcpu::create_auxiliary`] adds beside
+//! the one the virtual processor was created with, and [`Vcpu::select`] chooses
+//! which one the next entry runs. Each block has its own clean field and its
+//! own flush, kept apart, because the processor caches each by its own address.
+//! Three kinds of accessor follow from that, and every caller uses the one its
+//! question belongs to:
+//!
+//! - [`Vcpu::control`] and [`Vcpu::save`] are the *selected* block — the guest
+//!   that is running, or that has just exited.
+//! - [`Vcpu::primary_control`] and [`Vcpu::primary_save`] are always the
+//!   virtual processor's own block, for state that belongs to the guest this
+//!   hypervisor runs whichever block is entered: its pending events, its
+//!   interrupt controller, its reset.
+//! - [`Vcpu::vmload_set`], [`Vcpu::tsc_offset`] and [`Vcpu::guest_timestamp`]
+//!   answer for state that is one per virtual processor at every level, which
+//!   lives in the virtual processor's own block. The registers `VMLOAD` carries
+//!   pass through any entry untouched, and the timestamp domain is the guest's
+//!   own whatever it runs.
+//!
+//! With only the virtual processor's own block selected, which is all there is
+//! until a block is added, the three agree.
+//!
 //! # Two invariants a caller keeps
 //!
 //! The processor identifies its cached copy of a block by the block's *physical
@@ -52,11 +77,11 @@ use log::info;
 use paging::{DirectMap, Frames};
 use processor::{Features, SvmFeatures};
 use svm::{
-    CleanBits, ControlArea, ExitCode, Reason, SaveArea, Vmcb,
+    CleanBits, ControlArea, ExitCode, Reason, SaveArea, Segment, Vmcb,
     avic::{AVIC_DOORBELL, AvicPhysicalTable},
     control::NestedPagingControl,
     intercept::{Intercepts1, Intercepts2, Intercepts2Flags, TlbControl},
-    msr::{EFER, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY, TSC_RATIO, VM_CR},
+    msr::{EFER, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY, TSC_RATIO, VM_CR, VM_HSAVE_PA},
     permissions::{MSRPM_BYTES, msrpm_position},
 };
 use x86_64::{
@@ -68,7 +93,7 @@ use x86_64::{
 
 use crate::{
     Host, Invalid, Registers, VcpuError, invalid,
-    invalid::AvicLimits,
+    invalid::{AvicLimits, Limits},
     protection,
     registers::{RAX, RSP},
     switch::{self, Block},
@@ -76,7 +101,9 @@ use crate::{
 
 /// The permission bits for the registers this layer always intercepts.
 ///
-/// Three protect the machine's virtualization extension, two define the
+/// Four protect the machine's virtualization extension — the host save
+/// address among them, because a guest reaching it would move the page this
+/// processor swaps the hypervisor's own state through — two define the
 /// guest's offset timestamp domain, the ratio register is hidden because the
 /// extension itself is hidden, the page-attribute table is virtualized
 /// because under nested paging the guest's copy of it is a field of this block
@@ -84,9 +111,10 @@ use crate::{
 /// refused because it reaches physical processors, which no guest is owed.
 /// Keeping them here makes their permission bits part
 /// of every VCPU rather than policy a caller could forget to install.
-const INTERCEPTED_MSRS: [u32; 8] = [
+const INTERCEPTED_MSRS: [u32; 9] = [
     VM_CR,
     SVM_KEY,
+    VM_HSAVE_PA,
     EFER,
     IA32_TSC,
     IA32_TSC_ADJUST,
@@ -176,6 +204,59 @@ pub enum Flow {
     Leave,
 }
 
+/// How many control blocks a virtual processor may enter besides its own.
+pub const AUXILIARY_BLOCKS: usize = 4;
+
+/// One of a virtual processor's control blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockId {
+    /// The block the virtual processor was created with, and the one `VMLOAD`
+    /// and `VMSAVE` always name.
+    Primary,
+    /// A block [`Vcpu::create_auxiliary`] added.
+    Auxiliary(AuxiliarySlot),
+}
+
+impl BlockId {
+    /// Whether two names are of the same block — `==`, where a comparison has
+    /// to be made at compile time as well.
+    const fn same(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Primary, Self::Primary) => true,
+            (Self::Auxiliary(one), Self::Auxiliary(other)) => one as u8 == other as u8,
+            _ => false,
+        }
+    }
+}
+
+/// Which of the [`AUXILIARY_BLOCKS`] places an added control block occupies.
+///
+/// One variant per place, so that a slot is an index the bookkeeping is known
+/// to have room for without a check on the entry path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuxiliarySlot {
+    /// The first place.
+    First,
+    /// The second place.
+    Second,
+    /// The third place.
+    Third,
+    /// The fourth place.
+    Fourth,
+}
+
+impl AuxiliarySlot {
+    /// Every place, in the order they are filled.
+    const ALL: [Self; AUXILIARY_BLOCKS] = [Self::First, Self::Second, Self::Third, Self::Fourth];
+}
+
+/// A control block a virtual processor may enter instead of its own.
+#[derive(Clone, Copy, Debug)]
+struct Auxiliary {
+    vmcb: NonNull<Vmcb>,
+    phys: PhysAddr,
+}
+
 /// One virtual processor.
 ///
 /// Not [`Send`] and not [`Sync`], and deliberately: a control block belongs to
@@ -187,10 +268,13 @@ pub struct Vcpu {
     vmcb: NonNull<Vmcb>,
     vmcb_phys: PhysAddr,
     msrpm_phys: PhysAddr,
+    auxiliary: [Option<Auxiliary>; AUXILIARY_BLOCKS],
+    /// The selected block, which is what [`Vcpu::control`] and [`Vcpu::save`]
+    /// reach — kept beside the choice so that neither has to look it up.
+    current: NonNull<Vmcb>,
     host: &'static Host,
     tsc_adjust: u64,
-    entry: Entry,
-    flush_command: TlbControl,
+    entries: Entries,
 }
 
 impl Vcpu {
@@ -256,20 +340,18 @@ impl Vcpu {
             0
         };
         let mut vcpu = Self {
-            block: Block::new(host.snapshot()),
+            block: Block::new(host.snapshot(), vmcb_phys),
             vmcb,
             vmcb_phys,
             msrpm_phys,
+            auxiliary: [None; AUXILIARY_BLOCKS],
+            current: vmcb,
             host,
             tsc_adjust,
-            // A block the processor has never seen has nothing cached behind
-            // it, and a guest that has never run has cached no translation of
-            // its own.
-            entry: Entry::UNSEEN,
-            flush_command: flush_command(host.svm().features),
+            entries: Entries::new(flush_command(host.svm().features)),
         };
 
-        let control = vcpu.control_mut();
+        let control = vcpu.primary_control_mut();
         // A guest permitted to enter a guest of its own could run one with a
         // control block this hypervisor never inspected, so the architecture
         // refuses to start a guest without this and it is not a policy choice.
@@ -304,7 +386,8 @@ impl Vcpu {
         Ok(vcpu)
     }
 
-    /// Gives the control block's page back to the chunk.
+    /// Gives the control blocks' pages back to the chunk, every added one
+    /// included.
     ///
     /// By value, because a control block the processor may still have cached
     /// under its physical address must not be reachable afterwards — and taking
@@ -312,17 +395,94 @@ impl Vcpu {
     ///
     /// # Errors
     ///
-    /// [`VcpuError::Paging`] if the allocator does not recognize the page,
+    /// [`VcpuError::Paging`] if the allocator does not recognize a page,
     /// which would mean it never came from the chunk.
     ///
     /// # Safety
     ///
-    /// This virtual processor must not be running: no `VMRUN` naming this block
-    /// may be in flight on any processor, and the page is handed to whoever
-    /// allocates next.
+    /// This virtual processor must not be running: no `VMRUN` naming any of its
+    /// blocks may be in flight on any processor, and the pages are handed to
+    /// whoever allocates next.
     pub unsafe fn release(self, frames: &mut Frames) -> Result<(), VcpuError> {
+        for auxiliary in self.auxiliary.into_iter().flatten() {
+            frames.release(PhysFrame::containing_address(auxiliary.phys), 0)?;
+        }
         frames.release(PhysFrame::containing_address(self.msrpm_phys), 1)?;
         Ok(frames.release(PhysFrame::containing_address(self.vmcb_phys), 0)?)
+    }
+
+    /// Allocates a control block this virtual processor may enter instead of
+    /// its own, and names it.
+    ///
+    /// The block is a page of zeroes — nothing intercepted, no guest state,
+    /// and a clean field of zero, which is what a block the processor has
+    /// never seen must say — and its first entry publishes that it has nothing
+    /// cached. Filling it in is the caller's, through [`Vcpu::select`] and the
+    /// accessors that reach the selected block.
+    ///
+    /// From the first added block on, a flush of the guest's memory discards
+    /// every translation on this processor rather than the guest's own: the
+    /// blocks added here run with address-space identifiers of their own, and
+    /// their translations are derived from the same memory.
+    ///
+    /// # Errors
+    ///
+    /// [`VcpuError::NoAuxiliarySlot`] if [`AUXILIARY_BLOCKS`] blocks exist
+    /// already, [`VcpuError::OutOfFrames`] if the chunk cannot spare a page, or
+    /// [`VcpuError::Unreachable`] if the window onto physical memory does not
+    /// reach it.
+    pub fn create_auxiliary(
+        &mut self,
+        frames: &mut Frames,
+        window: DirectMap,
+    ) -> Result<BlockId, VcpuError> {
+        let (slot, free) = AuxiliarySlot::ALL
+            .into_iter()
+            .zip(&mut self.auxiliary)
+            .find(|(_, auxiliary)| auxiliary.is_none())
+            .ok_or(VcpuError::NoAuxiliarySlot)?;
+        let phys = frames
+            .allocate(0)
+            .map_err(|_| VcpuError::OutOfFrames)?
+            .start_address();
+        let vmcb = window
+            .ptr::<Vmcb>(phys)
+            .map_err(|_| VcpuError::Unreachable {
+                phys: phys.as_u64(),
+            })?;
+        *free = Some(Auxiliary { vmcb, phys });
+        let block = BlockId::Auxiliary(slot);
+        self.entries.added(block);
+        Ok(block)
+    }
+
+    /// Chooses the control block the next entry runs.
+    ///
+    /// [`Vcpu::control`] and [`Vcpu::save`] reach it from here on, and so do
+    /// [`Vcpu::soil`] and [`Vcpu::flush`]. `VMLOAD` and `VMSAVE` go on naming
+    /// the virtual processor's own block whichever is chosen.
+    ///
+    /// # Errors
+    ///
+    /// [`VcpuError::NoSuchBlock`] for a block this virtual processor did not
+    /// add, which leaves the selection as it was.
+    pub fn select(&mut self, block: BlockId) -> Result<(), VcpuError> {
+        let (vmcb, phys) = match block {
+            BlockId::Primary => (self.vmcb, self.vmcb_phys),
+            BlockId::Auxiliary(slot) => self.auxiliary[slot as usize]
+                .map(|auxiliary| (auxiliary.vmcb, auxiliary.phys))
+                .ok_or(VcpuError::NoSuchBlock)?,
+        };
+        self.entries.select(block);
+        self.current = vmcb;
+        self.block.set_vmrun_target(phys);
+        Ok(())
+    }
+
+    /// The control block the next entry runs.
+    #[must_use]
+    pub const fn selected(&self) -> BlockId {
+        self.entries.selected
     }
 
     /// Runs the guest until `exits` says to stop.
@@ -387,8 +547,7 @@ impl Vcpu {
             // Consumed by the entry it applies to: whatever the exit before it
             // edited is published now, and what the next entry publishes starts
             // again from everything cached and nothing flushed.
-            let entry = self.entry;
-            self.entry = Entry::CACHED;
+            let entry = self.entries.take();
             let control = self.control_mut();
             control.clean = entry.clean;
             control.tlb_control = entry.tlb;
@@ -397,11 +556,13 @@ impl Vcpu {
             // edited it, `Host::install` enabled the extension and programmed
             // the host state-save address on this processor, and the snapshot
             // the block carries comes from that same call on this same
-            // processor. The caller guarantees the block has not moved and has
-            // not been entered elsewhere. GIF is clear across the final
-            // preparation and switch, so physical interrupts cannot observe
-            // partially restored state, and the interrupt flag was set before
-            // the loop and has not been cleared since.
+            // processor. The block it enters is this virtual processor's own
+            // or one it added, set by `select`, and `VMLOAD` and `VMSAVE` name
+            // its own. The caller guarantees no block has moved or been
+            // entered elsewhere. GIF is clear across the final preparation and
+            // switch, so physical interrupts cannot observe partially restored
+            // state, and the interrupt flag was set before the loop and has
+            // not been cleared since.
             unsafe {
                 switch::enter(&mut self.block, self.vmcb_phys);
             }
@@ -420,8 +581,8 @@ impl Vcpu {
         }
     }
 
-    /// The first rule of the architecture's this control block breaks, or
-    /// `None` if it breaks none.
+    /// The first rule of the architecture's the selected control block breaks,
+    /// or `None` if it breaks none.
     ///
     /// Worth calling after editing a block and before running it again:
     /// entering with a block the processor refuses reports one code and no
@@ -431,8 +592,7 @@ impl Vcpu {
         invalid::check(
             self.control(),
             self.save(),
-            processor::physical_address_bits(),
-            AvicLimits::of(self.host.svm().features),
+            Limits::host(self.host.svm().features),
         )
     }
 
@@ -449,7 +609,7 @@ impl Vcpu {
     #[must_use]
     pub fn avic_refusal(&self, x2avic: bool, max_index: u16) -> Option<Invalid> {
         invalid::arming(
-            self.control(),
+            self.primary_control(),
             x2avic,
             max_index,
             processor::physical_address_bits(),
@@ -457,13 +617,19 @@ impl Vcpu {
         )
     }
 
-    /// Marks the groups of the control block that have just been edited, so the
-    /// next entry makes the processor read them again.
+    /// Marks the groups of the selected control block that have just been
+    /// edited, so the next entry into it makes the processor read them again.
     ///
     /// Clearing more than was edited only costs a re-read; clearing less runs
     /// the guest on state that is no longer there. When unsure, clear.
     pub const fn soil(&mut self, groups: CleanBits) {
-        self.entry.clean = self.entry.clean.soil(groups);
+        self.entries.soil(self.entries.selected, groups);
+    }
+
+    /// The same for a block named outright, whichever is selected — what a
+    /// caller editing the virtual processor's own block uses.
+    pub const fn soil_block(&mut self, block: BlockId, groups: CleanBits) {
+        self.entries.soil(block, groups);
     }
 
     /// Discards this guest's cached translations on the way into the next
@@ -476,25 +642,60 @@ impl Vcpu {
     /// being lifted on its own.
     ///
     /// Consumed by the entry it applies to, so one edit costs one flush rather
-    /// than a flush on every entry for the rest of the guest's life.
+    /// than a flush on every entry for the rest of the guest's life. That entry
+    /// is the selected block's, so this is called once the next entry's block
+    /// has been chosen. Once a block has been added the flush discards every
+    /// translation on this processor, because the added blocks' translations
+    /// come from the same memory under identifiers of their own.
     pub const fn flush(&mut self) {
-        self.entry.tlb = self.flush_command;
+        self.entries.flush(self.entries.selected);
+    }
+
+    /// Discards one block's cached translations on the way into its next entry,
+    /// as `command` says.
+    ///
+    /// For a flush asked for on behalf of the guest that block runs, which
+    /// concerns that block's address space alone. Never weaker than a flush
+    /// already owed, and on a processor that cannot flush by identifier a
+    /// command that would is carried out by discarding everything.
+    pub const fn flush_block(&mut self, block: BlockId, command: TlbControl) {
+        self.entries.flush_block(block, command);
     }
 
     /// The timestamp counter value the guest observes now.
     ///
     /// Hardware applies the same wrapping addition to native `RDTSC` and
     /// `RDTSCP` in guest mode. This is the matching answer for an intercepted
-    /// read of the architectural timestamp-counter register.
+    /// read of the architectural timestamp-counter register, in the guest's
+    /// own timestamp domain whichever block is selected.
     #[must_use]
     pub fn guest_timestamp(&self) -> u64 {
         processor::timestamp().wrapping_add(self.tsc_offset())
     }
 
     /// The offset hardware adds to this guest's timestamp counter.
+    ///
+    /// The virtual processor's own block's, whichever block is selected: the
+    /// guest's clock is one clock, and a block it runs a guest of its own
+    /// through adds that guest's offset to this one rather than replacing it.
     #[must_use]
     pub fn tsc_offset(&self) -> u64 {
-        self.control().tsc_offset
+        self.primary_control().tsc_offset
+    }
+
+    /// The registers `VMLOAD` and `VMSAVE` carry, as the guest last left them,
+    /// whichever block is selected.
+    ///
+    /// They live in the virtual processor's own block because that is the block
+    /// the world switch names for both instructions, whatever it enters: they
+    /// are one set of registers at every level. While an exit is handled the
+    /// processor's own copies hold the host's, so this is the only place the
+    /// guest's are.
+    #[must_use]
+    pub fn vmload_set(&self) -> VmloadSet<'_> {
+        VmloadSet {
+            save: self.primary_save(),
+        }
     }
 
     /// The page-attribute table this guest's own mappings are interpreted
@@ -539,14 +740,16 @@ impl Vcpu {
 
     /// Changes the offset hardware adds to this guest's timestamp counter.
     ///
+    /// The virtual processor's own block's, as [`Vcpu::tsc_offset`] reads it.
     /// The field belongs to the intercept clean group, so changing it also
-    /// makes the next entry reload that group rather than using a cached copy.
+    /// makes the next entry into that block reload the group rather than use
+    /// a cached copy.
     pub fn set_tsc_offset(&mut self, offset: u64) {
-        if self.control().tsc_offset == offset {
+        if self.primary_control().tsc_offset == offset {
             return;
         }
-        self.control_mut().tsc_offset = offset;
-        self.soil(CleanBits::INTERCEPTS);
+        self.primary_control_mut().tsc_offset = offset;
+        self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
     }
 
     /// The guest's cumulative timestamp-counter adjustment.
@@ -622,14 +825,15 @@ impl Vcpu {
         }
     }
 
-    /// How the guest runs, and how it stopped.
+    /// How the guest in the selected block runs, and how it stopped.
     #[must_use]
     pub fn control(&self) -> &ControlArea {
-        // SAFETY: the block is a page of the reserved chunk this virtual
-        // processor owns, reached through the window, and `&self` is what keeps
-        // it from being written while this reference lives. The processor writes
-        // it only during `VMRUN`, which needs `&mut self`.
-        unsafe { &self.vmcb.as_ref().control }
+        // SAFETY: the selected block is a page of the reserved chunk this
+        // virtual processor owns — its own or one it added — reached through
+        // the window, and `&self` is what keeps it from being written while
+        // this reference lives. The processor writes it only during `VMRUN`,
+        // which needs `&mut self`.
+        unsafe { &self.current.as_ref().control }
     }
 
     /// The same, to write. Editing it means calling [`Vcpu::soil`] with what
@@ -637,6 +841,23 @@ impl Vcpu {
     pub fn control_mut(&mut self) -> &mut ControlArea {
         // SAFETY: as in `control`, with `&mut self` making this the only
         // reference.
+        unsafe { &mut self.current.as_mut().control }
+    }
+
+    /// How the guest in the virtual processor's own block runs, whichever
+    /// block is selected.
+    #[must_use]
+    pub fn primary_control(&self) -> &ControlArea {
+        // SAFETY: as in `control`, for the block this virtual processor was
+        // created with.
+        unsafe { &self.vmcb.as_ref().control }
+    }
+
+    /// The same, to write. Editing it means calling [`Vcpu::soil_block`] for
+    /// [`BlockId::Primary`] with what was edited.
+    pub fn primary_control_mut(&mut self) -> &mut ControlArea {
+        // SAFETY: as in `primary_control`, with `&mut self` making this the
+        // only reference.
         unsafe { &mut self.vmcb.as_mut().control }
     }
 
@@ -666,7 +887,7 @@ impl Vcpu {
     ) -> Result<(), VcpuError> {
         let map = self.permission_map(window)?;
         intercept(map, msrs);
-        self.soil(CleanBits::PERMISSION_MAPS);
+        self.soil_block(BlockId::Primary, CleanBits::PERMISSION_MAPS);
         Ok(())
     }
 
@@ -697,11 +918,12 @@ impl Vcpu {
     ) -> Result<(), VcpuError> {
         let map = self.permission_map(window)?;
         passthrough(map, msrs);
-        self.soil(CleanBits::PERMISSION_MAPS);
+        self.soil_block(BlockId::Primary, CleanBits::PERMISSION_MAPS);
         Ok(())
     }
 
-    /// This virtual processor's permission map, reached through the window.
+    /// This virtual processor's permission map, reached through the window —
+    /// the map its own block names.
     ///
     /// # Errors
     ///
@@ -757,10 +979,13 @@ impl Vcpu {
     /// guest's cached translations on this processor: everything the processor
     /// remembers about this virtual processor describes one that no longer
     /// exists.
+    ///
+    /// It is the virtual processor's own block that is reset, whichever is
+    /// selected: a reset is of the guest this hypervisor runs.
     fn reborn(&mut self, mut save: SaveArea) {
         save.efer |= EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits();
         save.g_pat = paging::cpu::PAT_POLICY;
-        *self.save_mut() = save;
+        *self.primary_save_mut() = save;
         // Reset clears every general-purpose register but one: the data register
         // holds the processor's own family, model and stepping, which is how
         // sixteen-bit code that predates `CPUID` identified what it was running
@@ -768,25 +993,41 @@ impl Vcpu {
         // guest is running on.
         self.block.registers = Registers::zeroed();
         self.block.registers.rdx = u64::from(processor::cpuid(FEATURE_LEAF, 0).eax);
-        self.soil(CleanBits::ALL_CACHED);
-        self.flush();
+        self.soil_block(BlockId::Primary, CleanBits::ALL_CACHED);
+        self.entries.flush(BlockId::Primary);
     }
 
-    /// The register state the guest runs with, and stopped in.
+    /// The register state the guest in the selected block runs with, and
+    /// stopped in.
     #[must_use]
     pub fn save(&self) -> &SaveArea {
         // SAFETY: as in `control`.
-        unsafe { &self.vmcb.as_ref().save }
+        unsafe { &self.current.as_ref().save }
     }
 
     /// The same, to write.
     pub fn save_mut(&mut self) -> &mut SaveArea {
         // SAFETY: as in `control_mut`.
+        unsafe { &mut self.current.as_mut().save }
+    }
+
+    /// The register state of the guest in the virtual processor's own block,
+    /// whichever block is selected.
+    #[must_use]
+    pub fn primary_save(&self) -> &SaveArea {
+        // SAFETY: as in `primary_control`.
+        unsafe { &self.vmcb.as_ref().save }
+    }
+
+    /// The same, to write. Editing a cached group of it means calling
+    /// [`Vcpu::soil_block`] for [`BlockId::Primary`].
+    pub fn primary_save_mut(&mut self) -> &mut SaveArea {
+        // SAFETY: as in `primary_control_mut`.
         unsafe { &mut self.vmcb.as_mut().save }
     }
 
-    /// Where the control block is, which is the address the processor is given
-    /// and the identity its cache is keyed on.
+    /// Where the virtual processor's own control block is, which is the address
+    /// the processor is given and the identity its cache is keyed on.
     #[must_use]
     pub const fn vmcb(&self) -> PhysAddr {
         self.vmcb_phys
@@ -794,7 +1035,7 @@ impl Vcpu {
 
     /// Logs what this virtual processor is, and whether it would run.
     pub fn describe(&self, who: &str) {
-        let control = self.control();
+        let control = self.primary_control();
         info!(
             "{who}: vcpu control block at {:#x}, asid {}, npt at {:#x}",
             self.vmcb_phys, control.asid, control.nested_cr3,
@@ -848,6 +1089,173 @@ impl Entry {
         clean: CleanBits::nothing_cached(),
         tlb: TlbControl::DoNothing,
     };
+}
+
+/// What the next entry of each of a virtual processor's control blocks
+/// publishes, and which block that next entry runs.
+///
+/// Apart per block because the processor caches each block by its own address
+/// and an entry publishes only for the block it runs: an edit to a block that
+/// is not entered next still has to reach the processor when it is.
+///
+/// The selected block's is held apart from the rest, because it is the one
+/// nearly every exit edits and every entry reads: reaching it costs what
+/// reaching a single block's did, and choosing another block — which happens
+/// far less often than either — is what moves entries between the two places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entries {
+    /// The block the next entry runs.
+    selected: BlockId,
+    /// What that block's next entry publishes.
+    current: Entry,
+    /// What the virtual processor's own block's next entry publishes, while
+    /// another block is selected.
+    primary: Entry,
+    /// The same for each auxiliary slot, in slot order.
+    auxiliary: [Entry; AUXILIARY_BLOCKS],
+    /// The narrowest flush that discards the guest's own translations on this
+    /// processor.
+    own: TlbControl,
+    /// Whether a block has been added. Its translations are derived from the
+    /// same memory under identifiers of its own, so from then on discarding
+    /// the guest's own is no longer enough.
+    shared: bool,
+}
+
+impl Entries {
+    /// A virtual processor with only its own block, selected, which nothing has
+    /// entered.
+    ///
+    /// A block the processor has never seen has nothing cached behind it, and a
+    /// guest that has never run has cached no translation of its own.
+    const fn new(own: TlbControl) -> Self {
+        Self {
+            selected: BlockId::Primary,
+            current: Entry::UNSEEN,
+            primary: Entry::UNSEEN,
+            auxiliary: [Entry::UNSEEN; AUXILIARY_BLOCKS],
+            own,
+            shared: false,
+        }
+    }
+
+    /// Records a newly added block, which nothing has entered yet.
+    const fn added(&mut self, block: BlockId) {
+        *self.of(block) = Entry::UNSEEN;
+        self.shared = true;
+    }
+
+    /// Makes `block` the one the next entry runs, keeping what every block owes
+    /// with the block that owes it.
+    const fn select(&mut self, block: BlockId) {
+        if block.same(self.selected) {
+            return;
+        }
+        *self.parked(self.selected) = self.current;
+        self.current = *self.parked(block);
+        self.selected = block;
+    }
+
+    /// The entry `block` publishes next.
+    const fn of(&mut self, block: BlockId) -> &mut Entry {
+        if block.same(self.selected) {
+            &mut self.current
+        } else {
+            self.parked(block)
+        }
+    }
+
+    /// Where `block`'s entry is kept while another block is selected.
+    const fn parked(&mut self, block: BlockId) -> &mut Entry {
+        match block {
+            BlockId::Primary => &mut self.primary,
+            BlockId::Auxiliary(slot) => &mut self.auxiliary[slot as usize],
+        }
+    }
+
+    /// Clears `groups` from what `block`'s next entry may take from the cache.
+    const fn soil(&mut self, block: BlockId, groups: CleanBits) {
+        let entry = self.of(block);
+        entry.clean = entry.clean.soil(groups);
+    }
+
+    /// Makes `block`'s next entry discard what the guest's memory justified
+    /// before: the guest's own translations, or every translation once a block
+    /// has been added.
+    const fn flush(&mut self, block: BlockId) {
+        let command = if self.shared {
+            TlbControl::FlushAll
+        } else {
+            self.own
+        };
+        self.owe(block, command);
+    }
+
+    /// Makes `block`'s next entry carry out `command`, as strongly as this
+    /// processor can.
+    const fn flush_block(&mut self, block: BlockId, command: TlbControl) {
+        // Flushing by identifier is either available for every command that
+        // asks for it or for none, and the narrowest flush for the guest's own
+        // translations is the one that says which.
+        let command = match (self.own, command) {
+            (TlbControl::FlushAll, TlbControl::FlushGuest | TlbControl::FlushGuestNonGlobal) => {
+                TlbControl::FlushAll
+            }
+            _ => command,
+        };
+        self.owe(block, command);
+    }
+
+    /// Adds `command` to what `block`'s next entry flushes, keeping whichever
+    /// of the two discards more.
+    const fn owe(&mut self, block: BlockId, command: TlbControl) {
+        let entry = self.of(block);
+        if breadth(command) > breadth(entry.tlb) {
+            entry.tlb = command;
+        }
+    }
+
+    /// What the selected block's entry publishes now, leaving its next entry
+    /// to publish nothing but what is edited before it.
+    const fn take(&mut self) -> Entry {
+        let published = self.current;
+        self.current = Entry::CACHED;
+        published
+    }
+}
+
+/// How much of the processor's translations a flush command discards, as a
+/// rank: each one discards everything the ones below it do.
+const fn breadth(command: TlbControl) -> u8 {
+    match command {
+        TlbControl::DoNothing => 0,
+        TlbControl::FlushGuestNonGlobal => 1,
+        TlbControl::FlushGuest => 2,
+        TlbControl::FlushAll => 3,
+    }
+}
+
+/// The registers `VMLOAD` and `VMSAVE` carry, as a guest left them.
+///
+/// Read out of the save area they live in, which is the virtual processor's own
+/// block whichever block is running; [`Vcpu::vmload_set`] is how one is had.
+#[derive(Clone, Copy, Debug)]
+pub struct VmloadSet<'a> {
+    save: &'a SaveArea,
+}
+
+impl<'a> VmloadSet<'a> {
+    /// The `FS` segment, hidden base and limit included.
+    #[must_use]
+    pub const fn fs(&self) -> &'a Segment {
+        &self.save.fs
+    }
+
+    /// The `GS` segment, hidden base and limit included.
+    #[must_use]
+    pub const fn gs(&self) -> &'a Segment {
+        &self.save.gs
+    }
 }
 
 /// Sets both permission bits of every named register in a permission map.
@@ -952,6 +1360,16 @@ const NUMBER: u8 = 0xF;
 /// which is what reset leaves in the data register.
 const FEATURE_LEAF: u32 = 1;
 
+const _: () = {
+    let mut index = 0;
+    while index < AUXILIARY_BLOCKS {
+        assert!(
+            AuxiliarySlot::ALL[index] as usize == index,
+            "every auxiliary slot is the place its position names",
+        );
+        index += 1;
+    }
+};
 const _: () = assert!(
     RSP == 4 && RAX == 0,
     "the two registers the hardware carries are the ones the save area holds",
@@ -978,9 +1396,13 @@ mod tests {
     //! guest reaches without the hypervisor hearing — so both directions are
     //! asserted here rather than trusted.
 
-    use svm::permissions::{MSRPM_BYTES, msrpm_position};
+    use svm::{
+        CleanBits,
+        intercept::TlbControl,
+        permissions::{MSRPM_BYTES, msrpm_position},
+    };
 
-    use super::{MsrPassthrough, intercept, passthrough};
+    use super::{AuxiliarySlot, BlockId, Entries, Entry, MsrPassthrough, intercept, passthrough};
 
     /// A register the map covers, and one every test here uses.
     const REGISTER: u32 = 0x808;
@@ -1032,5 +1454,95 @@ mod tests {
         // Nothing to assert but survival: both calls must leave the map
         // untouched rather than reaching past its end.
         assert_eq!(map, [0; MSRPM_BYTES]);
+    }
+
+    /// An auxiliary block, as `create_auxiliary` would name the first one.
+    const FIRST: BlockId = BlockId::Auxiliary(AuxiliarySlot::First);
+
+    #[test]
+    fn each_block_publishes_only_what_was_done_to_it() {
+        let mut entries = Entries::new(TlbControl::FlushGuest);
+        entries.added(FIRST);
+        // Neither has been seen by the processor, so both say so on first entry.
+        assert_eq!(entries.take(), Entry::UNSEEN);
+        entries.select(FIRST);
+        assert_eq!(entries.take(), Entry::UNSEEN);
+
+        entries.soil(FIRST, CleanBits::INTERRUPT);
+        entries.flush_block(FIRST, TlbControl::FlushGuest);
+        entries.soil(BlockId::Primary, CleanBits::SEGMENTS);
+        let published = entries.take();
+        assert_eq!(
+            published.clean,
+            CleanBits::ALL_CACHED.soil(CleanBits::INTERRUPT)
+        );
+        assert_eq!(published.tlb, TlbControl::FlushGuest);
+        // Consumed by that entry.
+        assert_eq!(entries.take(), Entry::CACHED);
+
+        // The primary's edit waited for the primary's entry.
+        entries.select(BlockId::Primary);
+        assert_eq!(
+            entries.take(),
+            Entry {
+                clean: CleanBits::ALL_CACHED.soil(CleanBits::SEGMENTS),
+                tlb: TlbControl::DoNothing,
+            }
+        );
+    }
+
+    #[test]
+    fn choosing_a_block_keeps_what_each_block_owes() {
+        let mut entries = Entries::new(TlbControl::FlushGuest);
+        entries.added(FIRST);
+        entries.soil(BlockId::Primary, CleanBits::ASID);
+        entries.select(FIRST);
+        entries.select(FIRST);
+        entries.select(BlockId::Primary);
+        assert_eq!(entries.take().clean, CleanBits::nothing_cached());
+        entries.select(FIRST);
+        assert_eq!(entries.take(), Entry::UNSEEN);
+    }
+
+    #[test]
+    fn a_flush_of_the_guest_is_its_own_until_a_block_is_added() {
+        let mut entries = Entries::new(TlbControl::FlushGuest);
+        entries.flush(BlockId::Primary);
+        assert_eq!(entries.take().tlb, TlbControl::FlushGuest);
+
+        entries.added(FIRST);
+        entries.flush(BlockId::Primary);
+        assert_eq!(entries.take().tlb, TlbControl::FlushAll);
+        entries.select(FIRST);
+        entries.flush(FIRST);
+        assert_eq!(entries.take().tlb, TlbControl::FlushAll);
+    }
+
+    #[test]
+    fn a_flush_owed_is_never_narrowed() {
+        let mut entries = Entries::new(TlbControl::FlushGuest);
+        entries.added(FIRST);
+        entries.select(FIRST);
+        entries.flush(FIRST);
+        entries.flush_block(FIRST, TlbControl::FlushGuestNonGlobal);
+        assert_eq!(entries.take().tlb, TlbControl::FlushAll);
+
+        entries.flush_block(FIRST, TlbControl::FlushGuestNonGlobal);
+        entries.flush_block(FIRST, TlbControl::FlushGuest);
+        entries.flush_block(FIRST, TlbControl::DoNothing);
+        assert_eq!(entries.take().tlb, TlbControl::FlushGuest);
+    }
+
+    #[test]
+    fn without_flush_by_identifier_every_flush_is_everything() {
+        let mut entries = Entries::new(TlbControl::FlushAll);
+        entries.flush(BlockId::Primary);
+        assert_eq!(entries.take().tlb, TlbControl::FlushAll);
+        for command in [TlbControl::FlushGuest, TlbControl::FlushGuestNonGlobal] {
+            entries.flush_block(BlockId::Primary, command);
+            assert_eq!(entries.take().tlb, TlbControl::FlushAll);
+        }
+        entries.flush_block(BlockId::Primary, TlbControl::DoNothing);
+        assert_eq!(entries.take().tlb, TlbControl::DoNothing);
     }
 }

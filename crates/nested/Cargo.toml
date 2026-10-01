@@ -1,0 +1,21 @@
+[package]
+name = "nested"
+description = "A guest running guests of its own: what it is told, and which level each of their exits belongs to"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bitflags = { workspace = true }
+# Exception vectors, which name the exit codes of the exceptions a guest's
+# guest can be intercepted on.
+descriptors = { workspace = true }
+# The host's own virtualization features and the raw `CPUID` answer, which is
+# what the guest's view of the extension is cut down from.
+processor = { workspace = true }
+svm = { workspace = true }
+# The extended feature register's bits, which the enable bit is one of.
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

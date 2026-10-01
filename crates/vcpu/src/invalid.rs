@@ -28,8 +28,8 @@
 //! changes with paging mode. The interrupt controller's rules are the same
 //! kind: every one of them is conditional on the controller being enabled, and
 //! they need to know which controller modes the machine has and how far each
-//! reaches — [`AvicLimits`], handed in for the same reason the address width
-//! is.
+//! reaches — [`AvicLimits`], handed in beside the address width as one
+//! [`Limits`].
 //!
 //! [`Invalid::Unexplained`] is what remains: the processor refused a control
 //! block that satisfies every rule stated here. It is a real answer and worth
@@ -303,23 +303,45 @@ impl AvicLimits {
     }
 }
 
+/// What a control block is judged against.
+///
+/// Every rule here that is not about the block alone is about the processor the
+/// block would be entered on: how wide its physical addresses are, and how far
+/// its hardware interrupt delivery reaches. Those are properties of the
+/// machine rather than of the block, which is why they are handed in rather
+/// than read here — and why a block can be judged against a machine other than
+/// this one, such as the narrower one a guest running guests of its own is
+/// shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// How many bits of physical address the processor implements.
+    pub physical_bits: u8,
+    /// How far its hardware interrupt delivery reaches.
+    pub avic: AvicLimits,
+}
+
+impl Limits {
+    /// This machine's limits, on a processor whose extension reports
+    /// `features`.
+    #[must_use]
+    pub fn host(features: SvmFeatures) -> Self {
+        Self {
+            physical_bits: processor::physical_address_bits(),
+            avic: AvicLimits::of(features),
+        }
+    }
+}
+
 /// The first rule this control block breaks, or `None` if it breaks none.
 ///
-/// `bits` is how many bits of physical address the processor the guest would
-/// run on implements, and `limits` is how far that processor's hardware
-/// interrupt delivery reaches. Both are properties of the machine rather than
-/// of the block, which is why they are handed in rather than read here.
+/// `limits` describes the processor the guest would run on.
 ///
 /// One of the architecture's rules is missing on purpose: a guest may not
 /// enable long mode on a processor that has none, and no processor without long
 /// mode can execute this image, so there is nothing here that could be false.
 #[must_use]
-pub fn check(
-    control: &ControlArea,
-    save: &SaveArea,
-    bits: u8,
-    limits: AvicLimits,
-) -> Option<Invalid> {
+pub fn check(control: &ControlArea, save: &SaveArea, limits: Limits) -> Option<Invalid> {
+    let bits = limits.physical_bits;
     let efer = EferFlags::from_bits_retain(save.efer);
     let cr0 = Cr0Flags::from_bits_retain(save.cr0);
     let cr4 = Cr4Flags::from_bits_retain(save.cr4);
@@ -396,7 +418,7 @@ pub fn check(
         control.interrupt_control,
         control.avic_physical_table,
         bits,
-        limits,
+        limits.avic,
     )
 }
 
@@ -687,7 +709,14 @@ mod tests {
 
     /// The same, judged on this machine.
     fn verdict_on(vmcb: &Vmcb, limits: AvicLimits) -> Option<Invalid> {
-        super::check(&vmcb.control, &vmcb.save, BITS, limits)
+        super::check(
+            &vmcb.control,
+            &vmcb.save,
+            Limits {
+                physical_bits: BITS,
+                avic: limits,
+            },
+        )
     }
 
     #[test]

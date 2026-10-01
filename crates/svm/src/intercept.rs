@@ -27,6 +27,16 @@
 //! documented on the flag, because nothing else in this module has a
 //! consequence like it.
 //!
+//! # The six vectors are one bitmap over exit codes
+//!
+//! Every exit code below `0xC0` is the position of its own intercept bit in the
+//! six vectors laid end to end: reads of control register three are code three
+//! and bit three of the first vector, a page fault is code `0x4E` and bit
+//! fourteen of the third, a halt is code `0x78` and bit twenty-four of the
+//! fourth. [`InterceptBitmap`] is that concatenation, so whether an exit was
+//! asked for is one bit test rather than a decode followed by a lookup —
+//! the property is asserted for every named code where the codes are defined.
+//!
 //! # Traps that fire after the fact
 //!
 //! Most intercepts are faults: the guest's instruction has not taken effect,
@@ -38,6 +48,8 @@
 
 use bitflags::bitflags;
 use descriptors::Vector;
+
+use crate::ExitCode;
 
 /// How many control and debug registers the architecture gives an intercept bit
 /// each, in both directions.
@@ -447,6 +459,120 @@ bitflags! {
     }
 }
 
+/// Every intercept a control block asks for, indexed by the exit code each one
+/// produces.
+///
+/// The six intercept vectors laid end to end in three quadwords: the control-
+/// and debug-register vectors in the first, the exception vector and the first
+/// instruction vector in the second, the second and third instruction vectors
+/// in the third. Bit `code` of the whole is the intercept whose exit reports
+/// `code`, for every code below `0xC0` — which is what lets the question
+/// "was this exit asked for" be answered with one load and one bit test.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InterceptBitmap([u64; 3]);
+
+impl InterceptBitmap {
+    /// Nothing is intercepted.
+    pub const EMPTY: Self = Self([0; 3]);
+
+    /// The bitmap of the six vectors, in the order the control area holds them.
+    #[must_use]
+    pub const fn from_vectors(
+        control_registers: ControlRegisterIntercepts,
+        debug_registers: DebugRegisterIntercepts,
+        exceptions: ExceptionIntercepts,
+        first: Intercepts1,
+        second: Intercepts2,
+        third: Intercepts3,
+    ) -> Self {
+        Self([
+            join(control_registers.bits(), debug_registers.bits()),
+            join(exceptions.bits(), first.bits()),
+            join(second.bits(), third.bits()),
+        ])
+    }
+
+    /// The bitmap from its three quadwords, lowest exit codes first.
+    #[must_use]
+    pub const fn from_words(words: [u64; 3]) -> Self {
+        Self(words)
+    }
+
+    /// The three quadwords, lowest exit codes first.
+    #[must_use]
+    pub const fn words(self) -> [u64; 3] {
+        self.0
+    }
+
+    /// Whether the exit reporting `code` is intercepted.
+    ///
+    /// `false` for a code with no bit, which is every code from `0xC0` up:
+    /// those exits are not asked for through these vectors at all.
+    #[must_use]
+    pub const fn intercepts(self, code: ExitCode) -> bool {
+        match code.index() {
+            Some((word, bit)) => self.0[word] & bit != 0,
+            None => false,
+        }
+    }
+
+    /// The same set, also intercepting the exit reporting `code`.
+    ///
+    /// A code with no bit leaves the set unchanged, as
+    /// [`InterceptBitmap::intercepts`] would report it.
+    #[must_use]
+    pub const fn with(self, code: ExitCode) -> Self {
+        let Some((word, bit)) = code.index() else {
+            return self;
+        };
+        let mut words = self.0;
+        words[word] |= bit;
+        Self(words)
+    }
+
+    /// Everything intercepted by either set.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+        ])
+    }
+
+    /// Everything intercepted by both sets.
+    #[must_use]
+    pub const fn intersection(self, other: Self) -> Self {
+        Self([
+            self.0[0] & other.0[0],
+            self.0[1] & other.0[1],
+            self.0[2] & other.0[2],
+        ])
+    }
+
+    /// Everything intercepted by this set and not by `other`.
+    #[must_use]
+    pub const fn difference(self, other: Self) -> Self {
+        Self([
+            self.0[0] & !other.0[0],
+            self.0[1] & !other.0[1],
+            self.0[2] & !other.0[2],
+        ])
+    }
+
+    /// Whether nothing is intercepted.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0[0] | self.0[1] | self.0[2] == 0
+    }
+}
+
+/// One quadword of the bitmap out of the two vectors that make it up, the
+/// lower-numbered exit codes in the low half.
+const fn join(low: u32, high: u32) -> u64 {
+    (low as u64) | ((high as u64) << u32::BITS)
+}
+
 /// What to do with the guest's cached translations on the way in.
 ///
 /// Translations are tagged with an address-space identifier so that a guest's
@@ -534,3 +660,59 @@ const _: () = assert!(
         == 1 | (1 << WRITE_SHIFT),
     "a write trap must not land in the flag half",
 );
+
+#[cfg(test)]
+mod tests {
+    //! The two conversions every exit that reaches a nested guest depends on:
+    //! reading a flush command a guest wrote, and laying the six vectors out as
+    //! one bitmap.
+
+    use super::*;
+
+    #[test]
+    fn every_reserved_flush_encoding_flushes_everything() {
+        for bits in 0..=u8::MAX {
+            let expected = match bits {
+                0 => TlbControl::DoNothing,
+                3 => TlbControl::FlushGuest,
+                7 => TlbControl::FlushGuestNonGlobal,
+                _ => TlbControl::FlushAll,
+            };
+            assert_eq!(TlbControl::from_bits(bits), expected, "encoding {bits:#x}");
+        }
+    }
+
+    #[test]
+    fn the_six_vectors_are_laid_end_to_end() {
+        let bitmap = InterceptBitmap::from_vectors(
+            ControlRegisterIntercepts::EMPTY.with_read(3).with_write(8),
+            DebugRegisterIntercepts::EMPTY.with_write(7),
+            ExceptionIntercepts::EMPTY.with(Vector::new(14)),
+            Intercepts1::HLT,
+            Intercepts2::from_flags(Intercepts2Flags::VMRUN).with_write_trap(4),
+            Intercepts3::IDLE_HLT,
+        );
+        assert_eq!(
+            bitmap.words(),
+            [
+                (1 << 3) | (1 << 24) | (1 << (32 + 16 + 7)),
+                (1 << 14) | (1 << (32 + 24)),
+                1 | (1 << (16 + 4)) | (1 << (32 + 6)),
+            ]
+        );
+        for code in [
+            ExitCode::read_control_register(3),
+            ExitCode::write_control_register(8),
+            ExitCode::write_debug_register(7),
+            ExitCode::HLT,
+            ExitCode::VMRUN,
+            ExitCode::write_control_register_trap(4),
+            ExitCode::IDLE_HLT,
+        ] {
+            assert!(bitmap.intercepts(code), "{code:?}");
+        }
+        assert!(!bitmap.intercepts(ExitCode::CPUID));
+        assert!(!bitmap.intercepts(ExitCode::NPF));
+        assert!(!bitmap.intercepts(ExitCode::INVALID));
+    }
+}

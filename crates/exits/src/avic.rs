@@ -32,7 +32,7 @@ use svm::{
 use vcpu::{Flow, Vcpu};
 use x86_64::PhysAddr;
 
-use crate::{census::Census, nested};
+use crate::{census::Census, npf};
 
 /// Answers an interrupt the hardware could not finish delivering between the
 /// guest's processors.
@@ -45,7 +45,7 @@ use crate::{census::Census, nested};
 /// is logged rather than visited on the guest, which keeps running on whichever
 /// path still works.
 pub(crate) fn incomplete_ipi(vcpu: &Vcpu, census: &mut Census) -> Flow {
-    let control = vcpu.control();
+    let control = vcpu.primary_control();
     let exit = IncompleteIpiExit::from_exit_info(control.exit_info_1, control.exit_info_2);
     census.incomplete_ipi(exit.reported());
     trace!(
@@ -81,7 +81,7 @@ pub(crate) fn unaccelerated_access(
     interrupts: &mut Pending,
     census: &mut Census,
 ) -> Flow {
-    let control = vcpu.control();
+    let control = vcpu.primary_control();
     let exit = UnacceleratedAccessExit::from_exit_info(control.exit_info_1, control.exit_info_2);
     census.noaccel(exit.offset());
     trace!(
@@ -213,8 +213,8 @@ fn emulate(
     match partition.dispatch(vcpu, region.tag, gpa, cause) {
         Ok(Outcome::Stepped | Outcome::Repeating) => Flow::Resume,
         Ok(Outcome::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, interrupts),
-        Ok(Outcome::Faulted(fault)) => nested::raise(vcpu, fault, interrupts),
-        Err(error) => nested::unserviceable(vcpu, partition, gpa, error, interrupts),
+        Ok(Outcome::Faulted(fault)) => npf::raise(vcpu, fault, interrupts),
+        Err(error) => npf::unserviceable(vcpu, partition, gpa, error, interrupts),
     }
 }
 

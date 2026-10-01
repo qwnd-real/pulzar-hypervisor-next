@@ -114,7 +114,7 @@ use svm::{
     CleanBits,
     avic::{LogicalApicEntry, MAX_PHYSICAL_ID, PhysicalApicEntry},
 };
-use vcpu::Vcpu;
+use vcpu::{BlockId, Vcpu};
 use x86_64::{PhysAddr, instructions::interrupts};
 
 use crate::{
@@ -992,12 +992,12 @@ const UNRECONCILED: &str = "a control block could not be brought to hardware del
 /// One branch on a word the caller has already loaded is the whole cost, and
 /// the arm it sits on is the one every entry of an unaccelerated guest takes.
 fn normalize(vcpu: &mut Vcpu, vlapic: &Vlapic) {
-    if !vcpu.control().interrupt_control.x2avic_enable() {
+    if !vcpu.primary_control().interrupt_control.x2avic_enable() {
         return;
     }
-    let control = vcpu.control_mut();
+    let control = vcpu.primary_control_mut();
     control.interrupt_control = control.interrupt_control.with_x2avic_enable(false);
-    vcpu.soil(CleanBits::INTERRUPT);
+    vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
     // Unlatched deliberately, and it cannot repeat: the store above is what the
     // line reports, so a second one means a second writer of that field, which
     // is the thing worth hearing about every time it happens.
@@ -1064,7 +1064,7 @@ impl Standing {
 /// The face a control block's enable bits name, or nothing while they are
 /// clear.
 fn face_of(vcpu: &Vcpu) -> Option<Face> {
-    let interrupts = vcpu.control().interrupt_control;
+    let interrupts = vcpu.primary_control().interrupt_control;
     face_bits(interrupts.avic_enable(), interrupts.x2avic_enable())
 }
 
@@ -1186,7 +1186,7 @@ fn enable(
         }
         return Err(error);
     }
-    let control = vcpu.control_mut();
+    let control = vcpu.primary_control_mut();
     // The table's extent is published with the enable bits rather than at
     // provisioning: how far the hardware may walk it is the face's answer, and
     // this is where the face is decided.
@@ -1201,7 +1201,10 @@ fn enable(
     // here: granting an access is what soils it, so a caller that named it as
     // well would be saying the same thing twice and could come to say it where
     // no grant happened.
-    vcpu.soil(CleanBits::INTERRUPT.union(CleanBits::AVIC));
+    vcpu.soil_block(
+        BlockId::Primary,
+        CleanBits::INTERRUPT.union(CleanBits::AVIC),
+    );
     // The processor may have cached a translation of the register page from
     // before the redirection existed; nothing but a flush gets rid of it.
     vcpu.flush();
@@ -1293,7 +1296,7 @@ fn disable(
     if face == Face::X2Avic {
         vcpu.intercept_msrs(activation.window, crate::face::msr::reintercepted())?;
     }
-    let control = vcpu.control_mut();
+    let control = vcpu.primary_control_mut();
     // Everything that can fail is on one side of this or the other, which is what
     // makes each failure describable: before it the block is still the one the
     // processor has been entering, and from here on it is guarded and
@@ -1304,7 +1307,10 @@ fn disable(
         .with_x2avic_enable(false);
     // The permission map's group is soiled by the restoration above rather than
     // named again here, for the reason [`enable`] gives.
-    vcpu.soil(CleanBits::INTERRUPT.union(CleanBits::AVIC));
+    vcpu.soil_block(
+        BlockId::Primary,
+        CleanBits::INTERRUPT.union(CleanBits::AVIC),
+    );
     vcpu.flush();
     transitioned(
         vlapic,
@@ -1395,7 +1401,7 @@ fn switch(
             vcpu.intercept_msrs(activation.window, crate::face::msr::reintercepted())?;
         }
     }
-    let control = vcpu.control_mut();
+    let control = vcpu.primary_control_mut();
     control.avic_physical_table = control.avic_physical_table.with_max_index(limit);
     control.interrupt_control = control
         .interrupt_control
@@ -1404,7 +1410,10 @@ fn switch(
     // cached under the old face's redirection is one the flush alone retires.
     // The permission map moved too, and whichever arm above moved it soiled its
     // group there, for the reason [`enable`] gives.
-    vcpu.soil(CleanBits::INTERRUPT.union(CleanBits::AVIC));
+    vcpu.soil_block(
+        BlockId::Primary,
+        CleanBits::INTERRUPT.union(CleanBits::AVIC),
+    );
     vcpu.flush();
     transitioned(
         vlapic,

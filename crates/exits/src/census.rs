@@ -112,7 +112,7 @@ impl Census {
     /// last stopped, so the same address in successive summaries is a guest
     /// that is not moving.
     pub(crate) fn record(&mut self, vcpu: &Vcpu) {
-        let code = vcpu.control().exit_code;
+        let code = vcpu.primary_control().exit_code;
         let raw = code.bits();
         // Saturating because a counter that wrapped would report a stuck guest
         // as an idle one, which is the opposite of what this is for.
@@ -178,7 +178,7 @@ impl Census {
     /// The lifetime total is not reset: it is what says whether a processor
     /// which has gone quiet ever ran at all.
     fn summarize(&mut self, vcpu: &Vcpu) {
-        let save = vcpu.save();
+        let save = vcpu.primary_save();
 
         info!(
             "exits: {} exits ({} in all), guest at {:#x}, cs {:#x}, cr3 {:#x}, rflags {:#x}",

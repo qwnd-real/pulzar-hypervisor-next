@@ -4,9 +4,11 @@
 //! Some decisions belong to no subsystem: they are the owner's answers to
 //! what this machine should be, and the parts of the hypervisor that act on
 //! them should be reading one value rather than each carrying its own copy.
-//! Today there is one — the seed the identify transforms are keyed by — and
-//! it is compiled in, because a machine with no readable storage of its own
-//! yet has nowhere else for it to live.
+//! Today there is one value of that kind — the seed the identify transforms
+//! are keyed by — and it is compiled in, because a machine with no readable
+//! storage of its own yet has nowhere else for it to live. Beside it are the
+//! choices about what the image itself contains, which are constants for the
+//! reason given below.
 //!
 //! # What is deliberately not here
 //!
@@ -14,6 +16,15 @@
 //! configuration is read off a disk, this crate grows the reader and the
 //! disk's layout — and the callers keep calling the same functions, which is
 //! the reason the answers are behind functions rather than constants.
+//!
+//! # What is a constant, and why
+//!
+//! A choice about what the image *contains* is not configuration a disk could
+//! change: it decides which code is compiled at all and how much memory is
+//! set aside at bring-up, before anything could be read. Those are constants,
+//! each one selected by a cargo feature of this crate so that a build chooses
+//! it without a source edit, and the code that does not apply is folded away
+//! wherever it is tested.
 
 #![no_std]
 
@@ -33,3 +44,11 @@ pub fn serial_seed() -> Seed {
         0xdf,
     ])
 }
+
+/// Whether the guest may use the virtualization extension itself, running
+/// guests of its own under this hypervisor.
+///
+/// Off unless the image is built with the `nested` feature. Off, the guest is
+/// shown a machine whose firmware disabled the extension, exactly as without
+/// this constant.
+pub const NESTED: bool = cfg!(feature = "nested");

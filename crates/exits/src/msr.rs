@@ -1,14 +1,17 @@
 //! The model-specific registers the guest is answered for rather than allowed
 //! to reach.
 //!
-//! Six kinds are answered here, and they fail differently. The timestamp
+//! Seven kinds are answered here, and they fail differently. The timestamp
 //! counter and its adjustment register are backed by the control block's
 //! offset, keeping native `RDTSC` and `RDTSCP` reads on the zero-exit path. The
 //! two registers that decide whether the virtualization extension may be used
 //! are answered with a lie the guest is entitled to believe, because a guest
 //! allowed at the machine's own copies could turn the extension off underneath
-//! the hypervisor running it. The extended feature register is the guest's own,
-//! and is answered by hiding one bit of it and forcing that same bit back on
+//! the hypervisor running it. The host save address is answered out of a value
+//! of the guest's own: the machine's register names the page this processor
+//! swaps the hypervisor's state through, and a guest reaching it could find
+//! that page or move it. The extended feature register is the guest's own, and
+//! is answered by hiding one bit of it and forcing that same bit back on
 //! whatever the guest writes. The page-attribute table is the guest's own too,
 //! and is answered out of the save area, because that is where the processor
 //! reads the guest's memory types from while nested paging is on. The
@@ -22,7 +25,7 @@
 //! on the machine anyway, and a write of it would poke whichever physical
 //! processor the guest named — which no guest is owed.
 //!
-//! A seventh kind is not answered at all so much as forwarded. The permission
+//! An eighth kind is not answered at all so much as forwarded. The permission
 //! map covers three ranges of the index space and an access outside all three
 //! is intercepted whatever the map holds, so those arrive here whether this
 //! crate wants them or not; they reach the machine's own register, and a
@@ -65,7 +68,8 @@ use svm::{
     CleanBits, Event,
     avic::AVIC_DOORBELL,
     msr::{
-        EFER, EFER_RESERVED, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY, TSC_RATIO, VM_CR, VmCr,
+        EFER, EFER_RESERVED, HostSaveAddress, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY,
+        TSC_RATIO, VM_CR, VM_HSAVE_PA, VmCr,
     },
     permissions::{MsrAccess, msrpm_position},
 };
@@ -80,19 +84,26 @@ use crate::{
 /// What one processor's guest has been told about this machine's virtualization
 /// extension.
 ///
-/// Only the emulated [`VmCr`] needs remembering. The extended feature register
-/// is the guest's own and lives in its save area, and the key register holds
-/// nothing a guest may read back — so this is the whole of the state, and it is
-/// per processor because the register it stands for is.
+/// The emulated [`VmCr`] and the guest's host save address need remembering.
+/// The extended feature register is the guest's own and lives in its save
+/// area, and the key register holds nothing a guest may read back — so this is
+/// the whole of the state, and it is per processor because the registers it
+/// stands for are.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Virtualization {
     vm_cr: VmCr,
+    /// What the guest last wrote to `VM_HSAVE_PA`. Never written to the
+    /// machine's register, which holds this processor's own page.
+    host_save: u64,
 }
 
 impl Virtualization {
     /// A guest that has written none of these registers yet.
     pub(crate) const fn new() -> Self {
-        Self { vm_cr: DISABLED }
+        Self {
+            vm_cr: DISABLED,
+            host_save: NO_HOST_SAVE,
+        }
     }
 
     /// Puts the registers back the way a processor coming out of reset has
@@ -103,14 +114,16 @@ impl Virtualization {
     /// [`Virtualization::new`] already holds. It does not clear the disable
     /// either, because that too is only clearable while the lock is open — so a
     /// guest whose processor has just been started finds the extension exactly
-    /// as unavailable as it was before.
+    /// as unavailable as it was before. The host save address goes back to
+    /// zero, which is what a processor that has never been given one holds.
     pub(crate) const fn reset(&mut self) {
         self.vm_cr = DISABLED;
+        self.host_save = NO_HOST_SAVE;
     }
 
     /// Answers one intercepted register access.
     ///
-    /// The routing rather than the answering: the four registers this type is
+    /// The routing rather than the answering: the five registers this type is
     /// about are answered below, and everything else is handed to whichever
     /// handler owns it. `mtrrs` is this processor's memory-type ranges, which
     /// are its own state rather than this type's — the two kinds of
@@ -173,7 +186,7 @@ impl Virtualization {
 
     /// What the guest reads from one of them.
     ///
-    /// None of the four can fault a read. Two are the emulated answer and
+    /// None of the five can fault a read. Three are the emulated answer and
     /// nothing else; the other two are the guest's own registers out of its
     /// save area, one of them with the single bit removed that would
     /// contradict what it has been told.
@@ -185,6 +198,7 @@ impl Virtualization {
             // this machine and the answer that keeps it consistent with a lock
             // nothing can lift.
             Hidden::Key => NO_KEY,
+            Hidden::HostSave => self.host_save,
             Hidden::Efer => vcpu.save().efer & !SVME,
             // The guest's own table of memory types, which is a field of the save
             // area and not the register of that name. Answering from the register
@@ -207,6 +221,7 @@ impl Virtualization {
                 trace!("exits: dropped the guest's write of the extension's key register");
                 Ok(())
             }
+            Hidden::HostSave => self.write_host_save(value),
             Hidden::Efer => write_efer(vcpu, value),
             Hidden::Pat => write_pat(vcpu, value),
         }
@@ -231,6 +246,22 @@ impl Virtualization {
             return Err(Fault);
         }
         self.vm_cr = VmCr::from_bits((value & !VmCr::LOCKED) | VmCr::LOCKED);
+        Ok(())
+    }
+
+    /// Stores what a write of the host save address leaves behind.
+    ///
+    /// Refused exactly where the machine's register refuses a write — a value
+    /// with any of its low twelve bits set, or one at or above the physical
+    /// address width the guest is shown, which is this processor's own — and
+    /// stored otherwise, zero included. Nothing else happens: the guest is
+    /// told the extension is disabled, so no instruction it can execute ever
+    /// consults the value, and the machine's register is never touched.
+    fn write_host_save(&mut self, value: u64) -> Result<(), Fault> {
+        if !HostSaveAddress::writable(value, processor::physical_address_bits()) {
+            return Err(Fault);
+        }
+        self.host_save = value;
         Ok(())
     }
 }
@@ -354,6 +385,8 @@ enum Hidden {
     VmCr,
     /// The write-only register a lock on it could be lifted through.
     Key,
+    /// The register naming the page the processor swaps host state through.
+    HostSave,
     /// The extended feature register, which holds the enable bit itself.
     Efer,
     /// The page-attribute table, whose guest copy the processor takes from the
@@ -368,6 +401,7 @@ impl Hidden {
         match msr {
             VM_CR => Some(Self::VmCr),
             SVM_KEY => Some(Self::Key),
+            VM_HSAVE_PA => Some(Self::HostSave),
             EFER => Some(Self::Efer),
             IA32_PAT => Some(Self::Pat),
             _ => None,
@@ -386,6 +420,10 @@ const DISABLED: VmCr = VmCr::new().with_lock(true).with_svm_disabled(true);
 /// What a read of the key register answers, which is what a machine whose
 /// firmware armed no key holds.
 const NO_KEY: u64 = 0;
+
+/// What the host save address holds before the guest has written it, which is
+/// what the register holds on a processor coming out of reset.
+const NO_HOST_SAVE: u64 = 0;
 
 /// The bit of the extended feature register that enables the extension, which
 /// the guest never sees and never clears.

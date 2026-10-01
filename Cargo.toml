@@ -16,6 +16,7 @@ members = [
     "crates/inject",
     "crates/ipi",
     "crates/memory",
+    "crates/nested",
     "crates/npt",
     "crates/paging",
     "crates/partition",
@@ -96,6 +97,9 @@ hypercall = { path = "crates/hypercall" }
 inject = { path = "crates/inject" }
 ipi = { path = "crates/ipi" }
 memory = { path = "crates/memory" }
+# A guest running guests of its own: what it is told the extension can do, the
+# registers it programs it through, and whose exit each exit of its guests is.
+nested = { path = "crates/nested" }
 nvme = { path = "crates/drivers/nvme" }
 npt = { path = "crates/npt" }
 paging = { path = "crates/paging" }

@@ -86,7 +86,7 @@ use descriptors::Vector;
 use log::{trace, warn};
 use processor::SvmFeatures;
 use svm::{CleanBits, Event, EventKind, intercept::Intercepts1};
-use vcpu::Vcpu;
+use vcpu::{BlockId, Vcpu};
 use vlapic::Priority;
 
 /// What a guest is owed and what has been done about it, for one processor.
@@ -129,7 +129,7 @@ impl Pending {
     /// because it is not a new interrupt competing on priority — it is one the
     /// guest had already been given and was part-way through taking.
     pub fn harvest(&mut self, vcpu: &mut Vcpu, next_rip: Option<u64>) {
-        let event = vcpu.control().exit_interrupt_info;
+        let event = vcpu.primary_control().exit_interrupt_info;
         if !event.valid() {
             return;
         }
@@ -151,7 +151,7 @@ impl Pending {
     /// Whether replaying this interrupted event needs its following address.
     #[must_use]
     pub fn needs_next_rip(vcpu: &Vcpu) -> bool {
-        let event = vcpu.control().exit_interrupt_info;
+        let event = vcpu.primary_control().exit_interrupt_info;
         event.valid()
             && (event.kind() == EventKind::Software
                 || (event.kind() == EventKind::Exception
@@ -172,7 +172,7 @@ impl Pending {
             .take()
             .map(|interrupted| interrupted.event)
             .or_else(|| {
-                let injected = vcpu.control().event_injection;
+                let injected = vcpu.primary_control().event_injection;
                 injected.valid().then_some(injected)
             });
         if let Some(previous) = previous {
@@ -180,8 +180,8 @@ impl Pending {
                 Combined::Event(combined) => Self::inject(vcpu, combined),
                 Combined::Shutdown => {
                     self.shutdown = true;
-                    vcpu.control_mut().event_injection = Event::none();
-                    vcpu.soil(CleanBits::INTERRUPT);
+                    vcpu.primary_control_mut().event_injection = Event::none();
+                    vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
                 }
             }
             return;
@@ -207,14 +207,19 @@ impl Pending {
     /// An event that wins before the return executes therefore cannot open the
     /// NMI window early.
     pub fn intercepted_iret(&mut self, vcpu: &mut Vcpu) {
-        self.awaiting_iret = Some(vcpu.save().rip);
-        vcpu.control_mut().intercept_1.remove(Intercepts1::IRET);
-        vcpu.soil(CleanBits::INTERCEPTS);
+        self.awaiting_iret = Some(vcpu.primary_save().rip);
+        vcpu.primary_control_mut()
+            .intercept_1
+            .remove(Intercepts1::IRET);
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
     }
 
     /// Finishes a return whose execution a later exit has proved.
     pub fn complete_iret(&mut self, vcpu: &Vcpu) {
-        if self.awaiting_iret.is_some_and(|rip| vcpu.save().rip != rip) {
+        if self
+            .awaiting_iret
+            .is_some_and(|rip| vcpu.primary_save().rip != rip)
+        {
             self.awaiting_iret = None;
             self.nmi_blocked = false;
         }
@@ -241,7 +246,7 @@ impl Pending {
         self.nmi_blocked = false;
         self.awaiting_iret = None;
         self.shutdown = false;
-        let control = vcpu.control_mut();
+        let control = vcpu.primary_control_mut();
         control.event_injection = Event::none();
         control.interrupt_control = control
             .interrupt_control
@@ -252,7 +257,10 @@ impl Pending {
         control
             .intercept_1
             .remove(Intercepts1::VINTR | Intercepts1::IRET);
-        vcpu.soil(CleanBits::INTERRUPT | CleanBits::INTERCEPTS);
+        vcpu.soil_block(
+            BlockId::Primary,
+            CleanBits::INTERRUPT | CleanBits::INTERCEPTS,
+        );
     }
 
     /// Whether anything at all is owed, which is what decides whether a guest
@@ -320,7 +328,7 @@ impl Pending {
         // An injection field that still holds a valid event means the last
         // entry never happened — the processor refused the control block, or
         // the exit came before delivery. Overwriting it would lose that event.
-        if vcpu.control().event_injection.valid() {
+        if vcpu.primary_control().event_injection.valid() {
             trace!("inject: the injection field still holds a valid event; nothing new goes in");
             return Injected::Nothing;
         }
@@ -354,8 +362,8 @@ impl Pending {
 
     /// Puts an event where the processor will take it on the next entry.
     fn inject(vcpu: &mut Vcpu, event: Event) {
-        vcpu.control_mut().event_injection = event;
-        vcpu.soil(CleanBits::INTERRUPT);
+        vcpu.primary_control_mut().event_injection = event;
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
     }
 
     /// Whether a non-maskable interrupt may go in now.
@@ -365,11 +373,14 @@ impl Pending {
     /// inside one, and whether it is in the single-instruction shadow after an
     /// instruction that defers recognition.
     fn nmi_deliverable(&self, vcpu: &Vcpu) -> bool {
-        if vcpu.control().interrupt_state.interrupt_shadow() {
+        if vcpu.primary_control().interrupt_state.interrupt_shadow() {
             return false;
         }
         match self.blocking {
-            Blocking::Virtual => !vcpu.control().interrupt_control.virtual_nmi_masked(),
+            Blocking::Virtual => !vcpu
+                .primary_control()
+                .interrupt_control
+                .virtual_nmi_masked(),
             Blocking::Iret => !self.nmi_blocked,
         }
     }
@@ -386,9 +397,9 @@ impl Pending {
             Blocking::Iret => {
                 self.nmi_blocked = true;
                 self.awaiting_iret = None;
-                let control = vcpu.control_mut();
+                let control = vcpu.primary_control_mut();
                 control.intercept_1 |= Intercepts1::IRET;
-                vcpu.soil(CleanBits::INTERCEPTS);
+                vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
             }
         }
     }
@@ -453,7 +464,7 @@ impl Pending {
                 None => trace!("inject: withdrawing the interrupt window"),
             }
         }
-        let control = vcpu.control_mut();
+        let control = vcpu.primary_control_mut();
         control.interrupt_control = match waiting {
             Some(vector) => control
                 .interrupt_control
@@ -474,7 +485,10 @@ impl Pending {
         if !iret {
             control.intercept_1.remove(Intercepts1::IRET);
         }
-        vcpu.soil(CleanBits::INTERRUPT | CleanBits::INTERCEPTS);
+        vcpu.soil_block(
+            BlockId::Primary,
+            CleanBits::INTERRUPT | CleanBits::INTERCEPTS,
+        );
     }
 }
 
@@ -490,7 +504,7 @@ impl Interrupted {
     /// Restores the event and the following address software delivery needs.
     fn inject(self, vcpu: &mut Vcpu) {
         if let Some(next_rip) = self.next_rip {
-            vcpu.control_mut().next_rip = next_rip;
+            vcpu.primary_control_mut().next_rip = next_rip;
         }
         Pending::inject(vcpu, self.event);
     }
@@ -577,14 +591,14 @@ pub enum Injected {
 /// the guest takes, so reading it says exactly what it looks like it says.
 #[must_use]
 pub fn window_open(vcpu: &Vcpu) -> bool {
-    let state = vcpu.control().interrupt_state;
+    let state = vcpu.primary_control().interrupt_state;
     // The single-instruction window after `STI` or a move to the stack segment,
     // during which the processor recognizes nothing. Injecting here delivers an
     // interrupt the guest arranged not to take.
     if state.interrupt_shadow() {
         return false;
     }
-    vcpu.save().rflags & INTERRUPT_FLAG != 0
+    vcpu.primary_save().rflags & INTERRUPT_FLAG != 0
 }
 
 /// Whether a guest that has halted would take a maskable interrupt.
@@ -596,7 +610,7 @@ pub fn window_open(vcpu: &Vcpu) -> bool {
 /// read the shadow here would leave such a guest asleep for good.
 #[must_use]
 pub fn interrupts_unmasked(vcpu: &Vcpu) -> bool {
-    vcpu.save().rflags & INTERRUPT_FLAG != 0
+    vcpu.primary_save().rflags & INTERRUPT_FLAG != 0
 }
 
 /// The vector this block's interrupt window is armed for, or `None` if none is.
@@ -608,7 +622,7 @@ pub fn interrupts_unmasked(vcpu: &Vcpu) -> bool {
 /// fact, because the priority armed beside it is that vector's own — so a
 /// window armed for some other vector is one that has to be rewritten.
 fn armed_for(vcpu: &Vcpu) -> Option<Vector> {
-    let control = vcpu.control().interrupt_control;
+    let control = vcpu.primary_control().interrupt_control;
     control
         .virtual_irq_pending()
         .then(|| Vector::new(control.virtual_vector()))
@@ -670,7 +684,7 @@ static UNARMED_ENTRIES: AtomicU32 = AtomicU32::new(0);
 /// idle transition, which is what every hypervisor pays for the same reason.
 pub fn arm(vcpu: &mut Vcpu) {
     let features = processor::svm().map(|svm| svm.features);
-    let control = vcpu.control_mut();
+    let control = vcpu.primary_control_mut();
     control.intercept_1 |= Intercepts1::INTR | Intercepts1::NMI | Intercepts1::HLT;
     control.interrupt_control = control
         .interrupt_control
@@ -682,7 +696,10 @@ pub fn arm(vcpu: &mut Vcpu) {
             .with_virtual_gif_enable(true)
             .with_virtual_nmi_enable(true);
     }
-    vcpu.soil(CleanBits::INTERCEPTS | CleanBits::INTERRUPT);
+    vcpu.soil_block(
+        BlockId::Primary,
+        CleanBits::INTERCEPTS | CleanBits::INTERRUPT,
+    );
 }
 
 /// How the window during which a guest takes no further non-maskable interrupt

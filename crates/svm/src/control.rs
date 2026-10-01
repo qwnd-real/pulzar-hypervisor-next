@@ -37,7 +37,7 @@ use crate::{
     exit::ExitCode,
     intercept::{
         ControlRegisterIntercepts, DebugRegisterIntercepts, ErapControl, ExceptionIntercepts,
-        Intercepts1, Intercepts2, Intercepts3, TlbControl,
+        InterceptBitmap, Intercepts1, Intercepts2, Intercepts3, TlbControl,
     },
 };
 
@@ -257,6 +257,20 @@ impl ControlArea {
             reserved_0x170: [0; 0x270],
             host: [0; HOST_BYTES],
         }
+    }
+
+    /// Every intercept this control area asks for, as one bitmap indexed by
+    /// exit code.
+    #[must_use]
+    pub const fn intercept_bitmap(&self) -> InterceptBitmap {
+        InterceptBitmap::from_vectors(
+            self.intercept_control_registers,
+            self.intercept_debug_registers,
+            self.intercept_exceptions,
+            self.intercept_1,
+            self.intercept_2,
+            self.intercept_3,
+        )
     }
 
     /// The instruction bytes the processor managed to fetch.

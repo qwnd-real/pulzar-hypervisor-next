@@ -332,15 +332,8 @@ pub(crate) fn checked_address(
         operand,
     })?;
     let linear = linear(guest.addressing(), segment, offset);
-    crate::segment::check(
-        cpu.save(),
-        segment,
-        offset,
-        linear,
-        width,
-        direction.access(),
-    )
-    .map_err(EmulateError::Fault)?;
+    crate::segment::check(cpu, segment, offset, linear, width, direction.access())
+        .map_err(EmulateError::Fault)?;
     let last = linear.wrapping_add(width.span() - 1);
     if !guest.addressing().canonical(linear) || !guest.addressing().canonical(last) {
         return Err(EmulateError::Fault(if segment == Segment::Ss {

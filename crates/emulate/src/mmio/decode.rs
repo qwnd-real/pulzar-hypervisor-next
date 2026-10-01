@@ -186,7 +186,7 @@ fn fetch(
         linear & u64::from(u32::MAX)
     };
     crate::segment::check(
-        cpu.save(),
+        cpu,
         Segment::Cs,
         offset,
         linear,
@@ -476,7 +476,7 @@ mod tests {
             assert_eq!(memory.fetches(), [0x1000]);
             assert_eq!(
                 crate::segment::check(
-                    machine.save(),
+                    &machine,
                     Segment::Cs,
                     0x1000,
                     0x1000,

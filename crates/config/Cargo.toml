@@ -10,5 +10,10 @@ publish.workspace = true
 # transform that consumes it, so the key and what it keys live together.
 spoof = { workspace = true }
 
+[features]
+# Lets the guest run guests of its own. Off until it has been validated
+# against every guest it has to support.
+nested = []
+
 [lints]
 workspace = true

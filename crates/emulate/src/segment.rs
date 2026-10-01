@@ -8,25 +8,19 @@ use memory::{Access, Segment};
 use svm::SaveArea;
 use x86_64::registers::{control::Cr0Flags, model_specific::EferFlags, rflags::RFlags};
 
-use crate::{plan::Fault, value::Width};
+use crate::{machine::Cpu, plan::Fault, value::Width};
 
 /// Validates the requested span before translation or device side effects.
 pub(crate) fn check(
-    save: &SaveArea,
+    cpu: &impl Cpu,
     segment: Segment,
     offset: u64,
     linear: u64,
     width: Width,
     access: Access,
 ) -> Result<(), Fault> {
-    let cached = match segment {
-        Segment::Es => &save.es,
-        Segment::Cs => &save.cs,
-        Segment::Ss => &save.ss,
-        Segment::Ds => &save.ds,
-        Segment::Fs => &save.fs,
-        Segment::Gs => &save.gs,
-    };
+    let save = cpu.save();
+    let cached = cpu.segment(segment);
     let fault = || {
         if segment == Segment::Ss {
             Fault::stack()
@@ -96,6 +90,18 @@ pub(crate) fn check(
     Ok(())
 }
 
+/// The cached register a segment names, as a save area holds it.
+pub(crate) const fn cached(save: &SaveArea, segment: Segment) -> &svm::Segment {
+    match segment {
+        Segment::Es => &save.es,
+        Segment::Cs => &save.cs,
+        Segment::Ss => &save.ss,
+        Segment::Ds => &save.ds,
+        Segment::Fs => &save.fs,
+        Segment::Gs => &save.gs,
+    }
+}
+
 /// The segment-type bit distinguishing executable code from data.
 const EXECUTABLE: u8 = 1 << 3;
 /// The data-segment type bit selecting a lower, rather than upper, limit.
@@ -143,14 +149,7 @@ mod tests {
                 (maximum + 1, Width::Byte, Err(Fault::protection())),
             ] {
                 assert_eq!(
-                    check(
-                        machine.save(),
-                        Segment::Ds,
-                        offset,
-                        offset,
-                        width,
-                        Access::Read
-                    ),
+                    check(&machine, Segment::Ds, offset, offset, width, Access::Read),
                     expected
                 );
             }
@@ -159,7 +158,14 @@ mod tests {
 
     #[test]
     fn ordinary_sixty_four_bit_segments_ignore_cached_null_type_and_limit_fields() {
-        let machine = Machine::long_mode();
+        let mut machine = Machine::long_mode();
+        let save = machine.save_mut();
+        save.es = svm::Segment::null();
+        save.ss = svm::Segment::null();
+        save.ds = svm::Segment::null();
+        save.fs = svm::Segment::null();
+        save.gs = svm::Segment::null();
+        save.cs.limit = 0;
         for segment in [
             Segment::Es,
             Segment::Cs,
@@ -168,15 +174,15 @@ mod tests {
             Segment::Fs,
             Segment::Gs,
         ] {
-            let mut save = *machine.save();
-            save.es = svm::Segment::null();
-            save.ss = svm::Segment::null();
-            save.ds = svm::Segment::null();
-            save.fs = svm::Segment::null();
-            save.gs = svm::Segment::null();
-            save.cs.limit = 0;
             assert_eq!(
-                check(&save, segment, 0x1000, 0x1000, Width::Quad, Access::Write),
+                check(
+                    &machine,
+                    segment,
+                    0x1000,
+                    0x1000,
+                    Width::Quad,
+                    Access::Write
+                ),
                 Ok(())
             );
         }
@@ -189,7 +195,7 @@ mod tests {
             machine.save_mut().ds.limit = 0x1000;
             assert_eq!(
                 check(
-                    machine.save(),
+                    &machine,
                     Segment::Ds,
                     0x1001,
                     0x1001,
@@ -210,48 +216,20 @@ mod tests {
         machine.save_mut().gs.limit = 0x1000;
         let at = super::TOP_FOUR_GIB + 0x1000;
         assert_eq!(
-            check(
-                machine.save(),
-                Segment::Ds,
-                at,
-                at,
-                Width::Byte,
-                Access::Read
-            ),
+            check(&machine, Segment::Ds, at, at, Width::Byte, Access::Read),
             Ok(())
         );
         assert_eq!(
-            check(
-                machine.save(),
-                Segment::Ds,
-                at,
-                at,
-                Width::Word,
-                Access::Read
-            ),
+            check(&machine, Segment::Ds, at, at, Width::Word, Access::Read),
             Err(Fault::protection())
         );
         assert_eq!(
-            check(
-                machine.save(),
-                Segment::Gs,
-                at,
-                at,
-                Width::Word,
-                Access::Read
-            ),
+            check(&machine, Segment::Gs, at, at, Width::Word, Access::Read),
             Ok(())
         );
         machine.save_mut().cpl = 0;
         assert_eq!(
-            check(
-                machine.save(),
-                Segment::Ds,
-                at,
-                at,
-                Width::Word,
-                Access::Read
-            ),
+            check(&machine, Segment::Ds, at, at, Width::Word, Access::Read),
             Ok(())
         );
     }

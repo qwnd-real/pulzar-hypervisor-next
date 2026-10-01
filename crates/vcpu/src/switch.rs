@@ -19,6 +19,18 @@
 //! What is left is fourteen general-purpose registers, and they are all this
 //! code moves.
 //!
+//! # Two control blocks, one of them always the same
+//!
+//! The block `VMRUN` enters need not be the block `VMLOAD` and `VMSAVE` name. A
+//! virtual processor may run its guest's own guest through a second block, and
+//! what the two instructions carry — `FS`, `GS`, `TR`, `LDTR` and the
+//! system-call registers — is not swapped by entering that guest either:
+//! architecturally it is one set of registers, belonging to whichever level is
+//! running. So it lives in the virtual processor's own block whichever
+//! block is entered, and only `VMRUN` is pointed elsewhere. The block to enter
+//! is a field of [`Block`] beside the snapshot, and costs four stack
+//! operations per exit on a line the switch already owns.
+//!
 //! # Why the host's own `VMSAVE` is missing
 //!
 //! `#VMEXIT` restores the host's segment *selectors* but not `FS`, `GS`, `TR`
@@ -106,9 +118,10 @@ const CACHE_LINE: usize = 64;
 ///
 /// Aligned to a cache line and no larger than two, so the switch's fourteen
 /// stores reach as few lines as they can and nothing else a virtual processor
-/// holds shares one of them. The snapshot address then costs no line of its
-/// own: it sits in what would otherwise be the padding after the fourteenth
-/// register, in the second of the two lines the stores have already brought in.
+/// holds shares one of them. The snapshot address and the block to enter then
+/// cost no line of their own: they sit in what would otherwise be the padding
+/// after the fourteenth register, in the second of the two lines the stores
+/// have already brought in.
 #[derive(Clone, Copy, Debug)]
 #[repr(C, align(64))]
 pub(crate) struct Block {
@@ -121,20 +134,31 @@ pub(crate) struct Block {
     ///
     /// [`Host::install`]: crate::Host::install
     snapshot: u64,
+    /// Physical address of the control block `VMRUN` enters: the virtual
+    /// processor's own, or another block it runs instead.
+    ///
+    /// Held as a plain quadword because the switch pushes it as one.
+    vmrun_target: u64,
 }
 
 impl Block {
-    /// A block of zeroed registers that will restore `snapshot` on the way out
-    /// of every guest entered through it.
-    pub(crate) const fn new(snapshot: PhysAddr) -> Self {
+    /// A block of zeroed registers that will enter `target` and restore
+    /// `snapshot` on the way out of every guest entered through it.
+    pub(crate) const fn new(snapshot: PhysAddr, target: PhysAddr) -> Self {
         Self {
             registers: Registers::zeroed(),
             snapshot: snapshot.as_u64(),
+            vmrun_target: target.as_u64(),
         }
+    }
+
+    /// Makes `target` the control block the next entry runs.
+    pub(crate) const fn set_vmrun_target(&mut self, target: PhysAddr) {
+        self.vmrun_target = target.as_u64();
     }
 }
 
-/// Runs the guest a control block describes until it exits.
+/// Runs the guest the block's target describes until it exits.
 ///
 /// Returns when the guest has stopped and the host's state is back, with the
 /// global interrupt flag set — so a physical interrupt that arrived while the
@@ -143,15 +167,18 @@ impl Block {
 ///
 /// # Safety
 ///
-/// `guest` must be the physical address of a page-aligned, write-back control
-/// block whose state passes the processor's entry checks, and `block` must
-/// carry the physical address of a control block a `VMSAVE` has been performed
-/// into on *this* processor. The register half of `block` is overwritten
-/// entirely.
+/// `primary` must be the physical address of the virtual processor's own
+/// page-aligned, write-back control block, which `VMLOAD` and `VMSAVE` name on
+/// the way in and out. The block's target must be either that same block or
+/// another page-aligned, write-back control block of the same virtual
+/// processor, and whichever it is must hold state that passes the processor's
+/// entry checks. `block` must carry the physical address of a control block a
+/// `VMSAVE` has been performed into on *this* processor. The register half of
+/// `block` is overwritten entirely.
 ///
 /// The extension must be enabled in the extended feature register and the host
 /// state-save address must have been programmed, both on this processor. The
-/// caller must also not have entered this control block on another processor
+/// caller must also not have entered either control block on another processor
 /// since it was last entered here, nor moved it, without having first cleared
 /// its clean field: the processor identifies its cached copy by the block's
 /// physical address alone.
@@ -162,28 +189,34 @@ impl Block {
 /// `RAX` is the pivot of the whole sequence. It is the operand `VMLOAD`,
 /// `VMRUN` and `VMSAVE` all take, and it is the one general-purpose register
 /// the hardware carries itself — so the guest's value goes to the control block
-/// on the way out and the host's comes back, which means the `VMSAVE` after the
-/// exit already has its operand without anything being reloaded.
+/// on the way out and the host's comes back. The host's is whichever block was
+/// entered, which need not be the one `VMSAVE` names, so both addresses ride on
+/// the stack across the guest and each is popped into `RAX` just before the
+/// instruction that takes it.
 #[expect(
     clippy::inline_always,
     reason = "being in the caller's frame is the whole point: out of line this regains the call, \
               the return that mispredicts after every guest, and the eight preserved registers"
 )]
 #[inline(always)]
-pub(crate) unsafe fn enter(block: &mut Block, guest: PhysAddr) {
+pub(crate) unsafe fn enter(block: &mut Block, primary: PhysAddr) {
     // SAFETY: the caller guarantees every precondition the switch relies on.
     // Every register the guest destroys is declared below except the two the
     // compiler will not accept there — the frame pointer and the base
     // register — and those two are saved and restored by the block itself.
     unsafe {
         asm!(
-            // The two registers that cannot be declared, and then the one value
-            // that has to outlive the guest: the block to store its registers
+            // The two registers that cannot be declared, and then the values
+            // that have to outlive the guest: the block to store its registers
             // into, from which the control block the host's own state comes
-            // back from is reached.
+            // back from is reached; the virtual processor's own control block,
+            // which VMSAVE names after the exit; and the control block VMRUN
+            // enters, read while RCX still addresses the block.
             "push rbp",
             "push rbx",
             "push rcx",
+            "push rax",
+            "push qword ptr [rcx + {VMRUN_TARGET}]",
 
             // The guest's registers. RCX is the block's address and so is
             // loaded last, once nothing else needs it.
@@ -208,12 +241,14 @@ pub(crate) unsafe fn enter(block: &mut Block, guest: PhysAddr) {
             // interrupt flag; VMRUN sets it again as it enters the guest, and
             // #VMEXIT clears it again on the way back.
             "vmload rax",
+            "pop rax",
             "vmrun rax",
             // #VMEXIT resumes here, with the global interrupt flag clear, RSP
-            // as VMRUN found it and RAX back to the guest control block's
-            // address — which is exactly the operand this needs. The guest's
-            // FS, GS, TR and LDTR are still in the processor at this point and
-            // nowhere else.
+            // as VMRUN found it and RAX back to the address of the block it
+            // entered. The guest's FS, GS, TR and LDTR are still in the
+            // processor at this point and nowhere else, and they go to the
+            // virtual processor's own block whichever block was entered.
+            "pop rax",
             "vmsave rax",
 
             // The guest's registers, before the host's own state comes back
@@ -270,8 +305,9 @@ pub(crate) unsafe fn enter(block: &mut Block, guest: PhysAddr) {
             R14 = const offset_of!(Block, registers.r14),
             R15 = const offset_of!(Block, registers.r15),
             SNAPSHOT = const offset_of!(Block, snapshot),
+            VMRUN_TARGET = const offset_of!(Block, vmrun_target),
 
-            inout("rax") guest.as_u64() => _,
+            inout("rax") primary.as_u64() => _,
             inout("rcx") core::ptr::from_mut(block) => _,
             out("rdx") _,
             out("rsi") _,
@@ -324,4 +360,9 @@ const _: () = assert!(
 const _: () = assert!(
     offset_of!(Block, snapshot) >= size_of::<Registers>(),
     "the snapshot must sit past the registers, in what would be padding after them",
+);
+const _: () = assert!(
+    offset_of!(Block, vmrun_target) >= size_of::<Registers>()
+        && offset_of!(Block, vmrun_target) < 2 * CACHE_LINE,
+    "the block to enter must sit past the registers, in the second line the stores bring in",
 );

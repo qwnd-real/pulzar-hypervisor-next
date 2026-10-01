@@ -631,8 +631,8 @@ fn virtualize(space: &mut AddressSpace) -> Result<Vcpu, CoreError> {
     host.describe("core");
 
     let mut vcpu = partition.attach(host, space)?;
-    vcpu.control_mut().intercept_1 |= Intercepts1::CPUID | Intercepts1::INVLPGA;
-    vcpu.control_mut().intercept_2 = vcpu.control().intercept_2.with_flags(
+    vcpu.primary_control_mut().intercept_1 |= Intercepts1::CPUID | Intercepts1::INVLPGA;
+    vcpu.primary_control_mut().intercept_2 = vcpu.primary_control().intercept_2.with_flags(
         Intercepts2Flags::VMMCALL
             | Intercepts2Flags::VMLOAD
             | Intercepts2Flags::VMSAVE
@@ -667,10 +667,10 @@ fn virtualize(space: &mut AddressSpace) -> Result<Vcpu, CoreError> {
 /// refuses to enter a guest — guest use of the extension is intercepted and
 /// hidden from `CPUID` regardless, so nothing comes of the guest seeing it.
 fn seed(vcpu: &mut Vcpu, firmware: &FirmwareContext, entry: PhysAddr) {
-    *vcpu.save_mut() = firmware.cpu;
-    vcpu.save_mut().rip = entry.as_u64();
-    vcpu.save_mut().rsp &= !(CALL_STACK_ALIGN - 1);
-    vcpu.save_mut().efer |= EFER_SVME;
+    *vcpu.primary_save_mut() = firmware.cpu;
+    vcpu.primary_save_mut().rip = entry.as_u64();
+    vcpu.primary_save_mut().rsp &= !(CALL_STACK_ALIGN - 1);
+    vcpu.primary_save_mut().efer |= EFER_SVME;
 }
 
 /// Establishes the timebase from whichever counter the machine turned out to

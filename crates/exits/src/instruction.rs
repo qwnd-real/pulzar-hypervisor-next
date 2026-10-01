@@ -35,7 +35,7 @@ impl Completion {
 /// diagnostic.
 pub(crate) fn failed(vcpu: &mut Vcpu, error: EmulateError, interrupts: &mut Pending) -> Flow {
     if let Some(fault) = error.guest_fault() {
-        return crate::nested::raise(vcpu, fault, interrupts);
+        return crate::npf::raise(vcpu, fault, interrupts);
     }
     error!(
         "exits: could not decode instruction at {:#x}: {error}",

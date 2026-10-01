@@ -34,6 +34,14 @@ use core::fmt::{self, Debug, Display, Formatter};
 
 use descriptors::Vector;
 
+use crate::{
+    ControlArea,
+    intercept::{
+        ControlRegisterIntercepts, DebugRegisterIntercepts, ExceptionIntercepts, Intercepts1,
+        Intercepts2, Intercepts2Flags, Intercepts3,
+    },
+};
+
 /// Why a guest stopped.
 ///
 /// The value the processor writes into the control block. Comparisons against
@@ -57,6 +65,13 @@ const WRITE_DR_BASE: u64 = 0x030;
 const EXCEPTION_BASE: u64 = 0x040;
 /// First code reporting a control-register write that has already happened.
 const WRITE_CR_TRAP_BASE: u64 = 0x090;
+
+/// The first code with no intercept bit of its own. Every code below it is the
+/// position of its intercept in the six vectors laid end to end.
+const INTERCEPTED_CODES: u64 = 0xC0;
+
+/// Bits in each quadword of that concatenation.
+const WORD_BITS: u64 = u64::BITS as u64;
 
 /// How many registers each indexed range covers.
 const REGISTERS: u64 = 16;
@@ -344,6 +359,22 @@ impl ExitCode {
             }
             _ => return None,
         })
+    }
+
+    /// Where this code's intercept is in an [`InterceptBitmap`]: which of its
+    /// three quadwords, and the mask of the bit within it.
+    ///
+    /// `None` for every code from `0xC0` up — nested page faults, the
+    /// interrupt controller's two exits and the negative codes among them —
+    /// none of which is asked for through the intercept vectors.
+    ///
+    /// [`InterceptBitmap`]: crate::intercept::InterceptBitmap
+    #[must_use]
+    pub const fn index(self) -> Option<(usize, u64)> {
+        if self.0 >= INTERCEPTED_CODES {
+            return None;
+        }
+        Some(((self.0 / WORD_BITS) as usize, 1 << (self.0 % WORD_BITS)))
     }
 
     /// The code as the control block holds it.
@@ -721,3 +752,211 @@ const _: () = assert!(
     ExitCode::exception(Vector::new(32)).is_none(),
     "a vector that is not an exception has no exit code",
 );
+
+/// Whether a control area's intercepts, laid out as one bitmap, set exactly
+/// the bit `code` names and nothing else.
+///
+/// What every assertion below is built on: a control area with one intercept
+/// set must report that intercept's exit and no other.
+const fn reports(code: ExitCode, control: &ControlArea) -> bool {
+    let words = control.intercept_bitmap().words();
+    let Some((word, bit)) = code.index() else {
+        return false;
+    };
+    let mut index = 0;
+    while index < words.len() {
+        let expected = if index == word { bit } else { 0 };
+        if words[index] != expected {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The named codes of the first instruction vector, in bit order.
+const FIRST_VECTOR: [(ExitCode, Intercepts1); 32] = [
+    (ExitCode::INTR, Intercepts1::INTR),
+    (ExitCode::NMI, Intercepts1::NMI),
+    (ExitCode::SMI, Intercepts1::SMI),
+    (ExitCode::INIT, Intercepts1::INIT),
+    (ExitCode::VINTR, Intercepts1::VINTR),
+    (ExitCode::CR0_SEL_WRITE, Intercepts1::SELECTIVE_CR0_WRITE),
+    (ExitCode::IDTR_READ, Intercepts1::READ_IDTR),
+    (ExitCode::GDTR_READ, Intercepts1::READ_GDTR),
+    (ExitCode::LDTR_READ, Intercepts1::READ_LDTR),
+    (ExitCode::TR_READ, Intercepts1::READ_TR),
+    (ExitCode::IDTR_WRITE, Intercepts1::WRITE_IDTR),
+    (ExitCode::GDTR_WRITE, Intercepts1::WRITE_GDTR),
+    (ExitCode::LDTR_WRITE, Intercepts1::WRITE_LDTR),
+    (ExitCode::TR_WRITE, Intercepts1::WRITE_TR),
+    (ExitCode::RDTSC, Intercepts1::RDTSC),
+    (ExitCode::RDPMC, Intercepts1::RDPMC),
+    (ExitCode::PUSHF, Intercepts1::PUSHF),
+    (ExitCode::POPF, Intercepts1::POPF),
+    (ExitCode::CPUID, Intercepts1::CPUID),
+    (ExitCode::RSM, Intercepts1::RSM),
+    (ExitCode::IRET, Intercepts1::IRET),
+    (ExitCode::SWINT, Intercepts1::INTN),
+    (ExitCode::INVD, Intercepts1::INVD),
+    (ExitCode::PAUSE, Intercepts1::PAUSE),
+    (ExitCode::HLT, Intercepts1::HLT),
+    (ExitCode::INVLPG, Intercepts1::INVLPG),
+    (ExitCode::INVLPGA, Intercepts1::INVLPGA),
+    (ExitCode::IOIO, Intercepts1::IOIO_PROT),
+    (ExitCode::MSR, Intercepts1::MSR_PROT),
+    (ExitCode::TASK_SWITCH, Intercepts1::TASK_SWITCH),
+    (ExitCode::FERR_FREEZE, Intercepts1::FERR_FREEZE),
+    (ExitCode::SHUTDOWN, Intercepts1::SHUTDOWN),
+];
+
+/// The named codes of the second instruction vector's flag half, in bit order.
+const SECOND_VECTOR: [(ExitCode, Intercepts2Flags); 16] = [
+    (ExitCode::VMRUN, Intercepts2Flags::VMRUN),
+    (ExitCode::VMMCALL, Intercepts2Flags::VMMCALL),
+    (ExitCode::VMLOAD, Intercepts2Flags::VMLOAD),
+    (ExitCode::VMSAVE, Intercepts2Flags::VMSAVE),
+    (ExitCode::STGI, Intercepts2Flags::STGI),
+    (ExitCode::CLGI, Intercepts2Flags::CLGI),
+    (ExitCode::SKINIT, Intercepts2Flags::SKINIT),
+    (ExitCode::RDTSCP, Intercepts2Flags::RDTSCP),
+    (ExitCode::ICEBP, Intercepts2Flags::ICEBP),
+    (ExitCode::WBINVD, Intercepts2Flags::WBINVD),
+    (ExitCode::MONITOR, Intercepts2Flags::MONITOR),
+    (ExitCode::MWAIT, Intercepts2Flags::MWAIT),
+    (ExitCode::MWAIT_ARMED, Intercepts2Flags::MWAIT_ARMED),
+    (ExitCode::XSETBV, Intercepts2Flags::XSETBV),
+    (ExitCode::RDPRU, Intercepts2Flags::RDPRU),
+    (ExitCode::EFER_WRITE_TRAP, Intercepts2Flags::EFER_WRITE_TRAP),
+];
+
+/// The named codes of the third instruction vector, in bit order.
+const THIRD_VECTOR: [(ExitCode, Intercepts3); 7] = [
+    (ExitCode::INVLPGB, Intercepts3::INVLPGB),
+    (ExitCode::INVLPGB_ILLEGAL, Intercepts3::INVLPGB_ILLEGAL),
+    (ExitCode::INVPCID, Intercepts3::INVPCID),
+    (ExitCode::MCOMMIT, Intercepts3::MCOMMIT),
+    (ExitCode::TLBSYNC, Intercepts3::TLBSYNC),
+    (ExitCode::BUS_LOCK, Intercepts3::BUS_LOCK),
+    (ExitCode::IDLE_HLT, Intercepts3::IDLE_HLT),
+];
+
+const _: () = {
+    let mut index = 0;
+    while index < FIRST_VECTOR.len() {
+        let (code, flag) = FIRST_VECTOR[index];
+        let mut control = ControlArea::zeroed();
+        control.intercept_1 = flag;
+        assert!(
+            reports(code, &control),
+            "every code of the first instruction vector is its intercept's bit",
+        );
+        index += 1;
+    }
+    let mut index = 0;
+    while index < SECOND_VECTOR.len() {
+        let (code, flag) = SECOND_VECTOR[index];
+        let mut control = ControlArea::zeroed();
+        control.intercept_2 = Intercepts2::from_flags(flag);
+        assert!(
+            reports(code, &control),
+            "every code of the second instruction vector is its intercept's bit",
+        );
+        index += 1;
+    }
+    let mut index = 0;
+    while index < THIRD_VECTOR.len() {
+        let (code, flag) = THIRD_VECTOR[index];
+        let mut control = ControlArea::zeroed();
+        control.intercept_3 = flag;
+        assert!(
+            reports(code, &control),
+            "every code of the third instruction vector is its intercept's bit",
+        );
+        index += 1;
+    }
+};
+const _: () = {
+    let mut register = 0;
+    while register < 16 {
+        let mut control = ControlArea::zeroed();
+        control.intercept_control_registers = ControlRegisterIntercepts::EMPTY.with_read(register);
+        assert!(
+            reports(ExitCode::read_control_register(register), &control),
+            "a control register read code is its intercept's bit",
+        );
+        control.intercept_control_registers = ControlRegisterIntercepts::EMPTY.with_write(register);
+        assert!(
+            reports(ExitCode::write_control_register(register), &control),
+            "a control register write code is its intercept's bit",
+        );
+        control.intercept_control_registers = ControlRegisterIntercepts::EMPTY;
+        control.intercept_debug_registers = DebugRegisterIntercepts::EMPTY.with_read(register);
+        assert!(
+            reports(ExitCode::read_debug_register(register), &control),
+            "a debug register read code is its intercept's bit",
+        );
+        control.intercept_debug_registers = DebugRegisterIntercepts::EMPTY.with_write(register);
+        assert!(
+            reports(ExitCode::write_debug_register(register), &control),
+            "a debug register write code is its intercept's bit",
+        );
+        control.intercept_debug_registers = DebugRegisterIntercepts::EMPTY;
+        control.intercept_2 = Intercepts2::EMPTY.with_write_trap(register);
+        assert!(
+            reports(ExitCode::write_control_register_trap(register), &control),
+            "a control register write trap code is its intercept's bit",
+        );
+        register += 1;
+    }
+    let mut vector = 0;
+    while (vector as u64) < EXCEPTIONS {
+        let mut control = ControlArea::zeroed();
+        control.intercept_exceptions = ExceptionIntercepts::EMPTY.with(Vector::new(vector));
+        let Some(code) = ExitCode::exception(Vector::new(vector)) else {
+            panic!("every vector below thirty-two is an exception");
+        };
+        assert!(
+            reports(code, &control),
+            "an exception code is its intercept's bit",
+        );
+        vector += 1;
+    }
+};
+const _: () = assert!(
+    ExitCode::from_bits(INTERCEPTED_CODES - 1).index().is_some()
+        && ExitCode::from_bits(INTERCEPTED_CODES).index().is_none()
+        && ExitCode::NPF.index().is_none()
+        && ExitCode::INVALID.index().is_none(),
+    "exactly the codes below 0xC0 have an intercept bit",
+);
+
+#[cfg(test)]
+mod tests {
+    //! A nested page fault reported to a guest that runs guests of its own is
+    //! built here rather than copied from the processor, so the positions its
+    //! builder writes are pinned against the architecture's table.
+
+    use super::NestedPageFault;
+
+    /// The access bits at 0 through 4, the two phase bits at 32 and 33, and the
+    /// shadow-stack page bit at 37 (APM Vol. 2, §15.25.6).
+    #[test]
+    fn the_builder_writes_the_positions_the_architecture_defines() {
+        for (fault, bit) in [
+            (NestedPageFault::new().with_present(true), 0),
+            (NestedPageFault::new().with_write(true), 1),
+            (NestedPageFault::new().with_user(true), 2),
+            (NestedPageFault::new().with_reserved_bit(true), 3),
+            (NestedPageFault::new().with_instruction_fetch(true), 4),
+            (NestedPageFault::new().with_final_address(true), 32),
+            (NestedPageFault::new().with_page_table_walk(true), 33),
+            (
+                NestedPageFault::new().with_supervisor_shadow_stack(true),
+                37,
+            ),
+        ] {
+            assert_eq!(fault.into_bits(), 1 << bit);
+        }
+    }
+}

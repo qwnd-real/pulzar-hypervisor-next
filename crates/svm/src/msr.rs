@@ -432,6 +432,24 @@ impl HostSaveAddress {
     pub const fn into_bits(self) -> u64 {
         self.0.as_u64()
     }
+
+    /// Whether the register takes a write of `value` on a processor that
+    /// implements `physical_bits` bits of physical address.
+    ///
+    /// The architecture's own rule for the `WRMSR`, which is narrower than
+    /// what [`HostSaveAddress::new`] holds: a value with any of its low twelve
+    /// bits set faults, and so does one at or above the implemented width, but
+    /// zero is written without complaint — it is the later attempt to enter a
+    /// guest that refuses it. So this is what a write that a hypervisor answers
+    /// on a guest's behalf is judged by, where `new` is what this hypervisor's
+    /// own value is held to.
+    #[must_use]
+    pub const fn writable(value: u64, physical_bits: u8) -> bool {
+        // A processor implementing all sixty-four would leave nothing above,
+        // and the shift itself would be undefined.
+        value.is_multiple_of(HOST_SAVE_ALIGN)
+            && (physical_bits as u32 >= u64::BITS || value >> physical_bits == 0)
+    }
 }
 
 /// The boundary a host state-save area must begin on, which is the size of the
@@ -603,6 +621,14 @@ const fn narrow(ratio: u128) -> u64 {
     ratio as u64
 }
 
+const _: () = assert!(
+    HostSaveAddress::writable(0, 48)
+        && HostSaveAddress::writable(0x0000_FFFF_FFFF_F000, 48)
+        && !HostSaveAddress::writable(0x1000 | 0x800, 48)
+        && !HostSaveAddress::writable(1 << 48, 48)
+        && HostSaveAddress::writable(!0xFFF, 64),
+    "a host save address write is refused for its low twelve bits and the implemented width alone",
+);
 const _: () = assert!(
     TscRatio::ONE.into_bits() == 0x0000_0001_0000_0000,
     "a ratio of one is the integer field set and nothing else",

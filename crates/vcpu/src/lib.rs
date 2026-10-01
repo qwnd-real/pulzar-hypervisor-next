@@ -24,8 +24,9 @@
 //!   extension enabled, a page for the processor to swap host state through,
 //!   and a snapshot of the host state a world switch does not restore by
 //!   itself. Once per processor.
-//! - [`Vcpu`] is one virtual processor: its control block, its registers, and
-//!   the loop.
+//! - [`Vcpu`] is one virtual processor: its control block — and any it enters
+//!   instead, for a guest that runs guests of its own — its registers, and the
+//!   loop.
 //! - [`Registers`] is the fourteen general-purpose registers the architecture
 //!   leaves to the hypervisor, and the complete list of what a world switch has
 //!   to move by hand.
@@ -69,9 +70,12 @@ use thiserror::Error;
 
 pub use crate::{
     host::Host,
-    invalid::{AvicLimits, Invalid},
+    invalid::{AvicLimits, Invalid, Limits},
     registers::{RAX, RSP, Registers},
-    vcpu::{AvicProvision, AvicTables, Flow, Guest, MsrPassthrough, RunPhase, Vcpu},
+    vcpu::{
+        AUXILIARY_BLOCKS, AuxiliarySlot, AvicProvision, AvicTables, BlockId, Flow, Guest,
+        MsrPassthrough, RunPhase, Vcpu, VmloadSet,
+    },
 };
 
 /// Why a processor could not be prepared to run a guest, or why a guest could
@@ -103,6 +107,13 @@ pub enum VcpuError {
     /// The reserved chunk has no frame left for a control block.
     #[error("the reserved chunk has no frame left for a control block")]
     OutOfFrames,
+    /// The virtual processor already has every control block it may enter
+    /// besides its own.
+    #[error("every auxiliary control block of this virtual processor is in use")]
+    NoAuxiliarySlot,
+    /// A control block was named that this virtual processor never added.
+    #[error("the control block named is not one of this virtual processor's")]
+    NoSuchBlock,
     /// The window onto physical memory does not reach a page the processor was
     /// to be given.
     #[error("physical {phys:#x} is outside the window onto physical memory")]
