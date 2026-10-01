@@ -17,6 +17,9 @@
 //! wrong there builds a control block the processor reads differently than it
 //! was written.
 //!
+//! [`implemented()`] is asked the same way, for the bits of `CR4` and the
+//! extended feature register a guest may set: each is a feature of its own.
+//!
 //! [`identity()`] is asked the same way and for the same reason: which
 //! silicon this is decides which of the extension's documented errata apply,
 //! and answering that anywhere else would be a second place computing family,
@@ -37,6 +40,7 @@
 
 #![no_std]
 
+pub mod registers;
 pub mod svm;
 
 use bitflags::bitflags;
@@ -47,7 +51,10 @@ use raw_cpuid::{
 };
 use spin::Once;
 
-pub use crate::svm::{MemoryEncryption, Svm, SvmFeatures, svm};
+pub use crate::{
+    registers::{Implemented, implemented},
+    svm::{MemoryEncryption, Svm, SvmFeatures, svm},
+};
 
 bitflags! {
     /// The processor features pulzar adapts to or refuses to run without.

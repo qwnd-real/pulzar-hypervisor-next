@@ -589,11 +589,7 @@ impl Vcpu {
     /// detail, where this reports the rule.
     #[must_use]
     pub fn validate(&self) -> Option<Invalid> {
-        invalid::check(
-            self.control(),
-            self.save(),
-            Limits::host(self.host.svm().features),
-        )
+        invalid::check(self.control(), self.save(), Limits::host(self.host.svm()))
     }
 
     /// The rule that would make turning the interrupt acceleration on refuse

@@ -70,7 +70,7 @@ use thiserror::Error;
 
 pub use crate::{
     host::Host,
-    invalid::{AvicLimits, Invalid, Limits},
+    invalid::{AvicLimits, Invalid, Limits, check, pdpes},
     registers::{RAX, RSP, Registers},
     vcpu::{
         AUXILIARY_BLOCKS, AuxiliarySlot, AvicProvision, AvicTables, BlockId, Flow, Guest,

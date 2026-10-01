@@ -21,12 +21,14 @@
 //! - [`asid`] is how the address-space identifiers the guest hands its own
 //!   guests become identifiers the processor tags translations with.
 //! - [`svm_insn`] performs the extension's instructions the guest executes
-//!   where the processor does not.
+//!   where the processor does not, `VMRUN` among them.
+//! - [`validate`] is every rule a control block of the guest's has to keep for
+//!   its guest to be entered.
 //!
-//! Every module but the last is a pure function of its inputs: nothing there
-//! reads a register, touches a control block or allocates. Which is what lets
-//! every rule be tested on the host where the rest of the hypervisor cannot
-//! run.
+//! Every module but [`svm_insn`] is a pure function of its inputs: nothing
+//! there reads a register, touches a control block or allocates. Which is what
+//! lets every rule be tested on the host where the rest of the hypervisor
+//! cannot run.
 
 #![no_std]
 
@@ -34,13 +36,15 @@ pub mod advertise;
 pub mod asid;
 pub mod route;
 pub mod svm_insn;
+pub mod validate;
 pub mod virtual_svm;
+mod vmrun;
 
 use memory::MemoryError;
 use partition::{Partition, PartitionError};
 use svm::{CleanBits, intercept::Intercepts2Flags};
 use thiserror::Error;
-use vcpu::{BlockId, Vcpu};
+use vcpu::{AvicLimits, BlockId, Limits, Vcpu};
 
 use crate::{
     advertise::Advertised,
@@ -59,6 +63,9 @@ pub struct Nested {
     svm: VirtualSvm,
     view: Advertised,
     asids: AsidMap,
+    /// What the guest's control blocks are judged against: the machine it is
+    /// shown.
+    limits: Limits,
 }
 
 impl Nested {
@@ -85,10 +92,25 @@ impl Nested {
                 count: block.count(),
             },
         )?;
+        // This machine, but for what the guest is not told of: no hardware
+        // interrupt delivery, the broadcast invalidation's extra operands
+        // announced by a register of the extension's leaf the guest reads as
+        // zero, and only the identifiers it was given.
+        let host = Limits::host(machine);
+        let limits = Limits {
+            avic: AvicLimits {
+                avic: false,
+                x2avic: None,
+            },
+            efer: host.efer & !processor::registers::ENHANCED_TLBI,
+            asids: asids.advertised(),
+            ..host
+        };
         Ok(Self {
             svm: VirtualSvm::new(),
             view: Advertised::new(&machine, asids.advertised()),
             asids,
+            limits,
         })
     }
 

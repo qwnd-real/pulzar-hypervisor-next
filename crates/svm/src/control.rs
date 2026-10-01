@@ -196,6 +196,27 @@ pub struct ControlArea {
 }
 
 impl ControlArea {
+    /// The control area whose bytes, in the order a control block holds them,
+    /// are `bytes` — read the way the processor reads them.
+    ///
+    /// What a control block somebody else wrote is turned into, which may hold
+    /// anything at all. Every field takes whatever bits it is given but one: a
+    /// reserved flush encoding is what the processor carries out as a flush of
+    /// everything, so that is what it becomes, and the field never holds a
+    /// value its type does not have.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8; CONTROL_AREA_BYTES]) -> Self {
+        let mut bytes = *bytes;
+        let flush = core::mem::offset_of!(Self, tlb_control);
+        bytes[flush] = TlbControl::from_bits(bytes[flush]) as u8;
+        // SAFETY: the layout assertions fix the area at exactly these bytes, and
+        // every field but the flush command is an integer, an array of integers,
+        // or a bit-field or flag set over one — so any bit pattern is a valid
+        // value of it. The flush command's byte was just replaced with one of its
+        // own encodings.
+        unsafe { core::mem::transmute::<[u8; CONTROL_AREA_BYTES], Self>(bytes) }
+    }
+
     /// A control area with every byte zero.
     ///
     /// Every reserved byte is zero as the architecture requires, no intercept
@@ -534,7 +555,8 @@ mod tests {
     //! quietly take over the guest's page-table maintenance while the
     //! enable it was meant to be did nothing.
 
-    use super::{InterruptControl, NestedPagingControl};
+    use super::{CONTROL_AREA_BYTES, ControlArea, InterruptControl, NestedPagingControl};
+    use crate::{ExitCode, intercept::TlbControl};
 
     /// The nested-paging word's own two bits, at bits 6 and 7 of 090h
     /// (APM Table B-1).
@@ -608,6 +630,23 @@ mod tests {
                 .with_virtual_nmi_enable(true)
                 .into_bits(),
             1 << 26
+        );
+    }
+
+    #[test]
+    fn a_block_read_from_bytes_keeps_them_but_a_reserved_flush() {
+        let mut bytes = [0; CONTROL_AREA_BYTES];
+        bytes[0x58] = 7;
+        bytes[0x5C] = 0x42;
+        bytes[0x70..0x78].copy_from_slice(&u64::MAX.to_le_bytes());
+        let control = ControlArea::from_bytes(&bytes);
+        assert_eq!(control.asid, 7);
+        assert_eq!(control.tlb_control, TlbControl::FlushAll);
+        assert_eq!(control.exit_code, ExitCode::INVALID);
+        bytes[0x5C] = 3;
+        assert_eq!(
+            ControlArea::from_bytes(&bytes).tlb_control,
+            TlbControl::FlushGuest
         );
     }
 }

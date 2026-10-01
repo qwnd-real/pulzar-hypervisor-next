@@ -113,6 +113,12 @@ impl Firmware {
         }
     }
 
+    /// Whether firmware has handed the machine over: `ExitBootServices`
+    /// succeeded, whether or not the guest has left the portal yet.
+    pub(crate) const fn past_handover(&self) -> bool {
+        matches!(self.stage, Stage::Handed | Stage::Gone)
+    }
+
     /// Acts on one of the portal's notifications.
     ///
     /// # Errors

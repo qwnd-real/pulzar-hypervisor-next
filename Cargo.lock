@@ -790,6 +790,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "descriptors",
+ "log",
  "memory",
  "partition",
  "processor",
@@ -976,6 +977,7 @@ dependencies = [
  "log",
  "raw-cpuid",
  "spin 0.12.2",
+ "x86_64",
 ]
 
 [[package]]

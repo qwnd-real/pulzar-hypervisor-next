@@ -10,6 +10,9 @@ bitflags = { workspace = true }
 log = { workspace = true }
 raw-cpuid = { workspace = true }
 spin = { workspace = true }
+# The names of the feature-switch registers' bits, which are what a feature
+# query answers about.
+x86_64 = { workspace = true }
 
 [lints]
 workspace = true

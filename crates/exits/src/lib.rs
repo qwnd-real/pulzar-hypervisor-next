@@ -364,39 +364,13 @@ impl Exits {
                 &mut self.interrupts,
                 &mut self.census,
             ),
-            ExitCode::VMLOAD | ExitCode::VMSAVE | ExitCode::INVLPGA
-                if let Some(nested) = &mut self.nested =>
-            {
-                extension::operand(vcpu, self.partition, nested, code, &mut self.interrupts)
-            }
-            ExitCode::SKINIT if let Some(nested) = &mut self.nested => extension::bare(
-                vcpu,
-                self.partition,
-                nested,
-                Instruction::Skinit,
-                &mut self.interrupts,
-            ),
-            ExitCode::STGI if let Some(nested) = &mut self.nested => extension::bare(
-                vcpu,
-                self.partition,
-                nested,
-                Instruction::Stgi,
-                &mut self.interrupts,
-            ),
-            ExitCode::CLGI if let Some(nested) = &mut self.nested => extension::bare(
-                vcpu,
-                self.partition,
-                nested,
-                Instruction::Clgi,
-                &mut self.interrupts,
-            ),
             ExitCode::VMRUN
             | ExitCode::VMLOAD
             | ExitCode::VMSAVE
             | ExitCode::STGI
             | ExitCode::CLGI
             | ExitCode::SKINIT
-            | ExitCode::INVLPGA => hidden_svm::refuse(vcpu, &mut self.interrupts),
+            | ExitCode::INVLPGA => self.extension(vcpu, code),
             // Two exits that are answered by the fact of having happened.
             //
             // The first says the guest became willing to take an interrupt: the
@@ -424,6 +398,34 @@ impl Exits {
             return flow;
         }
         Flow::Resume
+    }
+
+    /// Answers one of the extension's instructions: performed for a guest the
+    /// image lets run guests of its own, an invalid opcode for any other, which
+    /// is told the extension is disabled.
+    fn extension(&mut self, vcpu: &mut Vcpu, code: ExitCode) -> Flow {
+        let Some(nested) = &mut self.nested else {
+            return hidden_svm::refuse(vcpu, &mut self.interrupts);
+        };
+        let bare = match code {
+            ExitCode::STGI => Instruction::Stgi,
+            ExitCode::CLGI => Instruction::Clgi,
+            ExitCode::SKINIT => Instruction::Skinit,
+            _ => {
+                // Every processor but the one the guest was entered on joins it
+                // after the hand-over, and has no firmware stage of its own.
+                let handed = self.firmware.as_ref().is_none_or(Firmware::past_handover);
+                return extension::operand(
+                    vcpu,
+                    self.partition,
+                    nested,
+                    code,
+                    handed,
+                    &mut self.interrupts,
+                );
+            }
+        };
+        extension::bare(vcpu, self.partition, nested, bare, &mut self.interrupts)
     }
 
     /// Computes the complete instruction length before any emulated effects.

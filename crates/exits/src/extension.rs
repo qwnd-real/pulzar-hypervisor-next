@@ -23,7 +23,9 @@ use crate::{
 };
 
 /// Answers an instruction of the extension that names an address in the
-/// accumulator: a control block, or for `INVLPGA` a page.
+/// accumulator: a control block, or for `INVLPGA` a page — for `VMRUN` with
+/// the guest past the firmware's hand-over of the machine where `handed` says
+/// so.
 ///
 /// The instruction is decoded rather than taken from the exit code, because
 /// how much of the accumulator its operand is depends on its address size, and
@@ -33,6 +35,7 @@ pub(crate) fn operand(
     partition: &Partition,
     nested: &mut Nested,
     code: ExitCode,
+    handed: bool,
     interrupts: &mut Pending,
 ) -> Flow {
     let decoded = match decode(vcpu, partition) {
@@ -47,6 +50,7 @@ pub(crate) fn operand(
     };
     let address = decoded.address_size.truncate(vcpu.primary_save().rax);
     let instruction = match (code, decoded.operation) {
+        (ExitCode::VMRUN, Operation::Vmrun) => Instruction::Vmrun { address, handed },
         (ExitCode::VMLOAD, Operation::Vmload) => Instruction::Vmload(address),
         (ExitCode::VMSAVE, Operation::Vmsave) => Instruction::Vmsave(address),
         (ExitCode::INVLPGA, Operation::Invlpga) => Instruction::Invlpga {

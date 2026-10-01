@@ -63,6 +63,14 @@ pub enum Instruction {
     Stgi,
     /// `CLGI`, which clears it.
     Clgi,
+    /// `VMRUN` of the control block at a guest physical address.
+    Vmrun {
+        /// The control block's address.
+        address: u64,
+        /// Whether the guest is past the firmware's hand-over of the machine,
+        /// before which no guest of the guest's is entered.
+        handed: bool,
+    },
     /// `INVLPGA`, invalidating the translations of one linear address in one
     /// of the guest's address spaces.
     Invlpga {
@@ -124,6 +132,9 @@ impl Nested {
                     Err(fault) => return Ok(Performed::Raised(fault)),
                 };
                 vmsave(vcpu, partition, block)?;
+            }
+            Instruction::Vmrun { address, handed } => {
+                return self.vmrun(vcpu, partition, address, handed);
             }
             Instruction::Stgi => self.set_gif(vcpu, true),
             Instruction::Clgi => self.set_gif(vcpu, false),
@@ -213,7 +224,7 @@ const fn invalid_opcode() -> Event {
 /// The control block an operand names, or the general protection fault an
 /// operand the architecture refuses earns: one not page aligned, or beyond the
 /// physical address width.
-fn control_block(address: u64) -> Result<PhysAddr, Event> {
+pub(crate) fn control_block(address: u64) -> Result<PhysAddr, Event> {
     let width = processor::physical_address_bits();
     if !address.is_multiple_of(PAGE) || address >> width != 0 {
         return Err(Event::exception_with_code(Vector::GENERAL_PROTECTION, 0));
@@ -254,13 +265,17 @@ fn vmsave(vcpu: &Vcpu, partition: &Partition, block: PhysAddr) -> Result<(), Nes
 }
 
 /// Where in a control block the save area's byte `offset` is.
-const fn saved(offset: usize) -> u64 {
+pub(crate) const fn saved(offset: usize) -> u64 {
     (offset_of!(Vmcb, save) + offset) as u64
 }
 
 /// Reads guest physical memory the way the guest's own access would, with
 /// whatever is not ordinary memory reading as zeroes.
-fn read(partition: &Partition, gpa: PhysAddr, into: &mut [u8]) -> Result<(), NestedError> {
+pub(crate) fn read(
+    partition: &Partition,
+    gpa: PhysAddr,
+    into: &mut [u8],
+) -> Result<(), NestedError> {
     described(partition, gpa, false)?;
     match partition.with_physical(|memory| memory.read(gpa, into)) {
         Ok(()) => Ok(()),
@@ -274,7 +289,7 @@ fn read(partition: &Partition, gpa: PhysAddr, into: &mut [u8]) -> Result<(), Nes
 
 /// Writes guest physical memory the way the guest's own access would, with a
 /// write to whatever is not ordinary memory dropped.
-fn write(partition: &Partition, gpa: PhysAddr, from: &[u8]) -> Result<(), NestedError> {
+pub(crate) fn write(partition: &Partition, gpa: PhysAddr, from: &[u8]) -> Result<(), NestedError> {
     described(partition, gpa, true)?;
     match partition.with_physical(|memory| memory.write(gpa, from)) {
         Ok(Written::Committed | Written::Discarded)
@@ -291,7 +306,11 @@ fn write(partition: &Partition, gpa: PhysAddr, from: &[u8]) -> Result<(), Nested
 /// — or an ordinary page would read as though there were nothing there. A
 /// region this hypervisor answers for is left undescribed, as it always is,
 /// and so is an address beyond the machine.
-fn described(partition: &Partition, gpa: PhysAddr, write: bool) -> Result<(), NestedError> {
+pub(crate) fn described(
+    partition: &Partition,
+    gpa: PhysAddr,
+    write: bool,
+) -> Result<(), NestedError> {
     let access = NestedPageFault::new()
         .with_write(write)
         .with_final_address(true);

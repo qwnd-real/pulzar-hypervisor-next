@@ -20,16 +20,18 @@
 //! would have run, where a miss merely leaves the processor to report what it
 //! was going to report anyway.
 //!
-//! Every check below is therefore one that holds in every mode and on every
-//! processor. Where a rule has a mode-dependent part, the part that always
-//! holds is checked and the rest is left alone — the address-width rules are
-//! checked because a bit above the width is reserved whatever the mode, while
-//! the low-order bits of a control register are not, because what they mean
-//! changes with paging mode. The interrupt controller's rules are the same
-//! kind: every one of them is conditional on the controller being enabled, and
-//! they need to know which controller modes the machine has and how far each
-//! reaches — [`AvicLimits`], handed in beside the address width as one
-//! [`Limits`].
+//! So a rule is checked only where everything it depends on is known. The
+//! paging mode is the block's own — its control registers say which it is —
+//! and the machine's properties are handed in as one [`Limits`]: the physical
+//! address width, which bits of `CR4` and the extended feature register its
+//! features implement, how many address spaces it tags, and how far its
+//! hardware interrupt delivery reaches ([`AvicLimits`]). Judged against a
+//! narrower machine than this one — the one a guest running guests of its own
+//! is shown — the same rules are that machine's. The low-order bits of a
+//! control register that mean different things from mode to mode, the
+//! error-code rules of an injected event and anything that needs the guest's
+//! memory read are left alone; [`pdpes`] is the one rule of that last kind,
+//! for a caller that can read the memory.
 //!
 //! [`Invalid::Unexplained`] is what remains: the processor refused a control
 //! block that satisfies every rule stated here. It is a real answer and worth
@@ -44,13 +46,12 @@
 //! turns on fields written long before them — so a block armed and then refused
 //! stops a guest that could have gone on being delivered for in software.
 
-use processor::SvmFeatures;
+use processor::{Svm, SvmFeatures};
 use svm::{
     ControlArea, EventKind, SaveArea,
     avic::{AvicPhysicalTable, X2_EXTENDED_MAX_PHYSICAL_ID, X2_MAX_PHYSICAL_ID},
     control::InterruptControl,
-    intercept::Intercepts2Flags,
-    msr::EFER_RESERVED,
+    intercept::{Intercepts1, Intercepts2Flags},
     permissions::{IOPM_BYTES, MSRPM_BYTES},
 };
 use thiserror::Error;
@@ -96,6 +97,13 @@ pub enum Invalid {
     /// The upper half of the fourth control register is reserved.
     #[error("the guest's CR4 has bits set above 31")]
     Cr4Upper,
+    /// The fourth control register enables a feature the processor does not
+    /// implement.
+    #[error("the guest's CR4 sets {bits:#x}, which this processor does not implement")]
+    Cr4Reserved {
+        /// The bits in question.
+        bits: u64,
+    },
     /// The upper half of the debug status register is reserved.
     #[error("the guest's DR6 has bits set above 31")]
     Dr6Upper,
@@ -145,6 +153,37 @@ pub enum Invalid {
     /// Address space zero is the host's, and no guest may be tagged with it.
     #[error("the guest's ASID is zero, which belongs to the host")]
     AsidZero,
+    /// The address space is one the processor does not have.
+    #[error("the guest's ASID {asid} is not below the {limit} the processor has")]
+    AsidTooLarge {
+        /// The address space the block names.
+        asid: u32,
+        /// How many the processor has, the host's own among them.
+        limit: u32,
+    },
+    /// The event to be injected is one the guest cannot take in the mode it
+    /// is about to run in, such as the bound-range exception in 64-bit mode,
+    /// whose instruction does not exist there.
+    #[error("the event to inject is vector {vector}, which the guest's mode cannot raise")]
+    EventImpossible {
+        /// The vector in question.
+        vector: u8,
+    },
+    /// Virtual non-maskable interrupts are enabled while physical ones are
+    /// not intercepted, which would let the guest's take one the host is owed.
+    #[error("virtual NMIs are enabled without the NMI intercept")]
+    VirtualNmiUnintercepted,
+    /// A reserved bit of the supervisor shadow-stack controls is set.
+    #[error("the guest's S_CET has a reserved bit set")]
+    ShadowStackReserved,
+    /// A page-directory-pointer entry of a guest translating with the physical
+    /// address extension and no nested paging is present and sets a reserved
+    /// bit, which the processor finds when it loads the four entries at entry.
+    #[error("the guest's page-directory-pointer entry {index} has a reserved bit set")]
+    PdpeReserved {
+        /// Which of the four.
+        index: u8,
+    },
     /// Control-flow enforcement requires write protection.
     #[error("the guest enables CR4.CET without CR0.WP")]
     ControlFlowWithoutWriteProtect,
@@ -306,7 +345,8 @@ impl AvicLimits {
 /// What a control block is judged against.
 ///
 /// Every rule here that is not about the block alone is about the processor the
-/// block would be entered on: how wide its physical addresses are, and how far
+/// block would be entered on: how wide its physical addresses are, which
+/// feature bits it implements, how many address spaces it tags, and how far
 /// its hardware interrupt delivery reaches. Those are properties of the
 /// machine rather than of the block, which is why they are handed in rather
 /// than read here — and why a block can be judged against a machine other than
@@ -318,16 +358,26 @@ pub struct Limits {
     pub physical_bits: u8,
     /// How far its hardware interrupt delivery reaches.
     pub avic: AvicLimits,
+    /// The bits of `CR4` its features implement.
+    pub cr4: u64,
+    /// The bits of the extended feature register its features implement.
+    pub efer: u64,
+    /// How many address spaces it tags translations with, the host's own
+    /// among them.
+    pub asids: u32,
 }
 
 impl Limits {
-    /// This machine's limits, on a processor whose extension reports
-    /// `features`.
+    /// This machine's limits, on a processor whose extension is `svm`.
     #[must_use]
-    pub fn host(features: SvmFeatures) -> Self {
+    pub fn host(svm: Svm) -> Self {
+        let implemented = processor::implemented();
         Self {
             physical_bits: processor::physical_address_bits(),
-            avic: AvicLimits::of(features),
+            avic: AvicLimits::of(svm.features),
+            cr4: implemented.cr4,
+            efer: implemented.efer,
+            asids: svm.asids,
         }
     }
 }
@@ -342,52 +392,8 @@ impl Limits {
 #[must_use]
 pub fn check(control: &ControlArea, save: &SaveArea, limits: Limits) -> Option<Invalid> {
     let bits = limits.physical_bits;
-    let efer = EferFlags::from_bits_retain(save.efer);
-    let cr0 = Cr0Flags::from_bits_retain(save.cr0);
-    let cr4 = Cr4Flags::from_bits_retain(save.cr4);
-    let paging = cr0.contains(Cr0Flags::PAGING);
-    let long = efer.contains(EferFlags::LONG_MODE_ENABLE);
-
-    if !efer.contains(EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE) {
-        return Some(Invalid::SvmeClear);
-    }
-    if cr0.contains(Cr0Flags::NOT_WRITE_THROUGH) && !cr0.contains(Cr0Flags::CACHE_DISABLE) {
-        return Some(Invalid::CacheDisableWithoutWriteThrough);
-    }
-    if save.cr0 & UPPER_HALF != 0 {
-        return Some(Invalid::Cr0Upper);
-    }
-    if save.cr4 & UPPER_HALF != 0 {
-        return Some(Invalid::Cr4Upper);
-    }
-    if save.dr6 & UPPER_HALF != 0 {
-        return Some(Invalid::Dr6Upper);
-    }
-    if save.dr7 & UPPER_HALF != 0 {
-        return Some(Invalid::Dr7Upper);
-    }
-    if save.efer & EFER_RESERVED != 0 {
-        return Some(Invalid::EferReserved);
-    }
-    if long && paging {
-        if !cr4.contains(Cr4Flags::PHYSICAL_ADDRESS_EXTENSION) {
-            return Some(Invalid::LongModeWithoutPae);
-        }
-        if !cr0.contains(Cr0Flags::PROTECTED_MODE_ENABLE) {
-            return Some(Invalid::LongModeWithoutProtection);
-        }
-        if cr4.contains(Cr4Flags::PHYSICAL_ADDRESS_EXTENSION)
-            && save.cs.attributes.long()
-            && save.cs.attributes.default_size()
-        {
-            return Some(Invalid::LongAndDefaultSize);
-        }
-    }
-    if cr4.contains(Cr4Flags::CONTROL_FLOW_ENFORCEMENT) && !cr0.contains(Cr0Flags::WRITE_PROTECT) {
-        return Some(Invalid::ControlFlowWithoutWriteProtect);
-    }
-    if above(save.cr3, bits) {
-        return Some(Invalid::Cr3TooWide { bits });
+    if let Some(invalid) = state(save, limits) {
+        return Some(invalid);
     }
     if !control
         .intercept_2
@@ -399,11 +405,23 @@ pub fn check(control: &ControlArea, save: &SaveArea, limits: Limits) -> Option<I
     if control.asid == 0 {
         return Some(Invalid::AsidZero);
     }
+    if control.asid >= limits.asids {
+        return Some(Invalid::AsidTooLarge {
+            asid: control.asid,
+            limit: limits.asids,
+        });
+    }
     if let Some(invalid) = maps(control, bits) {
         return Some(invalid);
     }
-    if let Some(invalid) = injection(control) {
+    let sixty_four = long_mode(save) && save.cs.attributes.long();
+    if let Some(invalid) = injection(control, sixty_four) {
         return Some(invalid);
+    }
+    if control.interrupt_control.virtual_nmi_enable()
+        && !control.intercept_1.contains(Intercepts1::NMI)
+    {
+        return Some(Invalid::VirtualNmiUnintercepted);
     }
     if control.nested_paging.enabled() {
         if above(control.nested_cr3, bits) {
@@ -420,6 +438,82 @@ pub fn check(control: &ControlArea, save: &SaveArea, limits: Limits) -> Option<I
         bits,
         limits.avic,
     )
+}
+
+/// The first rule the block's own state breaks — its control, debug and
+/// feature registers, judged against `limits` — or `None` if it breaks none.
+fn state(save: &SaveArea, limits: Limits) -> Option<Invalid> {
+    let bits = limits.physical_bits;
+    let efer = EferFlags::from_bits_retain(save.efer);
+    let cr0 = Cr0Flags::from_bits_retain(save.cr0);
+    let cr4 = Cr4Flags::from_bits_retain(save.cr4);
+    let long = long_mode(save);
+
+    if !efer.contains(EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE) {
+        return Some(Invalid::SvmeClear);
+    }
+    if cr0.contains(Cr0Flags::NOT_WRITE_THROUGH) && !cr0.contains(Cr0Flags::CACHE_DISABLE) {
+        return Some(Invalid::CacheDisableWithoutWriteThrough);
+    }
+    if save.cr0 & UPPER_HALF != 0 {
+        return Some(Invalid::Cr0Upper);
+    }
+    if save.cr4 & UPPER_HALF != 0 {
+        return Some(Invalid::Cr4Upper);
+    }
+    if save.cr4 & !limits.cr4 != 0 {
+        return Some(Invalid::Cr4Reserved {
+            bits: save.cr4 & !limits.cr4,
+        });
+    }
+    if save.dr6 & UPPER_HALF != 0 {
+        return Some(Invalid::Dr6Upper);
+    }
+    if save.dr7 & UPPER_HALF != 0 {
+        return Some(Invalid::Dr7Upper);
+    }
+    if save.efer & !limits.efer != 0 {
+        return Some(Invalid::EferReserved);
+    }
+    if long {
+        if !cr4.contains(Cr4Flags::PHYSICAL_ADDRESS_EXTENSION) {
+            return Some(Invalid::LongModeWithoutPae);
+        }
+        if !cr0.contains(Cr0Flags::PROTECTED_MODE_ENABLE) {
+            return Some(Invalid::LongModeWithoutProtection);
+        }
+        if cr4.contains(Cr4Flags::PHYSICAL_ADDRESS_EXTENSION)
+            && save.cs.attributes.long()
+            && save.cs.attributes.default_size()
+        {
+            return Some(Invalid::LongAndDefaultSize);
+        }
+    }
+    if cr4.contains(Cr4Flags::CONTROL_FLOW_ENFORCEMENT) && !cr0.contains(Cr0Flags::WRITE_PROTECT) {
+        return Some(Invalid::ControlFlowWithoutWriteProtect);
+    }
+    // The supervisor shadow-stack controls exist only where shadow stacks do.
+    if limits.cr4 & Cr4Flags::CONTROL_FLOW_ENFORCEMENT.bits() != 0
+        && save.s_cet & SHADOW_STACK_RESERVED != 0
+    {
+        return Some(Invalid::ShadowStackReserved);
+    }
+    if above(save.cr3, bits) {
+        return Some(Invalid::Cr3TooWide { bits });
+    }
+    // Outside long mode the register holds a 32-bit physical address.
+    if !long && above(save.cr3, LEGACY_CR3_BITS) {
+        return Some(Invalid::Cr3TooWide {
+            bits: LEGACY_CR3_BITS,
+        });
+    }
+    None
+}
+
+/// Whether the block's state enables long mode with paging, which is what
+/// makes the processor run it in long mode.
+fn long_mode(save: &SaveArea) -> bool {
+    save.efer & EferFlags::LONG_MODE_ENABLE.bits() != 0 && save.cr0 & Cr0Flags::PAGING.bits() != 0
 }
 
 /// The rule that would make turning the interrupt acceleration on refuse this
@@ -571,13 +665,16 @@ fn maps(control: &ControlArea, bits: u8) -> Option<Invalid> {
     None
 }
 
-/// Whether the event waiting to be injected is one the guest could take.
+/// Whether the event waiting to be injected is one the guest could take, in
+/// 64-bit mode where `sixty_four` says the guest is about to run in it.
 ///
-/// Only two things make an injection illegal in a way that is knowable without
-/// the guest's mode: a reserved type, and an exception on a vector that names
-/// no exception. The third — an event impossible in the mode the guest is about
-/// to run in — depends on that mode and is left to the processor.
-fn injection(control: &ControlArea) -> Option<Invalid> {
+/// A reserved type, an exception on a vector that names no exception, and an
+/// event impossible in the guest's mode — the one the architecture names, the
+/// bound-range exception in 64-bit mode, whose instruction does not exist
+/// there. The error-code rules are left to the processor: which vectors it
+/// refuses an error code for is not stated, and refusing one it accepts would
+/// stop a guest that would have run.
+fn injection(control: &ControlArea, sixty_four: bool) -> Option<Invalid> {
     let event = control.event_injection;
     if !event.valid() {
         return None;
@@ -589,7 +686,38 @@ fn injection(control: &ControlArea) -> Option<Invalid> {
                 vector: event.vector().number(),
             })
         }
+        EventKind::Exception if sixty_four && event.vector().number() == BOUND_RANGE => {
+            Some(Invalid::EventImpossible {
+                vector: BOUND_RANGE,
+            })
+        }
         _ => None,
+    }
+}
+
+/// The first rule the four page-directory-pointer entries a guest translating
+/// with the physical address extension starts with break, on a processor
+/// implementing `bits` bits of physical address — or `None` if they break none.
+///
+/// The processor loads the four entries at entry when nested paging is off,
+/// and refuses the entry if a present one sets a reserved bit. Reading them
+/// takes the guest's memory, which this module does not reach, so the caller
+/// reads them and asks.
+#[must_use]
+pub fn pdpes(entries: [u64; 4], bits: u8) -> Option<Invalid> {
+    let reserved = PDPE_RESERVED | address_bits_from(bits);
+    (0..)
+        .zip(entries)
+        .find(|&(_, entry)| entry & PDPE_PRESENT != 0 && entry & reserved != 0)
+        .map(|(index, _)| Invalid::PdpeReserved { index })
+}
+
+/// Every bit of an address at or above `bits`.
+const fn address_bits_from(bits: u8) -> u64 {
+    if (bits as u32) < u64::BITS {
+        !0 << bits
+    } else {
+        0
     }
 }
 
@@ -627,6 +755,25 @@ fn above(address: u64, bits: u8) -> bool {
 /// Bits of a value that lie above the low thirty-two.
 const UPPER_HALF: u64 = !0 << 32;
 
+/// How many bits of physical address the third control register holds
+/// outside long mode.
+const LEGACY_CR3_BITS: u8 = 32;
+
+/// The bound-range exception's vector.
+const BOUND_RANGE: u8 = 5;
+
+/// The supervisor shadow-stack controls' reserved bits: everything above the
+/// two enables.
+const SHADOW_STACK_RESERVED: u64 = !0b11;
+
+/// A page-directory-pointer entry's present bit.
+const PDPE_PRESENT: u64 = 1;
+
+/// The bits of a page-directory-pointer entry reserved whatever the address
+/// width: the two beside the present bit, and the four above the cache
+/// controls.
+const PDPE_RESERVED: u64 = 0b1_1110_0110;
+
 /// How many memory-type fields a page-attribute table has.
 const PAT_FIELDS: u8 = 8;
 
@@ -643,12 +790,6 @@ const XAVIC_INDEX_LIMIT: u16 = 0xFF;
 
 /// Bits of an address below page alignment.
 const PAGE_MASK: u64 = 0xFFF;
-
-const _: () = assert!(
-    EFER_RESERVED & EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits() == 0
-        && EFER_RESERVED & EferFlags::LONG_MODE_ENABLE.bits() == 0,
-    "the virtualization-enable and long-mode-enable bits are not reserved",
-);
 
 #[cfg(test)]
 mod tests {
@@ -713,10 +854,156 @@ mod tests {
             &vmcb.control,
             &vmcb.save,
             Limits {
-                physical_bits: BITS,
                 avic: limits,
+                ..EVERYTHING
             },
         )
+    }
+
+    /// A machine implementing every feature bit and every address space, so
+    /// that only the rule a test is about can refuse its block.
+    const EVERYTHING: Limits = Limits {
+        physical_bits: BITS,
+        avic: BOTH_MODES,
+        cr4: u32::MAX as u64,
+        efer: u64::MAX,
+        asids: u32::MAX,
+    };
+
+    /// A block in 64-bit mode with paging, satisfying every rule.
+    fn long_mode() -> Vmcb {
+        let mut vmcb = Vmcb::zeroed();
+        vmcb.save.efer = (EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE
+            | EferFlags::LONG_MODE_ENABLE
+            | EferFlags::LONG_MODE_ACTIVE)
+            .bits();
+        vmcb.save.cr0 = (Cr0Flags::PROTECTED_MODE_ENABLE | Cr0Flags::PAGING).bits();
+        vmcb.save.cr4 = Cr4Flags::PHYSICAL_ADDRESS_EXTENSION.bits();
+        vmcb.save.cs.attributes = vmcb.save.cs.attributes.with_long(true);
+        vmcb.control.intercept_2 = Intercepts2::from_flags(Intercepts2Flags::VMRUN);
+        vmcb.control.asid = 1;
+        vmcb
+    }
+
+    #[test]
+    fn a_feature_bit_the_machine_does_not_implement_is_refused() {
+        let mut vmcb = long_mode();
+        let limits = Limits {
+            cr4: Cr4Flags::PHYSICAL_ADDRESS_EXTENSION.bits(),
+            efer: vmcb.save.efer,
+            ..EVERYTHING
+        };
+        assert_eq!(check(&vmcb.control, &vmcb.save, limits), None);
+        vmcb.save.cr4 |= Cr4Flags::L5_PAGING.bits();
+        assert_eq!(
+            check(&vmcb.control, &vmcb.save, limits),
+            Some(Invalid::Cr4Reserved {
+                bits: Cr4Flags::L5_PAGING.bits(),
+            })
+        );
+        let mut vmcb = long_mode();
+        vmcb.save.efer |= EferFlags::TRANSLATION_CACHE_EXTENSION.bits();
+        assert_eq!(
+            check(&vmcb.control, &vmcb.save, limits),
+            Some(Invalid::EferReserved)
+        );
+    }
+
+    #[test]
+    fn cr3_holds_a_32_bit_address_outside_long_mode() {
+        let mut vmcb = long_mode();
+        vmcb.save.cr3 = 1 << 40;
+        assert_eq!(verdict(&vmcb), None);
+        vmcb.save.cr3 = 1 << BITS;
+        assert_eq!(verdict(&vmcb), Some(Invalid::Cr3TooWide { bits: BITS }));
+
+        vmcb.save.efer &= !(EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE).bits();
+        vmcb.save.cs.attributes = vmcb.save.cs.attributes.with_long(false);
+        vmcb.save.cr3 = 1 << 32;
+        assert_eq!(verdict(&vmcb), Some(Invalid::Cr3TooWide { bits: 32 }));
+        vmcb.save.cr3 = 0xFFFF_F000;
+        assert_eq!(verdict(&vmcb), None);
+    }
+
+    #[test]
+    fn the_address_space_has_to_be_one_the_machine_has() {
+        let mut vmcb = long_mode();
+        let limits = Limits {
+            asids: 16,
+            ..EVERYTHING
+        };
+        vmcb.control.asid = 15;
+        assert_eq!(check(&vmcb.control, &vmcb.save, limits), None);
+        vmcb.control.asid = 16;
+        assert_eq!(
+            check(&vmcb.control, &vmcb.save, limits),
+            Some(Invalid::AsidTooLarge {
+                asid: 16,
+                limit: 16,
+            })
+        );
+    }
+
+    /// A valid exception event on the bound-range vector.
+    const INJECTED_BOUND_RANGE: u64 = (1 << 31) | (3 << 8) | 5;
+
+    #[test]
+    fn a_bound_range_exception_cannot_be_injected_into_64_bit_code() {
+        let mut vmcb = long_mode();
+        vmcb.control.event_injection = svm::Event::from_bits(INJECTED_BOUND_RANGE);
+        assert_eq!(verdict(&vmcb), Some(Invalid::EventImpossible { vector: 5 }));
+        vmcb.save.cs.attributes = vmcb.save.cs.attributes.with_long(false);
+        assert_eq!(
+            verdict(&vmcb),
+            None,
+            "compatibility mode has the instruction"
+        );
+    }
+
+    #[test]
+    fn virtual_nmis_need_the_nmi_intercept() {
+        let mut vmcb = long_mode();
+        vmcb.control.interrupt_control =
+            vmcb.control.interrupt_control.with_virtual_nmi_enable(true);
+        assert_eq!(verdict(&vmcb), Some(Invalid::VirtualNmiUnintercepted));
+        vmcb.control.intercept_1 |= Intercepts1::NMI;
+        assert_eq!(verdict(&vmcb), None);
+    }
+
+    #[test]
+    fn shadow_stack_controls_have_two_bits() {
+        let mut vmcb = long_mode();
+        vmcb.save.s_cet = 0b11;
+        assert_eq!(verdict(&vmcb), None);
+        vmcb.save.s_cet = 0b100;
+        assert_eq!(verdict(&vmcb), Some(Invalid::ShadowStackReserved));
+        let without = Limits {
+            cr4: Cr4Flags::PHYSICAL_ADDRESS_EXTENSION.bits(),
+            ..EVERYTHING
+        };
+        assert_eq!(
+            check(&vmcb.control, &vmcb.save, without),
+            None,
+            "a machine without shadow stacks has no such register to judge"
+        );
+    }
+
+    #[test]
+    fn a_present_pdpe_may_not_set_a_reserved_bit() {
+        assert_eq!(super::pdpes([0x1001, 0x2019, 0, 0], BITS), None);
+        assert_eq!(
+            super::pdpes([0x1001, 0x1003, 0, 0], BITS),
+            Some(Invalid::PdpeReserved { index: 1 })
+        );
+        assert_eq!(
+            super::pdpes([0, 0, 0, 1 | (1 << BITS)], BITS),
+            Some(Invalid::PdpeReserved { index: 3 })
+        );
+        assert_eq!(
+            super::pdpes([0xFFFF_FFFF_FFFF_FFFE, 0, 0, 0], BITS),
+            None,
+            "an entry that is not present is not read"
+        );
     }
 
     #[test]
