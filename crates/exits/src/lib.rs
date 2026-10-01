@@ -80,6 +80,7 @@ use core::convert::Infallible;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
+use nested::{Nested, NestedError};
 use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, ExitCode};
@@ -96,11 +97,12 @@ use crate::{census::Census, firmware::Firmware, msr::Virtualization, mtrr::Mtrrs
 /// One of these per processor, holding the things that are one processor's:
 /// what its guest is owed, how far it has got out of firmware — which for every
 /// processor but one is "there was no firmware" — what it has been told about
-/// this machine's virtualization extension, and the memory-type ranges it was
-/// given in place of this core's own. The guest itself is held for the
-/// machine's lifetime rather than borrowed, because what a processor hands
-/// the guest's devices over to at the end of firmware has to reach them for
-/// as long as the guest runs, from every processor it runs on.
+/// this machine's virtualization extension, the memory-type ranges it was
+/// given in place of this core's own, and — where the image lets the guest run
+/// guests of its own — this processor's share of those. The guest itself is
+/// held for the machine's lifetime rather than borrowed, because what a
+/// processor hands the guest's devices over to at the end of firmware has to
+/// reach them for as long as the guest runs, from every processor it runs on.
 #[derive(Debug)]
 pub struct Exits {
     partition: &'static Partition,
@@ -108,23 +110,33 @@ pub struct Exits {
     interrupts: Pending,
     virtualization: Virtualization,
     mtrrs: Mtrrs,
+    nested: Option<Nested>,
     left: Left,
     census: Census,
 }
 
 impl Exits {
     /// What will answer for a guest that is entered at `portal`.
-    #[must_use]
-    pub fn new(partition: &'static Partition, portal: Portal, boot: Boot) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// [`ExitError::Nested`] if the image lets the guest run guests of its own
+    /// and this processor's share of them cannot be set up.
+    pub fn new(
+        partition: &'static Partition,
+        portal: Portal,
+        boot: Boot,
+    ) -> Result<Self, ExitError> {
+        Ok(Self {
             partition,
             firmware: Some(Firmware::new(portal, boot)),
             interrupts: Pending::new(),
             virtualization: Virtualization::new(),
             mtrrs: Mtrrs::seed(),
+            nested: nested(partition)?,
             left: Left::Stopped,
             census: Census::new(),
-        }
+        })
     }
 
     /// What will answer on a processor joining a guest that already exists.
@@ -139,17 +151,21 @@ impl Exits {
     /// the guest's rendezvous over them find every processor agreeing is
     /// each one answering what firmware really left on the core it is
     /// running on.
-    #[must_use]
-    pub fn joining(partition: &'static Partition) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// As [`Exits::new`].
+    pub fn joining(partition: &'static Partition) -> Result<Self, ExitError> {
+        Ok(Self {
             partition,
             firmware: None,
             interrupts: Pending::new(),
             virtualization: Virtualization::new(),
             mtrrs: Mtrrs::seed(),
+            nested: nested(partition)?,
             left: Left::Stopped,
             census: Census::new(),
-        }
+        })
     }
 
     /// Runs the guest until an exit nothing here answers for.
@@ -223,8 +239,7 @@ impl Exits {
                     page.number()
                 );
                 vcpu.start_at(page.number());
-                self.interrupts.reset(vcpu);
-                self.virtualization.reset();
+                self.reset(vcpu);
                 Ok(true)
             }
             // The bootstrap processor's answer to the same message, and the only
@@ -233,10 +248,19 @@ impl Exits {
             Resumption::Restart => {
                 info!("exits: the guest reset this processor, which restarts at the reset vector");
                 vcpu.restart();
-                self.interrupts.reset(vcpu);
-                self.virtualization.reset();
+                self.reset(vcpu);
                 Ok(true)
             }
+        }
+    }
+
+    /// Drops everything held for the guest that ran on this processor before
+    /// it was reset.
+    fn reset(&mut self, vcpu: &mut Vcpu) {
+        self.interrupts.reset(vcpu);
+        self.virtualization.reset();
+        if let Some(nested) = &mut self.nested {
+            nested.reset();
         }
     }
 
@@ -663,6 +687,16 @@ impl Exits {
     }
 }
 
+/// This processor's share of the guest's own guests, where the image lets it
+/// run any.
+///
+/// # Errors
+///
+/// [`ExitError::Nested`] if the share cannot be set up.
+fn nested(partition: &Partition) -> Result<Option<Nested>, ExitError> {
+    Ok(config::NESTED.then(|| Nested::new(partition)).transpose()?)
+}
+
 /// Which authority delivers this processor's interrupts for the run about to
 /// happen, and therefore what the entry does about them.
 ///
@@ -761,6 +795,10 @@ pub enum ExitError {
     /// could say whether its guest should be running at all.
     #[error(transparent)]
     Vlapic(#[from] VlapicError),
+    /// The guest may run guests of its own and this processor's share of them
+    /// could not be set up.
+    #[error(transparent)]
+    Nested(#[from] NestedError),
 }
 
 #[cfg(test)]

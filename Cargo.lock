@@ -458,6 +458,7 @@ version = "0.1.0"
 dependencies = [
  "apic",
  "bitflags",
+ "config",
  "descriptors",
  "emulate",
  "ethernet",
@@ -465,6 +466,7 @@ dependencies = [
  "inject",
  "log",
  "memory",
+ "nested",
  "npt",
  "nvme",
  "partition",
@@ -788,8 +790,10 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "descriptors",
+ "partition",
  "processor",
  "svm",
+ "thiserror",
  "x86_64",
 ]
 

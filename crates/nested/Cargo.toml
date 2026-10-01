@@ -10,10 +10,13 @@ bitflags = { workspace = true }
 # Exception vectors, which name the exit codes of the exceptions a guest's
 # guest can be intercepted on.
 descriptors = { workspace = true }
+# The guest whose guests these are: the identifiers it set aside for them.
+partition = { workspace = true }
 # The host's own virtualization features and the raw `CPUID` answer, which is
 # what the guest's view of the extension is cut down from.
 processor = { workspace = true }
 svm = { workspace = true }
+thiserror = { workspace = true }
 # The extended feature register's bits, which the enable bit is one of.
 x86_64 = { workspace = true }
 

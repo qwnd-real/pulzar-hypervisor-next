@@ -446,7 +446,7 @@ fn run_guest(
             trampoline: PhysAddr::new_truncate(handoff.ap_trampoline_base),
             attach: ap_main,
         },
-    );
+    )?;
     // SAFETY: this VCPU was created on this processor and has stayed on it, its
     // control block has not moved, and its save area holds the captured firmware
     // state with the portal as its first instruction — a guest this hypervisor
@@ -517,7 +517,7 @@ fn join_guest() -> Result<Infallible, CoreError> {
     let partition = PARTITION.get().ok_or(CoreError::NoPartition)?;
     let mut vcpu = paging::with(virtualize)??;
     vcpu.describe("core");
-    let mut exits = Exits::joining(partition);
+    let mut exits = Exits::joining(partition)?;
     // SAFETY: this VCPU was created on this processor and has stayed on it, its
     // control block has not moved, and it holds no guest state at all — the exit
     // loop will not enter it until a startup message from the guest has put the
