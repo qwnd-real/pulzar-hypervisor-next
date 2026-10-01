@@ -132,10 +132,12 @@ impl Nested {
     }
 
     /// Puts this processor's share back the way a processor coming out of reset
-    /// has it, which is what `INIT` and a startup message leave — the guest's
-    /// own block intercepting what an extension that is not enabled has to.
+    /// has it, which is what `INIT` and a startup message leave — the global
+    /// interrupt flag set wherever it is kept, and the guest's own block
+    /// intercepting what an extension that is not enabled has to.
     pub fn reset(&mut self, vcpu: &mut Vcpu) {
         self.svm.reset();
+        self.set_gif(vcpu, true);
         self.intercept(vcpu);
     }
 
@@ -149,12 +151,22 @@ impl Nested {
     /// invalid opcode only this hypervisor can raise, and runs without an exit
     /// once the guest has enabled the extension. An instruction the processor
     /// cannot run for the guest stays intercepted whatever the bit says.
+    ///
+    /// Two pairs are run for the guest that way: `VMLOAD` and `VMSAVE` where
+    /// the guest's block has their virtualization on, and `STGI` and `CLGI`
+    /// where it has its own global interrupt flag.
     fn intercept(&self, vcpu: &mut Vcpu) {
         let control = vcpu.primary_control();
-        if !control.virtualization_control.vmsave_vmload() {
+        let mut run = Intercepts2Flags::empty();
+        if control.virtualization_control.vmsave_vmload() {
+            run |= Intercepts2Flags::VMLOAD | Intercepts2Flags::VMSAVE;
+        }
+        if control.interrupt_control.virtual_gif_enable() {
+            run |= Intercepts2Flags::STGI | Intercepts2Flags::CLGI;
+        }
+        if run.is_empty() {
             return;
         }
-        let run = Intercepts2Flags::VMLOAD | Intercepts2Flags::VMSAVE;
         let intercepts = if self.svm.enabled() {
             control.intercept_2.without_flags(run)
         } else {

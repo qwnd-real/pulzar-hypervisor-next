@@ -51,10 +51,40 @@ pub(crate) fn operand(
         _ => return Flow::Resume,
     };
     let completed = Completion::new(vcpu, decoded.next_rip);
+    perform(vcpu, partition, nested, instruction, completed, interrupts)
+}
+
+/// Answers an instruction of the extension that names no operand at all.
+pub(crate) fn bare(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    nested: &mut Nested,
+    instruction: Instruction,
+    interrupts: &mut Pending,
+) -> Flow {
+    let addressing = Addressing::from_vcpu(vcpu);
+    let next_rip = match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
+        Ok(next_rip) => next_rip,
+        Err(error) => return crate::instruction::failed(vcpu, error, interrupts),
+    };
+    let completed = Completion::new(vcpu, next_rip);
+    perform(vcpu, partition, nested, instruction, completed, interrupts)
+}
+
+/// Has [`nested`] perform `instruction`, and leaves the guest wherever that
+/// says.
+fn perform(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    nested: &mut Nested,
+    instruction: Instruction,
+    completed: Completion,
+    interrupts: &mut Pending,
+) -> Flow {
     match nested.execute(vcpu, partition, instruction) {
         Ok(performed) => performed_as(vcpu, performed, completed, interrupts),
         Err(error) => {
-            error!("exits: the guest's {code:?} could not be performed: {error}");
+            error!("exits: the guest's {instruction:?} could not be performed: {error}");
             Flow::Leave
         }
     }

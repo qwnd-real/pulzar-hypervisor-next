@@ -16,6 +16,16 @@
 //! general protection fault. The privilege check that comes between them is
 //! the processor's, which raises it before it ever exits.
 //!
+//! # The global interrupt flag lives in one of two places
+//!
+//! Where the guest's own block has a virtual global interrupt flag, that bit is
+//! the guest's flag: the processor holds the guest's virtual interrupts while
+//! it is clear, and `STGI` and `CLGI` set and clear it without an exit once the
+//! guest has enabled the extension. Where the block has none, the flag is kept
+//! in [`VirtualSvm`](crate::virtual_svm::VirtualSvm) and both instructions are
+//! performed here. Either way [`Nested::gif`] is the one answer to what the
+//! guest's flag is.
+//!
 //! # What an operand names is the guest's memory
 //!
 //! An address in the accumulator is one the guest calls physical, and it is
@@ -32,11 +42,11 @@ use descriptors::Vector;
 use memory::{MemoryError, Written};
 use partition::Partition;
 use svm::{
-    Event, SaveArea, Vmcb,
+    CleanBits, Event, SaveArea, Vmcb,
     exit::NestedPageFault,
     save::{VMLOAD_SET, copy_vmload_set},
 };
-use vcpu::Vcpu;
+use vcpu::{BlockId, Vcpu};
 use x86_64::{PhysAddr, registers::control::Cr0Flags};
 
 use crate::{Nested, NestedError};
@@ -49,6 +59,10 @@ pub enum Instruction {
     Vmload(u64),
     /// `VMSAVE` into the control block at this guest physical address.
     Vmsave(u64),
+    /// `STGI`, which sets the global interrupt flag.
+    Stgi,
+    /// `CLGI`, which clears it.
+    Clgi,
 }
 
 /// What became of one of the extension's instructions.
@@ -96,8 +110,39 @@ impl Nested {
                 };
                 vmsave(vcpu, partition, block)?;
             }
+            Instruction::Stgi => self.set_gif(vcpu, true),
+            Instruction::Clgi => self.set_gif(vcpu, false),
         }
         Ok(Performed::Completed)
+    }
+
+    /// The guest's global interrupt flag.
+    #[must_use]
+    pub fn gif(&self, vcpu: &Vcpu) -> bool {
+        let interrupts = vcpu.primary_control().interrupt_control;
+        if interrupts.virtual_gif_enable() {
+            interrupts.virtual_gif()
+        } else {
+            self.svm.gif()
+        }
+    }
+
+    /// Sets or clears the guest's global interrupt flag, wherever it is kept.
+    ///
+    /// Nothing the flag was holding back is delivered here: whatever the guest
+    /// is owed is decided at its next entry, which is where the flag is
+    /// consulted.
+    pub(crate) fn set_gif(&mut self, vcpu: &mut Vcpu, gif: bool) {
+        let interrupts = vcpu.primary_control().interrupt_control;
+        if !interrupts.virtual_gif_enable() {
+            self.svm.set_gif(gif);
+            return;
+        }
+        if interrupts.virtual_gif() == gif {
+            return;
+        }
+        vcpu.primary_control_mut().interrupt_control = interrupts.with_virtual_gif(gif);
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
     }
 
     /// Whether the processor runs the guest's `VMLOAD` and `VMSAVE` itself,

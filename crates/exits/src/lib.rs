@@ -83,7 +83,7 @@ use core::convert::Infallible;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
-use nested::{Nested, NestedError};
+use nested::{Nested, NestedError, svm_insn::Instruction};
 use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, ExitCode};
@@ -361,6 +361,20 @@ impl Exits {
             ExitCode::VMLOAD | ExitCode::VMSAVE if let Some(nested) = &mut self.nested => {
                 extension::operand(vcpu, self.partition, nested, code, &mut self.interrupts)
             }
+            ExitCode::STGI if let Some(nested) = &mut self.nested => extension::bare(
+                vcpu,
+                self.partition,
+                nested,
+                Instruction::Stgi,
+                &mut self.interrupts,
+            ),
+            ExitCode::CLGI if let Some(nested) = &mut self.nested => extension::bare(
+                vcpu,
+                self.partition,
+                nested,
+                Instruction::Clgi,
+                &mut self.interrupts,
+            ),
             ExitCode::VMRUN
             | ExitCode::VMLOAD
             | ExitCode::VMSAVE
