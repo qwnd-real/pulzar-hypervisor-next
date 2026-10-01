@@ -553,7 +553,9 @@ impl Exits {
             nomination.blocked = None;
         }
         let (candidate, blocked) = (nomination.deliverable, nomination.blocked);
-        let injected = self.interrupts.commit(vcpu, candidate, blocked);
+        let injected = self
+            .interrupts
+            .commit(vcpu, candidate, blocked, self.software_gif());
         // Only when there was something to decide about. Every exit reaches
         // here, and a guest with nothing owed would otherwise describe that
         // several thousand times a second — but an entry that had a candidate,
@@ -663,15 +665,26 @@ impl Exits {
     /// leaves the hardware to deliver what is there or takes the page's
     /// state into the model, and an entry that clears the enable bit
     /// instead is one after which this is not asked again.
+    ///
+    /// A guest whose global interrupt flag is clear takes no maskable
+    /// interrupt at all, so none is a reason either: on real hardware such a
+    /// processor halts until something it can take arrives.
     fn wakeable(&self, vcpu: &Vcpu) -> bool {
         // A directly queued exception lives in EVENTINJ rather than Pending.
         vcpu.primary_control().event_injection.valid()
             || self.interrupts.owed()
             || !vlapic::running().unwrap_or(true)
-            || (inject::interrupts_unmasked(vcpu)
+            || (inject::interrupts_unmasked(vcpu, self.software_gif())
                 && (vlapic::nominate().unwrap_or_default().deliverable.is_some()
                     || (vlapic::avic_accelerated(vcpu)
                         && vlapic::avic_deliverable().unwrap_or(false))))
+    }
+
+    /// The guest's global interrupt flag where it is kept in software, which is
+    /// where its block keeps none and the guest may run guests of its own — or
+    /// `None` where the guest cannot clear it at all.
+    fn software_gif(&self) -> Option<bool> {
+        self.nested.as_ref().map(|nested| nested.svm().gif())
     }
 
     /// Brings the control block's virtual task priority into agreement with the

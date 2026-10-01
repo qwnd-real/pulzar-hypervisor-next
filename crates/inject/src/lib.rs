@@ -77,6 +77,27 @@
 //! it the flag and it is tracked in hardware. Where it does not,
 //! [`Blocking::Iret`] intercepts `IRET` and tracks the window here, which costs
 //! an exit per return from a handler and is why it is the fallback.
+//!
+//! # The global interrupt flag
+//!
+//! A guest that runs guests of its own clears its global interrupt flag around
+//! every entry into one, and while it is clear the guest takes no interrupt
+//! and no non-maskable interrupt at all — they are held until it sets the flag
+//! again. [`gif`] is what the flag is: the bit in the guest's block where the
+//! block keeps one, which the processor itself holds virtual interrupts
+//! against, or the copy kept in software where it does not. Either way nothing
+//! is injected past it, because an injected event is delivered whatever the
+//! flag says.
+//!
+//! What lets the guest know the flag has opened differs between the two. Where
+//! the block keeps the flag, the interrupt window is armed as ever and the
+//! processor does not open it until the flag is set; a non-maskable interrupt
+//! is posted rather than injected, and the processor delivers it the same way.
+//! Where the flag is kept in software the processor cannot see it, so a window
+//! armed while it is clear would open at once and exit again at every
+//! instruction — so nothing is armed, and the guest's `STGI`, which always
+//! exits where the flag is kept in software, is the exit after which the next
+//! entry delivers what was held.
 
 #![no_std]
 
@@ -85,7 +106,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use descriptors::Vector;
 use log::{trace, warn};
 use processor::SvmFeatures;
-use svm::{CleanBits, Event, EventKind, intercept::Intercepts1};
+use svm::{CleanBits, Event, EventKind, control::InterruptControl, intercept::Intercepts1};
 use vcpu::{BlockId, Vcpu};
 use vlapic::Priority;
 
@@ -291,13 +312,17 @@ impl Pending {
     /// `deliverable` on purpose: the guest changes that priority without
     /// exiting, so a window armed only for what the priority already admits
     /// would leave the guest lowering it and nothing noticing.
+    ///
+    /// `software_gif` is the guest's global interrupt flag where it is kept in
+    /// software, as [`gif`] takes it.
     pub fn commit(
         &mut self,
         vcpu: &mut Vcpu,
         deliverable: Option<Vector>,
         blocked: Option<Vector>,
+        software_gif: Option<bool>,
     ) -> Injected {
-        let injected = self.choose(vcpu, deliverable);
+        let injected = self.choose(vcpu, deliverable, software_gif);
         // Armed whenever the controller is holding something the guest has not
         // been given, whichever of the two things is holding it back — its
         // interrupt flag, or its task priority. Withdrawn as soon as nothing is
@@ -308,7 +333,14 @@ impl Pending {
         // interrupt — leaves the window armed rather than withdrawing it. What
         // is waiting is still waiting, and the guest is about to run a handler
         // for something quite unrelated to it.
-        let waiting = blocked.filter(|_| !matches!(injected, Injected::Interrupt(_)));
+        //
+        // Not armed at all while a global interrupt flag the processor cannot
+        // see is clear: nothing would hold the window shut, so it would exit at
+        // every instruction the guest got no further than. The guest's own
+        // `STGI` is what exits instead.
+        let waiting = blocked
+            .filter(|_| !matches!(injected, Injected::Interrupt(_)))
+            .filter(|_| gif(vcpu, software_gif) || keeps_gif(vcpu));
         self.arm_window(vcpu, waiting);
         // The one state a guest does not recover from, checked where it would
         // have to arise: something is waiting for the guest and the block says
@@ -323,8 +355,14 @@ impl Pending {
     }
 
     /// Which of the things owed goes in, in the order the architecture
-    /// requires.
-    fn choose(&mut self, vcpu: &mut Vcpu, candidate: Option<Vector>) -> Injected {
+    /// requires, with the guest's global interrupt flag read as [`gif`] reads
+    /// it with `software_gif`.
+    fn choose(
+        &mut self,
+        vcpu: &mut Vcpu,
+        candidate: Option<Vector>,
+        software_gif: Option<bool>,
+    ) -> Injected {
         // An injection field that still holds a valid event means the last
         // entry never happened — the processor refused the control block, or
         // the exit came before delivery. Overwriting it would lose that event.
@@ -339,6 +377,9 @@ impl Pending {
             trace!("inject: requeued interrupted {:?}", interrupted.event);
             return Injected::Requeued;
         }
+        if self.nmi != 0 && !gif(vcpu, software_gif) {
+            return self.post_nmi(vcpu);
+        }
         if self.nmi != 0 && self.nmi_deliverable(vcpu) {
             self.nmi -= 1;
             self.block_nmi(vcpu);
@@ -347,7 +388,7 @@ impl Pending {
             return Injected::Nmi;
         }
         match candidate {
-            Some(vector) if window_open(vcpu) => {
+            Some(vector) if window_open(vcpu, software_gif) => {
                 Self::inject(vcpu, Event::interrupt(vector));
                 trace!("inject: injecting {vector}");
                 Injected::Interrupt(vector)
@@ -358,6 +399,31 @@ impl Pending {
             }
             None => Injected::Nothing,
         }
+    }
+
+    /// Hands an owed non-maskable interrupt to the processor to deliver once
+    /// the guest's global interrupt flag is set, where the guest's block keeps
+    /// the flag and tracks the interrupt's blocking — or holds it, where it
+    /// does not.
+    ///
+    /// Posted rather than injected, because an injected event is delivered
+    /// whatever the flag says. The processor takes a posted one as soon as the
+    /// flag and the blocking both allow, and sets the blocking as it does. A
+    /// guest whose block keeps neither leaves it held here until its `STGI`
+    /// exits, and the entry after that injects it.
+    fn post_nmi(&mut self, vcpu: &mut Vcpu) -> Injected {
+        let interrupts = vcpu.primary_control().interrupt_control;
+        if self.blocking != Blocking::Virtual
+            || !keeps_gif(vcpu)
+            || interrupts.virtual_nmi_pending()
+        {
+            return Injected::Nothing;
+        }
+        self.nmi -= 1;
+        vcpu.primary_control_mut().interrupt_control = interrupts.with_virtual_nmi_pending(true);
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
+        trace!("inject: posting the owed non-maskable interrupt behind the global interrupt flag");
+        Injected::Nmi
     }
 
     /// Puts an event where the processor will take it on the next entry.
@@ -576,7 +642,8 @@ pub enum Injected {
     /// The guest takes this interrupt, which the controller must now move from
     /// requested to in service.
     Interrupt(Vector),
-    /// The guest takes the non-maskable interrupt it was owed.
+    /// The guest takes the non-maskable interrupt it was owed, now or — where
+    /// its global interrupt flag is clear — as soon as it sets it.
     Nmi,
     /// An event whose delivery was interrupted went back in. Nothing of the
     /// controller's was consumed.
@@ -585,12 +652,54 @@ pub enum Injected {
 
 /// Whether the guest can take a maskable interrupt on its next entry.
 ///
-/// Three things have to hold, and the first of them is only readable at all
+/// Its global interrupt flag has to be set, as [`gif`] reads it with
+/// `software_gif`, and then the two things [`open`] asks.
+#[must_use]
+pub fn window_open(vcpu: &Vcpu, software_gif: Option<bool>) -> bool {
+    gif(vcpu, software_gif) && open(vcpu)
+}
+
+/// The guest's global interrupt flag.
+///
+/// The bit in the guest's block where the block keeps one, which is the bit
+/// the processor holds the guest's virtual interrupts against. Otherwise
+/// `software`: the flag kept for a guest that runs guests of its own on a block
+/// without one, or `None` for a guest that cannot clear its flag at all and so
+/// has it set for good.
+#[must_use]
+pub fn gif(vcpu: &Vcpu, software: Option<bool>) -> bool {
+    flag(vcpu.primary_control().interrupt_control, software)
+}
+
+/// The global interrupt flag a block with `interrupts` gives a guest whose
+/// flag in software is `software`.
+const fn flag(interrupts: InterruptControl, software: Option<bool>) -> bool {
+    if interrupts.virtual_gif_enable() {
+        interrupts.virtual_gif()
+    } else {
+        match software {
+            Some(gif) => gif,
+            None => true,
+        }
+    }
+}
+
+/// Whether the guest's block keeps its global interrupt flag, so that the
+/// processor itself holds virtual interrupts against it.
+fn keeps_gif(vcpu: &Vcpu) -> bool {
+    vcpu.primary_control()
+        .interrupt_control
+        .virtual_gif_enable()
+}
+
+/// Whether the guest's own flags let it take a maskable interrupt on its next
+/// entry, whatever its global interrupt flag says.
+///
+/// Two things have to hold, and the first of them is only readable at all
 /// because the host does not let the guest's flag mask the host's interrupts:
 /// with virtualized interrupt masking the guest's `RFLAGS.IF` governs only what
 /// the guest takes, so reading it says exactly what it looks like it says.
-#[must_use]
-pub fn window_open(vcpu: &Vcpu) -> bool {
+fn open(vcpu: &Vcpu) -> bool {
     let state = vcpu.primary_control().interrupt_state;
     // The single-instruction window after `STI` or a move to the stack segment,
     // during which the processor recognizes nothing. Injecting here delivers an
@@ -603,14 +712,16 @@ pub fn window_open(vcpu: &Vcpu) -> bool {
 
 /// Whether a guest that has halted would take a maskable interrupt.
 ///
-/// Its flag and nothing else, which is the difference from [`window_open`]: the
-/// single-instruction shadow that one refuses does not apply to a halt. Waiting
-/// for an interrupt is written `STI; HLT` precisely because the architecture
-/// recognizes one at the halt whatever the shadow says, and a hypervisor that
-/// read the shadow here would leave such a guest asleep for good.
+/// Its flags and nothing else — the global one, as [`gif`] reads it with
+/// `software_gif`, and its own — which is the difference from
+/// [`window_open`]: the single-instruction shadow that one refuses does not
+/// apply to a halt. Waiting for an interrupt is written `STI; HLT` precisely
+/// because the architecture recognizes one at the halt whatever the shadow
+/// says, and a hypervisor that read the shadow here would leave such a guest
+/// asleep for good.
 #[must_use]
-pub fn interrupts_unmasked(vcpu: &Vcpu) -> bool {
-    vcpu.primary_save().rflags & INTERRUPT_FLAG != 0
+pub fn interrupts_unmasked(vcpu: &Vcpu, software_gif: Option<bool>) -> bool {
+    gif(vcpu, software_gif) && vcpu.primary_save().rflags & INTERRUPT_FLAG != 0
 }
 
 /// The vector this block's interrupt window is armed for, or `None` if none is.
@@ -741,9 +852,25 @@ const INTERRUPT_FLAG: u64 = 1 << 9;
 mod tests {
     use descriptors::Vector;
     use processor::SvmFeatures;
-    use svm::Event;
+    use svm::{Event, control::InterruptControl};
 
-    use super::{Blocking, Combined, ExceptionClass, combine_exceptions, exception_class};
+    use super::{Blocking, Combined, ExceptionClass, combine_exceptions, exception_class, flag};
+
+    #[test]
+    fn the_global_interrupt_flag_is_the_blocks_wherever_the_block_keeps_one() {
+        let kept = InterruptControl::new().with_virtual_gif_enable(true);
+        for software in [None, Some(false), Some(true)] {
+            assert!(!flag(kept, software));
+            assert!(flag(kept.with_virtual_gif(true), software));
+        }
+        let unkept = InterruptControl::new().with_virtual_gif(true);
+        assert!(
+            flag(unkept, None),
+            "a guest that cannot clear it has it set"
+        );
+        assert!(!flag(unkept, Some(false)));
+        assert!(flag(InterruptControl::new(), Some(true)));
+    }
 
     #[test]
     fn virtual_nmi_requires_vgif_too() {
