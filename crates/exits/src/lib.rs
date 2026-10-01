@@ -404,10 +404,13 @@ impl Exits {
                 &mut self.interrupts,
                 completed,
             ),
-            ExitCode::MSR => {
-                self.virtualization
-                    .exit(vcpu, &mut self.mtrrs, &mut self.interrupts, completed)
-            }
+            ExitCode::MSR => self.virtualization.exit(
+                vcpu,
+                &mut self.mtrrs,
+                self.nested.as_mut(),
+                &mut self.interrupts,
+                completed,
+            ),
             ExitCode::VMMCALL => {
                 match hypercall::exit(vcpu, self.partition, &mut self.interrupts, completed) {
                     Some(flow) => flow,

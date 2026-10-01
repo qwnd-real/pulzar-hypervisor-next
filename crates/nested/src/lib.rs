@@ -81,6 +81,12 @@ impl Nested {
         })
     }
 
+    /// The guest's copies of the extension's registers on this processor, for
+    /// an access that may write one of them.
+    pub const fn svm_mut(&mut self) -> &mut VirtualSvm {
+        &mut self.svm
+    }
+
     /// What the guest is told the extension can do.
     #[must_use]
     pub const fn view(&self) -> &Advertised {
