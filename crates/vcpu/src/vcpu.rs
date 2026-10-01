@@ -662,6 +662,30 @@ impl Vcpu {
         self.entries.flush_block(block, command);
     }
 
+    /// Discards this processor's cached translations of the linear address
+    /// `address` in the address space `asid`, now.
+    ///
+    /// The one invalidation that names an address space other than the running
+    /// one, which is what a guest invalidating a page of one of its own guests
+    /// needs: no entry is involved, and the translations of every other address
+    /// and every other address space are kept.
+    pub fn invalidate_page(&self, address: u64, asid: u32) {
+        // SAFETY: a virtual processor exists on this processor only once
+        // `Host::install` has enabled the extension here, so the instruction
+        // executes rather than faulting, and this image runs at the privilege
+        // it requires. It touches no memory: it only discards cached
+        // translations, which the processor rebuilds from the page tables on
+        // the next access, so no address or identifier can make it unsound.
+        unsafe {
+            core::arch::asm!(
+                "invlpga rax, ecx",
+                in("rax") address,
+                in("ecx") asid,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
     /// The timestamp counter value the guest observes now.
     ///
     /// Hardware applies the same wrapping addition to native `RDTSC` and

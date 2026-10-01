@@ -17,10 +17,13 @@ use partition::{Addressing, Partition};
 use svm::ExitCode;
 use vcpu::{Flow, Vcpu};
 
-use crate::instruction::{self, Completion};
+use crate::{
+    cpuid::low,
+    instruction::{self, Completion},
+};
 
-/// Answers an instruction of the extension that names a control block in the
-/// accumulator.
+/// Answers an instruction of the extension that names an address in the
+/// accumulator: a control block, or for `INVLPGA` a page.
 ///
 /// The instruction is decoded rather than taken from the exit code, because
 /// how much of the accumulator its operand is depends on its address size, and
@@ -46,6 +49,10 @@ pub(crate) fn operand(
     let instruction = match (code, decoded.operation) {
         (ExitCode::VMLOAD, Operation::Vmload) => Instruction::Vmload(address),
         (ExitCode::VMSAVE, Operation::Vmsave) => Instruction::Vmsave(address),
+        (ExitCode::INVLPGA, Operation::Invlpga) => Instruction::Invlpga {
+            address,
+            asid: low(vcpu.registers().rcx),
+        },
         // The same rewrite, to another instruction of the extension: the guest
         // executes that one instead, and it exits for itself.
         _ => return Flow::Resume,

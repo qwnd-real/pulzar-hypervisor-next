@@ -172,12 +172,13 @@ pub(crate) fn exit(
     Flow::Resume
 }
 
-/// The low half of a register, which is the whole of what a leaf number is.
+/// The low half of a register, which is the whole of what a leaf number is —
+/// and of what an address space identifier is.
 ///
 /// Taken apart into bytes rather than truncated with a cast, so there is
 /// nothing to suppress a lint about and no fallback for a case that cannot
 /// happen.
-fn low(value: u64) -> u32 {
+pub(crate) fn low(value: u64) -> u32 {
     let [a, b, c, d, ..] = value.to_le_bytes();
     u32::from_le_bytes([a, b, c, d])
 }

@@ -80,20 +80,26 @@ mod npf;
 
 use core::convert::Infallible;
 
+use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
 use nested::{Nested, NestedError, svm_insn::Instruction};
 use partition::{Addressing, Partition};
 use portal::Portal;
-use svm::{CleanBits, ExitCode};
+use svm::{CleanBits, Event, ExitCode};
 use thiserror::Error;
 use vcpu::{BlockId, Flow, RunPhase, Vcpu, VcpuError};
 use vlapic::{Resumption, VlapicError};
 use x86_64::instructions::interrupts;
 
 pub use crate::firmware::Boot;
-use crate::{census::Census, firmware::Firmware, msr::Virtualization, mtrr::Mtrrs};
+use crate::{
+    census::Census,
+    firmware::{Firmware, Stray},
+    msr::Virtualization,
+    mtrr::Mtrrs,
+};
 
 /// The guest's exits, and everything the host needs to answer one.
 ///
@@ -358,9 +364,18 @@ impl Exits {
                 &mut self.interrupts,
                 &mut self.census,
             ),
-            ExitCode::VMLOAD | ExitCode::VMSAVE if let Some(nested) = &mut self.nested => {
+            ExitCode::VMLOAD | ExitCode::VMSAVE | ExitCode::INVLPGA
+                if let Some(nested) = &mut self.nested =>
+            {
                 extension::operand(vcpu, self.partition, nested, code, &mut self.interrupts)
             }
+            ExitCode::SKINIT if let Some(nested) = &mut self.nested => extension::bare(
+                vcpu,
+                self.partition,
+                nested,
+                Instruction::Skinit,
+                &mut self.interrupts,
+            ),
             ExitCode::STGI if let Some(nested) = &mut self.nested => extension::bare(
                 vcpu,
                 self.partition,
@@ -452,14 +467,34 @@ impl Exits {
     /// hypercalls: [`hypercall::exit`] decides that, by a selector no
     /// notification marker can be mistaken for, and answers the ones that
     /// are.
+    ///
+    /// A call that is not a notification the portal could send now is
+    /// answered by what the guest is. A guest that may run guests of its own
+    /// is a hypervisor, and the instruction is one it may use: one nothing here
+    /// answers is the invalid opcode it is on hardware where nothing intercepts
+    /// it, so that no instruction such a guest executes stops its own
+    /// processor. Any other guest has no business making the call — the
+    /// instruction is intercepted for the portal's sake alone — and stops.
     fn notified(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
-        let Some(firmware) = &mut self.firmware else {
-            // The instruction is intercepted for the portal's sake alone, and
-            // only the processor the guest was entered on ever goes through one.
-            error!("exits: a processor with no portal issued VMMCALL");
-            return Flow::Leave;
+        let notified = match &mut self.firmware {
+            Some(firmware) => {
+                firmware.notified(vcpu, self.partition, &mut self.interrupts, completed)
+            }
+            None => Err(Stray::NoPortal),
         };
-        firmware.notified(vcpu, self.partition, &mut self.interrupts, completed)
+        match notified {
+            Ok(flow) => flow,
+            Err(stray) if self.nested.is_some() => {
+                trace!("exits: {stray}, so it takes an invalid opcode");
+                self.interrupts
+                    .raise_exception(vcpu, Event::exception(Vector::INVALID_OPCODE));
+                Flow::Resume
+            }
+            Err(stray) => {
+                error!("exits: {stray}");
+                Flow::Leave
+            }
+        }
     }
 
     /// Decides what the guest takes on its way back in, or that there is no

@@ -29,6 +29,43 @@ pub struct Boot {
     pub attach: fn() -> !,
 }
 
+/// A `VMMCALL` that is not one of the portal's notifications at this point of
+/// the guest's way out of firmware.
+///
+/// Nothing in the guest but the portal sends one, so the caller decides what
+/// such a call means: on a guest that may use the instruction for itself it is
+/// the guest's own, and elsewhere it is a guest doing something no guest of
+/// this hypervisor has any business doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stray {
+    /// The call was made on a processor that has no portal, which is every one
+    /// but the one the guest was entered on.
+    NoPortal,
+    /// The call carried a marker the portal never writes.
+    Unknown {
+        /// What it carried.
+        marker: u64,
+    },
+    /// The call carried a marker the portal writes, at a point it could not
+    /// have — this names which.
+    OutOfOrder(&'static str),
+}
+
+impl core::fmt::Display for Stray {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NoPortal => f.write_str("a processor with no portal issued VMMCALL"),
+            Self::Unknown { marker } => {
+                write!(
+                    f,
+                    "the guest issued VMMCALL with unknown marker {marker:#x}"
+                )
+            }
+            Self::OutOfOrder(what) => write!(f, "the guest sent {what}"),
+        }
+    }
+}
+
 /// How far the guest has got out of firmware.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -77,13 +114,18 @@ impl Firmware {
     }
 
     /// Acts on one of the portal's notifications.
+    ///
+    /// # Errors
+    ///
+    /// [`Stray`] for a call the portal could not have made at this point of
+    /// the guest's way out of firmware, which the caller answers.
     pub(crate) fn notified(
         &mut self,
         vcpu: &mut Vcpu,
         partition: &'static Partition,
         interrupts: &mut Pending,
         completed: Completion,
-    ) -> Flow {
+    ) -> Result<Flow, Stray> {
         let marker = vcpu.registers().rdx;
         match Notification::from_bits(marker) {
             Some(Notification::LoaderUnloaded) => self.loader(vcpu, true, interrupts, completed),
@@ -91,21 +133,24 @@ impl Firmware {
             Some(Notification::ExitSucceeded) => {
                 self.handed(vcpu, partition, interrupts, completed)
             }
-            Some(Notification::StartReturned) => {
+            // Only firmware's own services can return from starting the boot
+            // application, and they are gone once `ExitBootServices` has
+            // succeeded.
+            Some(Notification::StartReturned)
+                if matches!(self.stage, Stage::Portal | Stage::LoaderHandled) =>
+            {
                 error!(
                     "exits: firmware StartImage returned status {:#x}",
                     vcpu.primary_save().rax
                 );
-                Flow::Leave
+                Ok(Flow::Leave)
             }
-            // Nothing else in the guest has any business issuing this: the
-            // instruction is intercepted for the portal's sake alone, and a
-            // marker the portal never writes means something else made the
-            // call.
-            None => {
-                error!("exits: the guest issued VMMCALL with unknown marker {marker:#x}");
-                Flow::Leave
-            }
+            Some(Notification::StartReturned) => Err(Stray::OutOfOrder(
+                "a StartImage return after ExitBootServices succeeded",
+            )),
+            // A marker the portal never writes means something other than the
+            // portal made the call.
+            None => Err(Stray::Unknown { marker }),
         }
     }
 
@@ -117,10 +162,11 @@ impl Firmware {
         unloaded: bool,
         interrupts: &mut Pending,
         completed: Completion,
-    ) -> Flow {
+    ) -> Result<Flow, Stray> {
         if self.stage != Stage::Portal {
-            error!("exits: duplicate or out-of-order loader notification");
-            return Flow::Leave;
+            return Err(Stray::OutOfOrder(
+                "a duplicate or out-of-order loader notification",
+            ));
         }
         let status = vcpu.primary_save().rax;
         let wiped = if unloaded {
@@ -145,11 +191,11 @@ impl Firmware {
         };
         if let Err(error) = transition {
             error!("exits: could not publish the loader state: {error}");
-            return Flow::Leave;
+            return Ok(Flow::Leave);
         }
         self.stage = Stage::LoaderHandled;
         completed.apply(vcpu, interrupts);
-        Flow::Resume
+        Ok(Flow::Resume)
     }
 
     /// Takes the portal back, once the guest has finished with it.
@@ -222,15 +268,16 @@ impl Firmware {
         partition: &'static Partition,
         interrupts: &mut Pending,
         completed: Completion,
-    ) -> Flow {
+    ) -> Result<Flow, Stray> {
         if self.stage == Stage::Portal {
-            error!("exits: ExitBootServices succeeded before the loader transition");
-            return Flow::Leave;
+            return Err(Stray::OutOfOrder(
+                "ExitBootServices succeeding before the loader transition",
+            ));
         }
         if self.stage == Stage::LoaderHandled {
             if let Err(error) = self.portal.restore_boot_services() {
                 error!("exits: the original BootServices table could not be restored: {error}");
-                return Flow::Leave;
+                return Ok(Flow::Leave);
             }
             info!("exits: restored the original BootServices table");
             match apic::mask_legacy() {
@@ -279,14 +326,15 @@ impl Firmware {
                 }
                 Err(error) => {
                     error!("exits: application processors could not start: {error}");
-                    return Flow::Leave;
+                    return Ok(Flow::Leave);
                 }
             }
         } else {
-            error!("exits: duplicate or out-of-order successful ExitBootServices notification");
-            return Flow::Leave;
+            return Err(Stray::OutOfOrder(
+                "a duplicate or out-of-order successful ExitBootServices notification",
+            ));
         }
         completed.apply(vcpu, interrupts);
-        Flow::Resume
+        Ok(Flow::Resume)
     }
 }

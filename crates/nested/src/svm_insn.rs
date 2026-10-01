@@ -63,6 +63,16 @@ pub enum Instruction {
     Stgi,
     /// `CLGI`, which clears it.
     Clgi,
+    /// `INVLPGA`, invalidating the translations of one linear address in one
+    /// of the guest's address spaces.
+    Invlpga {
+        /// The linear address.
+        address: u64,
+        /// The guest's identifier for the address space.
+        asid: u32,
+    },
+    /// `SKINIT`, the measured launch.
+    Skinit,
 }
 
 /// What became of one of the extension's instructions.
@@ -92,6 +102,11 @@ impl Nested {
         partition: &Partition,
         instruction: Instruction,
     ) -> Result<Performed, NestedError> {
+        // Never offered, so an invalid opcode whatever else holds — as it is on
+        // a processor that does not have it.
+        if instruction == Instruction::Skinit {
+            return Ok(Performed::Raised(invalid_opcode()));
+        }
         if let Some(refused) = self.unusable(vcpu) {
             return Ok(Performed::Raised(refused));
         }
@@ -112,6 +127,14 @@ impl Nested {
             }
             Instruction::Stgi => self.set_gif(vcpu, true),
             Instruction::Clgi => self.set_gif(vcpu, false),
+            // An identifier the guest was never told of tags nothing, so there
+            // is nothing to invalidate.
+            Instruction::Invlpga { address, asid } => {
+                if let Some(asid) = self.asids.invalidated(asid) {
+                    vcpu.invalidate_page(address, asid);
+                }
+            }
+            Instruction::Skinit => return Ok(Performed::Raised(invalid_opcode())),
         }
         Ok(Performed::Completed)
     }
@@ -178,8 +201,13 @@ impl Nested {
     fn unusable(&self, vcpu: &Vcpu) -> Option<Event> {
         let protected = Cr0Flags::from_bits_retain(vcpu.primary_save().cr0)
             .contains(Cr0Flags::PROTECTED_MODE_ENABLE);
-        (!self.svm.enabled() || !protected).then(|| Event::exception(Vector::INVALID_OPCODE))
+        (!self.svm.enabled() || !protected).then(invalid_opcode)
     }
+}
+
+/// The invalid-opcode exception.
+const fn invalid_opcode() -> Event {
+    Event::exception(Vector::INVALID_OPCODE)
 }
 
 /// The control block an operand names, or the general protection fault an
