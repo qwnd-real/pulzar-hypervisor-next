@@ -24,6 +24,14 @@
 //! machines by more than an order of magnitude. A machine reporting fewer than
 //! two can run no guest at all, which is checked where the extension is enabled
 //! rather than here.
+//!
+//! # A guest's guests get a block of their own
+//!
+//! A guest that runs guests of its own hands them identifiers out of a count it
+//! was told, and every one of those has to become an identifier of the
+//! processor's. That mapping is an addition rather than a table, which needs
+//! the processor's side to be one contiguous run: [`Asids::take_block`] sets
+//! one aside in one piece.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -43,6 +51,31 @@ impl Asid {
     #[must_use]
     pub const fn number(self) -> u32 {
         self.0
+    }
+}
+
+/// A contiguous run of identifiers set aside in one piece.
+///
+/// What a guest's own guests are tagged out of: the guest's identifier `a` is
+/// the processor's `base + a - 1`, so the run has to be contiguous and nothing
+/// else may be given an identifier inside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsidBlock {
+    base: u32,
+    count: u32,
+}
+
+impl AsidBlock {
+    /// The first identifier of the run.
+    #[must_use]
+    pub const fn base(self) -> u32 {
+        self.base
+    }
+
+    /// How many identifiers the run holds.
+    #[must_use]
+    pub const fn count(self) -> u32 {
+        self.count
     }
 }
 
@@ -89,7 +122,62 @@ impl Asids {
         }
         Ok(Asid(asid))
     }
+
+    /// `count` identifiers no guest has been given, as one contiguous run.
+    ///
+    /// All of them or none: a run that does not fit leaves the supply exactly
+    /// as it was, so a later [`Asids::take`] still finds what is left.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::OutOfAsids`] if fewer than `count` identifiers are
+    /// left.
+    pub fn take_block(&self, count: u32) -> Result<AsidBlock, PartitionError> {
+        let base = self
+            .next
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(count).filter(|&end| end <= self.count)
+            })
+            .map_err(|_| PartitionError::OutOfAsids { count: self.count })?;
+        Ok(AsidBlock { base, count })
+    }
+
+    /// How many identifiers the processor reports, the host's own included.
+    #[must_use]
+    pub const fn count(&self) -> u32 {
+        self.count
+    }
 }
+
+/// How many identifiers a guest's own guests are given on a processor that
+/// reports `count` of them.
+///
+/// Every identifier left once the host has its own and the guest has been
+/// given one — up to [`MOST_NESTED`]. The guest is told this same number as the
+/// count its processor reports, its own zero among them.
+#[must_use]
+pub(crate) const fn nested_count(count: u32) -> u32 {
+    let left = count.saturating_sub(CLAIMED_FIRST);
+    if left < MOST_NESTED {
+        left
+    } else {
+        MOST_NESTED
+    }
+}
+
+/// The most identifiers a guest's own guests are given, whatever the processor
+/// reports.
+///
+/// No processor of the architecture has reported more than 32 768
+/// identifiers, so this is one short of every count a guest running guests of
+/// its own has ever been told on real hardware — and a processor reporting
+/// more does not show the guest a number nothing it runs has been tried
+/// against.
+const MOST_NESTED: u32 = 32_767;
+
+/// The identifiers claimed before a guest's guests are given theirs: the
+/// host's own, and the one the guest itself is tagged with.
+const CLAIMED_FIRST: u32 = 2;
 
 /// The lowest identifier a guest may be given, zero being the host's.
 const FIRST_GUEST: u32 = 1;
@@ -98,3 +186,62 @@ const _: () = assert!(
     FIRST_GUEST != 0,
     "address space zero is the host's and no guest may be tagged with it",
 );
+
+#[cfg(test)]
+mod tests {
+    //! The supply's arithmetic: the guest's own identifier first, its guests'
+    //! block right behind it, and a block that does not fit taking nothing.
+
+    use super::{AsidBlock, Asids, MOST_NESTED, nested_count};
+    use crate::PartitionError;
+
+    #[test]
+    fn the_block_follows_the_guests_own_identifier() {
+        let asids = Asids::new(0x8000);
+        let own = asids.take().expect("an identifier for the guest");
+        assert_eq!(own.number(), 1);
+        let block = asids
+            .take_block(nested_count(asids.count()))
+            .expect("the rest for the guest's guests");
+        assert_eq!(
+            block,
+            AsidBlock {
+                base: 2,
+                count: 0x7FFE
+            }
+        );
+        assert_eq!(block.base(), own.number() + 1);
+        assert_eq!(
+            asids.take(),
+            Err(PartitionError::OutOfAsids { count: 0x8000 }),
+            "the block used up every identifier"
+        );
+    }
+
+    #[test]
+    fn a_block_that_does_not_fit_takes_nothing() {
+        let asids = Asids::new(16);
+        assert_eq!(
+            asids.take_block(16),
+            Err(PartitionError::OutOfAsids { count: 16 })
+        );
+        assert_eq!(
+            asids.take_block(u32::MAX),
+            Err(PartitionError::OutOfAsids { count: 16 })
+        );
+        assert_eq!(
+            asids.take_block(15),
+            Ok(AsidBlock { base: 1, count: 15 }),
+            "the failed attempts left the supply as it was"
+        );
+    }
+
+    #[test]
+    fn the_guests_guests_get_what_is_left_up_to_the_cap() {
+        assert_eq!(nested_count(0x8000), 0x7FFE);
+        assert_eq!(nested_count(0x1_0000), MOST_NESTED);
+        assert_eq!(nested_count(MOST_NESTED + 2), MOST_NESTED);
+        assert_eq!(nested_count(4), 2);
+        assert_eq!(nested_count(1), 0);
+    }
+}

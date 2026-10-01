@@ -266,7 +266,11 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
             )
         })
         .transpose()?;
-    let partition = PARTITION.try_call_once(|| Partition::establish(&mut space, avic_tables))?;
+    // Whether the guest may run guests of its own is a property of this image,
+    // and the identifiers those guests would be tagged with are set aside with
+    // the guest's own or not at all.
+    let partition = PARTITION
+        .try_call_once(|| Partition::establish(&mut space, avic_tables, config::NESTED))?;
     partition.describe("core");
     let portal = Portal::place(space.direct_map(), handoff)?;
     // Every description of the guest's memory made here answers with what it

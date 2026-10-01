@@ -21,6 +21,9 @@ bench = false
 acpi = { workspace = true }
 apic = { workspace = true }
 clock = { workspace = true }
+# Which of the image's own choices it is built with, the guest running guests
+# of its own among them.
+config = { workspace = true }
 cpu = { workspace = true }
 descriptors = { workspace = true }
 emulate = { workspace = true }
@@ -66,6 +69,10 @@ quiet = ["serial/quiet"]
 # by default because a screen is a guest-facing device once the firmware guest
 # starts drawing.
 efifb = ["serial/efifb"]
+
+# Lets the guest run guests of its own: the extension is shown to it, and the
+# identifiers and memory its guests need are set aside at bring-up.
+nested = ["config/nested"]
 
 [lints]
 workspace = true

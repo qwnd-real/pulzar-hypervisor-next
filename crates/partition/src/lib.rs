@@ -2,12 +2,12 @@
 //!
 //! A virtual processor is one processor's view of a guest; this is the guest.
 //! What lives here is what every one of its processors shares and none of them
-//! owns: the description of its memory, the tag its cached translations are
-//! kept apart by, and — when the processor delivers its interrupts without an
-//! exit — the tables that tell the hardware where. What does not live here is
-//! anything about running — that is [`vcpu`], and the split is deliberate,
-//! because entering a guest is a per-processor act and deciding what a guest
-//! *is* is not.
+//! owns: the description of its memory, the tags cached translations are kept
+//! apart by — its own, and its guests' where it may run guests of its own —
+//! and, when the processor delivers its interrupts without an exit, the tables
+//! that tell the hardware where. What does not live here is anything about
+//! running — that is [`vcpu`], and the split is deliberate, because entering a
+//! guest is a per-processor act and deciding what a guest *is* is not.
 //!
 //! Pulzar runs one guest. The type is still a partition rather than a global,
 //! because the interesting properties are all about which guest a thing belongs
@@ -57,7 +57,8 @@ use vcpu::{AvicProvision, Guest, Host, Vcpu, VcpuError};
 use vlapic::{GuestMemory, Redescribed, RegisterPage, VlapicError};
 use x86_64::PhysAddr;
 
-pub use crate::asid::{Asid, Asids};
+use crate::asid::nested_count;
+pub use crate::asid::{Asid, AsidBlock, Asids};
 
 /// One guest: its memory, the tag its translations carry, and the tables its
 /// interrupts run on when the hardware delivers them.
@@ -66,6 +67,7 @@ pub struct Partition {
     npt: Npt,
     nested_cr3: PhysAddr,
     asid: Asid,
+    l2_asids: Option<AsidBlock>,
     avic: Option<vcpu::AvicTables>,
     devices: RwLock<Mmio>,
 }
@@ -82,22 +84,34 @@ impl Partition {
     /// shared by every processor of the guest; what is per-processor is
     /// resolved when each one attaches.
     ///
+    /// `nested` says whether the guest may run guests of its own. If it may,
+    /// the identifiers its guests are tagged with are set aside here, in one
+    /// block right behind the guest's own and before anything else could take
+    /// one: every identifier the processor has left, up to a cap.
+    ///
     /// # Errors
     ///
     /// [`PartitionError::NoSvm`] on a processor with no virtualization
-    /// extension, [`PartitionError::OutOfAsids`] on one that can tag no guest,
-    /// or [`PartitionError::Npt`] if the chunk cannot back the tables.
+    /// extension, [`PartitionError::OutOfAsids`] on one that can tag no guest
+    /// or not the guest's guests too, or [`PartitionError::Npt`] if the chunk
+    /// cannot back the tables.
     pub fn establish(
         space: &mut AddressSpace,
         avic: Option<vcpu::AvicTables>,
+        nested: bool,
     ) -> Result<Self, PartitionError> {
-        let asid = asids()?.take()?;
+        let asids = asids()?;
+        let asid = asids.take()?;
+        let l2_asids = nested
+            .then(|| asids.take_block(nested_count(asids.count())))
+            .transpose()?;
         let window = space.direct_map();
         let npt = Npt::create(space.frames(), window)?;
         Ok(Self {
             nested_cr3: npt.root(),
             npt,
             asid,
+            l2_asids,
             avic,
             devices: RwLock::new(Mmio::new()),
         })
@@ -420,10 +434,24 @@ impl Partition {
         self.asid
     }
 
-    /// Logs what the guest is, which is its memory and its tag and nothing
+    /// The identifiers this guest's own guests are tagged out of, or `None`
+    /// where it may not run any.
+    #[must_use]
+    pub const fn l2_asids(&self) -> Option<AsidBlock> {
+        self.l2_asids
+    }
+
+    /// Logs what the guest is, which is its memory and its tags and nothing
     /// else.
     pub fn describe(&self, who: &str) {
         info!("{who}: partition tagged asid {}", self.asid.number());
+        if let Some(block) = self.l2_asids {
+            info!(
+                "{who}: its guests' guests are tagged out of {} asids from {}",
+                block.count(),
+                block.base()
+            );
+        }
         self.npt.describe(who);
         self.devices.read().describe(who);
     }

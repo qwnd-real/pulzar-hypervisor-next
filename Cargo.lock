@@ -564,6 +564,7 @@ dependencies = [
  "acpi",
  "apic",
  "clock",
+ "config",
  "cpu",
  "descriptors",
  "emulate",
