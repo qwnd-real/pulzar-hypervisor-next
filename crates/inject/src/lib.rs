@@ -172,11 +172,7 @@ impl Pending {
     /// Whether replaying this interrupted event needs its following address.
     #[must_use]
     pub fn needs_next_rip(vcpu: &Vcpu) -> bool {
-        let event = vcpu.primary_control().exit_interrupt_info;
-        event.valid()
-            && (event.kind() == EventKind::Software
-                || (event.kind() == EventKind::Exception
-                    && matches!(event.vector().number(), 3 | 4)))
+        raised_by_instruction(vcpu.primary_control().exit_interrupt_info)
     }
 
     /// Queues an exception raised while answering a guest exit.
@@ -574,6 +570,19 @@ impl Interrupted {
         }
         Pending::inject(vcpu, self.event);
     }
+}
+
+/// Whether `event` is one an instruction raised and is delivered as such: a
+/// software interrupt, a breakpoint or an overflow trap, whose delivery pushes
+/// the address of the instruction after the one that raised it.
+///
+/// That address is not in the event, so putting one of these back — or
+/// injecting one at all — needs it supplied beside it.
+#[must_use]
+pub fn raised_by_instruction(event: Event) -> bool {
+    event.valid()
+        && (event.kind() == EventKind::Software
+            || (event.kind() == EventKind::Exception && matches!(event.vector().number(), 3 | 4)))
 }
 
 /// Combines two exceptions which arose while the first was being delivered.

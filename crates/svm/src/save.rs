@@ -704,7 +704,7 @@ layout! {
 /// most of it unused: `GDTR` and `IDTR` have no selector and no attributes, and
 /// only the lower sixteen bits of their limit exist, because a table limit
 /// never needed more.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Segment {
     /// The selector the guest loaded, which the processor keeps but does not

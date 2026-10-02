@@ -294,6 +294,24 @@ impl ControlArea {
         )
     }
 
+    /// Asks for exactly the intercepts in `bitmap`, the inverse of
+    /// [`ControlArea::intercept_bitmap`].
+    ///
+    /// Every bit of all six vectors is taken from the bitmap, the write traps
+    /// in the upper half of the second vector among them.
+    pub const fn set_intercept_bitmap(&mut self, bitmap: InterceptBitmap) {
+        let [registers, first, second] = bitmap.words();
+        let (control_registers, debug_registers) = split(registers);
+        let (exceptions, first) = split(first);
+        let (second, third) = split(second);
+        self.intercept_control_registers = ControlRegisterIntercepts::from_bits(control_registers);
+        self.intercept_debug_registers = DebugRegisterIntercepts::from_bits(debug_registers);
+        self.intercept_exceptions = ExceptionIntercepts::from_bits(exceptions);
+        self.intercept_1 = Intercepts1::from_bits_retain(first);
+        self.intercept_2 = Intercepts2::from_bits(second);
+        self.intercept_3 = Intercepts3::from_bits_retain(third);
+    }
+
     /// The instruction bytes the processor managed to fetch.
     ///
     /// Only meaningful after an exit that fills them in — a nested page fault
@@ -310,6 +328,16 @@ impl ControlArea {
         };
         &self.instruction_bytes[..len]
     }
+}
+
+/// The two vectors one quadword of an intercept bitmap is made of, the
+/// lower-numbered exit codes first.
+const fn split(word: u64) -> (u32, u32) {
+    let bytes = word.to_le_bytes();
+    (
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+    )
 }
 
 layout! {
@@ -556,7 +584,10 @@ mod tests {
     //! enable it was meant to be did nothing.
 
     use super::{CONTROL_AREA_BYTES, ControlArea, InterruptControl, NestedPagingControl};
-    use crate::{ExitCode, intercept::TlbControl};
+    use crate::{
+        ExitCode,
+        intercept::{InterceptBitmap, TlbControl},
+    };
 
     /// The nested-paging word's own two bits, at bits 6 and 7 of 090h
     /// (APM Table B-1).
@@ -631,6 +662,20 @@ mod tests {
                 .into_bits(),
             1 << 26
         );
+    }
+
+    #[test]
+    fn an_intercept_bitmap_goes_back_into_the_vectors_it_came_from() {
+        let mut control = ControlArea::zeroed();
+        let words = [
+            0x0123_4567_89AB_CDEF,
+            0xFEDC_BA98_7654_3210,
+            0x0F1E_2D3C_4B5A_6978,
+        ];
+        control.set_intercept_bitmap(InterceptBitmap::from_words(words));
+        assert_eq!(control.intercept_bitmap().words(), words);
+        assert_eq!(control.intercept_control_registers.bits(), 0x89AB_CDEF);
+        assert_eq!(control.intercept_3.bits(), 0x0F1E_2D3C);
     }
 
     #[test]

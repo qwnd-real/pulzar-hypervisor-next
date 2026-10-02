@@ -24,6 +24,7 @@
 //!   where the processor does not, `VMRUN` among them.
 //! - [`slot`] is the blocks this processor runs the guest's guests with, each
 //!   remembering which block of the guest's it was built from.
+//! - [`merge`] builds one of those blocks out of the guest's.
 //! - [`validate`] is every rule a control block of the guest's has to keep for
 //!   its guest to be entered.
 //!
@@ -36,6 +37,7 @@
 
 pub mod advertise;
 pub mod asid;
+pub mod merge;
 pub mod route;
 pub mod slot;
 pub mod svm_insn;

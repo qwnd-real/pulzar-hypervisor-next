@@ -1,0 +1,446 @@
+//! The control block a guest's guest is run with, built from the one the guest
+//! wrote for it.
+//!
+//! The guest's block says how its guest is to run, but it cannot be run as
+//! written: the addresses in it are the guest's, the intercepts are only the
+//! ones the guest wants, and the guest's guest has to share the processor with
+//! everything this hypervisor needs while it runs. So the block the processor
+//! is given is built here, field by field, out of three sources:
+//!
+//! - the guest's block, read once at the guest's `VMRUN`, for the guest's
+//!   guest's own state and for what the guest asked of it;
+//! - the guest's own block, for what passes through the guest's `VMRUN`
+//!   unchanged on a machine of the guest's — its timestamp offset, which its
+//!   guest's is added to, its page-attribute table and its speculation
+//!   controls;
+//! - this hypervisor, for what it never hands over: the intercepts it cannot
+//!   run any guest without, the address-space identifier, the nested tables,
+//!   and interrupt masking, which stays virtualized so that no guest at any
+//!   level can hold off this machine's interrupts.
+//!
+//! A feature the guest was not told of has its fields left as the block was
+//! created, which is zero: the guest asked for something that does not exist
+//! on the machine it was shown, and that machine would have ignored it.
+//!
+//! The registers `VMLOAD` carries are not copied at all. The world switch loads
+//! them from the guest's own block whichever block it enters, so they are one
+//! set of registers at both levels, as they are on a machine of the guest's.
+//!
+//! # A group at a time
+//!
+//! Fields are written in the groups the processor's clean field caches them by,
+//! and a group is marked for reading again only where something in it changed:
+//! a guest entering the same guest with an unchanged block costs the processor
+//! nothing it has cached.
+
+use svm::{
+    CleanBits, ControlArea, InterruptState, SaveArea, Segment, Vmcb,
+    control::{InterruptControl, NestedPagingControl},
+    intercept::{ErapControl, TlbControl},
+};
+use x86_64::{
+    PhysAddr,
+    registers::{control::Cr0Flags, rflags::RFlags},
+};
+
+use crate::route::{self, Inputs, Route};
+
+/// What a guest's guest's block is built from besides the guest's block for
+/// it: the guest's own state and this hypervisor's decisions.
+#[derive(Clone, Copy, Debug)]
+pub struct Context {
+    /// The guest's own timestamp offset, which its guest's is counted from.
+    pub tsc_offset: u64,
+    /// The guest's page-attribute table, which is its guest's too while the
+    /// guest translates its guest's memory itself.
+    pub pat: u64,
+    /// The guest's speculation controls, which a `VMRUN` it executed on a
+    /// machine of its own would leave in force for its guest.
+    pub spec_ctrl: u64,
+    /// The tables the guest's guest's physical addresses are translated by.
+    pub nested_cr3: PhysAddr,
+    /// The address-space identifier its translations are tagged with.
+    pub asid: u32,
+    /// Whether the guest's guest may execute the broadcast invalidations.
+    pub invlpgb: bool,
+    /// Whether the guest is told it may control them.
+    pub tlbsync: bool,
+    /// Whether the return-address predictor is emptied on the way in, so that
+    /// nothing the guest left in it steers its guest's returns.
+    pub clear_rap: bool,
+}
+
+/// What building a guest's guest's block produced besides the block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Merged {
+    /// The groups that changed, which the processor must read again.
+    pub soiled: CleanBits,
+    /// How the guest's guest's exits are routed.
+    pub route: Route,
+    /// What the guest asked to be discarded of its guest's translations on
+    /// the way in.
+    pub flush: TlbControl,
+}
+
+/// Builds `vmcb02`, the block a guest's guest runs with, out of the guest's
+/// block for it — `control` and `save`, as they were read — and `context`.
+///
+/// `vmcb02` holds whatever it was last built from, so only what differs from
+/// that is reported soiled.
+pub fn merge(
+    vmcb02: &mut Vmcb,
+    control: &ControlArea,
+    save: &SaveArea,
+    context: &Context,
+) -> Merged {
+    let mut changed = Changed(CleanBits::empty());
+    let route = intercepts(&mut vmcb02.control, control, context, &mut changed);
+    changed.put(CleanBits::ASID, &mut vmcb02.control.asid, context.asid);
+    interrupts(&mut vmcb02.control, control, &mut changed);
+    nested_paging(vmcb02, context, &mut changed);
+    registers(&mut vmcb02.save, save, &mut changed);
+    uncached(vmcb02, control, save, context);
+    Merged {
+        soiled: changed.0,
+        route,
+        flush: control.tlb_control,
+    }
+}
+
+/// The intercepts the guest's guest runs with and how its exits are routed,
+/// both composed from what the guest asked for, and the timestamp offset,
+/// which shares their group.
+fn intercepts(
+    vmcb02: &mut ControlArea,
+    control: &ControlArea,
+    context: &Context,
+    changed: &mut Changed,
+) -> Route {
+    let mut inputs = Inputs::empty();
+    inputs.set(Inputs::TLBSYNC, context.tlbsync);
+    inputs.set(
+        Inputs::INTERRUPT_MASKING,
+        control.interrupt_control.intercept_interrupt_masking(),
+    );
+    let composed = route::compose(control.intercept_bitmap(), inputs);
+    if vmcb02.intercept_bitmap() != composed.intercepts {
+        vmcb02.set_intercept_bitmap(composed.intercepts);
+        changed.0 |= CleanBits::INTERCEPTS;
+    }
+    changed.put(
+        CleanBits::INTERCEPTS,
+        &mut vmcb02.tsc_offset,
+        context.tsc_offset.wrapping_add(control.tsc_offset),
+    );
+    composed.route
+}
+
+/// The guest's guest's virtual interrupt state: the guest's request for an
+/// interrupt in it and its task priority, with interrupt masking virtualized
+/// whatever the guest asked.
+///
+/// Nothing else of the word is carried. The guest is not told of a global
+/// interrupt flag or non-maskable-interrupt masking for its guest, nor of
+/// hardware-driven interrupt delivery.
+fn interrupts(vmcb02: &mut ControlArea, control: &ControlArea, changed: &mut Changed) {
+    let from = control.interrupt_control;
+    let interrupts = InterruptControl::new()
+        .with_virtual_tpr(from.virtual_tpr())
+        .with_virtual_irq_pending(from.virtual_irq_pending())
+        .with_virtual_priority(from.virtual_priority())
+        .with_ignore_virtual_tpr(from.ignore_virtual_tpr())
+        .with_virtual_vector(from.virtual_vector())
+        .with_intercept_interrupt_masking(true);
+    changed.put(
+        CleanBits::INTERRUPT,
+        &mut vmcb02.interrupt_control,
+        interrupts,
+    );
+}
+
+/// The tables the guest's guest's physical addresses are translated by, and
+/// the page-attribute table its memory types go through.
+///
+/// The guest's guest translates its own linear addresses with tables the guest
+/// maintains for it, into what the guest calls physical — so it runs on the
+/// guest's own tables, and its memory types are the guest's.
+fn nested_paging(vmcb02: &mut Vmcb, context: &Context, changed: &mut Changed) {
+    let paging = NestedPagingControl::new()
+        .with_enabled(true)
+        .with_invlpgb_enable(context.invlpgb);
+    let group = CleanBits::NESTED_PAGING;
+    changed.put(group, &mut vmcb02.control.nested_paging, paging);
+    changed.put(
+        group,
+        &mut vmcb02.control.nested_cr3,
+        context.nested_cr3.as_u64(),
+    );
+    changed.put(group, &mut vmcb02.save.g_pat, context.pat);
+}
+
+/// The guest's guest's registers, group by group.
+fn registers(vmcb02: &mut SaveArea, save: &SaveArea, changed: &mut Changed) {
+    let group = CleanBits::CONTROL_REGISTERS;
+    changed.put(group, &mut vmcb02.cr0, save.cr0);
+    changed.put(group, &mut vmcb02.cr3, save.cr3);
+    changed.put(group, &mut vmcb02.cr4, save.cr4);
+    changed.put(group, &mut vmcb02.efer, save.efer);
+
+    let group = CleanBits::DEBUG_REGISTERS;
+    changed.put(group, &mut vmcb02.dr6, save.dr6);
+    changed.put(group, &mut vmcb02.dr7, save.dr7);
+
+    let group = CleanBits::DESCRIPTOR_TABLES;
+    changed.put(group, &mut vmcb02.gdtr, table(save.gdtr));
+    changed.put(group, &mut vmcb02.idtr, table(save.idtr));
+
+    let group = CleanBits::SEGMENTS;
+    changed.put(group, &mut vmcb02.es, save.es);
+    changed.put(group, &mut vmcb02.cs, save.cs);
+    changed.put(group, &mut vmcb02.ss, save.ss);
+    changed.put(group, &mut vmcb02.ds, save.ds);
+    changed.put(group, &mut vmcb02.cpl, privilege(save));
+
+    changed.put(CleanBits::FAULT_ADDRESS, &mut vmcb02.cr2, save.cr2);
+
+    let group = CleanBits::CONTROL_FLOW;
+    changed.put(group, &mut vmcb02.s_cet, save.s_cet);
+    changed.put(group, &mut vmcb02.ssp, save.ssp);
+    changed.put(group, &mut vmcb02.isst_addr, save.isst_addr);
+}
+
+/// The fields the processor caches under no group, which it reads afresh at
+/// every entry.
+///
+/// The event the guest is injecting into its guest goes with the address after
+/// the instruction that raised it, where that is how it is delivered.
+fn uncached(vmcb02: &mut Vmcb, control: &ControlArea, save: &SaveArea, context: &Context) {
+    let into = &mut vmcb02.control;
+    into.interrupt_state =
+        InterruptState::new().with_interrupt_shadow(control.interrupt_state.interrupt_shadow());
+    into.event_injection = control.event_injection;
+    if inject::raised_by_instruction(control.event_injection) {
+        into.next_rip = control.next_rip;
+    }
+    into.erap_control = if context.clear_rap {
+        ErapControl::CLEAR_RAP
+    } else {
+        ErapControl::empty()
+    };
+    let into = &mut vmcb02.save;
+    into.rip = save.rip;
+    into.rsp = save.rsp;
+    into.rax = save.rax;
+    into.rflags = save.rflags;
+    into.spec_ctrl = context.spec_ctrl;
+}
+
+/// A descriptor table's register: its base and limit, the only parts of it
+/// there are.
+const fn table(from: Segment) -> Segment {
+    Segment {
+        limit: from.limit,
+        base: from.base,
+        ..Segment::null()
+    }
+}
+
+/// The privilege level the guest's guest runs at, which is the block's except
+/// where the mode decides it: zero in real mode, three in virtual-8086 mode.
+///
+/// What the processor would force anyway, applied here so that an exit made
+/// before the guest's guest ever ran reports what the processor would have.
+fn privilege(save: &SaveArea) -> u8 {
+    if !Cr0Flags::from_bits_retain(save.cr0).contains(Cr0Flags::PROTECTED_MODE_ENABLE) {
+        REAL_MODE_PRIVILEGE
+    } else if RFlags::from_bits_retain(save.rflags).contains(RFlags::VIRTUAL_8086_MODE) {
+        VIRTUAL_8086_PRIVILEGE
+    } else {
+        save.cpl & PRIVILEGE_BITS
+    }
+}
+
+/// What the groups a build has changed are, collected as it goes.
+struct Changed(CleanBits);
+
+impl Changed {
+    /// Stores `value` in `field`, and records `group` as changed if that
+    /// changed it.
+    fn put<T: PartialEq>(&mut self, group: CleanBits, field: &mut T, value: T) {
+        if *field != value {
+            *field = value;
+            self.0 |= group;
+        }
+    }
+}
+
+/// The privilege level a processor in real mode runs at.
+const REAL_MODE_PRIVILEGE: u8 = 0;
+
+/// The privilege level a processor in virtual-8086 mode runs at.
+const VIRTUAL_8086_PRIVILEGE: u8 = 3;
+
+/// The bits of a privilege level.
+const PRIVILEGE_BITS: u8 = 0b11;
+
+#[cfg(test)]
+mod tests {
+    //! The block built from a guest's block, against what each source decides.
+
+    use descriptors::Vector;
+    use svm::{
+        CleanBits, Event, ExitCode, SaveArea, Vmcb,
+        intercept::{ErapControl, Intercepts1, Intercepts2, Intercepts2Flags, TlbControl},
+    };
+    use x86_64::{
+        PhysAddr,
+        registers::{control::Cr0Flags, rflags::RFlags},
+    };
+
+    use super::{Context, merge};
+    use crate::route::L0_REQUIRED;
+
+    /// A guest whose own state is distinct in every field the build takes.
+    const CONTEXT: Context = Context {
+        tsc_offset: u64::MAX,
+        pat: 0x0007_0406_0007_0406,
+        spec_ctrl: 0b101,
+        nested_cr3: PhysAddr::new(0x1234_5000),
+        asid: 9,
+        invlpgb: true,
+        tlbsync: false,
+        clear_rap: true,
+    };
+
+    /// A guest's block for a guest in protected mode at privilege three.
+    fn guest() -> Vmcb {
+        let mut vmcb = Vmcb::zeroed();
+        vmcb.control.intercept_1 = Intercepts1::SMI | Intercepts1::INIT | Intercepts1::RDTSC;
+        vmcb.control.intercept_2 = Intercepts2::from_flags(Intercepts2Flags::VMRUN);
+        vmcb.control.tsc_offset = 2;
+        vmcb.control.interrupt_control = vmcb
+            .control
+            .interrupt_control
+            .with_virtual_tpr(5)
+            .with_virtual_irq_pending(true)
+            .with_virtual_vector(0x40)
+            .with_intercept_interrupt_masking(true)
+            .with_avic_enable(true)
+            .with_virtual_gif_enable(true);
+        vmcb.save.cr0 = Cr0Flags::PROTECTED_MODE_ENABLE.bits();
+        vmcb.save.cpl = 3;
+        vmcb.save.rip = 0x1000;
+        vmcb
+    }
+
+    #[test]
+    fn the_guests_own_state_and_this_hypervisors_decisions_go_where_they_belong() {
+        let from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        let merged = merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+
+        let intercepts = vmcb02.control.intercept_bitmap();
+        assert!(L0_REQUIRED.difference(intercepts).is_empty());
+        assert!(intercepts.intercepts(ExitCode::RDTSC));
+        assert!(!intercepts.intercepts(ExitCode::SMI) && !intercepts.intercepts(ExitCode::INIT));
+        assert_eq!(
+            vmcb02.control.tsc_offset, 1,
+            "the two offsets add, wrapping"
+        );
+        assert_eq!(vmcb02.control.asid, 9);
+        let interrupts = vmcb02.control.interrupt_control;
+        assert!(interrupts.intercept_interrupt_masking());
+        assert!(interrupts.virtual_irq_pending());
+        assert_eq!(
+            (interrupts.virtual_tpr(), interrupts.virtual_vector()),
+            (5, 0x40)
+        );
+        assert!(!interrupts.avic_enable() && !interrupts.virtual_gif_enable());
+        assert!(vmcb02.control.nested_paging.enabled());
+        assert!(vmcb02.control.nested_paging.invlpgb_enable());
+        assert_eq!(vmcb02.control.nested_cr3, 0x1234_5000);
+        assert_eq!(vmcb02.save.g_pat, CONTEXT.pat);
+        assert_eq!(vmcb02.save.spec_ctrl, CONTEXT.spec_ctrl);
+        assert_eq!(vmcb02.save.cpl, 3);
+        assert_eq!(vmcb02.save.rip, 0x1000);
+        assert_eq!(vmcb02.control.erap_control, ErapControl::CLEAR_RAP);
+        assert_eq!(merged.flush, TlbControl::DoNothing);
+        assert!(merged.soiled.contains(
+            CleanBits::INTERCEPTS
+                | CleanBits::ASID
+                | CleanBits::INTERRUPT
+                | CleanBits::NESTED_PAGING
+                | CleanBits::CONTROL_REGISTERS
+                | CleanBits::SEGMENTS
+        ));
+    }
+
+    #[test]
+    fn only_what_changed_is_read_again() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        let again = merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(again.soiled, CleanBits::empty());
+
+        from.save.cr4 = 1 << 5;
+        from.save.rip = 0x2000;
+        let changed = merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(changed.soiled, CleanBits::CONTROL_REGISTERS);
+        assert_eq!(vmcb02.save.rip, 0x2000);
+    }
+
+    #[test]
+    fn the_privilege_level_is_what_the_mode_forces() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        from.save.cr0 = 0;
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(vmcb02.save.cpl, 0, "real mode");
+        from.save.cr0 = Cr0Flags::PROTECTED_MODE_ENABLE.bits();
+        from.save.cpl = 0;
+        from.save.rflags = RFlags::VIRTUAL_8086_MODE.bits();
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(vmcb02.save.cpl, 3, "virtual-8086 mode");
+    }
+
+    #[test]
+    fn an_injected_software_interrupt_takes_its_return_address_along() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        from.control.next_rip = 0x1002;
+        from.control.event_injection = Event::exception(Vector::GENERAL_PROTECTION);
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(vmcb02.control.event_injection, from.control.event_injection);
+        assert_eq!(vmcb02.control.next_rip, 0, "a fault has no return address");
+        from.control.event_injection = Event::software(Vector::new(0x80));
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(vmcb02.control.next_rip, 0x1002);
+    }
+
+    #[test]
+    fn the_predictor_is_left_alone_where_it_cannot_be_emptied() {
+        let from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        let context = Context {
+            clear_rap: false,
+            ..CONTEXT
+        };
+        merge(&mut vmcb02, &from.control, &from.save, &context);
+        assert_eq!(vmcb02.control.erap_control, ErapControl::empty());
+    }
+
+    #[test]
+    fn the_registers_vmload_carries_are_not_copied() {
+        // The registers `VMLOAD` carries are never copied: whatever the guest's
+        // block holds there, the built block keeps what it had.
+        let mut from = guest();
+        from.save.fs.base = 0xDEAD_0000;
+        from.save.kernel_gs_base = 0xBEEF_0000;
+        let mut vmcb02 = Vmcb::zeroed();
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        let empty = SaveArea::zeroed();
+        assert_eq!(vmcb02.save.fs, empty.fs);
+        assert_eq!(vmcb02.save.kernel_gs_base, 0);
+    }
+}

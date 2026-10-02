@@ -10,6 +10,9 @@ bitflags = { workspace = true }
 # Exception vectors, which name the exit codes of the exceptions a guest's
 # guest can be intercepted on.
 descriptors = { workspace = true }
+# The events a guest is owed, and how one raised by an instruction is
+# delivered — the same for a guest's guest.
+inject = { workspace = true }
 log = { workspace = true }
 # The guest's memory as its own accesses reach it, which is where the control
 # blocks its instructions name are.
