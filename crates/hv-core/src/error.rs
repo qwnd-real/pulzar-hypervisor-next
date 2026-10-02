@@ -13,6 +13,7 @@ use emulate::EmulateError;
 use exits::ExitError;
 use handoff::HandoffError;
 use ipi::IpiError;
+use nested::NestedError;
 use paging::PagingError;
 use partition::PartitionError;
 use pci::PciError;
@@ -74,6 +75,10 @@ pub enum CoreError {
     /// The virtualization extension could not be enabled on this processor.
     #[error(transparent)]
     Vcpu(#[from] VcpuError),
+    /// The guest may run guests of its own and this processor's share of them
+    /// could not be set up.
+    #[error(transparent)]
+    Nested(#[from] NestedError),
     /// The guest firmware portal could not be placed.
     #[error(transparent)]
     Portal(#[from] PortalError),

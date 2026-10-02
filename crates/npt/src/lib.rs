@@ -513,6 +513,17 @@ impl Npt {
         self.coherence.left(who);
     }
 
+    /// How many times these tables have been made stricter.
+    ///
+    /// Every change that takes a translation away is followed by a barrier,
+    /// and every barrier advances this — so something remembered about a
+    /// translation, together with the value this had when it was looked up,
+    /// is still true for as long as this has not moved.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.coherence.epoch()
+    }
+
     /// Marks a range as one whose accesses are not the hardware's to answer,
     /// and answers by what name.
     ///

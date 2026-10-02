@@ -247,7 +247,8 @@ pub enum AuxiliarySlot {
 
 impl AuxiliarySlot {
     /// Every place, in the order they are filled.
-    const ALL: [Self; AUXILIARY_BLOCKS] = [Self::First, Self::Second, Self::Third, Self::Fourth];
+    pub const ALL: [Self; AUXILIARY_BLOCKS] =
+        [Self::First, Self::Second, Self::Third, Self::Fourth];
 }
 
 /// A control block a virtual processor may enter instead of its own.

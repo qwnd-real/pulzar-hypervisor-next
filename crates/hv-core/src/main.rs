@@ -55,6 +55,7 @@ use descriptors::{Descriptors, Interrupt, Tables, Vector, halt};
 use exits::{Boot, Exits};
 use handoff::{Handoff, HandoffError};
 use log::{error, info, trace, warn};
+use nested::Nested;
 use npt::Exposure;
 use paging::{AddressSpace, Existing, PagingError, chunk};
 use partition::Partition;
@@ -316,7 +317,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     }
     owed = owed.and(partition.interpose(&mut space, [vlapic::region()?])?);
     partition.barrier(owed)?;
-    let mut vcpu = virtualize(&mut space)?;
+    let (mut vcpu, nested) = virtualize(&mut space)?;
     seed(&mut vcpu, inherited(handoff)?, portal.entry());
     vcpu.describe("core");
 
@@ -366,7 +367,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
         info!("core: legacy controllers put back as firmware had masked them");
     }
     info!("core: host bring-up complete, entering the firmware guest");
-    run_guest(&mut vcpu, partition, portal, handoff)
+    run_guest(&mut vcpu, nested, partition, portal, handoff)
 }
 
 /// Maps the handoff's frame buffer and offers it to the logging backend.
@@ -431,6 +432,7 @@ fn attach_screen(space: &mut AddressSpace, screen: &handoff::Framebuffer) {
 /// rule the processor refused its control block for.
 fn run_guest(
     vcpu: &mut Vcpu,
+    nested: Option<Nested>,
     partition: &'static Partition,
     portal: Portal,
     handoff: &Handoff,
@@ -447,7 +449,8 @@ fn run_guest(
             trampoline: PhysAddr::new_truncate(handoff.ap_trampoline_base),
             attach: ap_main,
         },
-    )?;
+        nested,
+    );
     // SAFETY: this VCPU was created on this processor and has stayed on it, its
     // control block has not moved, and its save area holds the captured firmware
     // state with the portal as its first instruction — a guest this hypervisor
@@ -516,9 +519,9 @@ fn ap_main() -> ! {
 /// given a control block, or [`CoreError::Exit`] with whatever ended the guest.
 fn join_guest() -> Result<Infallible, CoreError> {
     let partition = PARTITION.get().ok_or(CoreError::NoPartition)?;
-    let mut vcpu = paging::with(virtualize)??;
+    let (mut vcpu, nested) = paging::with(virtualize)??;
     vcpu.describe("core");
-    let mut exits = Exits::joining(partition)?;
+    let mut exits = Exits::joining(partition, nested);
     // SAFETY: this VCPU was created on this processor and has stayed on it, its
     // control block has not moved, and it holds no guest state at all — the exit
     // loop will not enter it until a startup message from the guest has put the
@@ -619,13 +622,18 @@ fn establish_processor_state() -> Result<(), CoreError> {
 /// separate step and a different one on each processor — [`seed`] for the one
 /// entered at the portal, and a startup message from the guest for every other.
 ///
+/// Where the image lets the guest run guests of its own, this processor's
+/// share of those comes with it: the control blocks they are run with are this
+/// virtual processor's, and the address space is only lent here.
+///
 /// # Errors
 ///
 /// [`CoreError::NoPartition`] if this processor came up before the guest
 /// existed, [`CoreError::Vcpu`] if the extension cannot be enabled — a
-/// processor without it, or firmware having turned it off — or
-/// [`CoreError::Partition`] if the chunk cannot back a control block.
-fn virtualize(space: &mut AddressSpace) -> Result<Vcpu, CoreError> {
+/// processor without it, or firmware having turned it off —
+/// [`CoreError::Partition`] if the chunk cannot back a control block, or
+/// [`CoreError::Nested`] if the share of the guest's guests cannot be set up.
+fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreError> {
     let partition = PARTITION.get().ok_or(CoreError::NoPartition)?;
     let window = space.direct_map();
     // SAFETY: this processor has installed its descriptor tables and attached,
@@ -666,7 +674,10 @@ fn virtualize(space: &mut AddressSpace) -> Result<Vcpu, CoreError> {
         let control = vcpu.primary_control_mut();
         control.virtualization_control = control.virtualization_control.with_vmsave_vmload(true);
     }
-    Ok(vcpu)
+    let nested = config::NESTED
+        .then(|| Nested::new(partition, &mut vcpu, space.frames(), window))
+        .transpose()?;
+    Ok((vcpu, nested))
 }
 
 /// Puts the state firmware was running with into a virtual processor, with the

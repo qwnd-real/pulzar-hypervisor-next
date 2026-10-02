@@ -7,8 +7,6 @@ publish.workspace = true
 
 [dependencies]
 bitflags = { workspace = true }
-# Whether the image lets the guest run guests of its own.
-config = { workspace = true }
 inject = { workspace = true }
 descriptors = { workspace = true }
 apic = { workspace = true }

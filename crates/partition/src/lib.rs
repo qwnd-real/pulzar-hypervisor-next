@@ -384,6 +384,17 @@ impl Partition {
         self.npt.after_exit(here());
     }
 
+    /// How many times the description of this guest's memory has been made
+    /// stricter.
+    ///
+    /// What lets a fact about the guest's memory be remembered rather than
+    /// looked up again: one found while this read some value stays true for as
+    /// long as it still reads that value.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.npt.epoch()
+    }
+
     /// Borrows this guest's memory translated the way one virtual processor
     /// currently translates.
     ///

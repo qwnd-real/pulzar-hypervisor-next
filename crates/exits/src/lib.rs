@@ -84,7 +84,7 @@ use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
-use nested::{Nested, NestedError, svm_insn::Instruction};
+use nested::{Nested, svm_insn::Instruction};
 use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, Event, ExitCode};
@@ -127,25 +127,26 @@ pub struct Exits {
 impl Exits {
     /// What will answer for a guest that is entered at `portal`.
     ///
-    /// # Errors
-    ///
-    /// [`ExitError::Nested`] if the image lets the guest run guests of its own
-    /// and this processor's share of them cannot be set up.
+    /// `nested` is this processor's share of the guest's own guests, where the
+    /// image lets the guest run any. It is built where the processor is given
+    /// its place in the guest, because it takes control blocks of its own.
+    #[must_use]
     pub fn new(
         partition: &'static Partition,
         portal: Portal,
         boot: Boot,
-    ) -> Result<Self, ExitError> {
-        Ok(Self {
+        nested: Option<Nested>,
+    ) -> Self {
+        Self {
             partition,
             firmware: Some(Firmware::new(portal, boot)),
             interrupts: Pending::new(),
             virtualization: Virtualization::new(),
             mtrrs: Mtrrs::seed(),
-            nested: nested(partition)?,
+            nested,
             left: Left::Stopped,
             census: Census::new(),
-        })
+        }
     }
 
     /// What will answer on a processor joining a guest that already exists.
@@ -161,20 +162,19 @@ impl Exits {
     /// each one answering what firmware really left on the core it is
     /// running on.
     ///
-    /// # Errors
-    ///
-    /// As [`Exits::new`].
-    pub fn joining(partition: &'static Partition) -> Result<Self, ExitError> {
-        Ok(Self {
+    /// `nested` is as for [`Exits::new`].
+    #[must_use]
+    pub fn joining(partition: &'static Partition, nested: Option<Nested>) -> Self {
+        Self {
             partition,
             firmware: None,
             interrupts: Pending::new(),
             virtualization: Virtualization::new(),
             mtrrs: Mtrrs::seed(),
-            nested: nested(partition)?,
+            nested,
             left: Left::Stopped,
             census: Census::new(),
-        })
+        }
     }
 
     /// Runs the guest until an exit nothing here answers for.
@@ -770,16 +770,6 @@ impl Exits {
     }
 }
 
-/// This processor's share of the guest's own guests, where the image lets it
-/// run any.
-///
-/// # Errors
-///
-/// [`ExitError::Nested`] if the share cannot be set up.
-fn nested(partition: &Partition) -> Result<Option<Nested>, ExitError> {
-    Ok(config::NESTED.then(|| Nested::new(partition)).transpose()?)
-}
-
 /// Which authority delivers this processor's interrupts for the run about to
 /// happen, and therefore what the entry does about them.
 ///
@@ -878,10 +868,6 @@ pub enum ExitError {
     /// could say whether its guest should be running at all.
     #[error(transparent)]
     Vlapic(#[from] VlapicError),
-    /// The guest may run guests of its own and this processor's share of them
-    /// could not be set up.
-    #[error(transparent)]
-    Nested(#[from] NestedError),
 }
 
 #[cfg(test)]

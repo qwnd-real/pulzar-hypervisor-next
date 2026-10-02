@@ -21,17 +21,15 @@ use core::mem::offset_of;
 
 use descriptors::Vector;
 use log::trace;
-use memory::MemoryError;
 use partition::Partition;
-use svm::{
-    CleanBits, ControlArea, Event, ExitCode, PAGE_BYTES, SaveArea, control::CONTROL_AREA_BYTES,
-};
+use svm::{CleanBits, ControlArea, Event, ExitCode, SaveArea, Vmcb, control::CONTROL_AREA_BYTES};
 use vcpu::{BlockId, Vcpu};
 use x86_64::{PhysAddr, registers::control::Cr0Flags};
 
 use crate::{
     Nested, NestedError,
-    svm_insn::{Performed, control_block, described, read, saved, write},
+    slot::Vmcb12,
+    svm_insn::{Performed, control_block, read, write},
     validate::{self, Refusal},
 };
 
@@ -79,8 +77,8 @@ impl Nested {
     /// The first rule the guest's `VMRUN` of the block at `block` breaks, or
     /// `None` if it breaks none.
     fn refusal(
-        &self,
-        vcpu: &Vcpu,
+        &mut self,
+        vcpu: &mut Vcpu,
         partition: &Partition,
         block: PhysAddr,
         handed: bool,
@@ -90,14 +88,17 @@ impl Nested {
         if !handed {
             return Ok(Some(Refusal::BeforeHandover));
         }
-        if !ordinary(partition, block)? {
+        let Some(vmcb12) = self.located(vcpu, partition, block)? else {
             return Ok(Some(Refusal::NotMemory));
-        }
+        };
+        // Read once, whole, and judged and used as read: the guest may be
+        // writing the block on another of its processors meanwhile, and what
+        // is entered has to be exactly what was judged.
         let mut bytes = [0; CONTROL_AREA_BYTES];
-        read(partition, block, &mut bytes)?;
+        vmcb12.read(self.window, 0, &mut bytes)?;
         let control = ControlArea::from_bytes(&bytes);
         let mut save = SaveArea::zeroed();
-        read(partition, block + saved(0), save.as_bytes_mut())?;
+        vmcb12.read(self.window, offset_of!(Vmcb, save), save.as_bytes_mut())?;
         let paging = Cr0Flags::from_bits_retain(vcpu.primary_save().cr0).contains(Cr0Flags::PAGING);
         if let Err(refusal) =
             validate::validate(&control, &save, paging, self.view.features(), self.limits)
@@ -115,6 +116,34 @@ impl Nested {
             u64::from_le_bytes(entry)
         });
         Ok(vcpu::pdpes(entries, self.limits.physical_bits).map(Refusal::from))
+    }
+
+    /// Where the guest's control block at `gpa` is, held from here on by the
+    /// slot its guest is run with — or `None` where `gpa` is not ordinary
+    /// memory of the guest's, which takes no slot.
+    ///
+    /// Looked up again only where the slot's answer can no longer be believed.
+    fn located(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        gpa: PhysAddr,
+    ) -> Result<Option<Vmcb12>, NestedError> {
+        let held = self
+            .slots
+            .holding(gpa)
+            .and_then(|slot| self.slots.slot(slot).vmcb12())
+            .filter(|held| held.current(partition));
+        let vmcb12 = match held {
+            Some(held) => held,
+            None => match Vmcb12::find(partition, gpa)? {
+                Some(found) => found,
+                None => return Ok(None),
+            },
+        };
+        let slot = self.slots.take(vcpu, gpa);
+        self.slots.slot_mut(slot).hold(vmcb12);
+        Ok(Some(vmcb12))
     }
 
     /// Ends the guest's `VMRUN` of the block at `block` the way a refused
@@ -142,20 +171,6 @@ impl Nested {
         vcpu.soil_block(BlockId::Primary, CleanBits::DEBUG_REGISTERS);
         self.set_gif(vcpu, false);
         Ok(())
-    }
-}
-
-/// Whether the page at `gpa` is ordinary memory of the guest's, which it may
-/// read and write and nothing answers for in its place.
-fn ordinary(partition: &Partition, gpa: PhysAddr) -> Result<bool, NestedError> {
-    described(partition, gpa, true)?;
-    if partition.region(gpa).is_some() {
-        return Ok(false);
-    }
-    match partition.with_physical(|memory| memory.writable(gpa, PAGE_BYTES)) {
-        Ok(writable) => Ok(writable),
-        Err(MemoryError::NonRam { .. } | MemoryError::Undescribed { .. }) => Ok(false),
-        Err(error) => Err(error.into()),
     }
 }
 

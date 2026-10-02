@@ -458,7 +458,6 @@ version = "0.1.0"
 dependencies = [
  "apic",
  "bitflags",
- "config",
  "descriptors",
  "emulate",
  "ethernet",
@@ -574,6 +573,7 @@ dependencies = [
  "handoff",
  "ipi",
  "log",
+ "nested",
  "npt",
  "paging",
  "partition",
@@ -792,6 +792,7 @@ dependencies = [
  "descriptors",
  "log",
  "memory",
+ "paging",
  "partition",
  "processor",
  "svm",

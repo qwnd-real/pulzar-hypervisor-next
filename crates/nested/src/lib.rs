@@ -22,43 +22,48 @@
 //!   guests become identifiers the processor tags translations with.
 //! - [`svm_insn`] performs the extension's instructions the guest executes
 //!   where the processor does not, `VMRUN` among them.
+//! - [`slot`] is the blocks this processor runs the guest's guests with, each
+//!   remembering which block of the guest's it was built from.
 //! - [`validate`] is every rule a control block of the guest's has to keep for
 //!   its guest to be entered.
 //!
-//! Every module but [`svm_insn`] is a pure function of its inputs: nothing
-//! there reads a register, touches a control block or allocates. Which is what
-//! lets every rule be tested on the host where the rest of the hypervisor
-//! cannot run.
+//! Every module but [`svm_insn`] and [`slot`] is a pure function of its
+//! inputs: nothing there reads a register, touches a control block or
+//! allocates. Which is what lets every rule be tested on the host where the
+//! rest of the hypervisor cannot run.
 
 #![no_std]
 
 pub mod advertise;
 pub mod asid;
 pub mod route;
+pub mod slot;
 pub mod svm_insn;
 pub mod validate;
 pub mod virtual_svm;
 mod vmrun;
 
 use memory::MemoryError;
+use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
 use svm::{CleanBits, intercept::Intercepts2Flags};
 use thiserror::Error;
-use vcpu::{AvicLimits, BlockId, Limits, Vcpu};
+use vcpu::{AvicLimits, BlockId, Limits, Vcpu, VcpuError};
 
 use crate::{
     advertise::Advertised,
     asid::AsidMap,
+    slot::Slots,
     virtual_svm::{Fault, VirtualSvm},
 };
 
 /// One processor's share of a guest that runs guests of its own.
 ///
 /// Per processor because everything it holds is: the extension's registers are
-/// per processor on any machine, and this processor's exit loop is the only
-/// thing that reads or writes them — so nothing here is shared, and nothing
-/// needs a lock.
-#[derive(Clone, Copy, Debug)]
+/// per processor on any machine, and so are the blocks its guests are run
+/// with, and this processor's exit loop is the only thing that reads or writes
+/// either — so nothing here is shared, and nothing needs a lock.
+#[derive(Debug)]
 pub struct Nested {
     svm: VirtualSvm,
     view: Advertised,
@@ -66,24 +71,37 @@ pub struct Nested {
     /// What the guest's control blocks are judged against: the machine it is
     /// shown.
     limits: Limits,
+    slots: Slots,
+    /// What a control block of the guest's is reached through once it has
+    /// been found.
+    window: DirectMap,
 }
 
 impl Nested {
     /// This processor's share of `partition`, before the guest has touched any
-    /// of it.
+    /// of it, for the guest `vcpu` runs.
     ///
     /// The guest's view of the extension is the same on every processor,
     /// because it is cut down from the machine's own and from the block of
     /// identifiers the partition set aside — so each processor computes the
-    /// same one, and none has to be told it by another.
+    /// same one, and none has to be told it by another. What is this
+    /// processor's own is the blocks its guest's guests are run with, which are
+    /// added to `vcpu` here, out of `frames` and reached through `window`: they
+    /// are needed at the guest's first `VMRUN`, which is no place to allocate.
     ///
     /// # Errors
     ///
     /// [`NestedError::NoSvm`] on a processor without the extension,
     /// [`NestedError::NoAsids`] for a partition that set no identifiers aside
-    /// for its guest's guests, and [`NestedError::AsidBlock`] for a block that
-    /// leaves the guest no identifier to give one.
-    pub fn new(partition: &Partition) -> Result<Self, NestedError> {
+    /// for its guest's guests, [`NestedError::AsidBlock`] for a block that
+    /// leaves the guest no identifier to give one, and [`NestedError::Vcpu`] if
+    /// `vcpu` cannot be given the blocks.
+    pub fn new(
+        partition: &Partition,
+        vcpu: &mut Vcpu,
+        frames: &mut Frames,
+        window: DirectMap,
+    ) -> Result<Self, NestedError> {
         let machine = processor::svm().ok_or(NestedError::NoSvm)?;
         let block = partition.l2_asids().ok_or(NestedError::NoAsids)?;
         let asids = AsidMap::new(partition.asid().number(), block.base(), block.count()).ok_or(
@@ -111,6 +129,8 @@ impl Nested {
             view: Advertised::new(&machine, asids.advertised()),
             asids,
             limits,
+            slots: Slots::create(vcpu, frames, window)?,
+            window,
         })
     }
 
@@ -227,4 +247,20 @@ pub enum NestedError {
     /// The guest's memory could not be described.
     #[error(transparent)]
     Partition(#[from] PartitionError),
+    /// The guest's virtual processor could not be given the blocks its guests
+    /// run with, or could not be switched between them.
+    #[error(transparent)]
+    Vcpu(#[from] VcpuError),
+    /// A page this hypervisor reaches on the guest's behalf is outside the
+    /// window onto physical memory.
+    #[error(transparent)]
+    Paging(#[from] PagingError),
+    /// A control block of the guest's was to be reached past its end.
+    #[error("{bytes} bytes at {offset:#x} are not inside a control block")]
+    OutsideBlock {
+        /// Where in the block the bytes were to start.
+        offset: usize,
+        /// How many there were.
+        bytes: usize,
+    },
 }

@@ -31,6 +31,9 @@ exits = { workspace = true }
 handoff = { workspace = true }
 ipi = { workspace = true }
 log = { workspace = true }
+# Each processor's share of the guest's own guests, built where the processor
+# is given its place in the guest because it takes control blocks of its own.
+nested = { workspace = true }
 npt = { workspace = true }
 paging = { workspace = true }
 partition = { workspace = true }
