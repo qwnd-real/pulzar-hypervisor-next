@@ -117,6 +117,10 @@ bitflags! {
         /// The address-mask extension applies to data breakpoints in all four
         /// debug-address registers.
         const EXTENDED_BREAKPOINT_ADDRESS_MASK = 1 << 12;
+        /// The return-address predictor keeps a guest's predictions apart from
+        /// the host's, and a control block can ask for it to be emptied on the
+        /// way into its guest.
+        const ERAPS = 1 << 13;
     }
 }
 
@@ -211,6 +215,13 @@ impl Features {
             extended
                 .as_ref()
                 .is_some_and(ExtendedProcessorFeatureIdentifiers::has_addr_mask_extension),
+        );
+        // Asked of the leaf raw, past the library's check that the leaf
+        // exists: the library names no accessor for this bit.
+        features.set(
+            Self::ERAPS,
+            cpuid.get_extended_feature_identification_2().is_some()
+                && cpuid_count(EXTENDED_FEATURES_2_LEAF, 0).eax & ERAPS_BIT != 0,
         );
         features
     }
@@ -332,6 +343,13 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
         edx: result.edx,
     }
 }
+
+/// The second extended feature leaf, whose accumulator holds
+/// [`Features::ERAPS`].
+const EXTENDED_FEATURES_2_LEAF: u32 = 0x8000_0021;
+
+/// [`Features::ERAPS`]'s bit in that leaf's accumulator.
+const ERAPS_BIT: u32 = 1 << 24;
 
 /// What a processor whose `CPUID` does not describe its address widths
 /// implements, which is the width the extension defined before the leaf
