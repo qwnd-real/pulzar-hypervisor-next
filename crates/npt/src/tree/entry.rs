@@ -13,12 +13,21 @@
 //! guest's own page-table walk is a *user* access at the nested level, so a
 //! table that is not user-accessible turns every such walk into a fault.
 //!
-//! **Write-back everywhere**, which is the absence of both cache bits rather
-//! than a bit of its own. The effective memory type of a guest access is the
-//! guest's own combined with the nested one, and write-back is the identity
-//! element of that combination: not a claim that the memory is cacheable, but
-//! the only encoding that leaves a guest free to mark its own device apertures
-//! uncacheable and be obeyed.
+//! **Write-back for everything the guest's own memory is described with**,
+//! which is the absence of all three type bits rather than a bit of its own.
+//! The effective memory type of a guest access is the guest's own combined
+//! with the nested one, and write-back is the identity element of that
+//! combination: not a claim that the memory is cacheable, but the only encoding
+//! that leaves a guest free to mark its own device apertures uncacheable and be
+//! obeyed. A leaf may name any entry of the page attribute table, which is what
+//! a table composed for a guest's guest needs: there the nested type is the one
+//! the guest chose, and has to be carried rather than replaced.
+//!
+//! **The type bits where the level puts them.** `PWT` and `PCD` sit in the same
+//! two places at every level; the third, `PAT`, is bit 7 of a page table's
+//! entry and bit 12 of a large page's, where bit 7 already says the entry is a
+//! page. So a large leaf's address starts above bit 12, and is read with the
+//! level in hand.
 //!
 //! **Writable from [`Access::WRITE`], and always on a table**, again because a
 //! guest walking its own tables writes at this level.
@@ -40,6 +49,7 @@
 //! entry can describe, because they are properties of a number that an edit can
 //! break while leaving the crate compiling.
 
+use paging::cpu::PatIndex;
 use x86_64::{PhysAddr, structures::paging::PageTableFlags};
 
 use crate::{
@@ -59,7 +69,8 @@ pub(crate) enum Entry {
         frame: PhysAddr,
     },
     /// A run of `kind` beginning at `frame`, as much of it as one entry of
-    /// `level` describes.
+    /// `level` describes, of the memory type the page attribute table's entry
+    /// `memory` names.
     Leaf {
         /// What a guest finds there.
         kind: Kind,
@@ -67,6 +78,8 @@ pub(crate) enum Entry {
         level: Level,
         /// Where the run really is.
         frame: PhysAddr,
+        /// The nested memory type.
+        memory: PatIndex,
     },
 }
 
@@ -78,8 +91,13 @@ pub(crate) const fn encode(entry: Entry) -> u64 {
         // may do with the memory under it is each leaf's to say and a constraint
         // here would apply to all five hundred and twelve of them at once.
         Entry::Table { frame } => quadword(permissions(Access::all()), frame.as_u64()),
-        Entry::Leaf { kind, level, frame } => match permitted(kind) {
-            Some(access) => quadword(permissions(access).union(large(level)), frame.as_u64()),
+        Entry::Leaf {
+            kind,
+            level,
+            frame,
+            memory,
+        } => match permitted(kind) {
+            Some(access) => leaf_quadword(permissions(access), level, frame.as_u64(), memory),
             None => 0,
         },
     }
@@ -98,10 +116,33 @@ pub(crate) const fn leaf(value: u64, level: Level) -> bool {
     matches!(level, Level::Page) || value & PageTableFlags::HUGE_PAGE.bits() != 0
 }
 
-/// Where what the entry names begins: the table below it, or the memory a leaf
+/// Where the table an entry names begins, or the page a page table's entry
 /// describes.
+///
+/// Not the memory a large page describes, whose address starts above the bit
+/// that carries the third of its type bits: that is [`leaf_frame`].
 pub(crate) const fn frame(value: u64) -> PhysAddr {
     PhysAddr::new_truncate(value & ADDRESS)
+}
+
+/// Where the memory a leaf at `level` describes begins.
+pub(crate) const fn leaf_frame(value: u64, level: Level) -> PhysAddr {
+    PhysAddr::new_truncate(value & ADDRESS & !offset(level))
+}
+
+/// The entry of the page attribute table a leaf at `level` selects.
+pub(crate) const fn memory(value: u64, level: Level) -> PatIndex {
+    let mut index = 0;
+    if value & PageTableFlags::WRITE_THROUGH.bits() != 0 {
+        index |= PWT_INDEX;
+    }
+    if value & PageTableFlags::NO_CACHE.bits() != 0 {
+        index |= PCD_INDEX;
+    }
+    if value & pat(level) != 0 {
+        index |= PAT_INDEX;
+    }
+    PatIndex::new_truncate(index)
 }
 
 /// Whether a guest may write what a leaf describes.
@@ -120,18 +161,23 @@ pub(crate) const fn unchanged(value: u64, wanted: u64) -> bool {
     value & !hardware == wanted & !hardware
 }
 
-/// The entry describing the `slot`th slice of what `value` describes, one level
-/// down.
+/// The entry describing the `slot`th slice of what the leaf `value` at `level`
+/// describes, at the level `below` it.
 ///
 /// The same memory with the same permissions and the same memory type, which is
-/// what makes splitting a large page change no translation. The only bit that
-/// moves is the one saying an entry describes memory, and only where the level
-/// below is the page table, whose entries describe memory without it.
-pub(crate) const fn narrowed(value: u64, below: Level, slot: u64) -> u64 {
-    let inherited = PageTableFlags::from_bits_retain(value)
-        .difference(PageTableFlags::HUGE_PAGE)
-        .union(large(below));
-    quadword(inherited, frame(value).as_u64() + slot * below.span())
+/// what makes splitting a large page change no translation. What moves is the
+/// bit saying an entry describes memory, which a page table's entries do
+/// without, and with it the type bit that shares its place there.
+pub(crate) const fn narrowed(value: u64, level: Level, below: Level, slot: u64) -> u64 {
+    let memory = memory(value, level);
+    let permissions = PageTableFlags::from_bits_retain(value & !type_bits(memory, level))
+        .difference(PageTableFlags::HUGE_PAGE);
+    leaf_quadword(
+        permissions,
+        below,
+        leaf_frame(value, level).as_u64() + slot * below.span(),
+        memory,
+    )
 }
 
 /// What a guest may do with a run of this kind, or `None` where nothing is
@@ -197,6 +243,49 @@ const fn large(level: Level) -> PageTableFlags {
     }
 }
 
+/// A leaf's quadword: `flags`, the bit saying it is a page where `level` needs
+/// one, the memory beginning at `frame`, and the type bits selecting `memory`.
+///
+/// The address is masked to the level's own alignment, which for a large page
+/// clears the bit its third type bit is kept in.
+const fn leaf_quadword(flags: PageTableFlags, level: Level, frame: u64, memory: PatIndex) -> u64 {
+    quadword(flags.union(large(level)), frame & !offset(level)) | type_bits(memory, level)
+}
+
+/// The bits of a leaf at `level` that select the page attribute table's entry
+/// `memory`.
+const fn type_bits(memory: PatIndex, level: Level) -> u64 {
+    let index = memory.get() as usize;
+    let mut bits = 0;
+    if index & PWT_INDEX != 0 {
+        bits |= PageTableFlags::WRITE_THROUGH.bits();
+    }
+    if index & PCD_INDEX != 0 {
+        bits |= PageTableFlags::NO_CACHE.bits();
+    }
+    if index & PAT_INDEX != 0 {
+        bits |= pat(level);
+    }
+    bits
+}
+
+/// The bit of a leaf at `level` that is the third of its type bits: bit 7 of a
+/// page table's entry, and bit 12 of a large page's.
+const fn pat(level: Level) -> u64 {
+    if matches!(level, Level::Page) {
+        PAGE_PAT
+    } else {
+        LARGE_PAT
+    }
+}
+
+/// The bits of an address inside the region one leaf at `level` describes,
+/// which a leaf's address never has — and which for a large page include the
+/// bit that is its third type bit.
+const fn offset(level: Level) -> u64 {
+    level.span() - 1
+}
+
 /// One entry's quadword: what it says, and where what it names begins.
 ///
 /// The address is masked rather than trusted, because an address that was not a
@@ -204,6 +293,23 @@ const fn large(level: Level) -> PageTableFlags {
 const fn quadword(flags: PageTableFlags, frame: u64) -> u64 {
     (flags.bits() & !ADDRESS) | (frame & ADDRESS)
 }
+
+/// The bit of the entry index `PWT` contributes.
+const PWT_INDEX: usize = 1 << 0;
+
+/// The bit of the entry index `PCD` contributes.
+const PCD_INDEX: usize = 1 << 1;
+
+/// The bit of the entry index `PAT` contributes.
+const PAT_INDEX: usize = 1 << 2;
+
+/// `PAT` in a page table's entry, where a large page's entry has the bit that
+/// says it is a page.
+const PAGE_PAT: u64 = 1 << 7;
+
+/// `PAT` in a large page's entry, the lowest bit a page table's entry spends on
+/// the address.
+const LARGE_PAT: u64 = 1 << 12;
 
 /// The bits of an entry that are the address of what it names: bits 51 down to
 /// 12, which is the widest a processor may implement and the width a
@@ -270,7 +376,26 @@ const fn leaf_of(kind: Kind, level: Level) -> u64 {
         kind,
         level,
         frame: SOMEWHERE,
+        memory: PatIndex::WRITE_BACK,
     })
+}
+
+/// Whether every kind that is described at all, at every level a leaf can sit
+/// at, selects the write-back entry of the page attribute table.
+const fn written_back() -> bool {
+    let mut level = 0;
+    while level < LEVELS.len() {
+        let mut kind = 0;
+        while kind < KINDS.len() {
+            let value = leaf_of(KINDS[kind], LEVELS[level]);
+            if value != 0 && memory(value, LEVELS[level]).get() != PatIndex::WRITE_BACK.get() {
+                return false;
+            }
+            kind += 1;
+        }
+        level += 1;
+    }
+    true
 }
 
 /// Whether `value` carries every one of `flags`.
@@ -309,13 +434,9 @@ const _: () = assert!(
      less turns every such walk into a fault",
 );
 const _: () = assert!(
-    carried().1
-        & PageTableFlags::WRITE_THROUGH
-            .union(PageTableFlags::NO_CACHE)
-            .bits()
-        == 0,
-    "every leaf must be write-back, which is the nested memory type that leaves \
-     the guest's own choice in force",
+    written_back(),
+    "every leaf describing the guest's own memory must be write-back, which is the \
+     nested memory type that leaves the guest's own choice in force",
 );
 const _: () = assert!(
     carries(
@@ -387,11 +508,12 @@ mod tests {
     //! each kind in particular permits, written out by hand so that changing
     //! the encoding has to be a change here as well.
 
+    use paging::cpu::PatIndex;
     use x86_64::{PhysAddr, structures::paging::PageTableFlags};
 
     use super::{
-        Access, Entry, KINDS, Kind, LEVELS, Level, NAMED, OPEN, SOMEWHERE, Trap, encode, frame,
-        leaf_of, narrowed, present, unchanged, writable,
+        Access, Entry, KINDS, Kind, LEVELS, Level, NAMED, OPEN, SOMEWHERE, Trap, encode,
+        leaf_frame, leaf_of, narrowed, present, unchanged, writable,
     };
 
     #[test]
@@ -456,7 +578,11 @@ mod tests {
                     executes,
                     "whether the guest may execute {kind:?}"
                 );
-                assert_eq!(frame(value), SOMEWHERE, "where {kind:?} really is");
+                assert_eq!(
+                    leaf_frame(value, level),
+                    SOMEWHERE,
+                    "where {kind:?} really is"
+                );
                 assert_eq!(
                     value & PageTableFlags::HUGE_PAGE.bits() != 0,
                     !matches!(level, Level::Page),
@@ -467,12 +593,126 @@ mod tests {
     }
 
     #[test]
+    fn the_guests_own_memory_is_described_exactly_as_it_always_was() {
+        // Written out by hand rather than computed: these are the quadwords the
+        // tables held before a leaf could carry a memory type, and the
+        // partition's own leaves must still be exactly these.
+        for (kind, level, golden) in [
+            (OPEN, Level::Page, 0x4000_0007),
+            (OPEN, Level::Directory, 0x4000_0087),
+            (OPEN, Level::Pointer, 0x4000_0087),
+            (Kind::Shadow, Level::Page, 0x4000_0005),
+            (Kind::Sink { spa: SOMEWHERE }, Level::Page, 0x4000_0007),
+            (
+                Kind::Exposed {
+                    spa: SOMEWHERE,
+                    access: Access::empty(),
+                },
+                Level::Page,
+                0x8000_0000_4000_0005,
+            ),
+            (
+                Kind::Interposed {
+                    tag: NAMED,
+                    trap: Trap::Writes,
+                },
+                Level::Page,
+                0x4000_0005,
+            ),
+        ] {
+            assert_eq!(
+                leaf_of(kind, level),
+                golden,
+                "{kind:?} at {level:?} must encode as it did before leaves had a type"
+            );
+        }
+    }
+
+    #[test]
+    fn a_leaf_carries_its_memory_type_in_the_bits_its_level_puts_it() {
+        for index in 0..8 {
+            let memory = PatIndex::new_truncate(index);
+            for level in LEVELS {
+                let value = encode(Entry::Leaf {
+                    kind: OPEN,
+                    level,
+                    frame: SOMEWHERE,
+                    memory,
+                });
+                let pat = if matches!(level, Level::Page) {
+                    1 << 7
+                } else {
+                    1 << 12
+                };
+                assert_eq!(
+                    (
+                        value & (1 << 3) != 0,
+                        value & (1 << 4) != 0,
+                        value & pat != 0
+                    ),
+                    (index & 1 != 0, index & 2 != 0, index & 4 != 0),
+                    "entry {index} at {level:?} is selected by PWT, PCD and PAT in that order"
+                );
+                assert_eq!(
+                    super::memory(value, level),
+                    memory,
+                    "and reads back as itself"
+                );
+                assert_eq!(
+                    leaf_frame(value, level),
+                    SOMEWHERE,
+                    "without a large page's PAT bit being taken for part of its address"
+                );
+                if !matches!(level, Level::Page) {
+                    assert_ne!(
+                        value & PageTableFlags::HUGE_PAGE.bits(),
+                        0,
+                        "nor the bit saying a large leaf is a page dropped for it"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrowing_a_leaf_keeps_its_memory_type() {
+        // Entry five: PAT and PWT, which is the one where the PAT bit moves.
+        let memory = PatIndex::new_truncate(5);
+        let large = encode(Entry::Leaf {
+            kind: OPEN,
+            level: Level::Directory,
+            frame: SOMEWHERE,
+            memory,
+        });
+        let page = narrowed(large, Level::Directory, Level::Page, 1);
+        assert_eq!(super::memory(page, Level::Page), memory);
+        assert_eq!(
+            leaf_frame(page, Level::Page),
+            SOMEWHERE + Level::Page.span(),
+            "the large page's PAT bit moves to bit 7, leaving bit 12 to the address"
+        );
+
+        let huge = encode(Entry::Leaf {
+            kind: OPEN,
+            level: Level::Pointer,
+            frame: SOMEWHERE,
+            memory,
+        });
+        let kept = narrowed(huge, Level::Pointer, Level::Directory, 2);
+        assert_eq!(super::memory(kept, Level::Directory), memory);
+        assert_eq!(
+            leaf_frame(kept, Level::Directory),
+            SOMEWHERE + 2 * Level::Directory.span()
+        );
+    }
+
+    #[test]
     fn narrowing_a_leaf_describes_the_same_memory_one_level_down() {
         let large = leaf_of(OPEN, Level::Directory);
         for slot in [0, 1, 511] {
-            let page = narrowed(large, Level::Page, slot);
+            let page = narrowed(large, Level::Directory, Level::Page, slot);
             assert_eq!(
-                frame(page),
+                leaf_frame(page, Level::Page),
                 SOMEWHERE + slot * Level::Page.span(),
                 "the slice of the region this entry describes"
             );
@@ -489,8 +729,11 @@ mod tests {
         }
 
         let huge = leaf_of(OPEN, Level::Pointer);
-        let kept = narrowed(huge, Level::Directory, 3);
-        assert_eq!(frame(kept), SOMEWHERE + 3 * Level::Directory.span());
+        let kept = narrowed(huge, Level::Pointer, Level::Directory, 3);
+        assert_eq!(
+            leaf_frame(kept, Level::Directory),
+            SOMEWHERE + 3 * Level::Directory.span()
+        );
         assert_ne!(
             kept & PageTableFlags::HUGE_PAGE.bits(),
             0,
@@ -527,6 +770,7 @@ mod tests {
             kind: OPEN,
             level: Level::Directory,
             frame: PhysAddr::new(SOMEWHERE.as_u64() + Level::Page.span() - 1),
+            memory: PatIndex::WRITE_BACK,
         };
 
         assert_eq!(

@@ -49,7 +49,7 @@ pub(crate) mod walk;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use log::info;
-use paging::{DirectMap, as_usize};
+use paging::{DirectMap, as_usize, cpu::PatIndex};
 use x86_64::{PhysAddr, structures::paging::PageTableIndex};
 
 use crate::{
@@ -189,7 +189,7 @@ impl Tree {
         // the memory behind it that lands and how much of the region is left.
         let offset = gpa.as_u64() - gpa.align_down(at.level.span()).as_u64();
         Ok(Some(Translation {
-            spa: entry::frame(at.value) + offset,
+            spa: entry::leaf_frame(at.value, at.level) + offset,
             writable: entry::writable(at.value),
             span: at.level.span() - offset,
         }))
@@ -419,12 +419,16 @@ impl Tree {
 
     /// The entry describing the `level` region containing `gpa`, as the verdict
     /// says that region is.
+    ///
+    /// Write-back, as every entry describing the guest's own memory is: the
+    /// identity element of the combination with the guest's own type.
     fn describes(&self, verdict: Verdict, level: Level, gpa: PhysAddr) -> u64 {
         let base = gpa.align_down(level.span());
         encode(Entry::Leaf {
             kind: verdict.kind,
             level,
             frame: self.behind(verdict, base),
+            memory: PatIndex::WRITE_BACK,
         })
     }
 
@@ -680,7 +684,7 @@ impl Tree {
         };
         let frame = frames.take()?;
         walk::store_each(self.window, frame, |slot| {
-            Some(entry::narrowed(at.value, below, slot))
+            Some(entry::narrowed(at.value, at.level, below, slot))
         })?;
         walk::store(
             self.window,
