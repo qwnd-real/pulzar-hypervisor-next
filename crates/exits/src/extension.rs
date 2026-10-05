@@ -7,7 +7,6 @@
 //! answered, whether the guest resumes there or takes an exception instead.
 
 use emulate::{EmulateError, Extension, Operation};
-use inject::Pending;
 use log::error;
 use nested::{
     Nested,
@@ -19,6 +18,7 @@ use vcpu::{Flow, Vcpu};
 
 use crate::{
     cpuid::low,
+    deliver::Deliver,
     instruction::{self, Completion},
 };
 
@@ -36,11 +36,11 @@ pub(crate) fn operand(
     nested: &mut Nested,
     code: ExitCode,
     handed: bool,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     let decoded = match decode(vcpu, partition) {
         Ok(decoded) => decoded,
-        Err(error) => return instruction::failed(vcpu, error, interrupts),
+        Err(error) => return instruction::failed(vcpu, error, deliver),
     };
     let Some(decoded) = decoded else {
         // Not an instruction of the extension any more: another processor
@@ -62,7 +62,7 @@ pub(crate) fn operand(
         _ => return Flow::Resume,
     };
     let completed = Completion::new(vcpu, decoded.next_rip);
-    perform(vcpu, partition, nested, instruction, completed, interrupts)
+    perform(vcpu, partition, nested, instruction, completed, deliver)
 }
 
 /// Answers an instruction of the extension that names no operand at all.
@@ -71,15 +71,15 @@ pub(crate) fn bare(
     partition: &Partition,
     nested: &mut Nested,
     instruction: Instruction,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     let addressing = Addressing::from_vcpu(vcpu);
     let next_rip = match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
         Ok(next_rip) => next_rip,
-        Err(error) => return crate::instruction::failed(vcpu, error, interrupts),
+        Err(error) => return crate::instruction::failed(vcpu, error, deliver),
     };
     let completed = Completion::new(vcpu, next_rip);
-    perform(vcpu, partition, nested, instruction, completed, interrupts)
+    perform(vcpu, partition, nested, instruction, completed, deliver)
 }
 
 /// Has [`nested`] perform `instruction`, and leaves the guest wherever that
@@ -90,10 +90,10 @@ fn perform(
     nested: &mut Nested,
     instruction: Instruction,
     completed: Completion,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     match nested.execute(vcpu, partition, instruction) {
-        Ok(performed) => performed_as(vcpu, performed, completed, interrupts),
+        Ok(performed) => performed_as(vcpu, performed, completed, deliver),
         Err(error) => {
             error!("exits: the guest's {instruction:?} could not be performed: {error}");
             Flow::Leave
@@ -113,7 +113,7 @@ pub(crate) fn unreached(
     vcpu: &mut Vcpu,
     partition: &Partition,
     nested: &Nested,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Option<Flow> {
     if !nested.runs_vmload(vcpu) {
         return None;
@@ -126,7 +126,7 @@ pub(crate) fn unreached(
     };
     let completed = Completion::new(vcpu, decoded.next_rip);
     let performed = nested.unreached(vcpu, load);
-    Some(performed_as(vcpu, performed, completed, interrupts))
+    Some(performed_as(vcpu, performed, completed, deliver))
 }
 
 /// The instruction at the guest's instruction pointer, if it is one of the
@@ -142,11 +142,11 @@ fn performed_as(
     vcpu: &mut Vcpu,
     performed: Performed,
     completed: Completion,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     match performed {
-        Performed::Completed => completed.apply(vcpu, interrupts),
-        Performed::Raised(exception) => interrupts.raise_exception(vcpu, exception),
+        Performed::Completed => completed.apply(vcpu, deliver),
+        Performed::Raised(exception) => deliver.exception(vcpu, exception, None),
     }
     Flow::Resume
 }

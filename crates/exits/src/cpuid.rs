@@ -1,12 +1,11 @@
 //! What the guest is told about the processor it runs on.
 
-use inject::Pending;
 use log::error;
 use nested::advertise::Advertised;
 use vcpu::{Flow, Vcpu};
 use x86_64::registers::control::Cr4Flags;
 
-use crate::instruction::Completion;
+use crate::{deliver::Deliver, instruction::Completion};
 
 /// The standard feature leaf, whose ECX word advertises hypervisor presence
 /// to software that checks before it goes looking for the hypervisor leaves.
@@ -100,7 +99,7 @@ const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 pub(crate) fn exit(
     vcpu: &mut Vcpu,
     nested: Option<&Advertised>,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Flow {
     let leaf = low(vcpu.save().rax);
@@ -168,7 +167,7 @@ pub(crate) fn exit(
     registers.rbx = u64::from(result.ebx);
     registers.rcx = u64::from(result.ecx);
     registers.rdx = u64::from(result.edx);
-    completed.apply(vcpu, interrupts);
+    completed.apply(vcpu, deliver);
     Flow::Resume
 }
 

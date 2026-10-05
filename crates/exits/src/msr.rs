@@ -69,7 +69,6 @@
 //! in, which leaves the guest a consistent view and the processor the bit it
 //! insists on.
 
-use inject::Pending;
 use log::{error, trace};
 use nested::{
     Nested,
@@ -88,6 +87,7 @@ use vcpu::{Flow, Vcpu};
 use x86_64::registers::{control::Cr0Flags, model_specific::EferFlags};
 
 use crate::{
+    deliver::Deliver,
     instruction::Completion,
     mtrr::{self, Mtrrs},
 };
@@ -148,7 +148,7 @@ impl Virtualization {
         vcpu: &mut Vcpu,
         mtrrs: &mut Mtrrs,
         nested: Option<&mut Nested>,
-        interrupts: &mut Pending,
+        deliver: &mut impl Deliver,
         completed: Completion,
     ) -> Flow {
         #[expect(
@@ -157,20 +157,20 @@ impl Virtualization {
         )]
         let msr = vcpu.registers().rcx as u32;
         if let Some(register) = Timestamp::of(msr) {
-            return timestamp(vcpu, register, interrupts, completed);
+            return timestamp(vcpu, register, deliver, completed);
         }
         if vlapic::claims(msr) {
-            return controller(vcpu, msr, interrupts, completed);
+            return controller(vcpu, msr, deliver, completed);
         }
         if mtrr::claims(msr) {
-            return ranges(vcpu, mtrrs, msr, interrupts, completed);
+            return ranges(vcpu, mtrrs, msr, deliver, completed);
         }
         if msr == AVIC_DOORBELL {
             // A write would poke whichever physical processor the guest named,
             // and a read faults on the machine anyway — so both directions
             // are answered with the fault the access earns.
             trace!("exits: refused the guest's access to the interrupt doorbell");
-            return refuse(vcpu, interrupts);
+            return refuse(vcpu, deliver);
         }
         let Some(register) = Hidden::of(msr) else {
             if msrpm_position(msr).is_some() {
@@ -181,7 +181,7 @@ impl Virtualization {
                 error!("exits: unexpected intercepted MSR {msr:#x}");
                 return Flow::Leave;
             }
-            return passthrough(vcpu, msr, interrupts, completed);
+            return passthrough(vcpu, msr, deliver, completed);
         };
         let answered = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
             MsrAccess::Read => {
@@ -193,10 +193,10 @@ impl Virtualization {
         };
         match answered {
             Ok(()) => {
-                completed.apply(vcpu, interrupts);
+                completed.apply(vcpu, deliver);
                 Flow::Resume
             }
-            Err(Fault) => refuse(vcpu, interrupts),
+            Err(Fault) => refuse(vcpu, deliver),
         }
     }
 
@@ -386,7 +386,7 @@ impl Timestamp {
 fn timestamp(
     vcpu: &mut Vcpu,
     register: Timestamp,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
@@ -395,10 +395,10 @@ fn timestamp(
     };
     match outcome {
         Ok(()) => {
-            completed.apply(vcpu, interrupts);
+            completed.apply(vcpu, deliver);
             Flow::Resume
         }
-        Err(TimestampError::Fault) => refuse(vcpu, interrupts),
+        Err(TimestampError::Fault) => refuse(vcpu, deliver),
         Err(TimestampError::Controller(error)) => {
             error!("exits: the guest's timestamp state could not be updated: {error}");
             Flow::Leave
@@ -592,19 +592,24 @@ fn write_pat(vcpu: &mut Vcpu, value: u64) -> Result<(), Fault> {
 /// raised had no hypervisor been there. Which of the two an index is cannot be
 /// decided here — only the processor knows — so the access is attempted and its
 /// refusal is caught rather than predicted.
-fn passthrough(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: Completion) -> Flow {
+fn passthrough(
+    vcpu: &mut Vcpu,
+    msr: u32,
+    deliver: &mut impl Deliver,
+    completed: Completion,
+) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
         MsrAccess::Read => probe::read(msr).map(|value| answer(vcpu, value)),
         MsrAccess::Write => probe::write(msr, written(vcpu)),
     };
     match outcome {
         Ok(()) => {
-            completed.apply(vcpu, interrupts);
+            completed.apply(vcpu, deliver);
             Flow::Resume
         }
         Err(fault) => {
             trace!("exits: {fault}, so the guest takes the exception for it");
-            refuse(vcpu, interrupts)
+            refuse(vcpu, deliver)
         }
     }
 }
@@ -615,7 +620,12 @@ fn passthrough(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: C
 /// refuses — a reserved index, a read of a write-only register, a reserved bit
 /// written non-zero — because that is what the access would have raised on real
 /// hardware, and a guest probing its controller relies on being told no.
-fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: Completion) -> Flow {
+fn controller(
+    vcpu: &mut Vcpu,
+    msr: u32,
+    deliver: &mut impl Deliver,
+    completed: Completion,
+) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
         MsrAccess::Read => {
             vlapic::read_msr(msr, vcpu.tsc_offset()).map(|value| answer(vcpu, value))
@@ -624,10 +634,10 @@ fn controller(vcpu: &mut Vcpu, msr: u32, interrupts: &mut Pending, completed: Co
     };
     match outcome {
         Ok(()) => {
-            completed.apply(vcpu, interrupts);
+            completed.apply(vcpu, deliver);
             Flow::Resume
         }
-        Err(vlapic::VlapicError::Fault) => refuse(vcpu, interrupts),
+        Err(vlapic::VlapicError::Fault) => refuse(vcpu, deliver),
         Err(error) => {
             error!("exits: the guest's controller could not answer for {msr:#x}: {error}");
             Flow::Leave
@@ -649,7 +659,7 @@ fn ranges(
     vcpu: &mut Vcpu,
     mtrrs: &mut Mtrrs,
     msr: u32,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Flow {
     let routing = mtrrs.routing();
@@ -659,9 +669,9 @@ fn ranges(
     };
     let Ok(()) = answered else {
         trace!("exits: refusing the guest's access to memory-type register {msr:#x}");
-        return refuse(vcpu, interrupts);
+        return refuse(vcpu, deliver);
     };
-    completed.apply(vcpu, interrupts);
+    completed.apply(vcpu, deliver);
     Flow::Resume
 }
 
@@ -670,9 +680,13 @@ fn ranges(
 /// The instruction pointer is deliberately not advanced: the guest takes the
 /// exception at the instruction that caused it, which is where its handler
 /// expects to find it.
-pub(crate) fn refuse(vcpu: &mut Vcpu, interrupts: &mut Pending) -> Flow {
+pub(crate) fn refuse(vcpu: &mut Vcpu, deliver: &mut impl Deliver) -> Flow {
     let general_protection = descriptors::Vector::GENERAL_PROTECTION;
-    interrupts.raise_exception(vcpu, Event::exception_with_code(general_protection, 0));
+    deliver.exception(
+        vcpu,
+        Event::exception_with_code(general_protection, 0),
+        None,
+    );
     Flow::Resume
 }
 

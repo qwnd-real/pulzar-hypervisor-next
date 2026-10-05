@@ -45,14 +45,13 @@ use hypercall::{
     EmulatedFlags, Header, LOGICAL_ENTRIES, LVT_ENTRIES, Mode, PAGE_BYTES, PHYSICAL_ENTRIES,
     Present, Real, RealFlags, Request, SOURCES, SourceState, Startup, Status, TimerMode, Wire,
 };
-use inject::Pending;
 use log::trace;
 use memory::{Linear, Written};
 use partition::{Addressing, Partition};
 use vcpu::{Flow, Vcpu};
 use vlapic::{Acceleration, Face, Ledger, Snapshot, StartupPhase, State, Timing};
 
-use crate::instruction::Completion;
+use crate::{deliver::Deliver, instruction::Completion};
 
 /// Answers an intercepted `VMMCALL` that is one of this hypervisor's own
 /// hypercalls, or says that it is not one.
@@ -64,7 +63,7 @@ use crate::instruction::Completion;
 pub(crate) fn exit(
     vcpu: &mut Vcpu,
     partition: &Partition,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Option<Flow> {
     let (command, first, second) = (vcpu.save().rax, vcpu.registers().rdi, vcpu.registers().rsi);
@@ -80,7 +79,7 @@ pub(crate) fn exit(
     // machine-wide serial lock.
     trace!("exits: a guest hypercall {command:#018x} was answered with {status:?}");
     vcpu.save_mut().rax = status.word();
-    completed.apply(vcpu, interrupts);
+    completed.apply(vcpu, deliver);
     Some(Flow::Resume)
 }
 

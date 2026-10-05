@@ -69,6 +69,7 @@
 mod avic;
 mod census;
 mod cpuid;
+mod deliver;
 mod extension;
 mod firmware;
 mod hidden_svm;

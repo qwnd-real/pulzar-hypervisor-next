@@ -2,10 +2,11 @@
 
 use descriptors::Vector;
 use emulate::EmulateError;
-use inject::Pending;
 use log::error;
 use svm::Event;
 use vcpu::{Flow, Vcpu};
+
+use crate::deliver::Deliver;
 
 /// A validated sequential instruction pointer, including a valid zero.
 #[derive(Clone, Copy, Debug)]
@@ -24,18 +25,18 @@ impl Completion {
     }
 
     /// Advances an instruction only after its emulated operation succeeded.
-    pub(crate) fn apply(self, vcpu: &mut Vcpu, interrupts: &mut Pending) {
+    pub(crate) fn apply(self, vcpu: &mut Vcpu, deliver: &mut impl Deliver) {
         if self.retirement.complete(vcpu, self.next_rip) {
-            debug_trap(vcpu, interrupts);
+            debug_trap(vcpu, deliver);
         }
     }
 }
 
 /// Delivers a known architectural fault; emulator failures stop with a
 /// diagnostic.
-pub(crate) fn failed(vcpu: &mut Vcpu, error: EmulateError, interrupts: &mut Pending) -> Flow {
+pub(crate) fn failed(vcpu: &mut Vcpu, error: EmulateError, deliver: &mut impl Deliver) -> Flow {
     if let Some(fault) = error.guest_fault() {
-        return crate::npf::raise(vcpu, fault, interrupts);
+        return crate::npf::raise(vcpu, fault, deliver);
     }
     error!(
         "exits: could not decode instruction at {:#x}: {error}",
@@ -45,8 +46,8 @@ pub(crate) fn failed(vcpu: &mut Vcpu, error: EmulateError, interrupts: &mut Pend
 }
 
 /// Queues the post-commit debug event after the emulator published DR6.
-pub(crate) fn debug_trap(vcpu: &mut Vcpu, interrupts: &mut Pending) -> Flow {
-    interrupts.raise_exception(vcpu, Event::exception(DEBUG));
+pub(crate) fn debug_trap(vcpu: &mut Vcpu, deliver: &mut impl Deliver) -> Flow {
+    deliver.exception(vcpu, Event::exception(DEBUG), None);
     Flow::Resume
 }
 

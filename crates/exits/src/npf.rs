@@ -4,14 +4,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use descriptors::Vector;
 use emulate::{EmulateError, Fault, Outcome as Performed};
-use inject::Pending;
 use log::error;
 use nested::Nested;
 use npt::{Outcome, RegionTag};
 use partition::{Addressing, Partition};
-use svm::{CleanBits, Event, exit::NestedPageFault};
+use svm::{Event, exit::NestedPageFault};
 use vcpu::{Flow, Vcpu};
 use x86_64::PhysAddr;
+
+use crate::deliver::Deliver;
 
 /// Describes the region the guest touched, or steps it past an access that will
 /// never succeed.
@@ -30,7 +31,7 @@ pub(crate) fn exit(
     vcpu: &mut Vcpu,
     partition: &Partition,
     nested: Option<&Nested>,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     let cause = NestedPageFault::from_bits(vcpu.control().exit_info_1);
     let reported = vcpu.control().exit_info_2;
@@ -39,17 +40,18 @@ pub(crate) fn exit(
     // truncating it would answer for a different page — which is a guest told
     // that an address it cannot have is ordinary memory.
     let Ok(gpa) = PhysAddr::try_new(reported) else {
-        return unreached(vcpu, partition, nested, interrupts)
+        return unreached(vcpu, partition, nested, deliver)
             .unwrap_or_else(|| unaddressable(reported));
     };
     match partition.resolve(gpa, cause) {
         Ok(Outcome::Filled) => Flow::Resume,
-        Ok(Outcome::Refused) => step_over(vcpu, partition, interrupts),
-        Ok(Outcome::WalkRefused) => walk_refused(vcpu, gpa, interrupts),
-        Ok(Outcome::Interposed { tag }) => unreached(vcpu, partition, nested, interrupts)
-            .unwrap_or_else(|| interposed(vcpu, partition, tag, gpa, cause, interrupts)),
-        Ok(Outcome::Unaddressable) => unreached(vcpu, partition, nested, interrupts)
-            .unwrap_or_else(|| unaddressable(reported)),
+        Ok(Outcome::Refused) => step_over(vcpu, partition, deliver),
+        Ok(Outcome::WalkRefused) => walk_refused(vcpu, gpa, deliver),
+        Ok(Outcome::Interposed { tag }) => unreached(vcpu, partition, nested, deliver)
+            .unwrap_or_else(|| interposed(vcpu, partition, tag, gpa, cause, deliver)),
+        Ok(Outcome::Unaddressable) => {
+            unreached(vcpu, partition, nested, deliver).unwrap_or_else(|| unaddressable(reported))
+        }
         Err(error) => {
             error!("exits: nested fault at {gpa:#x} could not be resolved: {error}");
             Flow::Leave
@@ -63,9 +65,9 @@ fn unreached(
     vcpu: &mut Vcpu,
     partition: &Partition,
     nested: Option<&Nested>,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Option<Flow> {
-    crate::extension::unreached(vcpu, partition, nested?, interrupts)
+    crate::extension::unreached(vcpu, partition, nested?, deliver)
 }
 
 /// Lets whatever answers for a region answer this access.
@@ -86,16 +88,16 @@ fn interposed(
     tag: RegionTag,
     gpa: PhysAddr,
     cause: NestedPageFault,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     match partition.dispatch(vcpu, tag, gpa, cause) {
         // Done, or stopped part way through a repeated move with its progress in
         // the guest's own registers. Either way the guest resumes and needs
         // nothing from us.
         Ok(Performed::Stepped | Performed::Repeating) => Flow::Resume,
-        Ok(Performed::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, interrupts),
-        Ok(Performed::Faulted(fault)) => raise(vcpu, fault, interrupts),
-        Err(error) => unserviceable(vcpu, partition, gpa, error, interrupts),
+        Ok(Performed::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, deliver),
+        Ok(Performed::Faulted(fault)) => raise(vcpu, fault, deliver),
+        Err(error) => unserviceable(vcpu, partition, gpa, error, deliver),
     }
 }
 
@@ -121,12 +123,12 @@ fn interposed(
 /// which is what the handler is for; the error code says a present page could
 /// not be written, and leaves the privilege bit clear because the exit
 /// describes the walk's own access and not the guest instruction's.
-fn walk_refused(vcpu: &mut Vcpu, gpa: PhysAddr, interrupts: &mut Pending) -> Flow {
+fn walk_refused(vcpu: &mut Vcpu, gpa: PhysAddr, deliver: &mut impl Deliver) -> Flow {
     error!(
         "exits: the guest's own page tables are at {gpa:#x}, which is memory it may not write; \
          raising a page fault in it rather than faulting on the same walk for ever"
     );
-    raise(vcpu, Fault::page(gpa.as_u64(), WALK_REFUSED), interrupts)
+    raise(vcpu, Fault::page(gpa.as_u64(), WALK_REFUSED), deliver)
 }
 
 /// The page-fault error code a refused page-table walk is delivered with: a
@@ -183,10 +185,10 @@ pub(crate) fn unserviceable(
     partition: &Partition,
     gpa: PhysAddr,
     error: EmulateError,
-    interrupts: &mut Pending,
+    deliver: &mut impl Deliver,
 ) -> Flow {
     if let Some(fault) = error.guest_fault() {
-        return raise(vcpu, fault, interrupts);
+        return raise(vcpu, fault, deliver);
     }
     let seen = UNSERVICEABLE.fetch_add(1, Ordering::Relaxed) + 1;
     if seen.is_power_of_two() {
@@ -196,7 +198,7 @@ pub(crate) fn unserviceable(
              when that doubles"
         );
     }
-    step_over(vcpu, partition, interrupts)
+    step_over(vcpu, partition, deliver)
 }
 
 /// How many accesses to a region this hypervisor answers for it has dropped
@@ -219,15 +221,10 @@ static UNSERVICEABLE: AtomicU64 = AtomicU64::new(0);
 /// The instruction pointer is deliberately unchanged, so the handler returns to
 /// the instruction rather than past it, and whatever progress a repeated move
 /// made is already in the index and count registers.
-pub(crate) fn raise(vcpu: &mut Vcpu, fault: Fault, interrupts: &mut Pending) -> Flow {
+pub(crate) fn raise(vcpu: &mut Vcpu, fault: Fault, deliver: &mut impl Deliver) -> Flow {
     let vector = Vector::new(fault.vector());
-    if let Some(address) = fault.address() {
-        // What the handler reads to find out which address it has to describe. The
-        // architecture publishes it in `CR2`, and nothing else carries it.
-        vcpu.save_mut().cr2 = address;
-        vcpu.soil(CleanBits::FAULT_ADDRESS);
-    }
-    interrupts.raise_exception(vcpu, Event::exception_with_code(vector, fault.code()));
+    let event = Event::exception_with_code(vector, fault.code());
+    deliver.exception(vcpu, event, fault.address());
     Flow::Resume
 }
 
@@ -239,13 +236,13 @@ pub(crate) fn raise(vcpu: &mut Vcpu, fault: Fault, interrupts: &mut Pending) -> 
 /// write; and an access to a trapped region that no device can be asked about
 /// has nothing to perform either. So the instruction is decoded for its length
 /// alone, whatever it moved is dropped, and the guest carries on after it.
-fn step_over(vcpu: &mut Vcpu, partition: &Partition, interrupts: &mut Pending) -> Flow {
+fn step_over(vcpu: &mut Vcpu, partition: &Partition, deliver: &mut impl Deliver) -> Flow {
     let addressing = Addressing::from_vcpu(vcpu);
     match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
         Ok(next) => {
             vcpu.save_mut().rip = next;
             Flow::Resume
         }
-        Err(error) => crate::instruction::failed(vcpu, error, interrupts),
+        Err(error) => crate::instruction::failed(vcpu, error, deliver),
     }
 }
