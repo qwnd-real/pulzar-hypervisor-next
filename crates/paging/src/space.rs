@@ -149,7 +149,7 @@ impl AddressSpace {
         // address space is still the active one, nothing of pulzar's is mapped,
         // and no other processor is running.
         if unsafe { cpu::establish_pat() }? {
-            warn!("paging: firmware had reprogrammed IA32_PAT; established pulzar's policy");
+            info!("paging: established pulzar's IA32_PAT policy in place of firmware's");
         }
 
         let ram = RamMap::new(ram)?;

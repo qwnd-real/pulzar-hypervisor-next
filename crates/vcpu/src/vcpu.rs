@@ -1014,7 +1014,7 @@ impl Vcpu {
     /// selected: a reset is of the guest this hypervisor runs.
     fn reborn(&mut self, mut save: SaveArea) {
         save.efer |= EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits();
-        save.g_pat = paging::cpu::PAT_POLICY;
+        save.g_pat = paging::cpu::PAT_AT_RESET;
         *self.primary_save_mut() = save;
         // Reset clears every general-purpose register but one: the data register
         // holds the processor's own family, model and stepping, which is how

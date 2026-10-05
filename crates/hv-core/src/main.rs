@@ -608,12 +608,10 @@ fn establish_processor_state() -> Result<(), CoreError> {
     // SAFETY: this processor is at its entry point. It has mapped nothing of its
     // own, it has read and written nothing through a mapping whose cache bits
     // select anything but entry zero, and its code and stack are write-back
-    // mappings the boot processor made.
-    if unsafe { paging::cpu::establish_pat() }? {
-        warn!(
-            "core: an application processor started with a different IA32_PAT; established the policy"
-        );
-    }
+    // mappings the boot processor made. Whether it had to write the register
+    // says nothing worth a line: one that firmware left at its reset layout
+    // always does.
+    unsafe { paging::cpu::establish_pat() }?;
     Ok(())
 }
 
