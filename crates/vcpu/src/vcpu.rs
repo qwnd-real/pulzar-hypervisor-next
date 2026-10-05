@@ -1279,6 +1279,17 @@ impl<'a> VmloadSet<'a> {
     }
 }
 
+/// Sets, in `map`, both permission bits of every register a guest's own block
+/// intercepts: the ones this layer intercepts on its own account, and `msrs`.
+///
+/// What a map that has to keep every register the guest is answered for out of
+/// reach is built from, beside the one [`Vcpu::create`] and
+/// [`Vcpu::intercept_msrs`] build — given the same `msrs`, the two intercept
+/// the same registers.
+pub fn guest_permissions(map: &mut [u8; MSRPM_BYTES], msrs: impl IntoIterator<Item = u32>) {
+    intercept(map, INTERCEPTED_MSRS.into_iter().chain(msrs));
+}
+
 /// Sets both permission bits of every named register in a permission map.
 ///
 /// An index the map does not cover is skipped: there is no bit for one, and an

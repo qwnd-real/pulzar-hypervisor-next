@@ -25,6 +25,7 @@
 //! - [`slot`] is the blocks this processor runs the guest's guests with, each
 //!   remembering which block of the guest's it was built from.
 //! - [`merge`] builds one of those blocks out of the guest's.
+//! - [`permissions`] is the register permission map those blocks run with.
 //! - [`validate`] is every rule a control block of the guest's has to keep for
 //!   its guest to be entered.
 //!
@@ -38,6 +39,7 @@
 pub mod advertise;
 pub mod asid;
 pub mod merge;
+pub mod permissions;
 pub mod route;
 pub mod slot;
 pub mod svm_insn;
@@ -48,14 +50,15 @@ mod vmrun;
 use memory::MemoryError;
 use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
-use svm::{CleanBits, intercept::Intercepts2Flags};
+use svm::{CleanBits, ControlArea, intercept::Intercepts2Flags};
 use thiserror::Error;
-use vcpu::{AvicLimits, BlockId, Limits, Vcpu, VcpuError};
+use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Limits, Vcpu, VcpuError};
 
 use crate::{
     advertise::Advertised,
     asid::AsidMap,
-    slot::Slots,
+    permissions::MsrMap,
+    slot::{Maps, Slots},
     virtual_svm::{Fault, VirtualSvm},
 };
 
@@ -77,6 +80,9 @@ pub struct Nested {
     /// What a control block of the guest's is reached through once it has
     /// been found.
     window: DirectMap,
+    /// Every register this hypervisor answers for the guest, which no guest
+    /// of the guest's may reach unless the guest asked for it to be.
+    l0_msrs: &'static MsrMap,
 }
 
 impl Nested {
@@ -91,6 +97,9 @@ impl Nested {
     /// added to `vcpu` here, out of `frames` and reached through `window`: they
     /// are needed at the guest's first `VMRUN`, which is no place to allocate.
     ///
+    /// `l0_msrs` is the permission map intercepting every register this
+    /// hypervisor answers for the guest, which every processor shares.
+    ///
     /// # Errors
     ///
     /// [`NestedError::NoSvm`] on a processor without the extension,
@@ -103,6 +112,7 @@ impl Nested {
         vcpu: &mut Vcpu,
         frames: &mut Frames,
         window: DirectMap,
+        l0_msrs: &'static MsrMap,
     ) -> Result<Self, NestedError> {
         let machine = processor::svm().ok_or(NestedError::NoSvm)?;
         let block = partition.l2_asids().ok_or(NestedError::NoAsids)?;
@@ -133,7 +143,26 @@ impl Nested {
             limits,
             slots: Slots::create(vcpu, frames, window)?,
             window,
+            l0_msrs,
         })
+    }
+
+    /// The permission maps the guest's guest whose block has `control` runs
+    /// with in `slot`, built afresh.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError`] if the guest's memory or the slot's pages could not be
+    /// reached.
+    pub fn maps(
+        &self,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        control: &ControlArea,
+    ) -> Result<Maps, NestedError> {
+        self.slots
+            .slot(slot)
+            .maps(self.window, partition, control, self.l0_msrs)
     }
 
     /// The guest's copies of the extension's registers on this processor.

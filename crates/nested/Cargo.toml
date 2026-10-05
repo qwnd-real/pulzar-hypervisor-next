@@ -34,5 +34,10 @@ vcpu = { workspace = true }
 # The extended feature register's bits, which the enable bit is one of.
 x86_64 = { workspace = true }
 
+[dev-dependencies]
+# What the guest's interrupt controller intercepts, which the composed
+# permission map is checked against.
+vlapic = { workspace = true }
+
 [lints]
 workspace = true

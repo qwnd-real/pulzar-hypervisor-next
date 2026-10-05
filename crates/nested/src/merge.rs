@@ -43,7 +43,10 @@ use x86_64::{
     registers::{control::Cr0Flags, rflags::RFlags},
 };
 
-use crate::route::{self, Inputs, Route};
+use crate::{
+    route::{self, Inputs, Route},
+    slot::Maps,
+};
 
 /// What a guest's guest's block is built from besides the guest's block for
 /// it: the guest's own state and this hypervisor's decisions.
@@ -61,6 +64,8 @@ pub struct Context {
     pub nested_cr3: PhysAddr,
     /// The address-space identifier its translations are tagged with.
     pub asid: u32,
+    /// The permission maps it runs with.
+    pub maps: Maps,
     /// Whether the guest's guest may execute the broadcast invalidations.
     pub invlpgb: bool,
     /// Whether the guest is told it may control them.
@@ -96,6 +101,14 @@ pub fn merge(
     let mut changed = Changed(CleanBits::empty());
     let route = intercepts(&mut vmcb02.control, control, context, &mut changed);
     changed.put(CleanBits::ASID, &mut vmcb02.control.asid, context.asid);
+    let group = CleanBits::PERMISSION_MAPS;
+    let maps = context.maps;
+    changed.put(
+        group,
+        &mut vmcb02.control.msr_permissions,
+        maps.msr.as_u64(),
+    );
+    changed.put(group, &mut vmcb02.control.io_permissions, maps.io);
     interrupts(&mut vmcb02.control, control, &mut changed);
     nested_paging(vmcb02, context, &mut changed);
     registers(&mut vmcb02.save, save, &mut changed);
@@ -298,7 +311,7 @@ mod tests {
     };
 
     use super::{Context, merge};
-    use crate::route::L0_REQUIRED;
+    use crate::{route::L0_REQUIRED, slot::Maps};
 
     /// A guest whose own state is distinct in every field the build takes.
     const CONTEXT: Context = Context {
@@ -307,6 +320,10 @@ mod tests {
         spec_ctrl: 0b101,
         nested_cr3: PhysAddr::new(0x1234_5000),
         asid: 9,
+        maps: Maps {
+            msr: PhysAddr::new(0x5000),
+            io: 0x8000,
+        },
         invlpgb: true,
         tlbsync: false,
         clear_rap: true,
@@ -348,6 +365,13 @@ mod tests {
             "the two offsets add, wrapping"
         );
         assert_eq!(vmcb02.control.asid, 9);
+        assert_eq!(
+            (
+                vmcb02.control.msr_permissions,
+                vmcb02.control.io_permissions
+            ),
+            (0x5000, 0x8000)
+        );
         let interrupts = vmcb02.control.interrupt_control;
         assert!(interrupts.intercept_interrupt_masking());
         assert!(interrupts.virtual_irq_pending());

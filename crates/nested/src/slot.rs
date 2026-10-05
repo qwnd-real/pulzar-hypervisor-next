@@ -19,15 +19,33 @@
 //! number of times the description of the guest's memory had been made
 //! stricter, so that it is believed for exactly as long as nothing could have
 //! made it false.
+//!
+//! # The permission maps
+//!
+//! Each slot has a register permission map of its own, composed at every
+//! entry out of the guest's map and what this hypervisor intercepts for the
+//! guest ([`crate::permissions`]). The guest's port permission map is handed
+//! to the processor as it is wherever it is ordinary memory of the guest's,
+//! because nothing of this hypervisor's goes in it — and an edit the guest
+//! makes to it then takes effect as on a machine of its own. Where it is not,
+//! what the guest would read there is copied into pages the slot has for it.
 
 use memory::MemoryError;
 use paging::{DirectMap, Frames};
 use partition::Partition;
-use svm::{CleanBits, PAGE_BYTES, Vmcb};
-use vcpu::{AUXILIARY_BLOCKS, AuxiliarySlot, BlockId, Vcpu, VcpuError};
+use svm::{
+    CleanBits, ControlArea, PAGE_BYTES, Vmcb,
+    intercept::Intercepts1,
+    permissions::{IOPM_BYTES, MAP_ALIGN},
+};
+use vcpu::{AUXILIARY_BLOCKS, AuxiliarySlot, BlockId, Vcpu};
 use x86_64::PhysAddr;
 
-use crate::{NestedError, svm_insn::described};
+use crate::{
+    NestedError,
+    permissions::{MsrMap, compose},
+    svm_insn::{described, read},
+};
 
 /// How many blocks of the guest's this processor keeps a block of its own for.
 pub const SLOTS: usize = AUXILIARY_BLOCKS;
@@ -47,6 +65,21 @@ pub struct Slots {
 pub struct Slot {
     block: BlockId,
     vmcb12: Option<Vmcb12>,
+    /// The register permission map the block runs with.
+    msrpm: PhysAddr,
+    /// Where the guest's port permission map is copied, where it cannot be
+    /// handed to the processor as it is.
+    iopm: PhysAddr,
+}
+
+/// The permission maps a guest's guest runs with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Maps {
+    /// The register permission map.
+    pub msr: PhysAddr,
+    /// The port permission map, or zero where the guest intercepts no port
+    /// and the processor consults none.
+    pub io: u64,
 }
 
 /// A control block of the guest's, where it was found.
@@ -63,22 +96,27 @@ pub struct Vmcb12 {
 
 impl Slots {
     /// A slot for each block `vcpu` may enter besides its own, each holding
-    /// nothing.
+    /// nothing, with the pages its permission maps need out of `frames`.
     ///
     /// # Errors
     ///
-    /// [`VcpuError`] if `vcpu` cannot be given that many blocks.
+    /// [`NestedError::Vcpu`] if `vcpu` cannot be given that many blocks, or
+    /// [`NestedError::Paging`] if the chunk cannot spare the pages.
     pub fn create(
         vcpu: &mut Vcpu,
         frames: &mut Frames,
         window: DirectMap,
-    ) -> Result<Self, VcpuError> {
+    ) -> Result<Self, NestedError> {
         let mut slots = [Slot {
             block: BlockId::Primary,
             vmcb12: None,
+            msrpm: PhysAddr::zero(),
+            iopm: PhysAddr::zero(),
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
+            slot.msrpm = frames.allocate(MSRPM_ORDER)?.start_address();
+            slot.iopm = frames.allocate(IOPM_ORDER)?.start_address();
         }
         Ok(Self {
             slots,
@@ -154,6 +192,57 @@ impl Slot {
     pub const fn hold(&mut self, vmcb12: Vmcb12) {
         self.vmcb12 = Some(vmcb12);
     }
+
+    /// The permission maps a guest's guest with `control` runs with in this
+    /// slot, built afresh: the register map out of the guest's and `l0`, the
+    /// registers this hypervisor intercepts for the guest; the port map the
+    /// guest's own, or a copy of what it would read there.
+    ///
+    /// The guest's maps are read the way the guest's own access would read
+    /// them, so a page that is not ordinary memory of the guest's reads as
+    /// zeroes.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError`] if the guest's memory or the slot's pages could not be
+    /// reached.
+    pub fn maps(
+        &self,
+        window: DirectMap,
+        partition: &Partition,
+        control: &ControlArea,
+        l0: &MsrMap,
+    ) -> Result<Maps, NestedError> {
+        let mut msr = window.ptr::<MsrMap>(self.msrpm)?;
+        // SAFETY: the two pages were allocated to this slot when it was made
+        // and are never handed to anything else, and nothing else of this
+        // hypervisor's reaches them. The processor reads them only while it
+        // runs the slot's block, which it is not doing while its processor is
+        // here.
+        let msr = unsafe { msr.as_mut() };
+        if control.intercept_1.contains(Intercepts1::MSR_PROT) {
+            read_pages(partition, page(control.msr_permissions), msr)?;
+        } else {
+            msr.fill(0);
+        }
+        compose(msr, l0);
+        let io = if !control.intercept_1.contains(Intercepts1::IOIO_PROT) {
+            0
+        } else if let Some(host) = ordinary_run(partition, page(control.io_permissions))? {
+            host.as_u64()
+        } else {
+            let mut copy = window.ptr::<[u8; IOPM_BYTES]>(self.iopm)?;
+            // SAFETY: as for the register map, for the pages this slot has for
+            // a copy of the guest's port map.
+            let copy = unsafe { copy.as_mut() };
+            read_pages(partition, page(control.io_permissions), copy)?;
+            self.iopm.as_u64()
+        };
+        Ok(Maps {
+            msr: self.msrpm,
+            io,
+        })
+    }
 }
 
 impl Vmcb12 {
@@ -169,24 +258,7 @@ impl Vmcb12 {
         // Before the lookup, so that a change made while it runs leaves this
         // looking stale rather than current.
         let epoch = partition.epoch();
-        described(partition, gpa, true)?;
-        if partition.region(gpa).is_some() {
-            return Ok(None);
-        }
-        let there = partition.with_physical(|memory| {
-            memory
-                .writable(gpa, PAGE_BYTES)
-                .and_then(|writable| writable.then(|| memory.translate(gpa)).transpose())
-        });
-        match there {
-            Ok(there) => Ok(there.map(|there| Self {
-                gpa,
-                host: there.spa,
-                epoch,
-            })),
-            Err(MemoryError::NonRam { .. } | MemoryError::Undescribed { .. }) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
+        Ok(ordinary(partition, gpa)?.map(|host| Self { gpa, host, epoch }))
     }
 
     /// The address the guest named the block by.
@@ -246,6 +318,67 @@ impl Vmcb12 {
         Ok(self.host + offset as u64)
     }
 }
+
+/// Where the page at `gpa` really is, if it is ordinary memory of the guest's,
+/// which it may read and write and nothing answers for in its place.
+fn ordinary(partition: &Partition, gpa: PhysAddr) -> Result<Option<PhysAddr>, NestedError> {
+    described(partition, gpa, true)?;
+    if partition.region(gpa).is_some() {
+        return Ok(None);
+    }
+    let there = partition.with_physical(|memory| {
+        memory
+            .writable(gpa, PAGE_BYTES)
+            .and_then(|writable| writable.then(|| memory.translate(gpa)).transpose())
+    });
+    match there {
+        Ok(there) => Ok(there.map(|there| there.spa)),
+        Err(MemoryError::NonRam { .. } | MemoryError::Undescribed { .. }) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Where a port permission map at `gpa` really is, if every page of it is
+/// ordinary memory of the guest's and the pages lie in one run, as the
+/// processor reads them.
+fn ordinary_run(partition: &Partition, gpa: PhysAddr) -> Result<Option<PhysAddr>, NestedError> {
+    let Some(first) = ordinary(partition, gpa)? else {
+        return Ok(None);
+    };
+    for page in 1..IOPM_PAGES {
+        let offset = page * PAGE_BYTES as u64;
+        if ordinary(partition, gpa + offset)? != Some(first + offset) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(first))
+}
+
+/// Reads `into.len()` bytes of the guest's memory from `gpa` a page at a time,
+/// each page the way the guest's own access would read it.
+fn read_pages(partition: &Partition, gpa: PhysAddr, into: &mut [u8]) -> Result<(), NestedError> {
+    let mut at = gpa;
+    for piece in into.chunks_mut(PAGE_BYTES) {
+        read(partition, at, piece)?;
+        at += PAGE_BYTES as u64;
+    }
+    Ok(())
+}
+
+/// The page a permission map's base address names: the processor ignores its
+/// low twelve bits.
+fn page(base: u64) -> PhysAddr {
+    PhysAddr::new_truncate(base).align_down(MAP_ALIGN as u64)
+}
+
+/// The order of the run of pages a register permission map takes.
+const MSRPM_ORDER: usize = 1;
+
+/// The order of the smallest run of pages a port permission map fits in.
+const IOPM_ORDER: usize = 2;
+
+/// The pages a port permission map takes.
+const IOPM_PAGES: u64 = (IOPM_BYTES / PAGE_BYTES) as u64;
 
 /// Moves the slot `at` places into `recent` to the front, and answers which
 /// slot that is.

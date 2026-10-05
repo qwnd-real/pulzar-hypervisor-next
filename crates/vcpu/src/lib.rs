@@ -74,7 +74,7 @@ pub use crate::{
     registers::{RAX, RSP, Registers},
     vcpu::{
         AUXILIARY_BLOCKS, AuxiliarySlot, AvicProvision, AvicTables, BlockId, Flow, Guest,
-        MsrPassthrough, RunPhase, Vcpu, VmloadSet,
+        MsrPassthrough, RunPhase, Vcpu, VmloadSet, guest_permissions,
     },
 };
 

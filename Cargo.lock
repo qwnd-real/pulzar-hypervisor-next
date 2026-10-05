@@ -799,6 +799,7 @@ dependencies = [
  "svm",
  "thiserror",
  "vcpu",
+ "vlapic",
  "x86_64",
 ]
 

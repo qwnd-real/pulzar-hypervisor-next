@@ -64,7 +64,10 @@ use portal::Portal;
 use processor::SvmFeatures;
 use snapshot::FirmwareContext;
 use spin::Once;
-use svm::intercept::{Intercepts1, Intercepts2Flags};
+use svm::{
+    intercept::{Intercepts1, Intercepts2Flags},
+    permissions::MSRPM_BYTES,
+};
 use uefi_raw::Status;
 use vcpu::Vcpu;
 use vlapic::Joining;
@@ -98,6 +101,14 @@ const CALL_STACK_ALIGN: u64 = 16;
 /// memory and the tag its cached translations carry — is shared by every
 /// processor that runs the guest, and none of them owns it.
 static PARTITION: Once<Partition> = Once::new();
+
+/// Every register the guest is answered for, as a permission map.
+///
+/// Built once, from the same lists every processor's own block is built from,
+/// and never edited — unlike a processor's live map, which hands the guest
+/// registers while the hardware drives its interrupt controller. It is what
+/// the guest's own guests may never reach unless the guest asked for that.
+static L0_MSRS: Once<[u8; MSRPM_BYTES]> = Once::new();
 
 /// Entry point, reached either by the loader's jump or by firmware starting
 /// this image as an application.
@@ -653,15 +664,7 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
             | Intercepts2Flags::CLGI
             | Intercepts2Flags::SKINIT,
     );
-    // The guest's own controller answers for every one of these, so none of
-    // them may reach the real one underneath.
-    vcpu.intercept_msrs(window, vlapic::intercepted())?;
-    // And the guest's own copy of the memory-type ranges and their MTRR control
-    // fields in SYSCFG answers for these. They decide nothing about a guest's
-    // memory while nested paging is on, and everything about the host's — one
-    // set per core, shared with the sibling thread — so guest writes must not
-    // reach the host's copies.
-    vcpu.intercept_msrs(window, exits::mtrr::intercepted())?;
+    vcpu.intercept_msrs(window, answered_msrs())?;
     // A guest that runs guests of its own saves and loads the state a world
     // switch leaves to software around every one of their exits. Where the
     // processor can do that for the guest without an exit it is asked to, and
@@ -675,9 +678,29 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
         control.virtualization_control = control.virtualization_control.with_vmsave_vmload(true);
     }
     let nested = config::NESTED
-        .then(|| Nested::new(partition, &mut vcpu, space.frames(), window))
+        .then(|| {
+            let l0_msrs = L0_MSRS.call_once(|| {
+                let mut map = [0; MSRPM_BYTES];
+                vcpu::guest_permissions(&mut map, answered_msrs());
+                map
+            });
+            Nested::new(partition, &mut vcpu, space.frames(), window, l0_msrs)
+        })
         .transpose()?;
     Ok((vcpu, nested))
+}
+
+/// The registers the guest is answered for here, which its own block
+/// intercepts besides the ones `vcpu` intercepts on its own account.
+///
+/// The guest's own controller answers for the first kind, so none of them may
+/// reach the real one underneath. The guest's own copy of the memory-type
+/// ranges and their control fields in `SYSCFG` answers for the second: they
+/// decide nothing about a guest's memory while nested paging is on, and
+/// everything about the host's — one set per core, shared with the sibling
+/// thread — so guest writes must not reach the host's copies.
+fn answered_msrs() -> impl Iterator<Item = u32> {
+    vlapic::intercepted().chain(exits::mtrr::intercepted())
 }
 
 /// Puts the state firmware was running with into a virtual processor, with the
