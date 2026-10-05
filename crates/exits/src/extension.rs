@@ -70,7 +70,11 @@ fn operand(
     };
     let address = decoded.address_size.truncate(vcpu.primary_save().rax);
     let instruction = match (code, decoded.operation) {
-        (ExitCode::VMRUN, Operation::Vmrun) => Instruction::Vmrun { address, handed },
+        (ExitCode::VMRUN, Operation::Vmrun) => Instruction::Vmrun {
+            address,
+            next_rip: decoded.next_rip,
+            handed,
+        },
         (ExitCode::VMLOAD, Operation::Vmload) => Instruction::Vmload(address),
         (ExitCode::VMSAVE, Operation::Vmsave) => Instruction::Vmsave(address),
         (ExitCode::INVLPGA, Operation::Invlpga) => Instruction::Invlpga {
@@ -163,6 +167,9 @@ fn performed_as(
 ) -> Flow {
     match performed {
         Performed::Completed => completed.apply(vcpu, deliver),
+        // The guest's guest runs next; the guest's instruction pointer moves
+        // when its guest exits to it.
+        Performed::Entered => {}
         Performed::Raised(exception) => deliver.exception(vcpu, exception, None),
     }
     Flow::Resume

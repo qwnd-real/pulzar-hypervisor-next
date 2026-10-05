@@ -865,6 +865,15 @@ impl Vcpu {
         unsafe { &mut self.current.as_mut().control }
     }
 
+    /// The selected block whole, to write — for a caller that builds a block
+    /// rather than editing one. Writing it means calling [`Vcpu::soil`] with
+    /// what changed.
+    pub fn block_mut(&mut self) -> &mut Vmcb {
+        // SAFETY: as in `control_mut`, for the whole block rather than one of
+        // its halves.
+        unsafe { self.current.as_mut() }
+    }
+
     /// How the guest in the virtual processor's own block runs, whichever
     /// block is selected.
     #[must_use]

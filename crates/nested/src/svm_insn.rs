@@ -68,6 +68,8 @@ pub enum Instruction {
     Vmrun {
         /// The control block's address.
         address: u64,
+        /// Where the guest resumes once its guest exits to it.
+        next_rip: u64,
         /// Whether the guest is past the firmware's hand-over of the machine,
         /// before which no guest of the guest's is entered.
         handed: bool,
@@ -90,6 +92,9 @@ pub enum Instruction {
 pub enum Performed {
     /// It completed, and the guest resumes after it.
     Completed,
+    /// It entered the guest's guest: the guest resumes after it only once its
+    /// guest exits to it.
+    Entered,
     /// It raised this exception instead, which the guest takes at the
     /// instruction.
     Raised(Event),
@@ -137,8 +142,12 @@ impl Nested {
                 };
                 vmsave(vcpu, partition, block)?;
             }
-            Instruction::Vmrun { address, handed } => {
-                return self.vmrun(vcpu, partition, address, handed);
+            Instruction::Vmrun {
+                address,
+                next_rip,
+                handed,
+            } => {
+                return self.vmrun(vcpu, partition, address, next_rip, handed);
             }
             Instruction::Stgi => self.set_gif(vcpu, true),
             Instruction::Clgi => self.set_gif(vcpu, false),

@@ -22,7 +22,7 @@
 use core::fmt;
 
 use processor::SvmFeatures;
-use svm::{ControlArea, SaveArea};
+use svm::{ControlArea, SaveArea, intercept::Intercepts1};
 use vcpu::{Invalid, Limits};
 use x86_64::{
     PhysAddr,
@@ -53,6 +53,19 @@ pub enum Refusal {
     /// The block asks for nested paging while the guest itself runs without
     /// paging, which the processor refuses.
     NestedPagingUnpaged,
+    /// The block asks for nested paging for its guest, which is not carried
+    /// out for a guest's guest.
+    NestedPaging,
+    /// The block lets its guest's interrupt flag mask the guest's own
+    /// interrupts, which is not carried out for a guest's guest.
+    UnmaskedInterrupts,
+    /// The block does not intercept physical interrupts, so an interrupt of
+    /// the guest's own arriving while its guest runs would have to be
+    /// delivered into that guest, which is not carried out.
+    InterruptsUnintercepted,
+    /// The block does not intercept non-maskable interrupts, with the same
+    /// consequence for a non-maskable interrupt of the guest's own.
+    NmisUnintercepted,
     /// The block breaks one of the processor's own rules.
     Invalid(Invalid),
 }
@@ -67,6 +80,16 @@ impl fmt::Display for Refusal {
             Self::Fred => f.write_str("the guest's guest enables FRED"),
             Self::NestedPagingUnpaged => {
                 f.write_str("the control block enables nested paging with the guest's paging off")
+            }
+            Self::NestedPaging => f.write_str("the control block enables nested paging"),
+            Self::UnmaskedInterrupts => {
+                f.write_str("the control block leaves interrupt masking unvirtualized")
+            }
+            Self::InterruptsUnintercepted => {
+                f.write_str("the control block does not intercept interrupts")
+            }
+            Self::NmisUnintercepted => {
+                f.write_str("the control block does not intercept non-maskable interrupts")
             }
             Self::Invalid(invalid) => invalid.fmt(f),
         }
@@ -110,6 +133,29 @@ pub fn validate(
         Some(invalid) => Err(invalid.into()),
         None => Ok(()),
     }
+}
+
+/// What a control block that keeps every rule may still ask for that is not
+/// carried out for a guest's guest, refused rather than run differently from
+/// what the guest asked.
+///
+/// # Errors
+///
+/// The [`Refusal`] naming what is not carried out.
+pub fn supported(control: &ControlArea) -> Result<(), Refusal> {
+    if control.nested_paging.enabled() {
+        return Err(Refusal::NestedPaging);
+    }
+    if !control.interrupt_control.intercept_interrupt_masking() {
+        return Err(Refusal::UnmaskedInterrupts);
+    }
+    if !control.intercept_1.contains(Intercepts1::INTR) {
+        return Err(Refusal::InterruptsUnintercepted);
+    }
+    if !control.intercept_1.contains(Intercepts1::NMI) {
+        return Err(Refusal::NmisUnintercepted);
+    }
+    Ok(())
 }
 
 /// Where the four page-directory-pointer entries the processor loads at entry
@@ -172,7 +218,7 @@ mod tests {
         },
     };
 
-    use super::{FRED, Refusal, pdpt, validate};
+    use super::{FRED, Refusal, pdpt, supported, validate};
 
     /// A guest shown 48 bits of physical address, sixteen identifiers, and no
     /// feature of the controller.
@@ -286,6 +332,40 @@ mod tests {
                 limit: 16,
             }))
         );
+    }
+
+    #[test]
+    fn what_is_not_carried_out_is_refused() {
+        let mut vmcb = valid();
+        vmcb.control.intercept_1 |= Intercepts1::INTR | Intercepts1::NMI;
+        vmcb.control.interrupt_control = vmcb
+            .control
+            .interrupt_control
+            .with_intercept_interrupt_masking(true);
+        assert_eq!(supported(&vmcb.control), Ok(()));
+
+        let mut paged = vmcb;
+        paged.control.nested_paging = NestedPagingControl::new().with_enabled(true);
+        assert_eq!(supported(&paged.control), Err(Refusal::NestedPaging));
+
+        let mut unmasked = vmcb;
+        unmasked.control.interrupt_control = unmasked
+            .control
+            .interrupt_control
+            .with_intercept_interrupt_masking(false);
+        assert_eq!(
+            supported(&unmasked.control),
+            Err(Refusal::UnmaskedInterrupts)
+        );
+
+        for (missing, refusal) in [
+            (Intercepts1::INTR, Refusal::InterruptsUnintercepted),
+            (Intercepts1::NMI, Refusal::NmisUnintercepted),
+        ] {
+            let mut unintercepted = vmcb;
+            unintercepted.control.intercept_1.remove(missing);
+            assert_eq!(supported(&unintercepted.control), Err(refusal));
+        }
     }
 
     #[test]

@@ -104,6 +104,9 @@ pub struct Nested {
     /// Whether the return-address predictor is emptied whenever the processor
     /// goes from one level to the other.
     clear_rap: bool,
+    /// Whether the machine lets a guest execute the broadcast invalidations
+    /// only where its block says so, rather than always.
+    invlpgb: bool,
 }
 
 /// What a guest's `VMRUN` leaves to be restored when it ends that its own
@@ -195,6 +198,9 @@ impl Nested {
             // its host's: both levels run as guests here, and that separation
             // is the guest's on a machine of its own.
             clear_rap: processor::features().contains(processor::Features::ERAPS),
+            invlpgb: machine
+                .features
+                .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
         })
     }
 
