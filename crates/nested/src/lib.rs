@@ -297,10 +297,23 @@ impl Nested {
     /// has it, which is what `INIT` and a startup message leave — the global
     /// interrupt flag set wherever it is kept, and the guest's own block
     /// intercepting what an extension that is not enabled has to.
-    pub fn reset(&mut self, vcpu: &mut Vcpu) {
+    ///
+    /// A processor reset while it ran a guest's guest is the guest's processor
+    /// reset: its own block is the one entered next, and no block of the
+    /// guest's is believed any more, because the guest that wrote them has
+    /// been reset with it.
+    ///
+    /// # Errors
+    ///
+    /// [`VcpuError`] if the guest's own block could not be selected again.
+    pub fn reset(&mut self, vcpu: &mut Vcpu) -> Result<(), VcpuError> {
+        vcpu.select(BlockId::Primary)?;
+        self.level = Level::Guest;
+        self.slots.forget(vcpu);
         self.svm.reset();
         self.set_gif(vcpu, true);
         self.intercept(vcpu);
+        Ok(())
     }
 
     /// Brings the guest's own block's intercepts of the extension's

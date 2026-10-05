@@ -271,7 +271,7 @@ impl Exits {
                     page.number()
                 );
                 vcpu.start_at(page.number());
-                self.reset(vcpu);
+                self.reset(vcpu)?;
                 Ok(true)
             }
             // The bootstrap processor's answer to the same message, and the only
@@ -280,20 +280,26 @@ impl Exits {
             Resumption::Restart => {
                 info!("exits: the guest reset this processor, which restarts at the reset vector");
                 vcpu.restart();
-                self.reset(vcpu);
+                self.reset(vcpu)?;
                 Ok(true)
             }
         }
     }
 
     /// Drops everything held for the guest that ran on this processor before
-    /// it was reset.
-    fn reset(&mut self, vcpu: &mut Vcpu) {
+    /// it was reset, whichever level it was running.
+    ///
+    /// # Errors
+    ///
+    /// [`ExitError::Vcpu`] if the guest's own block could not be selected
+    /// again.
+    fn reset(&mut self, vcpu: &mut Vcpu) -> Result<(), ExitError> {
         self.interrupts.reset(vcpu);
         self.virtualization.reset();
         if let Some(nested) = &mut self.nested {
-            nested.reset(vcpu);
+            nested.reset(vcpu)?;
         }
+        Ok(())
     }
 
     /// Answers one exit.
