@@ -173,6 +173,20 @@ pub(crate) fn exchange(
         .err())
 }
 
+/// Makes one entry of the table at `at` say `value`, and answers what it said.
+///
+/// The one operation that takes an entry away whatever it says: what retiring
+/// a table does to each of its entries, so that whatever another processor
+/// installed there a moment before is answered rather than lost.
+pub(crate) fn swap(
+    window: DirectMap,
+    at: PhysAddr,
+    index: PageTableIndex,
+    value: u64,
+) -> Result<u64, NptError> {
+    Ok(reach(window, at)?.entries[usize::from(index)].swap(value, Ordering::AcqRel))
+}
+
 /// Makes each entry of the table at `at` say what `value` answers for its slot,
 /// leaving the entries it declines to answer for as they are.
 ///

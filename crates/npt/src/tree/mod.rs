@@ -54,7 +54,7 @@
 //! answered from the mark first, and a compaction does not give back a table
 //! that holds one.
 
-mod entry;
+pub(crate) mod entry;
 pub(crate) mod walk;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};

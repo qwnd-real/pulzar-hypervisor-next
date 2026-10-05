@@ -1,0 +1,1870 @@
+//! Nested page tables for a guest's guest, composed out of the guest's own and
+//! these.
+//!
+//! A guest that runs a guest of its own with nested paging gives it nested
+//! page tables mapping the guest's guest's physical addresses to what the guest
+//! calls physical. The processor walks one set of nested tables, not two, and
+//! the guest's tables name the guest's addresses, which mean nothing to the
+//! machine — handed to the processor as they are, they would reach the
+//! hypervisor's own memory and every device it answers for. So the guest's
+//! guest runs on tables composed here instead, mapping its physical addresses
+//! straight to the machine's: the guest's tables followed by these.
+//!
+//! This module is the mechanism and none of the policy. What one composed leaf
+//! is to say — the guest's walk, what these tables say of the address it
+//! arrives at, the size, the permissions and the memory type — is decided by
+//! whoever runs the guest's guest, and handed to [`Composer::install`] with the
+//! walk it was decided from. What is here is building and keeping the trees
+//! that leaf goes into, and keeping them true to the guest's tables as the
+//! guest edits them.
+//!
+//! # Built as it is asked for, shared by every processor
+//!
+//! A composed tree starts empty, and a leaf is described the first time the
+//! guest's guest touches an address. One tree serves every processor running a
+//! guest's guest on the same guest's tables ([`RootKey`]), and describing an
+//! address takes no lock where the tables on the way to it exist: entries are
+//! atomics, a table is linked by a compare-exchange, and the loser of one
+//! follows the winner's table — as in these tables themselves.
+//!
+//! # True to the guest's tables
+//!
+//! The guest edits its nested tables with ordinary stores, and nothing exits
+//! unless something arranges it. So every page of the guest's that a composed
+//! table shadows has its writes watched ([`Npt::track`]): a write faults, the
+//! caller performs it and reports it to [`Composer::written`], and every
+//! composed entry derived from what it overwrote is taken away before the guest
+//! goes on. The guest flushing its guest's translations then costs one
+//! hardware flush and nothing here, which is the point of the whole design.
+//!
+//! Watching a page takes write permission away, which a processor still
+//! holding the writable translation does not notice until a barrier has
+//! passed. Rather than a barrier per page, a page starts out pending, composed
+//! entries are derived from it at once, and [`Composer::settle_pending`] passes
+//! one barrier for every page pending and then compares each one's composed
+//! entries against what the page says now — which catches any write that
+//! slipped past before the barrier, and is done before any point at which the
+//! guest is entitled to see its edits.
+//!
+//! A page that cannot be watched — the budget for watching is spent, or the
+//! guest writes it without pause — puts its tree's root into a mode in which
+//! the whole tree is emptied at every point the guest flushes its guest's
+//! translations instead ([`Composer::flush`]): exactly what the guest is owed
+//! of a translation buffer, at the price of describing everything again.
+//!
+//! # Describing an address, against a guest writing its tables
+//!
+//! A description reads the guest's entries and then installs what it derived
+//! from them, and a write can land in between. So once the leaf is in place,
+//! every entry the walk read is read again, and an entry that has changed means
+//! everything this description installed is taken back out. That is enough on
+//! its own: a write the second reading misses is one that comes after it, and
+//! the composed table the description used was registered for that write's
+//! page before the reading — so the write's report finds it and takes the
+//! entry away. A barrier for what these tables themselves stopped saying
+//! ([`Npt::tightened`]) and a tree emptied meanwhile take a description back
+//! the same way.
+//!
+//! # Never reused while it can be read
+//!
+//! A composed table is taken away by clearing the entry that names it, and
+//! retired: every entry of it is replaced by a mark that describes nothing and
+//! that no description can install over, and every table below it is retired
+//! too. A retired frame is freed only once every processor that was inside a
+//! guest has left it — the processor caches entries above a leaf as well as the
+//! leaf — and every processor that was describing an address when it was
+//! retired has finished, so that nothing still holding the table builds
+//! anything on a frame something else is about to be.
+
+mod layout;
+mod pool;
+mod roots;
+mod shadow;
+mod tracker;
+
+use core::{
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering, fence},
+};
+
+use paging::{DirectMap, Frames, cpu::PatIndex};
+use spin::Mutex;
+use svm::exit::NestedPageFault;
+use x86_64::{PhysAddr, structures::paging::PageTableIndex};
+
+pub use self::{
+    layout::{Chain, Link, NptFormat},
+    roots::{RootKey, RootRef},
+};
+use self::{
+    layout::{Mapping, Plan, Source, masked, plan},
+    pool::{KEPT, Pool},
+    roots::{Root, Roots, WARM},
+    shadow::Shadows,
+    tracker::{Shadow, Tracker},
+};
+use crate::{
+    Access, Kind, Npt, NptError,
+    tree::{
+        entry::{self, Entry, encode},
+        walk::{self, Level},
+    },
+};
+
+/// The trees composed for a guest's guests, and everything keeping them true
+/// to the guest's tables.
+#[derive(Debug)]
+pub struct Composer {
+    /// The frames the trees are built out of.
+    pool: Pool,
+    /// What each of those frames is, where it is a table.
+    shadows: Shadows,
+    /// The guest's pages the trees shadow.
+    tracker: Mutex<Tracker>,
+    /// The trees.
+    roots: Roots,
+    /// The first of the tables taken away and not yet retired, threaded
+    /// through their records.
+    queue: Mutex<u32>,
+    /// Held while a barrier is passed for the pages pending, so that two
+    /// processors do not pass two for the same pages.
+    settling: Mutex<()>,
+    /// Held while frames are reclaimed.
+    reclaiming: Mutex<()>,
+    /// How many of the guest's pages are pending, for a reader without the
+    /// tracker's lock.
+    pending: AtomicU32,
+}
+
+/// What a description of one address of a guest's guest is to say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComposedLeaf {
+    /// The guest's guest's physical address being described, which the leaf
+    /// covers.
+    pub l2: PhysAddr,
+    /// The level the leaf describes a region at.
+    pub level: Level,
+    /// Where in the machine's memory the region the leaf describes begins.
+    pub frame: PhysAddr,
+    /// What the guest's guest may do there.
+    pub access: Access,
+    /// Its memory type.
+    pub memory: PatIndex,
+}
+
+/// When a description began, which is what it is checked against once it has
+/// installed what it derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fill {
+    /// [`Npt::tightened`] when it began.
+    tightened: u64,
+    /// How many times the tree had been emptied when it began.
+    zaps: u64,
+}
+
+/// What became of a description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installed {
+    /// The leaf is in place. Where `settle` says so, enough of the guest's
+    /// pages are pending that the barrier for them should be passed now
+    /// rather than at the guest's next flush point.
+    Placed {
+        /// Whether [`Composer::settle_pending`] is owed now.
+        settle: bool,
+    },
+    /// Something the description was derived from changed while it was being
+    /// made, and nothing of it is in place: the address is to be described
+    /// again from the start.
+    Raced,
+}
+
+/// What a write the guest made to one of its watched pages came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Written {
+    /// Whether the page is written so often that a tree composed from it has
+    /// given up watching and is emptied at every flush point instead.
+    pub flooded: bool,
+}
+
+/// One composed leaf derived from one of the guest's pending pages, as the
+/// comparison that settles the page sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shadowed {
+    /// The tree it is in.
+    pub key: RootKey,
+    /// The leaf, with the first guest's guest's physical address it describes.
+    pub leaf: ComposedLeaf,
+    /// The guest's entry it was derived from, as the entry is now.
+    pub entry: u64,
+}
+
+impl Composer {
+    /// The pool and everything kept beside it, carved out of `frames` for a
+    /// machine of `processors` processors.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::OutOfFrames`] if the chunk cannot spare the pool and its
+    /// records, or [`NptError::Unreachable`] if the window does not reach
+    /// them.
+    pub fn create(
+        frames: &mut Frames,
+        window: DirectMap,
+        processors: usize,
+    ) -> Result<Self, NptError> {
+        let pool = Pool::create(frames, window, processors)?;
+        let shadows = Shadows::create(frames, window, pool.count())?;
+        let tracker = Tracker::create(frames, window, TRACKED)?;
+        // A root for every slot of every processor at once, and the roots kept
+        // unheld besides, so that a slot asking for a root always finds room.
+        let roots = Roots::create(
+            frames,
+            window,
+            vcpu::AUXILIARY_BLOCKS * processors.max(1) + WARM,
+        )?;
+        Ok(Self {
+            pool,
+            shadows,
+            tracker: Mutex::new(tracker),
+            roots,
+            queue: Mutex::new(NONE),
+            settling: Mutex::new(()),
+            reclaiming: Mutex::new(()),
+            pending: AtomicU32::new(0),
+        })
+    }
+
+    /// Holds the tree for `key`, building it where none is built.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::OutOfFrames`] if there is no frame for its root table even
+    /// once frames have been reclaimed, or [`NptError::BarrierIncomplete`] if
+    /// reclaiming them could not be finished.
+    pub fn root(&self, npt: &Npt, key: RootKey) -> Result<RootRef, NptError> {
+        self.top_up(npt)?;
+        let root = {
+            let mut clock = self.roots.lock();
+            *clock += 1;
+            let now = *clock;
+            if let Some(root) = self.roots.find(&clock, key) {
+                if let Some(record) = self.roots.get(root) {
+                    record.hold(now);
+                }
+                return Ok(root);
+            }
+            let root = if let Some(root) = self.roots.vacancy(&clock) {
+                root
+            } else {
+                // Every record is built, so the roots kept unheld fill the room
+                // left over: the one let go of longest ago gives way.
+                let oldest = self
+                    .roots
+                    .oldest(&clock, false)
+                    .ok_or(NptError::OutOfFrames)?;
+                self.demolish(oldest);
+                oldest
+            };
+            let table = self.pool.take().ok_or(NptError::OutOfFrames)?;
+            let shadow = self.shadows.get(table).ok_or(NptError::OutOfFrames)?;
+            shadow.build_root(root.0);
+            let record = self.roots.get(root).ok_or(NptError::OutOfFrames)?;
+            record.build(key, table, npt.tightened(), now);
+            let page = key.l1_ncr3.align_down(PAGE);
+            let watched = match key.format {
+                NptFormat::Long4 => {
+                    // What the root shadows is the key's own page, which
+                    // nothing moves.
+                    shadow.resource(page, 0);
+                    self.register(npt, page, table, 0, Mapping::WHOLE)
+                }
+                NptFormat::Long5 => self.register(npt, page, table, 1, Mapping::FIRST),
+                NptFormat::Pae3 | NptFormat::Legacy2 { .. } => true,
+            };
+            record.flush_on_flush(!watched);
+            root
+        };
+        self.retire(npt);
+        Ok(root)
+    }
+
+    /// Lets go of a tree a slot held.
+    ///
+    /// A tree no slot holds stays built, for as long as no more than
+    /// [`WARM`] are; past that the one let go of longest ago is taken apart.
+    pub fn release(&self, npt: &Npt, root: RootRef) {
+        {
+            let mut clock = self.roots.lock();
+            *clock += 1;
+            let now = *clock;
+            let Some(record) = self.roots.get(root) else {
+                return;
+            };
+            if record.let_go(now) == 0
+                && self.roots.warm(&clock) > WARM
+                && let Some(oldest) = self.roots.oldest(&clock, false)
+            {
+                self.demolish(oldest);
+            }
+        }
+        self.retire(npt);
+    }
+
+    /// The value a block names the tree by, in its nested table root field.
+    #[must_use]
+    pub fn root_address(&self, root: RootRef) -> Option<PhysAddr> {
+        let record = self.roots.get(root)?;
+        Some(self.pool.frame(record.table()))
+    }
+
+    /// Whether the tree already lets the access `cause` describes reach `l2`:
+    /// another processor described it since the guest's guest faulted.
+    #[must_use]
+    pub fn satisfies(&self, root: RootRef, l2: PhysAddr, cause: NestedPageFault) -> bool {
+        let Some(record) = self.roots.get(root) else {
+            return false;
+        };
+        let _reading = self.pool.read();
+        let mut table = record.table();
+        let mut level = Some(Level::Root);
+        while let Some(at) = level {
+            let Ok(value) = self.load(table, at.index(l2)) else {
+                return false;
+            };
+            if !entry::present(value) {
+                return false;
+            }
+            if entry::leaf(value, at) {
+                return permits(value, cause);
+            }
+            let Some(child) = self.child(value, at) else {
+                return false;
+            };
+            table = child;
+            level = under(at);
+        }
+        false
+    }
+
+    /// Starts describing an address of the guest's guest under `root`: makes
+    /// sure this processor has the frames a description can take, and answers
+    /// what the description is checked against once it has installed what it
+    /// derived.
+    ///
+    /// Called before the guest's tables are walked, so that a barrier passed
+    /// or a tree emptied while the walk is being made is one the check sees.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::OutOfFrames`] if this processor cannot be given the frames
+    /// even once frames have been reclaimed, or [`NptError::BarrierIncomplete`]
+    /// if reclaiming them could not be finished.
+    pub fn begin(&self, npt: &Npt, root: RootRef) -> Result<Fill, NptError> {
+        self.top_up(npt)?;
+        let record = self.roots.get(root).ok_or(NptError::OutOfFrames)?;
+        Ok(Fill {
+            tightened: npt.tightened(),
+            zaps: record.zaps(),
+        })
+    }
+
+    /// Installs `leaf` in the tree `root`, derived from the guest's entries
+    /// `chain` in a description that began as `fill`.
+    ///
+    /// Every table on the way to it that does not exist is built, a shadow of
+    /// one of the guest's tables registered for the guest's page before
+    /// anything can reach it, and every table on the way that no longer
+    /// describes what the walk found is taken away and built afresh. Where
+    /// something finer than the leaf is already described, the leaf is
+    /// installed at the finer level, which describes the same memory.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Malformed`] if `chain` is not a walk of the tree's format
+    /// to a leaf at `leaf.l2`, or [`NptError::Unreachable`] if the window does
+    /// not reach a table.
+    pub fn install(
+        &self,
+        npt: &Npt,
+        root: RootRef,
+        leaf: ComposedLeaf,
+        chain: &Chain,
+        fill: Fill,
+    ) -> Result<Installed, NptError> {
+        let record = self.roots.get(root).ok_or(NptError::Malformed)?;
+        let key = record.key();
+        let plan =
+            plan(key.format, key.l1_ncr3, chain, leaf.l2.as_u64()).ok_or(NptError::Malformed)?;
+        let mut made = Made::new();
+        let placed = {
+            let _reading = self.pool.read();
+            let placed = self.descend(npt, root, record, &plan, leaf, &mut made);
+            fence(Ordering::SeqCst);
+            let placed = placed.map(|placed| {
+                placed
+                    && self.unchanged(chain, key.format.width())
+                    && npt.tightened() == fill.tightened
+                    && record.zaps() == fill.zaps
+            });
+            if !matches!(placed, Ok(true)) {
+                self.undo(&made);
+            }
+            placed
+        };
+        self.retire(npt);
+        Ok(if placed? {
+            Installed::Placed {
+                settle: self.pending() > PENDING_LIMIT,
+            }
+        } else {
+            Installed::Raced
+        })
+    }
+
+    /// Takes away every composed entry derived from what a write of the bytes
+    /// `bytes` of the guest's page `page` overwrote, now that the write has
+    /// been performed.
+    ///
+    /// No translation buffer is flushed: one still holding a translation
+    /// derived from what the guest overwrote is exactly what the guest has to
+    /// flush itself, and does.
+    pub fn written(&self, npt: &Npt, page: PhysAddr, bytes: Range<u16>) -> Written {
+        let mut flooded = false;
+        {
+            let tracker = self.tracker.lock();
+            for shadow in tracker.shadows(&self.shadows, page) {
+                let Some(record) = self.shadows.get(shadow.table) else {
+                    continue;
+                };
+                let (Some((_, mapping)), Some(form)) =
+                    (record.registration(shadow.which), record.form())
+                else {
+                    continue;
+                };
+                if let Some(derived) = mapping.derived(bytes.start, bytes.end) {
+                    for index in derived {
+                        self.zap(shadow.table, index, form.level);
+                    }
+                }
+                let writes = record.writes.fetch_add(1, Ordering::Relaxed) + 1;
+                if writes > FLOOD
+                    && let Some(tree) = self.roots.get(RootRef(form.root))
+                {
+                    flooded = true;
+                    tree.flush_on_flush(true);
+                    self.empty(tree);
+                }
+            }
+        }
+        self.retire(npt);
+        Written { flooded }
+    }
+
+    /// How many of the guest's pages are pending: watched only on the
+    /// processors that entered the guest since watching began.
+    #[must_use]
+    pub fn pending(&self) -> u32 {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    /// Passes one barrier for every page pending, then compares every composed
+    /// entry derived from each of them against what the page says now, and
+    /// takes away the ones `judge` does not keep.
+    ///
+    /// Every processor writing one of those pages faults once the barrier has
+    /// passed, so a write the comparison does not catch is one that is
+    /// reported. A composed entry linking a table below is compared here,
+    /// against the entry of the guest's that named the table; `judge` decides
+    /// for every leaf.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::BarrierIncomplete`] if a processor did not leave the guest,
+    /// which leaves the pages pending.
+    pub fn settle_pending(
+        &self,
+        npt: &Npt,
+        mut judge: impl FnMut(Shadowed) -> bool,
+    ) -> Result<(), NptError> {
+        let _one = self.settling.lock();
+        if self.tracker.lock().settle() == 0 {
+            return Ok(());
+        }
+        npt.settle()?;
+        {
+            let mut tracker = self.tracker.lock();
+            for page in tracker.settling() {
+                for shadow in tracker.shadows(&self.shadows, page) {
+                    self.resync(page, shadow, &mut judge);
+                }
+            }
+            tracker.settled();
+            self.pending.store(tracker.pending(), Ordering::Relaxed);
+        }
+        self.retire(npt);
+        Ok(())
+    }
+
+    /// Answers a point at which the guest is entitled to see its edits to the
+    /// tables of tree `root`: a tree in which something could not be watched
+    /// is emptied, and starts watching again.
+    ///
+    /// Answers whether it was emptied.
+    pub fn flush(&self, npt: &Npt, root: RootRef) -> bool {
+        let Some(record) = self.roots.get(root) else {
+            return false;
+        };
+        if !record.flushed() {
+            return false;
+        }
+        record.flush_on_flush(false);
+        self.empty(record);
+        self.retire(npt);
+        true
+    }
+
+    /// Empties tree `root` if these tables have been made stricter since it
+    /// was last emptied for that, so that nothing derived from what they used
+    /// to say is entered.
+    ///
+    /// Asked at every entry of a guest's guest, after the processor has said
+    /// it is entering: a barrier it was not made to leave for is one it reads
+    /// here.
+    pub fn refresh(&self, npt: &Npt, root: RootRef) {
+        let Some(record) = self.roots.get(root) else {
+            return;
+        };
+        let now = npt.tightened();
+        if record.epoch() == now {
+            return;
+        }
+        self.empty(record);
+        record.emptied_for(now);
+        self.retire(npt);
+    }
+
+    /// Frees every retired frame, and takes trees apart — those no slot holds
+    /// first, then those held longest ago — until enough of the pool is free.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::BarrierIncomplete`] if a processor did not leave the guest,
+    /// in which case the frames stay retired.
+    pub fn reclaim(&self, npt: &Npt) -> Result<(), NptError> {
+        let _one = self.reclaiming.lock();
+        self.retire(npt);
+        self.recycle(npt)?;
+        // Each tree is taken apart or emptied at most once: one emptied is
+        // stamped as though just held, so the next oldest is found next.
+        for held in [false, true] {
+            for _ in 0..self.roots.capacity() {
+                if self.pool.free() >= self.pool.count() / LOW_WATER {
+                    return Ok(());
+                }
+                {
+                    let mut clock = self.roots.lock();
+                    *clock += 1;
+                    let now = *clock;
+                    let Some(victim) = self.roots.oldest(&clock, held) else {
+                        break;
+                    };
+                    if !held {
+                        self.demolish(victim);
+                    } else if let Some(record) = self.roots.get(victim) {
+                        record.stamped(now);
+                        self.empty(record);
+                    }
+                }
+                self.retire(npt);
+                self.recycle(npt)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes sure this processor has the frames a description can take,
+    /// reclaiming where the pool is short.
+    fn top_up(&self, npt: &Npt) -> Result<(), NptError> {
+        let short = self.pool.free() < self.pool.count() / LOW_WATER
+            || self.pool.retired() >= RETIRED_LIMIT;
+        if self.pool.top_up() >= KEPT && !short {
+            return Ok(());
+        }
+        self.reclaim(npt)?;
+        if self.pool.top_up() >= KEPT - 1 {
+            Ok(())
+        } else {
+            Err(NptError::OutOfFrames)
+        }
+    }
+
+    /// Walks down the tree to where `leaf` goes, building and replacing tables
+    /// on the way, and puts it there; answers whether it was put.
+    ///
+    /// Gives up — answering `false`, with whatever it did recorded in `made`
+    /// to be taken back — where a table on the way is being retired, where this
+    /// processor runs out of frames, or where the tree keeps changing under it
+    /// for longer than [`ATTEMPTS`] steps.
+    fn descend(
+        &self,
+        npt: &Npt,
+        root: RootRef,
+        record: &Root,
+        plan: &Plan,
+        mut leaf: ComposedLeaf,
+        made: &mut Made,
+    ) -> Result<bool, NptError> {
+        let mut table = record.table();
+        if !self.sourced(npt, record, table, plan.root) {
+            return Ok(false);
+        }
+        let mut level = Level::Root;
+        for _ in 0..ATTEMPTS {
+            let index = level.index(leaf.l2);
+            let value = self.load(table, index)?;
+            if frozen(value) {
+                return Ok(false);
+            }
+            self.passed(table);
+            let child = self.child(value, level);
+            if level == leaf.level && child.is_none() {
+                let wanted = leaf.encoded();
+                if entry::unchanged(value, wanted) {
+                    return Ok(true);
+                }
+                if self.exchange(table, index, value, wanted)?.is_none() {
+                    made.leaf = Some((table, index, wanted));
+                    return Ok(true);
+                }
+                continue;
+            }
+            // A table is wanted below this entry: on the way to the leaf, or
+            // already describing what the leaf would, more finely.
+            let Some(below) = under(level) else {
+                return Ok(false);
+            };
+            let source = plan.at(below);
+            match child {
+                Some(child)
+                    if self
+                        .shadows
+                        .get(child)
+                        .is_some_and(|shadow| shadow.describes(source)) =>
+                {
+                    table = child;
+                    if level == leaf.level {
+                        leaf = leaf.narrowed(below);
+                    }
+                    level = below;
+                }
+                // A table that no longer describes what the walk found, or a
+                // leaf where the guest's tables now say something finer: taken
+                // away, and the entry read again.
+                Some(_) => self.replace(table, index, value, level)?,
+                None if entry::present(value) => self.replace(table, index, value, level)?,
+                None => {
+                    let Some(built) = self.build(npt, root, record, source, below, leaf.l2) else {
+                        return Ok(false);
+                    };
+                    let link = encode(Entry::Table {
+                        frame: self.pool.frame(built),
+                    });
+                    if self.exchange(table, index, value, link)?.is_some() {
+                        self.abandon(npt, built);
+                        continue;
+                    }
+                    made.link(table, index, level, built);
+                    table = built;
+                    level = below;
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the root table describes `source`, making it do so where it is
+    /// a five-level root whose guest's table the first entry names has
+    /// changed.
+    ///
+    /// Every other format's root is fixed by its key. A five-level root
+    /// shadows the guest's table the first entry of the key's page names, and
+    /// that entry changing — which its report empties the tree for — leaves
+    /// the root shadowing a table it no longer describes, until the next
+    /// description finds out and moves it.
+    fn sourced(&self, npt: &Npt, record: &Root, table: u32, source: Source) -> bool {
+        let Source::Shadow { page, parent, .. } = source else {
+            return true;
+        };
+        let Some(shadow) = self.shadows.get(table) else {
+            return false;
+        };
+        if shadow.describes(source) {
+            return true;
+        }
+        let mut tracker = self.tracker.lock();
+        // Asked again with the lock held: another processor may have moved it.
+        if shadow.describes(source) {
+            return true;
+        }
+        if let Some((old, _)) = shadow.registration(0) {
+            tracker.unregister(&self.shadows, npt, old, Shadow { table, which: 0 });
+        }
+        self.empty(record);
+        shadow.resource(page, parent);
+        if !record.flushed()
+            && tracker
+                .register(
+                    &self.shadows,
+                    npt,
+                    page,
+                    Shadow { table, which: 0 },
+                    Mapping::WHOLE,
+                )
+                .is_err()
+        {
+            record.flush_on_flush(true);
+        }
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        // The tree was emptied for the move, which this description began
+        // before: it is described again.
+        false
+    }
+
+    /// Builds the table at `level` describing `source` on the way to `l2`
+    /// under tree `root`, registered for the guest's page it shadows where
+    /// the tree watches anything — or `None` where this processor has no
+    /// frame left for it.
+    fn build(
+        &self,
+        npt: &Npt,
+        root: RootRef,
+        record: &Root,
+        source: Source,
+        level: Level,
+        l2: PhysAddr,
+    ) -> Option<u32> {
+        let table = self.pool.take()?;
+        let Some(shadow) = self.shadows.get(table) else {
+            self.pool.give(table);
+            return None;
+        };
+        let covered = level.span() * u64::from(ENTRIES);
+        shadow.build(source, level, root.0, l2.as_u64() & !(covered - 1));
+        if let Source::Shadow { page, mapping, .. } = source
+            && !record.flushed()
+            && !self.register(npt, page, table, 0, mapping)
+        {
+            record.flush_on_flush(true);
+        }
+        Some(table)
+    }
+
+    /// Registers the table `table` for the guest's page `page`, which starts
+    /// its writes being watched; answers whether that was possible.
+    fn register(
+        &self,
+        npt: &Npt,
+        page: PhysAddr,
+        table: u32,
+        which: usize,
+        mapping: Mapping,
+    ) -> bool {
+        let mut tracker = self.tracker.lock();
+        let registered = tracker
+            .register(&self.shadows, npt, page, Shadow { table, which }, mapping)
+            .is_ok();
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        registered
+    }
+
+    /// Gives back a table nothing ever linked, because another processor
+    /// linked one first.
+    fn abandon(&self, npt: &Npt, table: u32) {
+        self.unregister(npt, table);
+        self.pool.give(table);
+    }
+
+    /// Takes away whatever registrations `table` has.
+    fn unregister(&self, npt: &Npt, table: u32) {
+        let Some(shadow) = self.shadows.get(table) else {
+            return;
+        };
+        let mut tracker = self.tracker.lock();
+        for which in [0, 1] {
+            if let Some((page, _)) = shadow.registration(which) {
+                tracker.unregister(&self.shadows, npt, page, Shadow { table, which });
+            }
+        }
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+    }
+
+    /// Takes back everything a description installed: its leaf, unless a
+    /// write has since taken it away or replaced it, and every table it
+    /// linked, with everything below them.
+    fn undo(&self, made: &Made) {
+        if let Some((table, index, placed)) = made.leaf {
+            while let Ok(value) = self.load(table, index) {
+                if !entry::unchanged(value, placed)
+                    || !matches!(self.exchange(table, index, value, 0), Ok(Some(_)))
+                {
+                    break;
+                }
+            }
+        }
+        for &(table, index, level, linked) in made.links().iter().rev() {
+            while let Ok(value) = self.load(table, index) {
+                if self.child(value, level) != Some(linked) {
+                    break;
+                }
+                match self.exchange(table, index, value, 0) {
+                    Ok(None) => {
+                        self.enqueue(linked);
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    /// Whether every entry the walk `chain` read still says what the walk
+    /// read, each `width` bytes.
+    fn unchanged(&self, chain: &Chain, width: u16) -> bool {
+        let width = usize::from(width);
+        chain.links().iter().all(|link| {
+            let mut bytes = [0; 8];
+            // SAFETY: a link's page is a page of ordinary memory the guest owns,
+            // reached through the window the composer was built with, which
+            // `Chain::push` requires of whoever added the link; one aligned
+            // entry, which the guest may be writing meanwhile, read in one
+            // access, is what the window's read is for.
+            let read = unsafe {
+                self.pool
+                    .window()
+                    .read(link.page + u64::from(link.offset), &mut bytes[..width])
+            };
+            read.is_ok() && u64::from_le_bytes(bytes) == link.value
+        })
+    }
+
+    /// Compares every composed entry registration `shadow` derives from the
+    /// guest's page `page` against what the page says now, taking away those
+    /// that no longer follow from it.
+    ///
+    /// Called with the tracker's lock held, which keeps every table it reaches
+    /// from being retired meanwhile.
+    fn resync(&self, page: PhysAddr, shadow: Shadow, judge: &mut impl FnMut(Shadowed) -> bool) {
+        let Some(record) = self.shadows.get(shadow.table) else {
+            return;
+        };
+        let (Some((_, mapping)), Some(form)) = (record.registration(shadow.which), record.form())
+        else {
+            return;
+        };
+        let Some(tree) = self.roots.get(RootRef(form.root)) else {
+            return;
+        };
+        let key = tree.key();
+        // A table that depends on one entry of the guest's as a whole — a
+        // five-level root on the first entry of its key's page — is compared
+        // once, against the entry it was moved to follow.
+        if shadow.which == WHOLE {
+            if self
+                .guests(page, mapping.base, mapping.width)
+                .is_some_and(|entry| record.parent() != masked(entry))
+            {
+                self.empty(tree);
+            }
+            return;
+        }
+        let end = mapping.base + mapping.width * mapping.count;
+        let Some(indices) = mapping.derived(mapping.base, end) else {
+            return;
+        };
+        for index in indices {
+            let Some(entry) = self.guests(page, mapping.source(index), mapping.width) else {
+                continue;
+            };
+            let at = PageTableIndex::new_truncate(index);
+            let Ok(value) = self.load(shadow.table, at) else {
+                continue;
+            };
+            if !entry::present(value) {
+                continue;
+            }
+            let keep = match self.child(value, form.level) {
+                Some(child) => self
+                    .shadows
+                    .get(child)
+                    .is_some_and(|below| below.parent() == masked(entry)),
+                None => judge(Shadowed {
+                    key,
+                    leaf: ComposedLeaf::decoded(
+                        value,
+                        form.level,
+                        PhysAddr::new_truncate(
+                            record.base() + u64::from(index) * form.level.span(),
+                        ),
+                    ),
+                    entry,
+                }),
+            };
+            if !keep {
+                self.zap(shadow.table, index, form.level);
+            }
+        }
+    }
+
+    /// The guest's entry of `width` bytes at byte `offset` of its page `page`,
+    /// as it is now.
+    fn guests(&self, page: PhysAddr, offset: u16, width: u16) -> Option<u64> {
+        let mut bytes = [0; 8];
+        // SAFETY: `page` is one the tracker holds, which a table was registered
+        // for only after a walk read it as ordinary memory the guest owns; it
+        // stays the guest's while it is registered, and one aligned entry the
+        // guest may be writing meanwhile, read in one access, is what the
+        // window's read is for.
+        let read = unsafe {
+            self.pool
+                .window()
+                .read(page + u64::from(offset), &mut bytes[..usize::from(width)])
+        };
+        read.ok().map(|()| u64::from_le_bytes(bytes))
+    }
+
+    /// Empties a tree: every entry of its root taken away, and every table
+    /// below it retired.
+    ///
+    /// Counted first, so that a description that began before sees the count
+    /// move and takes back whatever it put in.
+    fn empty(&self, record: &Root) {
+        record.emptying();
+        let table = record.table();
+        for index in 0..ENTRIES {
+            self.zap(table, index, Level::Root);
+        }
+    }
+
+    /// Takes a tree no slot holds apart: its record freed, and its root table
+    /// retired with everything below it.
+    fn demolish(&self, root: RootRef) {
+        if let Some(record) = self.roots.get(root) {
+            record.emptying();
+            self.enqueue(record.demolish());
+        }
+    }
+
+    /// Retires every table taken away since this was last done: each entry of
+    /// each replaced by the mark nothing can install over, the tables below
+    /// them taken away in turn, and its registrations given up.
+    ///
+    /// Done outside every other lock, by whoever took the tables away, as soon
+    /// as it has let go of what it held: a page whose last table has gone stops
+    /// being watched here.
+    fn retire(&self, npt: &Npt) {
+        while let Some(table) = self.dequeue() {
+            let level = self
+                .shadows
+                .get(table)
+                .and_then(shadow::Record::form)
+                .map_or(Level::Page, |form| form.level);
+            for index in 0..ENTRIES {
+                let at = PageTableIndex::new_truncate(index);
+                if let Ok(value) = self.swap(table, at, FROZEN)
+                    && let Some(child) = self.child(value, level)
+                {
+                    self.enqueue(child);
+                }
+            }
+            self.unregister(npt, table);
+            self.pool.retire(table);
+        }
+    }
+
+    /// Frees every retired frame, once a barrier has passed and every
+    /// processor describing an address when they were retired has finished.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::BarrierIncomplete`] if a processor did not leave the guest,
+    /// in which case the frames stay retired.
+    fn recycle(&self, npt: &Npt) -> Result<(), NptError> {
+        let retired = self.pool.take_retired();
+        if retired.len() == 0 {
+            return Ok(());
+        }
+        if let Err(cause) = npt.settle() {
+            self.pool.requeue(retired);
+            return Err(cause);
+        }
+        self.pool.synchronize();
+        self.pool.recycle(retired);
+        Ok(())
+    }
+
+    /// Takes the composed entry `index` of `table`, at `level`, away, and
+    /// queues the table it named for retirement.
+    fn zap(&self, table: u32, index: u16, level: Level) {
+        let at = PageTableIndex::new_truncate(index);
+        while let Ok(value) = self.load(table, at) {
+            if !entry::present(value) {
+                return;
+            }
+            match self.exchange(table, at, value, 0) {
+                Ok(None) => {
+                    if let Some(child) = self.child(value, level) {
+                        self.enqueue(child);
+                    }
+                    return;
+                }
+                Ok(Some(_)) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Takes the composed entry `index` of `table`, at `level`, away if it
+    /// still says `value`, queueing the table it named for retirement.
+    fn replace(
+        &self,
+        table: u32,
+        index: PageTableIndex,
+        value: u64,
+        level: Level,
+    ) -> Result<(), NptError> {
+        if self.exchange(table, index, value, 0)?.is_none()
+            && let Some(child) = self.child(value, level)
+        {
+            self.enqueue(child);
+        }
+        Ok(())
+    }
+
+    /// Says that a description passed through `table`, which starts its count
+    /// of writes to the guest's table afresh.
+    fn passed(&self, table: u32) {
+        if let Some(shadow) = self.shadows.get(table)
+            && shadow.writes.load(Ordering::Relaxed) != 0
+        {
+            shadow.writes.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The pool's frame of the table a present composed entry `value` at
+    /// `level` names, or `None` where it names no table.
+    fn child(&self, value: u64, level: Level) -> Option<u32> {
+        if !entry::present(value) || entry::leaf(value, level) {
+            return None;
+        }
+        self.pool.index(entry::frame(value))
+    }
+
+    /// Adds a table taken away to those to be retired.
+    fn enqueue(&self, table: u32) {
+        let Some(shadow) = self.shadows.get(table) else {
+            return;
+        };
+        let mut head = self.queue.lock();
+        shadow.queued.store(*head, Ordering::Relaxed);
+        *head = table;
+    }
+
+    /// Takes one table to be retired off the queue.
+    fn dequeue(&self) -> Option<u32> {
+        let mut head = self.queue.lock();
+        let table = *head;
+        let shadow = self.shadows.get(table)?;
+        *head = shadow.queued.load(Ordering::Relaxed);
+        Some(table)
+    }
+
+    /// What entry `index` of composed table `table` says.
+    fn load(&self, table: u32, index: PageTableIndex) -> Result<u64, NptError> {
+        walk::load(self.pool.window(), self.pool.frame(table), index)
+    }
+
+    /// Makes entry `index` of composed table `table` say `value` if it still
+    /// says `was`, answering what it says instead where it does not.
+    fn exchange(
+        &self,
+        table: u32,
+        index: PageTableIndex,
+        was: u64,
+        value: u64,
+    ) -> Result<Option<u64>, NptError> {
+        walk::exchange(
+            self.pool.window(),
+            self.pool.frame(table),
+            index,
+            was,
+            value,
+        )
+    }
+
+    /// Makes entry `index` of composed table `table` say `value`, answering
+    /// what it said.
+    fn swap(&self, table: u32, index: PageTableIndex, value: u64) -> Result<u64, NptError> {
+        walk::swap(self.pool.window(), self.pool.frame(table), index, value)
+    }
+}
+
+impl ComposedLeaf {
+    /// The quadword the processor's page walker reads for the leaf.
+    fn encoded(self) -> u64 {
+        encode(Entry::Leaf {
+            kind: Kind::Ram {
+                spa: self.frame,
+                access: self.access,
+            },
+            level: self.level,
+            frame: self.frame,
+            memory: self.memory,
+        })
+    }
+
+    /// The slice of the leaf at `level`, below its own, that covers `l2`.
+    fn narrowed(self, level: Level) -> Self {
+        let within = self.l2.align_down(level.span()) - self.l2.align_down(self.level.span());
+        Self {
+            level,
+            frame: self.frame + within,
+            ..self
+        }
+    }
+
+    /// The leaf a composed entry `value` at `level` describing the region from
+    /// `l2` is.
+    fn decoded(value: u64, level: Level, l2: PhysAddr) -> Self {
+        let mut access = Access::empty();
+        access.set(Access::WRITE, entry::writable(value));
+        access.set(Access::EXECUTE, entry::executable(value));
+        Self {
+            l2,
+            level,
+            frame: entry::leaf_frame(value, level),
+            access,
+            memory: entry::memory(value, level),
+        }
+    }
+}
+
+/// What one description installed, to be taken back if it has to be.
+#[derive(Debug)]
+struct Made {
+    /// The leaf put in place: the table, the entry and what it was made to
+    /// say.
+    leaf: Option<(u32, PageTableIndex, u64)>,
+    /// The tables linked: the table linked into, the entry, its level, and
+    /// the table linked.
+    links: [(u32, PageTableIndex, Level, u32); 3],
+    /// How many of `links` there are.
+    count: usize,
+}
+
+impl Made {
+    /// Nothing installed yet.
+    const fn new() -> Self {
+        Self {
+            leaf: None,
+            links: [(0, PageTableIndex::new_truncate(0), Level::Root, 0); 3],
+            count: 0,
+        }
+    }
+
+    /// Records a table linked.
+    fn link(&mut self, table: u32, index: PageTableIndex, level: Level, linked: u32) {
+        if let Some(slot) = self.links.get_mut(self.count) {
+            *slot = (table, index, level, linked);
+            self.count += 1;
+        }
+    }
+
+    /// The tables linked.
+    fn links(&self) -> &[(u32, PageTableIndex, Level, u32)] {
+        &self.links[..self.count]
+    }
+}
+
+/// Whether a composed leaf `value` lets the access `cause` describes through.
+fn permits(value: u64, cause: NestedPageFault) -> bool {
+    (!cause.write() || entry::writable(value))
+        && (!cause.instruction_fetch() || entry::executable(value))
+}
+
+/// The level of the tables a composed entry at `level` names.
+const fn under(level: Level) -> Option<Level> {
+    match level {
+        Level::Root => Some(Level::Pointer),
+        Level::Pointer => Some(Level::Directory),
+        Level::Directory => Some(Level::Page),
+        Level::Page => None,
+    }
+}
+
+/// Whether a composed entry is the mark of a table being retired, which
+/// describes nothing and which nothing installs over.
+const fn frozen(value: u64) -> bool {
+    value & FROZEN != 0 && !entry::present(value)
+}
+
+/// The mark: a bit the page walker ignores in an entry that is not present.
+const FROZEN: u64 = 1 << 62;
+
+/// The registration a five-level root depends on the first entry of its
+/// key's page by, as a whole.
+const WHOLE: usize = 1;
+
+/// Entries in one composed table.
+const ENTRIES: u16 = 512;
+
+/// Slots in the tracker: twice the pool's frames, so that it is never more
+/// than half full while every table shadows a page of its own.
+const TRACKED: usize = 16_384;
+
+/// How many of the guest's pages may be pending before the barrier for them
+/// is passed without waiting for a flush point.
+const PENDING_LIMIT: u32 = 64;
+
+/// How many writes to one of the guest's tables, with no description passing
+/// through a table composed from it in between, make it written too often to
+/// watch.
+const FLOOD: u32 = 32;
+
+/// The pool is short when fewer than one frame in this many is free.
+const LOW_WATER: u32 = 8;
+
+/// The pool is short when this many frames wait to be freed.
+const RETIRED_LIMIT: u32 = 256;
+
+/// How many steps a description takes before giving up on a tree that keeps
+/// changing under it.
+const ATTEMPTS: usize = 64;
+
+/// Bytes in a page.
+const PAGE: u64 = 4096;
+
+/// The end of the queue of tables to retire.
+const NONE: u32 = u32::MAX;
+
+const _: () = {
+    /// Refuses a type that more than one processor cannot share.
+    const fn shared<T: Send + Sync>() {}
+    shared::<Composer>();
+};
+
+#[cfg(test)]
+mod tests {
+    //! The composer over a run of host memory: its front standing in for the
+    //! reserved chunk, as in these tables' own tests, and the rest for the
+    //! guest's memory, where the guest's nested tables are written by hand.
+    //!
+    //! Two host threads stand in for two processors where a race is the point,
+    //! sharing one list of frames kept aside: nothing has surveyed a roster
+    //! here.
+
+    extern crate std;
+
+    use alloc::alloc::{Layout, alloc_zeroed};
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Barrier;
+
+    use paging::{DirectMap, Frames, chunk, cpu::PatIndex};
+    use svm::exit::NestedPageFault;
+    use x86_64::{PhysAddr, VirtAddr};
+
+    use super::{
+        Chain, ComposedLeaf, Composer, FLOOD, Installed, Link, NptFormat, RootKey, RootRef,
+        Shadowed, WARM,
+    };
+    use crate::{Access, Level, Npt, Outcome, tree::entry};
+
+    /// A page.
+    const PAGE: u64 = 4096;
+
+    /// Where the guest's nested tables are, in the guest's memory: the root,
+    /// then one table of each level below it.
+    const TABLES: [u64; 4] = [0, PAGE, 2 * PAGE, 3 * PAGE];
+
+    /// The two pages the guest's leaf alternates between.
+    const TARGETS: [u64; 2] = [1 << 20, 2 << 20];
+
+    /// The guest's guest's address the tests describe: entry 5 of the guest's
+    /// page table, under entry 0 of every level above.
+    const L2: u64 = 5 * PAGE;
+
+    /// Present, writable and user-accessible: what every one of the guest's
+    /// entries here carries.
+    const OPEN: u64 = 0b111;
+
+    /// The machine a test runs: the window over the chunk and the guest's
+    /// memory, these tables, the composer, and where the guest's memory
+    /// begins. The allocator over the chunk is answered beside it, because it
+    /// is the one part two threads cannot share.
+    struct Machine {
+        window: DirectMap,
+        npt: Npt,
+        composer: Composer,
+        ram: u64,
+    }
+
+    impl Machine {
+        /// A machine whose guest's nested tables map `L2` to the first target.
+        fn new() -> (Frames, Self) {
+            let size = usize::try_from(2 * chunk::CHUNK_SIZE).expect("a host pointer");
+            let align = usize::try_from(chunk::CHUNK_ALIGN).expect("a host pointer");
+            let layout = Layout::from_size_align(size, align).expect("a layout");
+            // SAFETY: the layout has a non-zero size.
+            let base = unsafe { alloc_zeroed(layout) };
+            assert!(!base.is_null(), "the test machine could not be allocated");
+            let window = DirectMap::new(VirtAddr::from_ptr(base), 2 * chunk::CHUNK_SIZE)
+                .expect("a window over the test machine");
+            // SAFETY: the run was just allocated for this alone, is chunk
+            // aligned, never freed, and the window begins at its first byte.
+            let mut frames = unsafe { Frames::create(PhysAddr::new(0), window) }
+                .expect("an allocator over the test chunk");
+            let npt = Npt::create(&mut frames, window).expect("tables over the chunk");
+            let composer = Composer::create(&mut frames, window, 1).expect("a composer");
+            let machine = Self {
+                window,
+                npt,
+                composer,
+                ram: chunk::CHUNK_SIZE,
+            };
+            machine.put(TABLES[0], 0, TABLES[1]);
+            machine.put(TABLES[1], 0, TABLES[2]);
+            machine.put(TABLES[2], 0, TABLES[3]);
+            machine.put(TABLES[3], 5, TARGETS[0]);
+            (frames, machine)
+        }
+
+        /// A machine, and the tree for its guest's tables held.
+        fn held() -> (Frames, Self, RootRef) {
+            let (frames, machine) = Self::new();
+            let root = machine
+                .composer
+                .root(&machine.npt, machine.key())
+                .expect("a root");
+            (frames, machine, root)
+        }
+
+        /// Makes entry `index` of the guest's table at `table` name `target`.
+        fn put(&self, table: u64, index: u64, target: u64) {
+            self.entry(table, index)
+                .store((self.ram + target) | OPEN, Ordering::SeqCst);
+        }
+
+        /// Entry `index` of the guest's table at `table`.
+        fn entry(&self, table: u64, index: u64) -> &AtomicU64 {
+            let at = PhysAddr::new(self.ram + table + 8 * index);
+            let pointer = self
+                .window
+                .ptr::<AtomicU64>(at)
+                .expect("the guest's memory");
+            // SAFETY: the window reaches the guest's memory, which nothing but
+            // these atomics touches.
+            unsafe { pointer.as_ref() }
+        }
+
+        /// The tree for the guest's tables.
+        fn key(&self) -> RootKey {
+            RootKey {
+                l1_ncr3: PhysAddr::new(self.ram + TABLES[0]),
+                format: NptFormat::Long4,
+                nxe: true,
+                l1_pat: paging::cpu::PAT_AT_RESET,
+            }
+        }
+
+        /// The walk to `L2`, as the guest's tables say now.
+        fn chain(&self) -> Chain {
+            let mut chain = Chain::new();
+            for (level, &(table, index)) in [
+                (TABLES[0], 0),
+                (TABLES[1], 0),
+                (TABLES[2], 0),
+                (TABLES[3], 5),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let value = self.entry(table, index).load(Ordering::SeqCst);
+                // SAFETY: the guest's memory is reached through the window the
+                // composer was built with.
+                assert!(unsafe {
+                    chain.push(Link {
+                        page: PhysAddr::new(self.ram + table),
+                        offset: u16::try_from(8 * index).expect("an offset in a page"),
+                        value,
+                        table: (level < 3).then(|| PhysAddr::new(value & !0xFFF)),
+                    })
+                });
+            }
+            chain
+        }
+
+        /// The leaf the walk `chain` ends at says to compose.
+        fn leaf(chain: &Chain) -> ComposedLeaf {
+            let last = chain.links().last().expect("a walk");
+            ComposedLeaf {
+                l2: PhysAddr::new(L2),
+                level: Level::Page,
+                frame: PhysAddr::new(last.value & !0xFFF),
+                access: Access::all(),
+                memory: PatIndex::WRITE_BACK,
+            }
+        }
+
+        /// Describes `L2` under `root` from what the guest's tables say now.
+        ///
+        /// The tables watching the guest's pages takes come from the list
+        /// these tables were built with, which has room for them: nothing here
+        /// can refill it.
+        fn describe(&self, root: RootRef) -> Installed {
+            let fill = self.composer.begin(&self.npt, root).expect("frames");
+            let chain = self.chain();
+            self.composer
+                .install(&self.npt, root, Self::leaf(&chain), &chain, fill)
+                .expect("an install")
+        }
+
+        /// Where the composed tree for `root` sends `L2`, if anywhere.
+        fn composed(&self, root: RootRef) -> Option<u64> {
+            let mut table = self.composer.root_address(root).expect("a root");
+            for level in [Level::Root, Level::Pointer, Level::Directory, Level::Page] {
+                let index = level.index(PhysAddr::new(L2));
+                let value = crate::tree::walk::load(self.window, table, index).ok()?;
+                if !entry::present(value) {
+                    return None;
+                }
+                if entry::leaf(value, level) {
+                    return Some(entry::leaf_frame(value, level).as_u64());
+                }
+                table = entry::frame(value);
+            }
+            None
+        }
+
+        /// The guest writes entry `index` of its table at `table`, and the
+        /// write is reported.
+        fn write(&self, table: u64, index: u64, target: u64) -> super::Written {
+            self.put(table, index, target);
+            let offset = u16::try_from(8 * index).expect("an offset in a page");
+            self.composer.written(
+                &self.npt,
+                PhysAddr::new(self.ram + table),
+                offset..offset + 8,
+            )
+        }
+    }
+
+    /// How far apart, in spins, the two sides of the race are spread.
+    const SPREAD: usize = 64;
+
+    /// Waits `spins` spins.
+    fn pause(spins: usize) {
+        for _ in 0..spins {
+            core::hint::spin_loop();
+        }
+    }
+
+    /// A read of the guest's guest's final address.
+    fn read() -> NestedPageFault {
+        NestedPageFault::new().with_final_address(true)
+    }
+
+    #[test]
+    fn a_tree_is_found_by_what_it_is_composed_from_and_kept_once_let_go() {
+        let (_frames, machine, root) = Machine::held();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        machine.describe(root);
+        assert_eq!(
+            composer.root(npt, machine.key()),
+            Ok(root),
+            "the same guest's tables are the same tree"
+        );
+        let other = composer
+            .root(
+                npt,
+                RootKey {
+                    nxe: false,
+                    ..machine.key()
+                },
+            )
+            .expect("a root");
+        assert_ne!(other, root, "and anything else they depend on is another");
+
+        composer.release(npt, root);
+        composer.release(npt, root);
+        assert_eq!(
+            composer.root(npt, machine.key()),
+            Ok(root),
+            "a tree no slot holds is kept, and found again"
+        );
+        composer.release(npt, root);
+        for pat in 0..=WARM as u64 {
+            let warm = composer
+                .root(
+                    npt,
+                    RootKey {
+                        l1_pat: pat,
+                        ..machine.key()
+                    },
+                )
+                .expect("a root");
+            composer.release(npt, warm);
+        }
+        let again = composer.root(npt, machine.key()).expect("a root");
+        assert_eq!(
+            machine.composed(again),
+            None,
+            "past the trees kept, the one let go of longest ago was taken apart, and the \
+             tree built for it now is empty"
+        );
+    }
+
+    #[test]
+    fn a_leaf_is_described_under_tables_shadowing_the_guests_and_they_are_watched() {
+        let (_frames, machine, root) = Machine::held();
+        assert_eq!(machine.composed(root), None, "a tree starts empty");
+
+        assert_eq!(machine.describe(root), Installed::Placed { settle: false });
+
+        assert_eq!(machine.composed(root), Some(machine.ram + TARGETS[0]));
+        assert!(machine.composer.satisfies(root, PhysAddr::new(L2), read()));
+        assert!(
+            !machine
+                .composer
+                .satisfies(root, PhysAddr::new(L2 + PAGE), read()),
+            "and nothing beside it is described"
+        );
+        assert_eq!(
+            machine.composer.pending(),
+            4,
+            "each of the guest's four tables is watched, none of them everywhere yet"
+        );
+        for table in TABLES {
+            let page = PhysAddr::new(machine.ram + table);
+            assert_eq!(
+                machine
+                    .npt
+                    .fault(page, NestedPageFault::new().with_write(true)),
+                Ok(Outcome::Tracked { page }),
+                "the guest writing its table at {table:#x} is reported"
+            );
+        }
+        assert_eq!(
+            machine.describe(root),
+            Installed::Placed { settle: false },
+            "and describing it again finds it described"
+        );
+    }
+
+    #[test]
+    fn a_write_to_a_watched_table_takes_away_what_was_derived_from_it() {
+        let (_frames, machine, root) = Machine::held();
+        machine.describe(root);
+
+        let written = machine.write(TABLES[3], 6, TARGETS[1]);
+        assert!(!written.flooded);
+        assert_eq!(
+            machine.composed(root),
+            Some(machine.ram + TARGETS[0]),
+            "an entry beside the one described takes nothing away"
+        );
+
+        machine.write(TABLES[3], 5, TARGETS[1]);
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "the entry described is taken away"
+        );
+        machine.describe(root);
+        assert_eq!(
+            machine.composed(root),
+            Some(machine.ram + TARGETS[1]),
+            "and described again as the guest now says"
+        );
+
+        machine.write(TABLES[2], 0, TABLES[3]);
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "a write to the entry naming a table takes the table away"
+        );
+        let page = PhysAddr::new(machine.ram + TABLES[3]);
+        assert_eq!(
+            machine
+                .npt
+                .fault(page, NestedPageFault::new().with_write(true)),
+            Ok(Outcome::Filled),
+            "and the guest's table nothing shadows any more is no longer watched"
+        );
+        assert_eq!(machine.composer.pending(), 3);
+    }
+
+    #[test]
+    fn a_description_overtaken_by_a_write_is_taken_back() {
+        let (_frames, machine, root) = Machine::held();
+        machine.describe(root);
+        machine.write(TABLES[3], 5, TARGETS[0]);
+
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        let chain = machine.chain();
+        // The guest changes its entry after the walk read it.
+        machine.put(TABLES[3], 5, TARGETS[1]);
+        assert_eq!(
+            machine
+                .composer
+                .install(&machine.npt, root, Machine::leaf(&chain), &chain, fill),
+            Ok(Installed::Raced)
+        );
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "and nothing derived from what it overwrote is left"
+        );
+    }
+
+    #[test]
+    fn a_description_overtaken_by_a_barrier_or_an_emptying_is_taken_back() {
+        let (_frames, machine, root) = Machine::held();
+        let record = machine.composer.roots.get(root).expect("a root");
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        let chain = machine.chain();
+        machine
+            .npt
+            .barrier(crate::Change::Tightened {
+                first: PhysAddr::new(machine.ram),
+                bytes: PAGE,
+            })
+            .expect("a barrier");
+        assert_eq!(
+            machine
+                .composer
+                .install(&machine.npt, root, Machine::leaf(&chain), &chain, fill),
+            Ok(Installed::Raced),
+            "what these tables said when the description began may no longer be so"
+        );
+        assert_eq!(machine.composed(root), None);
+
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        machine.composer.empty(record);
+        assert_eq!(
+            machine
+                .composer
+                .install(&machine.npt, root, Machine::leaf(&chain), &chain, fill),
+            Ok(Installed::Raced),
+            "and a tree emptied meanwhile stays empty of what was derived before"
+        );
+        assert_eq!(machine.composed(root), None);
+    }
+
+    #[test]
+    fn a_description_racing_a_write_never_leaves_a_stale_leaf() {
+        /// Rounds of the race, each ended by both threads meeting.
+        const ROUNDS: usize = 250_000;
+        let (_frames, machine, root) = Machine::held();
+        machine.describe(root);
+        let meet = Barrier::new(2);
+        let mut stale = None;
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for round in 0..ROUNDS {
+                    meet.wait();
+                    // One description a round, with the write landing at a
+                    // different moment of it each time: before the walk,
+                    // between the walk and the install, or after.
+                    let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+                    let chain = machine.chain();
+                    pause(round % SPREAD);
+                    machine
+                        .composer
+                        .install(&machine.npt, root, Machine::leaf(&chain), &chain, fill)
+                        .expect("an install");
+                    meet.wait();
+                }
+            });
+            for round in 0..ROUNDS {
+                meet.wait();
+                pause(round * 7 % SPREAD);
+                machine.write(TABLES[3], 5, TARGETS[round % 2]);
+                meet.wait();
+                // Recorded rather than asserted here, which would leave the other
+                // thread waiting at the next meeting for ever.
+                if stale.is_none()
+                    && machine
+                        .composed(root)
+                        .is_some_and(|frame| frame != machine.ram + TARGETS[round % 2])
+                {
+                    stale = Some(round);
+                }
+            }
+        });
+        assert_eq!(
+            stale, None,
+            "a composed leaf survived the write it was derived from before"
+        );
+    }
+
+    #[test]
+    fn pending_pages_are_settled_by_one_barrier_and_compared_against() {
+        let (_frames, machine, root) = Machine::held();
+        machine.describe(root);
+        let barriers = machine.npt.epoch();
+        // A write that slipped past before watching was in force everywhere:
+        // made, and never reported.
+        machine.put(TABLES[3], 5, TARGETS[1]);
+
+        let mut judged = 0;
+        machine
+            .composer
+            .settle_pending(&machine.npt, |shadowed: Shadowed| {
+                judged += 1;
+                shadowed.leaf.frame.as_u64() == shadowed.entry & !0xFFF
+            })
+            .expect("a barrier with nobody inside the guest");
+
+        assert_eq!(
+            machine.npt.epoch(),
+            barriers + 1,
+            "one barrier for all four"
+        );
+        assert_eq!(machine.composer.pending(), 0);
+        assert_eq!(
+            judged, 1,
+            "the one leaf derived from the four pages is judged"
+        );
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "and the one the slipped write made stale is taken away"
+        );
+        assert_eq!(
+            machine.npt.tightened(),
+            0,
+            "a barrier for watching is no barrier for what an address means"
+        );
+        machine
+            .composer
+            .settle_pending(&machine.npt, |_| true)
+            .expect("nothing to settle");
+        assert_eq!(
+            machine.npt.epoch(),
+            barriers + 1,
+            "with nothing pending, settling passes no barrier"
+        );
+    }
+
+    #[test]
+    fn a_table_written_without_pause_gives_its_tree_up_to_being_emptied_at_flushes() {
+        let (_frames, machine, root) = Machine::held();
+        machine.describe(root);
+        for write in 1..=FLOOD {
+            assert!(
+                !machine.write(TABLES[3], 9, TARGETS[0]).flooded,
+                "write {write}"
+            );
+        }
+        assert!(machine.write(TABLES[3], 9, TARGETS[0]).flooded);
+        assert_eq!(machine.composed(root), None, "the tree is emptied");
+        let record = machine.composer.roots.get(root).expect("a root");
+        assert!(record.flushed());
+
+        assert!(
+            machine.composer.flush(&machine.npt, root),
+            "a flush point empties it"
+        );
+        assert!(!record.flushed(), "and starts watching again");
+        assert!(!machine.composer.flush(&machine.npt, root));
+    }
+
+    #[test]
+    fn a_barrier_for_what_an_address_means_empties_every_tree_built_before_it() {
+        let (_frames, machine, root) = Machine::held();
+        machine.describe(root);
+        machine.composer.refresh(&machine.npt, root);
+        assert!(machine.composed(root).is_some(), "nothing has changed yet");
+
+        machine
+            .npt
+            .barrier(crate::Change::Tightened {
+                first: PhysAddr::new(machine.ram),
+                bytes: PAGE,
+            })
+            .expect("a barrier");
+        machine.composer.refresh(&machine.npt, root);
+        assert_eq!(machine.composed(root), None);
+    }
+
+    #[test]
+    fn retired_tables_are_freed_only_by_reclaiming() {
+        let (_frames, machine, root) = Machine::held();
+        let pool = &machine.composer.pool;
+        machine.describe(root);
+        let free = pool.free();
+        machine.write(TABLES[0], 0, TABLES[1]);
+        assert_eq!(
+            pool.retired(),
+            3,
+            "the three tables below the root are retired, not freed"
+        );
+        assert_eq!(pool.free(), free);
+
+        machine.composer.reclaim(&machine.npt).expect("a barrier");
+        assert_eq!(pool.retired(), 0);
+        assert_eq!(pool.free(), free + 3, "and freed by reclaiming");
+    }
+
+    #[test]
+    fn the_tracker_finds_every_page_after_others_have_left() {
+        let (mut frames, machine) = Machine::new();
+        let shadows = &machine.composer.shadows;
+        let mut tracker =
+            super::Tracker::create(&mut frames, machine.window, 16).expect("a tracker");
+        let pages: [u64; 8] = core::array::from_fn(|page| {
+            machine.ram + (16 + u64::try_from(page).expect("a small index")) * PAGE
+        });
+        for (table, &page) in (0..).zip(&pages) {
+            machine.npt.frames.stock(&mut frames);
+            tracker
+                .register(
+                    shadows,
+                    &machine.npt,
+                    PhysAddr::new(page),
+                    super::Shadow { table, which: 0 },
+                    super::Mapping::WHOLE,
+                )
+                .expect("room for eight pages in sixteen slots");
+        }
+        assert_eq!(
+            tracker.register(
+                shadows,
+                &machine.npt,
+                PhysAddr::new(machine.ram + 40 * PAGE),
+                super::Shadow { table: 8, which: 0 },
+                super::Mapping::WHOLE,
+            ),
+            Err(super::tracker::Refused::Full),
+            "the tracker is never more than half full"
+        );
+        for (table, &page) in (0..).zip(&pages).step_by(2) {
+            tracker.unregister(
+                shadows,
+                &machine.npt,
+                PhysAddr::new(page),
+                super::Shadow { table, which: 0 },
+            );
+        }
+        for (table, &page) in (0..).zip(&pages).skip(1).step_by(2) {
+            assert_eq!(
+                tracker
+                    .shadows(shadows, PhysAddr::new(page))
+                    .collect::<std::vec::Vec<_>>(),
+                [super::Shadow { table, which: 0 }],
+                "page {page:#x} is still found after its neighbours left"
+            );
+        }
+    }
+}

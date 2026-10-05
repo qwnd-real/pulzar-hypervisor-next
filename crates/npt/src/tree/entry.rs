@@ -166,6 +166,11 @@ pub(crate) const fn memory(value: u64, level: Level) -> PatIndex {
     PatIndex::new_truncate(index)
 }
 
+/// Whether a guest may execute from what a leaf describes.
+pub(crate) const fn executable(value: u64) -> bool {
+    value & PageTableFlags::NO_EXECUTE.bits() == 0
+}
+
 /// Whether the entry describes a page whose writes are watched.
 pub(crate) const fn tracked(value: u64) -> bool {
     present(value) && value & TRACKED != 0

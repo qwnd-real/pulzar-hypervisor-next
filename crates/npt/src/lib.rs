@@ -223,6 +223,7 @@ extern crate alloc;
 pub mod coherence;
 mod frames;
 mod map;
+pub mod nested;
 mod tree;
 
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -602,6 +603,24 @@ impl Npt {
     #[must_use]
     pub fn tightened(&self) -> u64 {
         self.tightened.load(Ordering::Acquire)
+    }
+
+    /// Passes a barrier for write permission watching pages has taken away,
+    /// after which every processor writing one of them faults.
+    ///
+    /// A barrier like any other, but for one thing: nothing these tables say
+    /// has changed, so it is not counted in [`Npt::tightened`], and nothing
+    /// built out of them is rebuilt for it. Also what a frame something
+    /// composed out of these tables gave up waits for before it is reused.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::BarrierIncomplete`] if a processor that had to leave the
+    /// guest did not answer.
+    pub fn settle(&self) -> Result<(), NptError> {
+        self.coherence.barrier(PhysAddr::zero(), 0)?;
+        self.frames.restore();
+        Ok(())
     }
 
     /// Watches the writes of one page of the guest's own memory: they fault and
@@ -1488,6 +1507,10 @@ pub enum NptError {
         /// How many tables it would have taken.
         tables: usize,
     },
+    /// What a composed table was to describe was not a walk of the guest's
+    /// tables to a leaf of their format, at an address that format reaches.
+    #[error("a composed leaf was asked for with a walk that does not reach it")]
+    Malformed,
     /// A guest-visible chunk mapping was requested outside the chunk.
     #[error("guest exposure at {gpa:#x} of {bytes:#x} bytes leaves the hypervisor chunk")]
     OutsideOwned {
