@@ -23,6 +23,7 @@ use inject::Pending;
 use log::{error, trace};
 use nested::{
     Nested, NestedError,
+    census::Outcome,
     handle::{Answer, Owed},
     reflect::ExitInfo,
     route::Routed,
@@ -84,7 +85,14 @@ fn answer(
     routed: Routed,
 ) -> Result<Flow, NestedError> {
     let partition = guest.partition;
-    let answer = match nested.answer(vcpu, partition, slot, routed)? {
+    let owed = nested.answer(vcpu, partition, slot, routed)?;
+    let outcome = match owed {
+        Owed::Guest => Outcome::Reflected,
+        Owed::Here(_) => Outcome::Answered,
+        Owed::Nobody => Outcome::Unanswered,
+    };
+    nested.census().exit(code, outcome);
+    let answer = match owed {
         Owed::Guest => {
             // The guest is entered next, as after any exit of its own, and
             // takes whatever it is owed on the way in.

@@ -80,10 +80,12 @@ impl Nested {
         match self.judged(vcpu, partition, block, handed)? {
             Ok(accepted) => {
                 self.run(vcpu, partition, &accepted, address, next_rip)?;
+                self.census.vmrun(true);
                 Ok(Performed::Entered)
             }
             Err(refusal) => {
                 trace!("nested: the guest's VMRUN of {block:#x} is refused: {refusal}");
+                self.census.vmrun(false);
                 self.invalid(vcpu, partition, block)?;
                 Ok(Performed::Completed)
             }

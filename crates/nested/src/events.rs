@@ -161,7 +161,7 @@ impl Nested {
             let interrupted = self.undelivered(vcpu, slot);
             let exit =
                 ExitInfo::synthesized(code, error_code(event), address.unwrap_or(0), interrupted);
-            return self.reflect(vcpu, partition, slot, exit);
+            return self.synthesize(vcpu, partition, slot, exit);
         }
         let interrupted = self.undelivered(vcpu, slot);
         let combined = if interrupted.valid() {
@@ -175,7 +175,7 @@ impl Nested {
                 // its own, which the guest may be intercepting.
                 if let Some(code) = self.intercepted(slot, Vector::DOUBLE_FAULT) {
                     let exit = ExitInfo::synthesized(code, 0, 0, interrupted);
-                    return self.reflect(vcpu, partition, slot, exit);
+                    return self.synthesize(vcpu, partition, slot, exit);
                 }
                 vcpu.control_mut().event_injection = combined;
             }
@@ -191,7 +191,7 @@ impl Nested {
             Combined::Shutdown => {
                 if self.slots.slot(slot).route().reflects(ExitCode::SHUTDOWN) {
                     let exit = ExitInfo::synthesized(ExitCode::SHUTDOWN, 0, 0, Event::none());
-                    return self.reflect(vcpu, partition, slot, exit);
+                    return self.synthesize(vcpu, partition, slot, exit);
                 }
                 pending.shut_down();
             }
@@ -221,8 +221,20 @@ impl Nested {
         };
         let interrupted = self.undelivered(vcpu, slot);
         let exit = ExitInfo::synthesized(code, 0, 0, interrupted);
-        self.reflect(vcpu, partition, slot, exit)?;
+        self.synthesize(vcpu, partition, slot, exit)?;
         Ok(true)
+    }
+
+    /// Tells the guest of `exit`, which its guest in `slot` never took.
+    fn synthesize(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        exit: ExitInfo,
+    ) -> Result<(), NestedError> {
+        self.census.synthesized();
+        self.reflect(vcpu, partition, slot, exit)
     }
 
     /// The exit the guest's guest would take now for something the guest is

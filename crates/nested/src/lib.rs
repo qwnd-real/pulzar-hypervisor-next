@@ -31,6 +31,7 @@
 //!   while its guest runs.
 //! - [`handle`] decides what the exits of a guest's guest this hypervisor
 //!   answers are owed.
+//! - [`census`] counts those exits, and where each went.
 //!
 //! Which of the two levels the processor is running — the guest, or one of its
 //! guests in one of the slots — is [`Nested::inner`], and it is the first
@@ -47,6 +48,7 @@
 
 pub mod advertise;
 pub mod asid;
+pub mod census;
 pub mod events;
 pub mod handle;
 pub mod merge;
@@ -70,6 +72,7 @@ use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Invalid, Limits, Vcpu, VcpuError}
 use crate::{
     advertise::Advertised,
     asid::AsidMap,
+    census::NestedCensus,
     permissions::MsrMap,
     route::Routed,
     slot::{Maps, Slots},
@@ -107,6 +110,8 @@ pub struct Nested {
     /// Whether the machine lets a guest execute the broadcast invalidations
     /// only where its block says so, rather than always.
     invlpgb: bool,
+    /// The counts of the guest's guests' exits on this processor.
+    census: NestedCensus,
 }
 
 /// What a guest's `VMRUN` leaves to be restored when it ends that its own
@@ -201,7 +206,13 @@ impl Nested {
             invlpgb: machine
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
+            census: NestedCensus::new(),
         })
+    }
+
+    /// The counts of the guest's guests' exits on this processor.
+    pub const fn census(&mut self) -> &mut NestedCensus {
+        &mut self.census
     }
 
     /// Which level the next entry runs.
