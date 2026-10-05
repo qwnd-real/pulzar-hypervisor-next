@@ -26,6 +26,7 @@
 //!   remembering which block of the guest's it was built from.
 //! - [`merge`] builds one of those blocks out of the guest's.
 //! - [`permissions`] is the register permission map those blocks run with.
+//! - [`reflect`] hands an exit of a guest's guest to the guest.
 //!
 //! Which of the two levels the processor is running — the guest, or one of its
 //! guests in one of the slots — is [`Nested::inner`], and it is the first
@@ -44,6 +45,7 @@ pub mod advertise;
 pub mod asid;
 pub mod merge;
 pub mod permissions;
+pub mod reflect;
 pub mod route;
 pub mod slot;
 pub mod svm_insn;
@@ -90,6 +92,22 @@ pub struct Nested {
     l0_msrs: &'static MsrMap,
     /// Which level the next entry runs.
     level: Level,
+    /// What the guest's `VMRUN` that is running its guest left behind.
+    host: Host,
+    /// Whether the return-address predictor is emptied whenever the processor
+    /// goes from one level to the other.
+    clear_rap: bool,
+}
+
+/// What a guest's `VMRUN` leaves to be restored when it ends that its own
+/// block does not hold, because nothing in the guest's own block changes
+/// while its guest runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Host {
+    /// The block's address, as the guest named it in the accumulator.
+    vmcb12: u64,
+    /// Where the guest resumes, after its `VMRUN`.
+    next_rip: u64,
 }
 
 /// Which of the two levels of guest the processor runs.
@@ -161,6 +179,11 @@ impl Nested {
             window,
             l0_msrs,
             level: Level::Guest,
+            host: Host::default(),
+            // Only where the predictor keeps a guest's predictions apart from
+            // its host's: both levels run as guests here, and that separation
+            // is the guest's on a machine of its own.
+            clear_rap: processor::features().contains(processor::Features::ERAPS),
         })
     }
 

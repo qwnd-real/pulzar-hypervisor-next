@@ -10,7 +10,7 @@
 //! told of, this hypervisor's to answer, or one that needs a closer look.
 
 use log::error;
-use nested::{Nested, route::Routed};
+use nested::{Nested, reflect::ExitInfo, route::Routed};
 use partition::Partition;
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 
@@ -27,7 +27,21 @@ pub(crate) fn exit(
     let code = vcpu.control().exit_code;
     let routed = nested.route(slot, code);
     match routed {
-        Routed::Reflect | Routed::Handle(_) | Routed::Decide(_) => {
+        Routed::Reflect => {
+            let exit = ExitInfo::reported(vcpu.control());
+            match nested.reflect(vcpu, partition, slot, exit) {
+                // The guest is entered next, as after any exit of its own,
+                // and takes whatever it is owed on the way in.
+                Ok(()) => Flow::Resume,
+                Err(error) => {
+                    error!(
+                        "exits: the guest's guest's {code:?} could not be handed to the guest: {error}"
+                    );
+                    Flow::Leave
+                }
+            }
+        }
+        Routed::Handle(_) | Routed::Decide(_) => {
             error!("exits: nothing answers the guest's guest's {code:?}, routed {routed:?}");
             Flow::Leave
         }

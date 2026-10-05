@@ -28,6 +28,7 @@ use x86_64::{PhysAddr, registers::control::Cr0Flags};
 
 use crate::{
     Nested, NestedError,
+    reflect::BREAKPOINTS_DISABLED,
     slot::Vmcb12,
     svm_insn::{Performed, control_block, read, write},
     validate::{self, Refusal},
@@ -176,10 +177,6 @@ impl Nested {
 
 /// Where in a control block its exit code is.
 const EXIT_CODE: u64 = offset_of!(ControlArea, exit_code) as u64;
-
-/// The debug control register with every breakpoint disabled, which is what
-/// an exit leaves a hypervisor with.
-const BREAKPOINTS_DISABLED: u64 = 0x400;
 
 /// Bytes in the four page-directory-pointer entries.
 const PDPT_BYTES: usize = 32;

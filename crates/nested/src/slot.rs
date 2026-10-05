@@ -34,7 +34,7 @@ use memory::MemoryError;
 use paging::{DirectMap, Frames};
 use partition::Partition;
 use svm::{
-    CleanBits, ControlArea, PAGE_BYTES, Vmcb,
+    CleanBits, ControlArea, Event, PAGE_BYTES, Vmcb,
     intercept::{InterceptBitmap, Intercepts1},
     permissions::{IOPM_BYTES, MAP_ALIGN},
 };
@@ -73,6 +73,13 @@ pub struct Slot {
     /// Where the guest's port permission map is copied, where it cannot be
     /// handed to the processor as it is.
     iopm: PhysAddr,
+    /// The extension's enable bit as the guest's guest sees it in its extended
+    /// feature register. The processor runs it with the bit set whatever it
+    /// writes, because it refuses a block without it.
+    svme: bool,
+    /// The event the guest injected into its guest at its `VMRUN`, which its
+    /// block goes on holding until the guest's `VMRUN` ends.
+    injected: Option<Event>,
 }
 
 /// The permission maps a guest's guest runs with.
@@ -116,6 +123,8 @@ impl Slots {
             vmcb12: None,
             msrpm: PhysAddr::zero(),
             iopm: PhysAddr::zero(),
+            svme: false,
+            injected: None,
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -207,6 +216,39 @@ impl Slot {
     /// Records that the slot is built from `vmcb12`.
     pub const fn hold(&mut self, vmcb12: Vmcb12) {
         self.vmcb12 = Some(vmcb12);
+    }
+
+    /// Starts a run of the guest's guest whose block injects `injected`.
+    ///
+    /// The block the guest wrote has the extension's enable bit set, because
+    /// the processor refuses one without it — so that is what its guest sees
+    /// at first.
+    pub fn begin(&mut self, injected: Event) {
+        self.svme = true;
+        self.injected = injected.valid().then_some(injected);
+    }
+
+    /// Ends the run, which has taken the injected event out of the guest's
+    /// hands either way.
+    pub const fn left(&mut self) {
+        self.injected = None;
+    }
+
+    /// The extension's enable bit as the guest's guest sees it.
+    #[must_use]
+    pub const fn svme(&self) -> bool {
+        self.svme
+    }
+
+    /// Records the guest's guest's write of the enable bit.
+    pub const fn set_svme(&mut self, svme: bool) {
+        self.svme = svme;
+    }
+
+    /// The event the guest injected at its `VMRUN`, if it injected one.
+    #[must_use]
+    pub const fn injected(&self) -> Option<Event> {
+        self.injected
     }
 
     /// The permission maps a guest's guest with `control` runs with in this
