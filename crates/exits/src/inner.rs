@@ -97,6 +97,7 @@ fn answer(
         }
         Owed::Here(answer) => answer,
     };
+    nested.stay(vcpu);
     nested.harvest(vcpu, partition, slot)?;
     let mut raised = Raised(None);
     let flow = match answer {

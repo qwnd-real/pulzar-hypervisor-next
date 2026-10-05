@@ -86,12 +86,12 @@ use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
-use nested::Nested;
+use nested::{Nested, events::Entered};
 use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, Event, ExitCode};
 use thiserror::Error;
-use vcpu::{BlockId, Flow, RunPhase, Vcpu, VcpuError};
+use vcpu::{AuxiliarySlot, BlockId, Flow, RunPhase, Vcpu, VcpuError};
 use vlapic::{Resumption, VlapicError};
 use x86_64::instructions::interrupts;
 
@@ -527,6 +527,18 @@ impl Exits {
             return Flow::Leave;
         }
         let _ = vlapic::set_away(true);
+        if let Some(nested) = self.nested.as_mut()
+            && let Some(slot) = nested.inner()
+        {
+            match Self::enter_inner(nested, slot, vcpu, self.partition, &mut self.interrupts) {
+                Ok(Entered::Inner) => return Flow::Resume,
+                Ok(Entered::Guest) => {}
+                Err(left) => {
+                    self.left = left;
+                    return Flow::Leave;
+                }
+            }
+        }
         // The control block's acceleration follows the guest's own state at
         // every entry: the enable bit, the backing page, the tables and the
         // description of the controllers' register page move here, and an entry
@@ -643,6 +655,45 @@ impl Exits {
             let _ = vlapic::avic_publish_running();
         }
         Flow::Resume
+    }
+
+    /// Decides the entry of the guest's guest in `slot`, or that the guest is
+    /// entered in its place, or that there is no longer a guest to enter.
+    ///
+    /// What the entry of a guest's guest has in common with the guest's is
+    /// what is about the guest's processor: a non-maskable interrupt another
+    /// processor sent it, and a startup message that reset it. What it does
+    /// not have is everything about the guest's controller, which is not the
+    /// one running — the hardware never drives a controller for the guest's
+    /// guest, so the acceleration is neither reconciled nor published here,
+    /// and the guest's controller is only asked whether the guest is owed
+    /// something that ends its guest's run.
+    fn enter_inner(
+        nested: &mut Nested,
+        slot: AuxiliarySlot,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        interrupts: &mut Pending,
+    ) -> Result<Entered, Left> {
+        while vlapic::take_nmi().unwrap_or(false) {
+            interrupts.raise_nmi();
+        }
+        if !vlapic::running().unwrap_or(true) {
+            return Err(Left::Held);
+        }
+        let entered = nested
+            .enter_inner(vcpu, partition, interrupts, slot)
+            .map_err(|error| {
+                error!("exits: the guest's guest could not be entered: {error}");
+                Left::Stopped
+            })?;
+        if entered == Entered::Inner {
+            // The one thing an entry owes the guest's memory, at either level:
+            // this processor says it is going in, and discards what it cached
+            // if anything was made stricter meanwhile.
+            partition.before_entry(vcpu);
+        }
+        Ok(entered)
     }
 
     /// Parks this processor while its guest has nothing to take.

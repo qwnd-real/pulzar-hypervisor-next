@@ -30,7 +30,7 @@
 use descriptors::Vector;
 use inject::{Combined, Pending};
 use partition::{Addressing, Partition};
-use svm::{CleanBits, Event, ExitCode};
+use svm::{CleanBits, Event, ExitCode, intercept::ErapControl};
 use vcpu::{AuxiliarySlot, Vcpu};
 
 use crate::{Nested, NestedError, reflect::ExitInfo};
@@ -45,7 +45,46 @@ pub struct Interrupted {
     pub next_rip: Option<u64>,
 }
 
+/// Which level an entry runs, once the guest's own events have been looked at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entered {
+    /// The guest's guest, as the entry was for.
+    Inner,
+    /// The guest, which was told of an exit of its guest instead and is entered
+    /// in its place.
+    Guest,
+}
+
 impl Nested {
+    /// Prepares the entry of the guest's guest in `slot`: tells the guest of
+    /// what it is owed itself instead, where it is owed something, and puts
+    /// the guest's guest's interrupted event back otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`Nested::reflect`].
+    pub fn enter_inner(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        pending: &Pending,
+        slot: AuxiliarySlot,
+    ) -> Result<Entered, NestedError> {
+        if self.exit_for_guest(vcpu, partition, pending, slot)? {
+            return Ok(Entered::Guest);
+        }
+        self.reinject(vcpu, slot);
+        Ok(Entered::Inner)
+    }
+
+    /// Records that the guest's guest goes on running after an exit this
+    /// hypervisor answered, which changes no level: the return-address
+    /// predictor, emptied for its first entry, is left alone from here on.
+    pub fn stay(&self, vcpu: &mut Vcpu) {
+        let control = vcpu.control_mut();
+        control.erap_control = control.erap_control.difference(ErapControl::CLEAR_RAP);
+    }
+
     /// Takes back the event whose delivery the exit of the guest's guest in
     /// `slot` interrupted, for an exit this hypervisor answers: it goes back in
     /// at that guest's next entry, ahead of anything else.
