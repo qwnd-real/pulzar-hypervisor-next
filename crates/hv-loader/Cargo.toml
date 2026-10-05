@@ -46,5 +46,10 @@ quiet = ["serial/quiet"]
 # starts drawing.
 efifb = ["serial/efifb"]
 
+# Reserves the chunk an image whose guest may run guests of its own needs,
+# which is larger: this image allocates the chunk the other one is built to
+# use, so both are built with the feature or neither is.
+nested = ["paging/nested"]
+
 [lints]
 workspace = true

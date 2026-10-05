@@ -238,8 +238,8 @@ extern "efiapi" fn unload_self(_image: Handle) -> Status {
 /// clears the page before the guest can reclaim it.
 #[derive(Clone, Copy, Debug)]
 pub struct Reserved {
-    /// Base of the hypervisor's 64 MiB chunk, [`paging::chunk::CHUNK_ALIGN`]
-    /// aligned and below 4 GiB.
+    /// Base of the hypervisor's chunk of [`paging::chunk::CHUNK_SIZE`] bytes,
+    /// [`paging::chunk::CHUNK_ALIGN`] aligned and below 4 GiB.
     pub chunk: PhysAddr,
     /// Base of the page the other processors start executing on, below 1 MiB.
     pub trampoline: PhysAddr,

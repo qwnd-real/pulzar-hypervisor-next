@@ -30,7 +30,7 @@
 //! Nothing here ever frees a page directory or a page table, only leaf entries.
 //! That is a policy, and it is bounded: the mapping window is a fixed 1 GiB, so
 //! its tables can never exceed one page directory plus 512 page tables — a
-//! little over 2 MiB of the 64 MiB chunk — and the direct map's tables are
+//! little over 2 MiB of a 64 MiB chunk — and the direct map's tables are
 //! created once. Keeping them costs that ceiling once instead of allocating and
 //! zeroing tables again on every mapping.
 //!

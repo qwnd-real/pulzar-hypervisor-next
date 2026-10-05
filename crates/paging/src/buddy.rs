@@ -52,7 +52,7 @@
 //! and large blocks stay intact for large requests. Finding a free block within
 //! an order scans that order's bitmap from a rover left where the last
 //! allocation landed; in the steady state that is one word read, and the worst
-//! case is one pass over the order's bitmap — 256 words for the 64 MiB chunk.
+//! case is one pass over the order's bitmap — 256 words for a 64 MiB chunk.
 
 use core::{ptr::NonNull, slice};
 

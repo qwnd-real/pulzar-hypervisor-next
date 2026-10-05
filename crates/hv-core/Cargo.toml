@@ -75,7 +75,7 @@ efifb = ["serial/efifb"]
 
 # Lets the guest run guests of its own: the extension is shown to it, and the
 # identifiers and memory its guests need are set aside at bring-up.
-nested = ["config/nested"]
+nested = ["config/nested", "paging/nested"]
 
 [lints]
 workspace = true

@@ -13,6 +13,12 @@ spin = { workspace = true }
 thiserror = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Doubles the reserved chunk, for an image whose guest may run guests of its
+# own: both images read the chunk's size from here, so each enables this with
+# its own feature of the same name rather than relying on the other's.
+nested = []
+
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true }
 
