@@ -188,6 +188,15 @@ impl Nested {
             &accepted.save,
             &context,
         );
+        // A block the processor would refuse is this hypervisor's mistake, never
+        // the guest's: everything the guest wrote was judged above. Named here,
+        // where the rule it breaks is known, rather than by the processor's
+        // refusal, which names nothing.
+        if cfg!(debug_assertions)
+            && let Some(invalid) = vcpu.validate()
+        {
+            return Err(NestedError::Built(invalid));
+        }
         vcpu.soil(merged.soiled);
         vcpu.flush_block(block, merged.flush);
         let held = self.slots.slot_mut(slot);

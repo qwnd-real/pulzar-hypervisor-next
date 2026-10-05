@@ -220,7 +220,7 @@ impl Exits {
             // at any point up to the entry itself.
             // SAFETY: forwarded to the caller, whose obligations are
             // `Vcpu::run`'s in full.
-            unsafe {
+            let ran = unsafe {
                 vcpu.run(|vcpu, phase| match phase {
                     RunPhase::Enter => self.enter(vcpu),
                     // Decided here rather than inside `exit`, because an exit of
@@ -246,7 +246,19 @@ impl Exits {
                         }
                     }
                 })
-            }?;
+            };
+            // The block a guest's guest runs with is built here from one the
+            // guest's own entry check has already judged, so a refusal of it is
+            // this hypervisor's mistake and is named as one.
+            if let Err(VcpuError::Invalid(invalid)) = ran
+                && vcpu.selected() != BlockId::Primary
+            {
+                error!(
+                    "exits: the processor refused the block the guest's guest runs with, which is \
+                     this hypervisor's mistake rather than the guest's: {invalid}"
+                );
+            }
+            ran?;
             if self.left == Left::Stopped {
                 return Err(ExitError::Stopped);
             }

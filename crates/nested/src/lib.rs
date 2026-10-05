@@ -65,7 +65,7 @@ use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
 use svm::{CleanBits, ControlArea, ExitCode, intercept::Intercepts2Flags};
 use thiserror::Error;
-use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Limits, Vcpu, VcpuError};
+use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Invalid, Limits, Vcpu, VcpuError};
 
 use crate::{
     advertise::Advertised,
@@ -392,6 +392,11 @@ pub enum NestedError {
     /// window onto physical memory.
     #[error(transparent)]
     Paging(#[from] PagingError),
+    /// The block built for a guest's guest breaks one of the processor's
+    /// rules, which is a mistake of this hypervisor's rather than anything the
+    /// guest wrote.
+    #[error("the block built for the guest's guest would be refused: {0}")]
+    Built(Invalid),
     /// A control block of the guest's was to be reached past its end.
     #[error("{bytes} bytes at {offset:#x} are not inside a control block")]
     OutsideBlock {
