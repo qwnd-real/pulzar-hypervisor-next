@@ -166,6 +166,26 @@
 //! cacheable; it is the identity element that lets a guest mark its own device
 //! apertures uncacheable and be obeyed.
 //!
+//! # Pages whose writes are watched
+//!
+//! [`Npt::track`] describes one page of the guest's own memory as itself but
+//! for writes, which fault: a guest that runs guests of its own keeps their
+//! nested page tables in its memory, and the tables composed from those have to
+//! hear of every write the guest makes to them. A write to such a page is
+//! reported as [`Outcome::Tracked`] for the caller to perform and pass on;
+//! reads and fetches reach the memory without an exit, and nothing about what
+//! the address means changes — it is the guest's memory, which the guest may
+//! write, so [`Translation::writable`] says so.
+//!
+//! Watching a page takes write permission away from it, which is a tightening
+//! a processor still holding the writable translation does not notice — but no
+//! [`Change`] is answered, because what it owes is paid in batches by whatever
+//! watches the page, which knows when it has to be relied on. Breaking up the
+//! larger page around it costs tables, and the tables watching costs are
+//! counted against [`TRACKING_BUDGET`] apart from everything else these tables
+//! hold. [`Npt::untrack`] gives the writes back, which grants permission and
+//! owes nothing.
+//!
 //! # Changing what an address means while a guest is running
 //!
 //! Filling only ever turns a not-present entry present, and the architecture
@@ -189,6 +209,12 @@
 //! be repurposed until the barrier has returned. And it does not reach
 //! backwards, so a trap just armed has a bounded tail of accesses that were not
 //! trapped.
+//!
+//! What a barrier does do besides is count itself in [`Npt::tightened`], before
+//! it makes any processor leave the guest. Anything built out of what these
+//! tables said — the tables composed for a guest's guest — is rebuilt whenever
+//! that number has moved since it was built, and counting first is what makes
+//! a processor entering after the barrier see that it has.
 
 #![no_std]
 
@@ -199,7 +225,7 @@ mod frames;
 mod map;
 mod tree;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use cpu::CpuIndex;
 use log::{info, warn};
@@ -242,6 +268,15 @@ pub struct Npt {
     coherence: Coherence,
     /// What a guest has been refused, which nothing else records.
     refusals: Refusals,
+    /// How many of the tables describe what they do because a page's writes
+    /// are watched.
+    ///
+    /// Changed only with the map held exclusively, so one watching cannot
+    /// overtake another between its check against the budget and its count.
+    tracking: AtomicUsize,
+    /// How many barriers have been owed for something these tables stopped
+    /// saying, [`Npt::tightened`].
+    tightened: AtomicU64,
 }
 
 /// What a guest has asked of the hypervisor's own memory and been refused.
@@ -273,7 +308,10 @@ impl Refusals {
         match outcome {
             Outcome::Refused => self.refused.fetch_add(1, Ordering::Relaxed),
             Outcome::WalkRefused => self.walks.fetch_add(1, Ordering::Relaxed),
-            Outcome::Filled | Outcome::Interposed { .. } | Outcome::Unaddressable => return,
+            Outcome::Filled
+            | Outcome::Tracked { .. }
+            | Outcome::Interposed { .. }
+            | Outcome::Unaddressable => return,
         };
     }
 }
@@ -290,6 +328,16 @@ impl Refusals {
 /// gigabytes is visible in a log rather than discovered as an exhausted chunk
 /// months later.
 pub const FRAME_BUDGET: usize = 256;
+
+/// How many frames of the reserved chunk the tables may spend on describing
+/// pages finely because their writes are watched.
+///
+/// A limit rather than a budget: watching one page breaks up the gigabyte and
+/// the 2 MiB around it, so a guest whose watched pages are scattered across its
+/// memory costs a table for every 2 MiB that holds one, and nothing else bounds
+/// how many of those there are. A page the limit refuses is one whatever wanted
+/// to watch it has to do without.
+pub const TRACKING_BUDGET: usize = 2_048;
 
 impl Npt {
     /// Builds an empty set of tables for a guest whose physical memory is the
@@ -340,6 +388,8 @@ impl Npt {
             frames: cache,
             coherence: Coherence::new(roster.map_or(&[][..], |roster| roster.entries())),
             refusals: Refusals::new(),
+            tracking: AtomicUsize::new(0),
+            tightened: AtomicU64::new(0),
         })
     }
 
@@ -411,6 +461,17 @@ impl Npt {
             // narrowing one into an address that exists would describe the
             // wrong page.
             Kind::Unaddressable => Ok(Outcome::Unaddressable),
+            // A page whose writes are watched is described already, and asked
+            // about before anything is filled, because describing it as the
+            // memory it is would let its writes through unseen. A read or a fetch
+            // that faulted on one is a stale translation, retried.
+            Kind::Ram { .. } if self.tree.tracked(gpa)? => Ok(if cause.write() {
+                Outcome::Tracked {
+                    page: gpa.align_down(chunk::FRAME_SIZE),
+                }
+            } else {
+                Outcome::Filled
+            }),
             Kind::Ram { .. } | Kind::Sink { .. } => {
                 self.tree.fill(&self.frames, verdict, gpa)?;
                 Ok(Outcome::Filled)
@@ -486,6 +547,11 @@ impl Npt {
             self.coherence.free();
             return Ok(());
         };
+        // Counted before any processor's word is read, and releasing, so that a
+        // processor whose entry finds the coherence epoch advanced also finds
+        // this advanced — the coherence epoch is advanced after it, inside the
+        // barrier, with the same ordering.
+        self.tightened.fetch_add(1, Ordering::Release);
         self.coherence.barrier(first, bytes)?;
         // Only now, and only where the barrier finished: a table the tree gave up
         // could have been handed out for something else while a walk in progress
@@ -522,6 +588,105 @@ impl Npt {
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.coherence.epoch()
+    }
+
+    /// How many barriers have been owed for something these tables stopped
+    /// saying.
+    ///
+    /// Advanced inside [`Npt::barrier`] before any processor is made to leave
+    /// the guest, and acquiring here. Whatever was built out of what these
+    /// tables said is to be rebuilt once this has moved past the value it was
+    /// built at; read after a processor has published that it is entering the
+    /// guest, it cannot miss a barrier that processor was not made to leave
+    /// for.
+    #[must_use]
+    pub fn tightened(&self) -> u64 {
+        self.tightened.load(Ordering::Acquire)
+    }
+
+    /// Watches the writes of one page of the guest's own memory: they fault and
+    /// are reported as [`Outcome::Tracked`], while reads and fetches go on
+    /// reaching the memory without an exit.
+    ///
+    /// A page already watched is left as it is. Any other is described a page
+    /// at a time, breaking up whatever larger page covers it, and the tables
+    /// that takes are counted against [`TRACKING_BUDGET`].
+    ///
+    /// No [`Change`] is answered, although write permission is taken away: a
+    /// processor still holding the writable translation goes on writing the
+    /// page without an exit until a barrier has passed, and the caller is the
+    /// one that knows when that has to be paid for. Until then the page is
+    /// watched only on the processors that have entered the guest since.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Map`] if `page` is not a page boundary,
+    /// [`NptError::Untrackable`] if it is not the guest's own memory,
+    /// [`NptError::TrackingBudget`] if describing it finely would cost more
+    /// tables than the budget has left, or [`NptError::OutOfFrames`],
+    /// [`NptError::Unreachable`] or [`NptError::Coarser`] as [`Npt::fault`]
+    /// for the tables it takes.
+    pub fn track(&self, page: PhysAddr) -> Result<(), NptError> {
+        let range = Range::new(page, chunk::FRAME_SIZE)?;
+        // Before the map is taken, for the reason `fault` does it there: the
+        // tables breaking the page out are this processor's.
+        self.frames.replenish();
+        // Exclusively, because a fault describing the page as the memory it is
+        // between the two steps below would let its writes through unseen.
+        let map = self.map.write();
+        let verdict = map.resolve(range.base());
+        if !matches!(verdict.kind, Kind::Ram { .. }) {
+            return Err(NptError::Untrackable { gpa: page.as_u64() });
+        }
+        if self.tree.tracked(page)? {
+            return Ok(());
+        }
+        let tables = self.tree.narrowing(page)?;
+        let spent = self.tracking.load(Ordering::Relaxed);
+        if spent + tables > TRACKING_BUDGET {
+            return Err(NptError::TrackingBudget {
+                gpa: page.as_u64(),
+                tables,
+            });
+        }
+        self.tree.track(&self.frames, verdict, page)?;
+        self.tracking.store(spent + tables, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stops watching the writes of one page, describing it as the guest's
+    /// memory again.
+    ///
+    /// Grants permission, so it owes nothing: [`Change::Loosened`] where the
+    /// page was being watched and [`Change::None`] where it was not. The tables
+    /// watching it took stay, describing the memory around it finely, and stay
+    /// counted against [`TRACKING_BUDGET`]: they are what watching it cost, and
+    /// watching another page of the same 2 MiB later costs nothing more.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Map`] if `page` is not a page boundary, or
+    /// [`NptError::Unreachable`] if the window does not reach one of these
+    /// tables.
+    pub fn untrack(&self, page: PhysAddr) -> Result<Change, NptError> {
+        let range = Range::new(page, chunk::FRAME_SIZE)?;
+        let map = self.map.write();
+        let verdict = map.resolve(range.base());
+        if !matches!(verdict.kind, Kind::Ram { .. }) {
+            return Ok(Change::None);
+        }
+        Ok(if self.tree.untrack(verdict, page)? {
+            Change::Loosened
+        } else {
+            Change::None
+        })
+    }
+
+    /// How many frames of the reserved chunk describing watched pages has cost,
+    /// out of [`TRACKING_BUDGET`].
+    #[must_use]
+    pub fn tracking(&self) -> usize {
+        self.tracking.load(Ordering::Relaxed)
     }
 
     /// Marks a range as one whose accesses are not the hardware's to answer,
@@ -924,12 +1089,15 @@ impl Npt {
         self.frames.describe(who);
         self.coherence.describe(who);
         let footprint = self.footprint();
+        // What watching pages cost has a limit of its own, so it is not held
+        // against the budget for describing the guest's memory.
+        let tracking = self.tracking();
         info!(
             "{who}: npt is built out of {footprint} frames of the chunk, {} KiB, against a budget \
-             of {FRAME_BUDGET}",
+             of {FRAME_BUDGET} besides the {tracking} spent on watched pages",
             footprint * as_usize(chunk::FRAME_SIZE) / 1024,
         );
-        if footprint > FRAME_BUDGET {
+        if footprint.saturating_sub(tracking) > FRAME_BUDGET {
             warn!(
                 "{who}: npt has taken more of the chunk than the budget allows, which is a guest's \
                  memory described more finely than it should have to be"
@@ -940,6 +1108,10 @@ impl Npt {
              table walks that tried to make one",
             self.refusals.refused.load(Ordering::Relaxed),
             self.refusals.walks.load(Ordering::Relaxed),
+        );
+        info!(
+            "{who}: npt has spent {tracking} of {TRACKING_BUDGET} table frames describing pages \
+             whose writes are watched"
         );
     }
 
@@ -1109,6 +1281,14 @@ pub enum Outcome {
     /// A translation exists now, and the access will succeed when the guest
     /// retries it.
     Filled,
+    /// The guest wrote a page whose writes are watched. Nothing was written:
+    /// the caller performs the write, tells whatever watches the page, and
+    /// steps the guest past it — or stops watching the page, after which the
+    /// guest's write goes through when it is retried.
+    Tracked {
+        /// The page written.
+        page: PhysAddr,
+    },
     /// The guest tried to write memory the hypervisor owns. Reads there see
     /// zeroes; a write cannot be satisfied, so resuming the guest unchanged
     /// re-executes it and faults again. The caller has to emulate the
@@ -1241,6 +1421,11 @@ pub struct Translation {
     /// translates to one shared page of zeroes — so anything writing on a
     /// guest's behalf has to consult this rather than assume, or that one page
     /// stops being zeroes for every address that shadows it at once.
+    ///
+    /// Set for a page whose writes are watched, which is the guest's to write:
+    /// a write made on the guest's behalf reaches it without whatever watches
+    /// the page hearing of it, which only the guest's own writes are
+    /// reported for.
     pub writable: bool,
     /// Bytes from [`Translation::spa`] that the same entry describes.
     ///
@@ -1284,6 +1469,24 @@ pub enum NptError {
         base: u64,
         /// How long it is.
         size: u64,
+    },
+    /// A page asked to have its writes watched is not the guest's own memory.
+    #[error("guest physical {gpa:#x} is not ordinary memory, so its writes cannot be watched")]
+    Untrackable {
+        /// The page in question.
+        gpa: u64,
+    },
+    /// Watching a page's writes would cost more tables than are left for it.
+    #[error(
+        "watching the writes of guest physical {gpa:#x} would take {tables} more tables than \
+         the {budget} set aside for it allow",
+        budget = TRACKING_BUDGET
+    )]
+    TrackingBudget {
+        /// The page in question.
+        gpa: u64,
+        /// How many tables it would have taken.
+        tables: usize,
     },
     /// A guest-visible chunk mapping was requested outside the chunk.
     #[error("guest exposure at {gpa:#x} of {bytes:#x} bytes leaves the hypervisor chunk")]
@@ -1392,9 +1595,9 @@ pub(crate) mod tests {
     use x86_64::{PhysAddr, VirtAddr};
 
     use super::{
-        Answered, Change, Coherence, Exposure, FRAME_BUDGET, FrameCache, Map, MapError, Npt,
-        NptError, Outcome, Range, Refusals, Translation, Trap, Tree, as_usize, chunk, frame,
-        hypervisors,
+        Answered, AtomicU64, AtomicUsize, Change, Coherence, Exposure, FRAME_BUDGET, FrameCache,
+        Map, MapError, Npt, NptError, Ordering, Outcome, Range, Refusals, TRACKING_BUDGET,
+        Translation, Trap, Tree, as_usize, chunk, frame, hypervisors,
     };
 
     /// Where the interrupt controllers' register page is, which is the one page
@@ -1449,6 +1652,198 @@ pub(crate) mod tests {
     /// stopped telling the loser of a race that it lost fails this rather than
     /// passing most of the time.
     const ROUNDS: usize = 64;
+
+    #[test]
+    fn a_watched_page_is_its_memory_for_reads_and_reports_every_write() {
+        let (mut frames, window) = reserved();
+        let npt = Npt::create(&mut frames, window).expect("tables over the chunk");
+        let page = PhysAddr::new(RAM + LARGE + FRAME_SIZE);
+        describe(&npt, &mut frames, page);
+
+        npt.frames.stock(&mut frames);
+        npt.track(page)
+            .expect("a page of the guest's memory can be watched");
+
+        let translation = translated(&npt, page);
+        assert_eq!(
+            (translation.spa, translation.span),
+            (page, FRAME_SIZE),
+            "the page is the memory it always was, described on its own"
+        );
+        assert!(
+            translation.writable,
+            "and the guest's to write: a watched write is performed, not refused"
+        );
+        assert!(
+            npt.tree.tracked(page).expect("the tables can be walked"),
+            "while the entry the processor walks lets no write through"
+        );
+        for offset in [0, 8, FRAME_SIZE - 1] {
+            assert_eq!(
+                npt.fault(page + offset, fault(true))
+                    .expect("the fault can be answered"),
+                Outcome::Tracked { page },
+                "a write at {offset:#x} into it is reported by the page it lands in"
+            );
+        }
+        assert_eq!(
+            npt.fault(page, walk()).expect("the fault can be answered"),
+            Outcome::Tracked { page },
+            "and so is a walk's write of the bit recording an access"
+        );
+        assert_eq!(
+            npt.fault(page, fault(false))
+                .expect("the fault can be answered"),
+            Outcome::Filled,
+            "while a read that faulted on it is a stale translation, retried"
+        );
+        assert_eq!(
+            translated(&npt, page + FRAME_SIZE).spa,
+            page + FRAME_SIZE,
+            "and the page beside it is ordinary memory still"
+        );
+    }
+
+    #[test]
+    fn watching_is_paid_for_out_of_its_own_budget_and_giving_it_up_owes_nothing() {
+        let (mut frames, window) = reserved();
+        let npt = Npt::create(&mut frames, window).expect("tables over the chunk");
+        let page = PhysAddr::new(RAM + LARGE);
+        describe(&npt, &mut frames, page);
+        let tables = npt.tree.narrowing(page).expect("the tables can be walked");
+        assert!(
+            tables > 0,
+            "ordinary memory is described coarser than a page"
+        );
+
+        npt.frames.stock(&mut frames);
+        npt.track(page)
+            .expect("a page of the guest's memory can be watched");
+        assert_eq!(
+            npt.tracking(),
+            tables,
+            "the tables breaking it out are counted"
+        );
+        npt.track(page)
+            .expect("watching a watched page again is allowed");
+        npt.frames.stock(&mut frames);
+        npt.track(page + FRAME_SIZE)
+            .expect("so is watching its neighbour");
+        assert_eq!(
+            npt.tracking(),
+            tables,
+            "and neither costs anything: the 2 MiB is described a page at a time already"
+        );
+
+        assert_eq!(
+            npt.untrack(page),
+            Ok(Change::Loosened),
+            "giving the writes back grants permission, so no barrier is owed"
+        );
+        assert_eq!(
+            npt.untrack(page),
+            Ok(Change::None),
+            "and giving them back twice changes nothing the second time"
+        );
+        assert_eq!(
+            npt.fault(page, fault(true))
+                .expect("the fault can be answered"),
+            Outcome::Filled,
+            "after which a write is described rather than reported"
+        );
+        assert!(translated(&npt, page).writable);
+        assert_eq!(
+            npt.tracking(),
+            tables,
+            "the tables stay, and stay counted: they still describe the memory finely"
+        );
+
+        assert_eq!(
+            npt.track(frames.chunk_base() + LARGE),
+            Err(NptError::Untrackable {
+                gpa: frames.chunk_base().as_u64() + LARGE,
+            }),
+            "the hypervisor's own memory is nothing a guest writes, and cannot be watched"
+        );
+
+        npt.tracking.store(TRACKING_BUDGET, Ordering::Relaxed);
+        let elsewhere = PhysAddr::new(RAM + 2 * HUGE);
+        describe(&npt, &mut frames, elsewhere);
+        assert!(
+            matches!(
+                npt.track(elsewhere),
+                Err(NptError::TrackingBudget { tables, .. }) if tables > 0
+            ),
+            "a page that would cost tables past the budget is refused"
+        );
+        assert!(
+            !npt.tree
+                .tracked(elsewhere)
+                .expect("the tables can be walked"),
+            "and left as it was"
+        );
+        npt.frames.stock(&mut frames);
+        npt.track(page)
+            .expect("while one that costs nothing more is watched whatever the budget says");
+    }
+
+    #[test]
+    fn a_table_holding_a_watched_page_is_not_given_back() {
+        let (mut frames, window) = reserved();
+        let npt = Npt::create(&mut frames, window).expect("tables over the chunk");
+        let watched = PhysAddr::new(REGISTER_PAGE + 2 * FRAME_SIZE);
+        describe(&npt, &mut frames, watched);
+        npt.frames.stock(&mut frames);
+        npt.track(watched)
+            .expect("a page of the guest's memory can be watched");
+        let trapped = PhysAddr::new(REGISTER_PAGE);
+        npt.protect(&mut frames, trapped, FRAME_SIZE, Trap::Everything)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the page beside it can be trapped");
+
+        let change = npt
+            .release(trapped, FRAME_SIZE)
+            .expect("the trap can be given back");
+        discharge(&npt, change);
+
+        assert_eq!(
+            npt.fault(watched, fault(true))
+                .expect("the fault can be answered"),
+            Outcome::Tracked { page: watched },
+            "the 2 MiB stops needing to be described finely for the trap, but not for the \
+             watched page in it, whose writes would otherwise stop being seen"
+        );
+        assert_eq!(translated(&npt, watched).span, FRAME_SIZE);
+    }
+
+    #[test]
+    fn only_a_barrier_owed_for_something_taken_away_is_counted_as_one() {
+        let (mut frames, window) = reserved();
+        let npt = Npt::create(&mut frames, window).expect("tables over the chunk");
+        assert_eq!(npt.tightened(), 0);
+
+        discharge(&npt, Change::None);
+        discharge(&npt, Change::Loosened);
+        assert_eq!(
+            npt.tightened(),
+            0,
+            "nothing a processor holds was taken away, so nothing built on it is stale"
+        );
+
+        discharge(
+            &npt,
+            Change::Tightened {
+                first: PhysAddr::new(RAM),
+                bytes: FRAME_SIZE,
+            },
+        );
+        assert_eq!(
+            npt.tightened(),
+            1,
+            "while a barrier owed for a tightening counts itself"
+        );
+        assert_eq!(npt.epoch(), 1, "and is a barrier like any other besides");
+    }
 
     #[test]
     fn a_trapped_page_has_no_translation_and_every_access_to_it_is_reported() {
@@ -2318,6 +2713,8 @@ pub(crate) mod tests {
             frames: cache,
             coherence: Coherence::new(&[]),
             refusals: Refusals::new(),
+            tracking: AtomicUsize::new(0),
+            tightened: AtomicU64::new(0),
         }
     }
 
