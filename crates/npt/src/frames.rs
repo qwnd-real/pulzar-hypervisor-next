@@ -208,27 +208,26 @@ impl FrameCache {
     /// is as long as the roster and a processor's index is its position in that
     /// roster, so a position is always a list.
     fn mine(&self) -> &List {
-        &self.lists[self.here()]
+        &self.lists[here(self.lists.len())]
     }
+}
 
-    /// Which list that is.
-    fn here(&self) -> usize {
-        if self.lists.len() == 1 {
-            // One list is every list, so there is nothing to ask — and asking
-            // would read a `GS` base that a processor which has not attached
-            // does not have. A cache this size is either a machine with one
-            // processor or one whose roster was not taken before these tables
-            // were built.
-            return 0;
-        }
-        // SAFETY: a cache with a list per processor was sized by a roster,
-        // which is taken before any processor attaches and long before any of
-        // them enters a guest — and every path that fills a table is either a
-        // guest's exit or the bring-up of the processor doing it, both of which
-        // are past its own attach. So this processor's `GS` base points at its
-        // own block.
-        unsafe { cpu::current() }.index().get()
+/// Which of `shares` things kept one per processor is the calling processor's.
+///
+/// One share is every share, so there is nothing to ask — and asking would
+/// read a `GS` base that a processor which has not attached does not have. A
+/// set this size is either a machine with one processor or one whose roster
+/// was not taken before the set was built.
+pub(crate) fn here(shares: usize) -> usize {
+    if shares == 1 {
+        return 0;
     }
+    // SAFETY: a set with a share per processor was sized by a roster, which is
+    // taken before any processor attaches and long before any of them enters a
+    // guest — and every path that reaches a share is either a guest's exit or
+    // the bring-up of the processor doing it, both of which are past its own
+    // attach. So this processor's `GS` base points at its own block.
+    unsafe { cpu::current() }.index().get()
 }
 
 /// Hands a frame back to the chunk, saying so if it is refused.
@@ -253,14 +252,14 @@ pub(crate) fn release(frames: &mut Frames, frame: PhysAddr) {
 /// never contend for one line.
 #[derive(Debug)]
 #[repr(align(64))]
-struct List {
+pub(crate) struct List {
     /// The frames it holds, [`EMPTY`] where a slot holds none.
     slots: [AtomicU64; DEPTH],
 }
 
 impl List {
     /// A list holding nothing.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             slots: [const { AtomicU64::new(EMPTY) }; DEPTH],
         }
@@ -273,7 +272,7 @@ impl List {
     /// one away. A slot is read before it is exchanged so that a pass over an
     /// empty list costs loads of this processor's own cache lines rather than
     /// locked exchanges of them.
-    fn take(&self) -> Option<PhysAddr> {
+    pub(crate) fn take(&self) -> Option<PhysAddr> {
         self.slots.iter().find_map(|slot| {
             (slot.load(Ordering::Relaxed) != EMPTY)
                 .then(|| slot.swap(EMPTY, Ordering::Acquire))
@@ -287,7 +286,7 @@ impl List {
     /// Releasing, and paired with the acquiring exchange that takes one out, so
     /// that whoever fills a table out of this frame sees the zeroes the
     /// allocator wrote into it.
-    fn give(&self, frame: PhysAddr) -> bool {
+    pub(crate) fn give(&self, frame: PhysAddr) -> bool {
         self.slots.iter().any(|slot| {
             slot.compare_exchange(EMPTY, frame.as_u64(), Ordering::Release, Ordering::Relaxed)
                 .is_ok()
@@ -300,7 +299,7 @@ impl List {
     /// second account of what they hold and the two would have to be updated
     /// together to agree. Sixteen loads of lines this processor already owns is
     /// nothing against the exit that led here.
-    fn held(&self) -> usize {
+    pub(crate) fn held(&self) -> usize {
         self.slots
             .iter()
             .filter(|slot| slot.load(Ordering::Relaxed) != EMPTY)
