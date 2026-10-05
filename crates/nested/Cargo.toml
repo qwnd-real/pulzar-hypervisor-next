@@ -10,6 +10,9 @@ bitflags = { workspace = true }
 # Exception vectors, which name the exit codes of the exceptions a guest's
 # guest can be intercepted on.
 descriptors = { workspace = true }
+# How long an instruction of the guest's guest is, where an event it raised
+# has to be put back with the address after it.
+emulate = { workspace = true }
 # The events a guest is owed, and how one raised by an instruction is
 # delivered — the same for a guest's guest.
 inject = { workspace = true }
@@ -32,12 +35,10 @@ thiserror = { workspace = true }
 # and write.
 vcpu = { workspace = true }
 # The extended feature register's bits, which the enable bit is one of.
-x86_64 = { workspace = true }
-
-[dev-dependencies]
-# What the guest's interrupt controller intercepts, which the composed
-# permission map is checked against.
+# The guest's own interrupt controller, asked before each entry of its guest
+# whether the guest is owed an interrupt that ends its guest's run.
 vlapic = { workspace = true }
+x86_64 = { workspace = true }
 
 [lints]
 workspace = true

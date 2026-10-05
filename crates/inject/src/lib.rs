@@ -280,6 +280,20 @@ impl Pending {
         );
     }
 
+    /// Whether a non-maskable interrupt is owed and the guest is not inside
+    /// the handler of an earlier one, so that one would be taken now were
+    /// the guest running with its global interrupt flag set.
+    #[must_use]
+    pub fn nmi_owed(&self, vcpu: &Vcpu) -> bool {
+        self.nmi != 0 && !self.inside_nmi(vcpu)
+    }
+
+    /// Shuts the guest's processor down, as a processor does that cannot
+    /// deliver an exception at all.
+    pub const fn shut_down(&mut self) {
+        self.shutdown = true;
+    }
+
     /// Whether anything at all is owed, which is what decides whether a guest
     /// that halted should be woken.
     #[must_use]
@@ -435,15 +449,18 @@ impl Pending {
     /// inside one, and whether it is in the single-instruction shadow after an
     /// instruction that defers recognition.
     fn nmi_deliverable(&self, vcpu: &Vcpu) -> bool {
-        if vcpu.primary_control().interrupt_state.interrupt_shadow() {
-            return false;
-        }
+        !vcpu.primary_control().interrupt_state.interrupt_shadow() && !self.inside_nmi(vcpu)
+    }
+
+    /// Whether the guest is inside the handler of a non-maskable interrupt,
+    /// and so takes no further one until it returns.
+    fn inside_nmi(&self, vcpu: &Vcpu) -> bool {
         match self.blocking {
-            Blocking::Virtual => !vcpu
+            Blocking::Virtual => vcpu
                 .primary_control()
                 .interrupt_control
                 .virtual_nmi_masked(),
-            Blocking::Iret => !self.nmi_blocked,
+            Blocking::Iret => self.nmi_blocked,
         }
     }
 
@@ -591,7 +608,8 @@ pub fn raised_by_instruction(event: Event) -> bool {
 /// by any non-benign fault. `#DF` followed by another exception is shutdown on
 /// real hardware; VMRUN exposes that as a shutdown exit, which this layer does
 /// not synthesize because it has no ownership of guest lifecycle policy.
-fn combine_exceptions(first: Event, second: Event) -> Combined {
+#[must_use]
+pub fn combine_exceptions(first: Event, second: Event) -> Combined {
     if first.kind() != EventKind::Exception || second.kind() != EventKind::Exception {
         return Combined::Event(first);
     }
@@ -610,7 +628,7 @@ fn combine_exceptions(first: Event, second: Event) -> Combined {
 
 /// The architectural result of an exception colliding with exception delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Combined {
+pub enum Combined {
     /// The event the guest must take next.
     Event(Event),
     /// A fault while delivering `#DF`, which shuts the virtual processor down.

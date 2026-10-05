@@ -27,6 +27,8 @@
 //! - [`merge`] builds one of those blocks out of the guest's.
 //! - [`permissions`] is the register permission map those blocks run with.
 //! - [`reflect`] hands an exit of a guest's guest to the guest.
+//! - [`events`] is what a guest's guest is owed, and what the guest is owed
+//!   while its guest runs.
 //!
 //! Which of the two levels the processor is running — the guest, or one of its
 //! guests in one of the slots — is [`Nested::inner`], and it is the first
@@ -43,6 +45,7 @@
 
 pub mod advertise;
 pub mod asid;
+pub mod events;
 pub mod merge;
 pub mod permissions;
 pub mod reflect;
@@ -53,6 +56,7 @@ pub mod validate;
 pub mod virtual_svm;
 mod vmrun;
 
+use emulate::EmulateError;
 use memory::MemoryError;
 use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
@@ -108,6 +112,10 @@ struct Host {
     vmcb12: u64,
     /// Where the guest resumes, after its `VMRUN`.
     next_rip: u64,
+    /// Whether the guest could be interrupted at its `VMRUN`: its interrupt
+    /// flag, which with interrupt masking virtualized for its guest is what
+    /// decides whether an interrupt of its own may end its guest's run.
+    interruptible: bool,
 }
 
 /// Which of the two levels of guest the processor runs.
@@ -347,6 +355,10 @@ pub enum NestedError {
     /// do with what the guest named.
     #[error(transparent)]
     Memory(#[from] MemoryError),
+    /// An instruction of the guest's guest could not be decoded where its
+    /// length had to be known.
+    #[error(transparent)]
+    Emulate(#[from] EmulateError),
     /// The guest's memory could not be described.
     #[error(transparent)]
     Partition(#[from] PartitionError),

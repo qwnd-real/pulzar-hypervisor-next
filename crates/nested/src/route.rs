@@ -150,6 +150,19 @@ pub struct Route {
     decide: [u64; 3],
 }
 
+impl Route {
+    /// Whether the guest asked to be told of exits reporting `code`.
+    ///
+    /// The question an exit this hypervisor synthesizes asks, rather than one
+    /// the processor took: an exception it raises in the guest's guest, or a
+    /// shutdown it caused, goes to the guest exactly where the guest would
+    /// have been told of the processor's own.
+    #[must_use]
+    pub const fn reflects(&self, code: ExitCode) -> bool {
+        InterceptBitmap::from_words(self.reflect).intercepts(code)
+    }
+}
+
 /// What an exit of the guest's guest is owed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Routed {

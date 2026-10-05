@@ -790,6 +790,7 @@ version = "0.1.0"
 dependencies = [
  "bitflags",
  "descriptors",
+ "emulate",
  "inject",
  "log",
  "memory",

@@ -43,6 +43,7 @@ use x86_64::PhysAddr;
 
 use crate::{
     NestedError,
+    events::Interrupted,
     permissions::{MsrMap, compose},
     route::{self, Inputs, Route},
     svm_insn::{described, read},
@@ -80,6 +81,9 @@ pub struct Slot {
     /// The event the guest injected into its guest at its `VMRUN`, which its
     /// block goes on holding until the guest's `VMRUN` ends.
     injected: Option<Event>,
+    /// The guest's guest's event whose delivery an exit this hypervisor
+    /// answered interrupted, which goes back in at its next entry.
+    interrupted: Option<Interrupted>,
 }
 
 /// The permission maps a guest's guest runs with.
@@ -125,6 +129,7 @@ impl Slots {
             iopm: PhysAddr::zero(),
             svme: false,
             injected: None,
+            interrupted: None,
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -226,12 +231,24 @@ impl Slot {
     pub fn begin(&mut self, injected: Event) {
         self.svme = true;
         self.injected = injected.valid().then_some(injected);
+        self.interrupted = None;
     }
 
     /// Ends the run, which has taken the injected event out of the guest's
-    /// hands either way.
+    /// hands either way, and reported or delivered whatever else was owed.
     pub const fn left(&mut self) {
         self.injected = None;
+        self.interrupted = None;
+    }
+
+    /// Records the guest's guest's event whose delivery was interrupted.
+    pub const fn interrupt(&mut self, interrupted: Interrupted) {
+        self.interrupted = Some(interrupted);
+    }
+
+    /// Takes the guest's guest's interrupted event, if it has one.
+    pub const fn take_interrupted(&mut self) -> Option<Interrupted> {
+        self.interrupted.take()
     }
 
     /// The extension's enable bit as the guest's guest sees it.
