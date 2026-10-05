@@ -29,6 +29,8 @@
 //! - [`reflect`] hands an exit of a guest's guest to the guest.
 //! - [`events`] is what a guest's guest is owed, and what the guest is owed
 //!   while its guest runs.
+//! - [`handle`] decides what the exits of a guest's guest this hypervisor
+//!   answers are owed.
 //!
 //! Which of the two levels the processor is running — the guest, or one of its
 //! guests in one of the slots — is [`Nested::inner`], and it is the first
@@ -46,6 +48,7 @@
 pub mod advertise;
 pub mod asid;
 pub mod events;
+pub mod handle;
 pub mod merge;
 pub mod permissions;
 pub mod reflect;
@@ -235,13 +238,13 @@ impl Nested {
     /// [`NestedError`] if the guest's memory or the slot's pages could not be
     /// reached.
     pub fn maps(
-        &self,
+        &mut self,
         partition: &Partition,
         slot: AuxiliarySlot,
         control: &ControlArea,
     ) -> Result<Maps, NestedError> {
         self.slots
-            .slot(slot)
+            .slot_mut(slot)
             .maps(self.window, partition, control, self.l0_msrs)
     }
 

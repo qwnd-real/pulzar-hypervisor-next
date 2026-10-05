@@ -84,6 +84,16 @@ pub struct Slot {
     /// The guest's guest's event whose delivery an exit this hypervisor
     /// answered interrupted, which goes back in at its next entry.
     interrupted: Option<Interrupted>,
+    /// The global interrupt flag of a guest's guest that sets and clears its
+    /// own with instructions the guest leaves to this hypervisor.
+    gif: bool,
+    /// Whether the interrupt the guest requested for its guest is held back
+    /// out of the block because that flag is clear: the processor would
+    /// deliver it whatever the flag says.
+    parked: bool,
+    /// Where the guest's register permission map was at the entry, which an
+    /// access its guest made is judged against.
+    msrpm12: PhysAddr,
 }
 
 /// The permission maps a guest's guest runs with.
@@ -130,6 +140,9 @@ impl Slots {
             svme: false,
             injected: None,
             interrupted: None,
+            gif: true,
+            parked: false,
+            msrpm12: PhysAddr::zero(),
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -232,6 +245,8 @@ impl Slot {
         self.svme = true;
         self.injected = injected.valid().then_some(injected);
         self.interrupted = None;
+        self.gif = true;
+        self.parked = false;
     }
 
     /// Ends the run, which has taken the injected event out of the guest's
@@ -249,6 +264,41 @@ impl Slot {
     /// Takes the guest's guest's interrupted event, if it has one.
     pub const fn take_interrupted(&mut self) -> Option<Interrupted> {
         self.interrupted.take()
+    }
+
+    /// Whether the guest's guest has an interrupted event to be put back.
+    #[must_use]
+    pub const fn has_interrupted(&self) -> bool {
+        self.interrupted.is_some()
+    }
+
+    /// The guest's guest's global interrupt flag, where it keeps one through
+    /// this hypervisor.
+    #[must_use]
+    pub const fn gif(&self) -> bool {
+        self.gif
+    }
+
+    /// Sets or clears that flag.
+    pub const fn set_gif(&mut self, gif: bool) {
+        self.gif = gif;
+    }
+
+    /// Whether the guest's request for an interrupt in its guest is held back.
+    #[must_use]
+    pub const fn parked(&self) -> bool {
+        self.parked
+    }
+
+    /// Holds the request back, or lets it go.
+    pub const fn set_parked(&mut self, parked: bool) {
+        self.parked = parked;
+    }
+
+    /// Where the guest's register permission map was at the entry.
+    #[must_use]
+    pub const fn msrpm12(&self) -> PhysAddr {
+        self.msrpm12
     }
 
     /// The extension's enable bit as the guest's guest sees it.
@@ -282,12 +332,13 @@ impl Slot {
     /// [`NestedError`] if the guest's memory or the slot's pages could not be
     /// reached.
     pub fn maps(
-        &self,
+        &mut self,
         window: DirectMap,
         partition: &Partition,
         control: &ControlArea,
         l0: &MsrMap,
     ) -> Result<Maps, NestedError> {
+        self.msrpm12 = page(control.msr_permissions);
         let mut msr = window.ptr::<MsrMap>(self.msrpm)?;
         // SAFETY: the two pages were allocated to this slot when it was made
         // and are never handed to anything else, and nothing else of this
@@ -296,7 +347,7 @@ impl Slot {
         // here.
         let msr = unsafe { msr.as_mut() };
         if control.intercept_1.contains(Intercepts1::MSR_PROT) {
-            read_pages(partition, page(control.msr_permissions), msr)?;
+            read_pages(partition, self.msrpm12, msr)?;
         } else {
             msr.fill(0);
         }

@@ -168,7 +168,9 @@ impl Nested {
         vmcb12.read(window, interrupts, &mut word)?;
         let written = InterruptControl::from_bits(u64::from_le_bytes(word))
             .with_virtual_tpr(control.interrupt_control.virtual_tpr())
-            .with_virtual_irq_pending(control.interrupt_control.virtual_irq_pending());
+            .with_virtual_irq_pending(
+                control.interrupt_control.virtual_irq_pending() || held.parked(),
+            );
         vmcb12.write(window, interrupts, &written.into_bits().to_le_bytes())?;
         // Of the interrupt state, only the shadow.
         let state = offset_of!(ControlArea, interrupt_state);

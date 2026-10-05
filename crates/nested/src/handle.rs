@@ -1,0 +1,205 @@
+//! The exits of a guest's guest that this hypervisor answers.
+//!
+//! An exit the guest asked to be told of goes to it; the rest are this
+//! hypervisor's, and what each is owed is decided here — the exit the guest's
+//! guest took has to be answered as a machine of the guest's own would have
+//! answered it, which for most of them is the way the guest itself would be
+//! answered:
+//!
+//! - a physical interrupt or non-maskable interrupt has been taken by the host
+//!   already, and is answered by having happened;
+//! - `CPUID` is answered with what the guest is told, because its guest must
+//!   not learn more of the machine than the guest knows;
+//! - a model-specific register is the guest's own register, where the guest
+//!   left the access to its guest — the guest's interrupt controller, its
+//!   memory-type ranges, the extension's registers — or the guest's guest's
+//!   own, where a `VMRUN` swaps the register per guest;
+//! - `HLT` halts the guest's processor until something could wake the guest's
+//!   guest or would end its run;
+//! - the extension's instructions the guest left to its guest are carried out
+//!   against the guest's guest, never against the machine;
+//! - a shutdown the guest does not intercept shuts the guest's own processor
+//!   down, as a triple fault in its guest would on a machine of its own.
+//!
+//! A few exits need a closer look to say whose they are at all, and the
+//! closer look is taken here too: a register access goes to the guest exactly
+//! where the guest's own permission map asks for it.
+
+use inject::Pending;
+use partition::Partition;
+use svm::{
+    ExitCode,
+    permissions::{MsrAccess, msrpm_position},
+};
+use vcpu::{AuxiliarySlot, Vcpu};
+use x86_64::registers::{model_specific::EferFlags, rflags::RFlags};
+
+use crate::{Nested, NestedError, permissions::intercepts, route::Routed, svm_insn::read};
+
+/// Whose an exit of the guest's guest is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// The guest's: it asked to be told of it.
+    Guest,
+    /// This hypervisor's, which answers it so.
+    Here(Answer),
+    /// Nobody's: no block this hypervisor builds should have taken it.
+    Nobody,
+}
+
+/// How this hypervisor answers an exit of the guest's guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Nothing: the exit is answered by having happened.
+    Nothing,
+    /// `CPUID`, answered as the guest is answered.
+    Cpuid,
+    /// A model-specific register access, answered as described above.
+    Msr,
+    /// `VMMCALL`, which may be one of this hypervisor's own hypercalls.
+    Hypercall,
+    /// `HLT`.
+    Halt,
+    /// One of the extension's instructions, carried out against the guest's
+    /// guest.
+    Instruction,
+    /// A nested page fault, answered as the guest's own are: the guest's
+    /// guest runs on the guest's memory.
+    PageFault,
+    /// A shutdown, which shuts the guest's processor down.
+    Shutdown,
+}
+
+impl Nested {
+    /// Whose the exit of the guest's guest in `slot`, routed `routed`, is.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError`] if the guest's permission map could not be read.
+    pub fn answer(
+        &self,
+        vcpu: &Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        routed: Routed,
+    ) -> Result<Owed, NestedError> {
+        let reflects = |code| self.slots.slot(slot).route().reflects(code);
+        let answer = match routed {
+            Routed::Reflect => return Ok(Owed::Guest),
+            Routed::Handle(ExitCode::INTR | ExitCode::NMI) => Answer::Nothing,
+            Routed::Handle(ExitCode::CPUID) => Answer::Cpuid,
+            Routed::Handle(ExitCode::SHUTDOWN) => Answer::Shutdown,
+            Routed::Decide(ExitCode::NPF) => Answer::PageFault,
+            Routed::Decide(ExitCode::MSR) if self.msr_reflects(vcpu, partition, slot)? => {
+                return Ok(Owed::Guest);
+            }
+            Routed::Decide(ExitCode::MSR) => Answer::Msr,
+            Routed::Decide(code) if reflects(code) => return Ok(Owed::Guest),
+            Routed::Decide(ExitCode::HLT) => Answer::Halt,
+            Routed::Decide(ExitCode::VMMCALL) => Answer::Hypercall,
+            Routed::Decide(
+                ExitCode::INVLPGA
+                | ExitCode::VMLOAD
+                | ExitCode::VMSAVE
+                | ExitCode::STGI
+                | ExitCode::CLGI
+                | ExitCode::SKINIT,
+            ) => Answer::Instruction,
+            Routed::Handle(_) | Routed::Decide(_) => return Ok(Owed::Nobody),
+        };
+        Ok(Owed::Here(answer))
+    }
+
+    /// Whether the guest asked to be told of the register access its guest
+    /// in `slot` exited on.
+    ///
+    /// Not where the guest's block does not intercept register accesses at
+    /// all. Where it does, a register its map cannot describe is intercepted
+    /// always; one this hypervisor does not intercept for the guest exited
+    /// only because the guest's map asked for it; and for the rest the guest's
+    /// map is consulted as it stands, as the processor consults it.
+    fn msr_reflects(
+        &self,
+        vcpu: &Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+    ) -> Result<bool, NestedError> {
+        let held = self.slots.slot(slot);
+        if !held.route().reflects(ExitCode::MSR) {
+            return Ok(false);
+        }
+        let msr = low(vcpu.registers().rcx);
+        let access = MsrAccess::from_exit_info(vcpu.control().exit_info_1);
+        let (Some(true), Some(position)) =
+            (intercepts(self.l0_msrs, msr, access), msrpm_position(msr))
+        else {
+            return Ok(true);
+        };
+        let bit = match access {
+            MsrAccess::Read => position.read,
+            MsrAccess::Write => position.write,
+        };
+        let mut byte = [0];
+        read(partition, held.msrpm12() + bit.byte as u64, &mut byte)?;
+        Ok(byte[0] & bit.mask() != 0)
+    }
+
+    /// Whether a guest's guest that halted has a reason to run again, or the
+    /// guest one to be told of: something the guest is owed itself, which
+    /// would end its guest's run; an event of the guest's guest's own to be
+    /// delivered; or the interrupt the guest requested for its guest, where
+    /// its guest would take it now.
+    #[must_use]
+    pub fn inner_wakeable(&self, vcpu: &Vcpu, pending: &Pending, slot: AuxiliarySlot) -> bool {
+        let held = self.slots.slot(slot);
+        let control = vcpu.control();
+        let interrupts = control.interrupt_control;
+        let requested = interrupts.virtual_irq_pending()
+            && held.gif()
+            && RFlags::from_bits_retain(vcpu.save().rflags).contains(RFlags::INTERRUPT_FLAG)
+            && (interrupts.ignore_virtual_tpr()
+                || interrupts.virtual_priority() > interrupts.virtual_tpr());
+        self.owed_to_guest(vcpu, pending).is_some()
+            || control.event_injection.valid()
+            || held.has_interrupted()
+            || requested
+    }
+
+    /// The extended feature register the guest's guest reads, given the one
+    /// it runs with — its own enable bit in place of the one the processor
+    /// insists on — or `None` while the guest itself runs.
+    #[must_use]
+    pub fn inner_efer(&self, running: u64) -> Option<u64> {
+        let slot = self.inner()?;
+        Some(if self.slots.slot(slot).svme() {
+            running | SVME
+        } else {
+            running & !SVME
+        })
+    }
+
+    /// Records the enable bit of the guest's guest's write of its extended
+    /// feature register, and answers whether the guest's guest is the one
+    /// running.
+    ///
+    /// Clearing the bit while running as a guest is something no processor
+    /// defines; what is kept is what the guest's guest reads back, and its
+    /// own instructions of the extension are invalid opcodes while it is
+    /// clear.
+    pub fn write_inner_efer(&mut self, value: u64) -> bool {
+        let Some(slot) = self.inner() else {
+            return false;
+        };
+        self.slots.slot_mut(slot).set_svme(value & SVME != 0);
+        true
+    }
+}
+
+/// The low half of a register, which is the whole of a register index.
+fn low(value: u64) -> u32 {
+    let [a, b, c, d, ..] = value.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+/// The extended feature register's enable bit for the extension.
+const SVME: u64 = EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits();

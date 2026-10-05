@@ -3,6 +3,7 @@
 use descriptors::Vector;
 use emulate::EmulateError;
 use log::error;
+use partition::{Addressing, Partition};
 use svm::Event;
 use vcpu::{Flow, Vcpu};
 
@@ -30,6 +31,15 @@ impl Completion {
             debug_trap(vcpu, deliver);
         }
     }
+}
+
+/// The completion of the instruction the guest that exited is at, out of the
+/// exit or a full decode of the instruction through `partition`.
+pub(crate) fn completion(vcpu: &Vcpu, partition: &Partition) -> Result<Completion, EmulateError> {
+    let addressing = Addressing::from_vcpu(vcpu);
+    partition.with_memory(addressing, |guest| {
+        emulate::next_rip(vcpu, guest).map(|next_rip| Completion::new(vcpu, next_rip))
+    })
 }
 
 /// Delivers a known architectural fault; emulator failures stop with a

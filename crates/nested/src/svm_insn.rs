@@ -44,9 +44,10 @@ use partition::Partition;
 use svm::{
     CleanBits, Event, SaveArea, Vmcb,
     exit::NestedPageFault,
+    intercept::TlbControl,
     save::{VMLOAD_SET, copy_vmload_set},
 };
-use vcpu::{BlockId, Vcpu};
+use vcpu::{AuxiliarySlot, BlockId, Vcpu};
 use x86_64::{PhysAddr, registers::control::Cr0Flags};
 
 use crate::{Nested, NestedError};
@@ -110,6 +111,9 @@ impl Nested {
         partition: &Partition,
         instruction: Instruction,
     ) -> Result<Performed, NestedError> {
+        if let Some(slot) = self.inner() {
+            return self.execute_inner(vcpu, partition, slot, instruction);
+        }
         // Never offered, so an invalid opcode whatever else holds — as it is on
         // a processor that does not have it.
         if instruction == Instruction::Skinit {
@@ -148,6 +152,82 @@ impl Nested {
             Instruction::Skinit => return Ok(Performed::Raised(invalid_opcode())),
         }
         Ok(Performed::Completed)
+    }
+
+    /// Performs one of the extension's instructions the guest's guest in
+    /// `slot` executed and the guest left to it.
+    ///
+    /// On a machine of the guest's own those would reach the machine, which a
+    /// guest's guest must never do, so each is carried out the one way that
+    /// keeps it inside the guest's guest: `VMLOAD` and `VMSAVE` as the
+    /// processor's own virtualization of them would, on the guest's memory —
+    /// which is its guest's — and the registers both levels share; `STGI` and
+    /// `CLGI` on a global interrupt flag of the guest's guest's own, which
+    /// holds back the interrupt the guest requests for it; `INVLPGA` as a
+    /// discard of every translation of the guest's guest, which is all an
+    /// invalidation it names can reach. Each is an invalid opcode where the
+    /// guest's guest has not enabled the extension or is outside protected
+    /// mode, and the measured launch always is.
+    fn execute_inner(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        instruction: Instruction,
+    ) -> Result<Performed, NestedError> {
+        let protected =
+            Cr0Flags::from_bits_retain(vcpu.save().cr0).contains(Cr0Flags::PROTECTED_MODE_ENABLE);
+        if !self.slots.slot(slot).svme() || !protected {
+            return Ok(Performed::Raised(invalid_opcode()));
+        }
+        match instruction {
+            Instruction::Vmload(address) | Instruction::Vmsave(address) => {
+                let block = match control_block(address) {
+                    Ok(block) => block,
+                    Err(fault) => return Ok(Performed::Raised(fault)),
+                };
+                if matches!(instruction, Instruction::Vmload(_)) {
+                    vmload(vcpu, partition, block)?;
+                } else {
+                    vmsave(vcpu, partition, block)?;
+                }
+            }
+            Instruction::Stgi => self.set_inner_gif(vcpu, slot, true),
+            Instruction::Clgi => self.set_inner_gif(vcpu, slot, false),
+            Instruction::Invlpga { .. } => {
+                vcpu.flush_block(self.slots.slot(slot).block(), TlbControl::FlushGuest);
+            }
+            // A `VMRUN` of the guest's guest is always the guest's to answer:
+            // no block runs without intercepting it. The measured launch is
+            // never offered.
+            Instruction::Vmrun { .. } | Instruction::Skinit => {
+                return Ok(Performed::Raised(invalid_opcode()));
+            }
+        }
+        Ok(Performed::Completed)
+    }
+
+    /// Sets or clears the global interrupt flag of the guest's guest in
+    /// `slot`.
+    ///
+    /// The processor delivers the interrupt the guest requests for its guest
+    /// whatever that flag says, so while it is clear the request is held back
+    /// out of the block, and put back when it is set.
+    fn set_inner_gif(&mut self, vcpu: &mut Vcpu, slot: AuxiliarySlot, gif: bool) {
+        let held = self.slots.slot_mut(slot);
+        if held.gif() == gif {
+            return;
+        }
+        held.set_gif(gif);
+        let interrupts = vcpu.control().interrupt_control;
+        let release = gif && held.parked();
+        let park = !gif && interrupts.virtual_irq_pending();
+        if !release && !park {
+            return;
+        }
+        held.set_parked(park);
+        vcpu.control_mut().interrupt_control = interrupts.with_virtual_irq_pending(release);
+        vcpu.soil(CleanBits::INTERRUPT);
     }
 
     /// The guest's global interrupt flag.

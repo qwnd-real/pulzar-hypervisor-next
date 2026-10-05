@@ -22,6 +22,26 @@ use crate::{
     instruction::{self, Completion},
 };
 
+/// Answers the instruction of the extension the guest exited with `code` on,
+/// with the guest past the firmware's hand-over of the machine where `handed`
+/// says so.
+pub(crate) fn exit(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    nested: &mut Nested,
+    code: ExitCode,
+    handed: bool,
+    deliver: &mut impl Deliver,
+) -> Flow {
+    let bare = match code {
+        ExitCode::STGI => Instruction::Stgi,
+        ExitCode::CLGI => Instruction::Clgi,
+        ExitCode::SKINIT => Instruction::Skinit,
+        _ => return operand(vcpu, partition, nested, code, handed, deliver),
+    };
+    self::bare(vcpu, partition, nested, bare, deliver)
+}
+
 /// Answers an instruction of the extension that names an address in the
 /// accumulator: a control block, or for `INVLPGA` a page — for `VMRUN` with
 /// the guest past the firmware's hand-over of the machine where `handed` says
@@ -30,7 +50,7 @@ use crate::{
 /// The instruction is decoded rather than taken from the exit code, because
 /// how much of the accumulator its operand is depends on its address size, and
 /// nothing in the exit says which that was.
-pub(crate) fn operand(
+fn operand(
     vcpu: &mut Vcpu,
     partition: &Partition,
     nested: &mut Nested,
@@ -66,20 +86,17 @@ pub(crate) fn operand(
 }
 
 /// Answers an instruction of the extension that names no operand at all.
-pub(crate) fn bare(
+fn bare(
     vcpu: &mut Vcpu,
     partition: &Partition,
     nested: &mut Nested,
     instruction: Instruction,
     deliver: &mut impl Deliver,
 ) -> Flow {
-    let addressing = Addressing::from_vcpu(vcpu);
-    let next_rip = match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
-        Ok(next_rip) => next_rip,
-        Err(error) => return crate::instruction::failed(vcpu, error, deliver),
-    };
-    let completed = Completion::new(vcpu, next_rip);
-    perform(vcpu, partition, nested, instruction, completed, deliver)
+    match instruction::completion(vcpu, partition) {
+        Ok(completed) => perform(vcpu, partition, nested, instruction, completed, deliver),
+        Err(error) => instruction::failed(vcpu, error, deliver),
+    }
 }
 
 /// Has [`nested`] perform `instruction`, and leaves the guest wherever that

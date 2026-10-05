@@ -86,7 +86,7 @@ use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
-use nested::{Nested, svm_insn::Instruction};
+use nested::Nested;
 use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, Event, ExitCode};
@@ -230,7 +230,13 @@ impl Exits {
                         if let Some(nested) = self.nested.as_mut()
                             && let Some(slot) = nested.inner()
                         {
-                            let flow = inner::exit(nested, slot, vcpu, self.partition);
+                            let guest = inner::Guest {
+                                partition: self.partition,
+                                pending: &mut self.interrupts,
+                                virtualization: &mut self.virtualization,
+                                mtrrs: &mut self.mtrrs,
+                            };
+                            let flow = inner::exit(nested, slot, vcpu, guest);
                             if flow == Flow::Leave {
                                 self.left = Left::Stopped;
                             }
@@ -424,33 +430,22 @@ impl Exits {
         let Some(nested) = &mut self.nested else {
             return hidden_svm::refuse(vcpu, &mut self.interrupts);
         };
-        let bare = match code {
-            ExitCode::STGI => Instruction::Stgi,
-            ExitCode::CLGI => Instruction::Clgi,
-            ExitCode::SKINIT => Instruction::Skinit,
-            _ => {
-                // Every processor but the one the guest was entered on joins it
-                // after the hand-over, and has no firmware stage of its own.
-                let handed = self.firmware.as_ref().is_none_or(Firmware::past_handover);
-                return extension::operand(
-                    vcpu,
-                    self.partition,
-                    nested,
-                    code,
-                    handed,
-                    &mut self.interrupts,
-                );
-            }
-        };
-        extension::bare(vcpu, self.partition, nested, bare, &mut self.interrupts)
+        // Every processor but the one the guest was entered on joins it after
+        // the hand-over, and has no firmware stage of its own.
+        let handed = self.firmware.as_ref().is_none_or(Firmware::past_handover);
+        extension::exit(
+            vcpu,
+            self.partition,
+            nested,
+            code,
+            handed,
+            &mut self.interrupts,
+        )
     }
 
     /// Computes the complete instruction length before any emulated effects.
     fn instruction(&mut self, vcpu: &mut Vcpu, code: ExitCode) -> Flow {
-        let addressing = Addressing::from_vcpu(vcpu);
-        let completed = match self.partition.with_memory(addressing, |guest| {
-            emulate::next_rip(vcpu, guest).map(|next_rip| Completion::new(vcpu, next_rip))
-        }) {
+        let completed = match instruction::completion(vcpu, self.partition) {
             Ok(completed) => completed,
             Err(error) => return instruction::failed(vcpu, error, &mut self.interrupts),
         };
@@ -665,12 +660,6 @@ impl Exits {
     /// for: coming back to it would halt twice for one request, and every wake
     /// would find the same instruction and do it again.
     ///
-    /// Said to be away for the whole of the wait, and that is not decoration:
-    /// a processor delivering into this controller only rings the doorbell for
-    /// one that has stopped watching, and without the flag it would leave a
-    /// request bit in a controller whose processor is asleep and set nothing to
-    /// wake it.
-    ///
     /// The running bit was withdrawn by [`Exits::exit`] and is not withdrawn
     /// again here. That withdrawal is the half the park protocol pairs with the
     /// rescan below: it precedes it on this processor in program order, nothing
@@ -683,15 +672,7 @@ impl Exits {
     fn halted(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
         completed.apply(vcpu, &mut self.interrupts);
         let vcpu = &*vcpu;
-        if self.wakeable(vcpu) {
-            return Flow::Resume;
-        }
-        let _ = vlapic::set_away(true);
-        trace!("exits: the guest halted with nothing to take; waiting for something to give it");
-        while !self.wakeable(vcpu) {
-            descriptors::wait_until(|| self.wakeable(vcpu));
-        }
-        let _ = vlapic::set_away(false);
+        park(|| self.wakeable(vcpu));
         Flow::Resume
     }
 
@@ -785,6 +766,26 @@ impl Exits {
         control.interrupt_control = control.interrupt_control.with_virtual_tpr(class);
         vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
     }
+}
+
+/// Waits, halted, until `wakeable` says there is something to re-enter the
+/// guest for.
+///
+/// Said to be away for the whole of the wait, and that is not decoration: a
+/// processor delivering into this processor's controller only rings the
+/// doorbell for one that has stopped watching, and without the flag it would
+/// leave a request bit in a controller whose processor is asleep and set
+/// nothing to wake it.
+fn park(wakeable: impl Fn() -> bool) {
+    if wakeable() {
+        return;
+    }
+    let _ = vlapic::set_away(true);
+    trace!("exits: the guest halted with nothing to take; waiting for something to give it");
+    while !wakeable() {
+        descriptors::wait_until(&wakeable);
+    }
+    let _ = vlapic::set_away(false);
 }
 
 /// Which authority delivers this processor's interrupts for the run about to

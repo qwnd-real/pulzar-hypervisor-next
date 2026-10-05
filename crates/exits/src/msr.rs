@@ -72,7 +72,7 @@
 use log::{error, trace};
 use nested::{
     Nested,
-    virtual_svm::{self, Register, VirtualSvm},
+    virtual_svm::{self, Register},
 };
 use svm::{
     CleanBits, Event,
@@ -83,7 +83,7 @@ use svm::{
     },
     permissions::{MsrAccess, msrpm_position},
 };
-use vcpu::{Flow, Vcpu};
+use vcpu::{BlockId, Flow, Vcpu};
 use x86_64::registers::{control::Cr0Flags, model_specific::EferFlags};
 
 use crate::{
@@ -185,7 +185,7 @@ impl Virtualization {
         };
         let answered = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
             MsrAccess::Read => {
-                let value = self.read(vcpu, register, nested.as_deref().map(Nested::svm));
+                let value = self.read(vcpu, register, nested.as_deref());
                 answer(vcpu, value);
                 Ok(())
             }
@@ -203,12 +203,19 @@ impl Virtualization {
     /// What the guest reads from one of them.
     ///
     /// None of the five can fault a read. Three are the emulated answer and
-    /// nothing else — the guest's copies in `svm` where it may run guests of
-    /// its own, this type's where it may not; the other two are the guest's
-    /// own registers out of its save area, the extended feature register
-    /// with its enable bit replaced by the guest's own copy of it.
-    fn read(self, vcpu: &Vcpu, register: Hidden, svm: Option<&VirtualSvm>) -> u64 {
-        match (register, svm) {
+    /// nothing else — the guest's copies in `nested` where it may run guests
+    /// of its own, this type's where it may not; the other two are the
+    /// guest's own registers out of its save area, the extended feature
+    /// register with its enable bit replaced by the guest's own copy of it —
+    /// or by its guest's, where its guest is the one reading.
+    fn read(self, vcpu: &Vcpu, register: Hidden, nested: Option<&Nested>) -> u64 {
+        if let (Hidden::Efer, Some(efer)) = (
+            register,
+            nested.and_then(|nested| nested.inner_efer(vcpu.save().efer)),
+        ) {
+            return efer;
+        }
+        match (register, nested.map(Nested::svm)) {
             (Hidden::VmCr, Some(svm)) => svm.read(Register::VmCr),
             (Hidden::VmCr, None) => self.vm_cr.into_bits(),
             (Hidden::Key, Some(svm)) => svm.read(Register::Key),
@@ -304,9 +311,14 @@ impl Virtualization {
             return Err(Fault);
         }
         // Last, because the guest's copy of the enable bit is the one thing
-        // here that is stored as well as judged.
+        // here that is stored as well as judged. A guest's guest writing it
+        // changes only what it reads back.
         match nested {
-            Some(nested) => nested.write_efer(vcpu, value)?,
+            Some(nested) => {
+                if !nested.write_inner_efer(value) {
+                    nested.write_efer(vcpu, value)?;
+                }
+            }
             None if value & SVME != 0 && self.vm_cr.svm_disabled() => return Err(Fault),
             None => {}
         }
@@ -407,9 +419,14 @@ fn timestamp(
 }
 
 /// What the guest reads from one of its timestamp registers.
+///
+/// The counter is read through the offset of the block that exited: a guest's
+/// guest counts from its guest's counter, plus what the guest added for it.
+/// The adjustment register is the guest's whichever level reads it, as on a
+/// machine of the guest's own its guest reads the one register there is.
 fn read_timestamp(vcpu: &Vcpu, register: Timestamp) -> Result<u64, TimestampError> {
     match register {
-        Timestamp::Counter => Ok(vcpu.guest_timestamp()),
+        Timestamp::Counter => Ok(processor::timestamp().wrapping_add(vcpu.control().tsc_offset)),
         Timestamp::Adjust if processor::features().contains(processor::Features::TSC_ADJUST) => {
             Ok(vcpu.tsc_adjust())
         }
@@ -418,20 +435,35 @@ fn read_timestamp(vcpu: &Vcpu, register: Timestamp) -> Result<u64, TimestampErro
 }
 
 /// What a guest write to one of its timestamp registers does.
+///
+/// Either register is the guest's own, whichever level writes it: on a
+/// machine of the guest's own there is one counter, and its guest's is that
+/// counter plus the offset the guest gave it. So a guest's guest writing the
+/// counter moves the guest's by what makes its own read what it wrote, and the
+/// offset its block runs with is then the guest's new one plus the guest's
+/// unchanged addition.
 fn write_timestamp(vcpu: &mut Vcpu, register: Timestamp, value: u64) -> Result<(), TimestampError> {
+    // What the guest added for its guest, or nothing where the guest wrote.
+    let added = vcpu.control().tsc_offset.wrapping_sub(vcpu.tsc_offset());
     match register {
         Timestamp::Counter => {
             let old_offset = vcpu.tsc_offset();
-            let new_offset = offset_for_timestamp(value, processor::timestamp());
+            let new_offset =
+                offset_for_timestamp(value.wrapping_sub(added), processor::timestamp());
             let adjustment = offset_adjustment(old_offset, new_offset);
-            rebase_timestamp(vcpu, new_offset, vcpu.tsc_adjust().wrapping_add(adjustment))
+            rebase_timestamp(vcpu, new_offset, vcpu.tsc_adjust().wrapping_add(adjustment))?;
         }
         Timestamp::Adjust if processor::features().contains(processor::Features::TSC_ADJUST) => {
             let adjustment = offset_adjustment(vcpu.tsc_adjust(), value);
-            rebase_timestamp(vcpu, vcpu.tsc_offset().wrapping_add(adjustment), value)
+            rebase_timestamp(vcpu, vcpu.tsc_offset().wrapping_add(adjustment), value)?;
         }
-        Timestamp::Adjust | Timestamp::Ratio => Err(TimestampError::Fault),
+        Timestamp::Adjust | Timestamp::Ratio => return Err(TimestampError::Fault),
     }
+    if vcpu.selected() != BlockId::Primary {
+        vcpu.control_mut().tsc_offset = vcpu.tsc_offset().wrapping_add(added);
+        vcpu.soil(CleanBits::INTERCEPTS);
+    }
+    Ok(())
 }
 
 /// Publishes one timestamp-offset change after preserving any armed deadline.

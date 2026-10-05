@@ -8,42 +8,169 @@
 //! start, decided before anything else is done for it: the route the guest's
 //! guest's block was built with says whether the exit is the guest's to be
 //! told of, this hypervisor's to answer, or one that needs a closer look.
+//!
+//! # Answered here, raised there
+//!
+//! What this hypervisor answers it answers with the same code that answers the
+//! guest — a register out of the same model, an instruction stepped over by
+//! the same decoder — but an exception that raises is the guest's guest's,
+//! which the guest may be intercepting. So it is held until the answer is
+//! done and then raised in the guest's guest, which may end the guest's run
+//! instead.
 
-use log::error;
-use nested::{Nested, reflect::ExitInfo, route::Routed};
+use descriptors::Vector;
+use inject::Pending;
+use log::{error, trace};
+use nested::{
+    Nested, NestedError,
+    handle::{Answer, Owed},
+    reflect::ExitInfo,
+    route::Routed,
+};
 use partition::Partition;
+use svm::{Event, ExitCode};
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
+
+use crate::{
+    cpuid,
+    deliver::Deliver,
+    extension, hypercall,
+    instruction::{self, Completion},
+    msr::Virtualization,
+    mtrr::Mtrrs,
+    npf, park,
+};
+
+/// What of the guest's own an exit of its guest may need answering.
+pub(crate) struct Guest<'a> {
+    /// The guest, across every processor it runs on.
+    pub(crate) partition: &'static Partition,
+    /// The guest's own pending events.
+    pub(crate) pending: &'a mut Pending,
+    /// The guest's registers of the extension, where it may not use it.
+    pub(crate) virtualization: &'a mut Virtualization,
+    /// The guest's memory-type ranges.
+    pub(crate) mtrrs: &'a mut Mtrrs,
+}
 
 /// Answers one exit of the guest's guest running in `slot`.
 pub(crate) fn exit(
     nested: &mut Nested,
     slot: AuxiliarySlot,
     vcpu: &mut Vcpu,
-    partition: &Partition,
+    mut guest: Guest<'_>,
 ) -> Flow {
     // First, as for any exit: a change to the guest's memory waits for every
     // processor inside the guest at any level, and this one has left.
-    partition.after_exit();
+    guest.partition.after_exit();
     let code = vcpu.control().exit_code;
     let routed = nested.route(slot, code);
-    match routed {
-        Routed::Reflect => {
-            let exit = ExitInfo::reported(vcpu.control());
-            match nested.reflect(vcpu, partition, slot, exit) {
-                // The guest is entered next, as after any exit of its own,
-                // and takes whatever it is owed on the way in.
-                Ok(()) => Flow::Resume,
-                Err(error) => {
-                    error!(
-                        "exits: the guest's guest's {code:?} could not be handed to the guest: {error}"
-                    );
-                    Flow::Leave
-                }
-            }
-        }
-        Routed::Handle(_) | Routed::Decide(_) => {
-            error!("exits: nothing answers the guest's guest's {code:?}, routed {routed:?}");
+    match answer(nested, slot, vcpu, &mut guest, code, routed) {
+        Ok(flow) => flow,
+        Err(error) => {
+            error!("exits: the guest's guest's {code:?} could not be answered: {error}");
             Flow::Leave
         }
+    }
+}
+
+/// Answers the exit reporting `code`, routed `routed`.
+fn answer(
+    nested: &mut Nested,
+    slot: AuxiliarySlot,
+    vcpu: &mut Vcpu,
+    guest: &mut Guest<'_>,
+    code: ExitCode,
+    routed: Routed,
+) -> Result<Flow, NestedError> {
+    let partition = guest.partition;
+    let answer = match nested.answer(vcpu, partition, slot, routed)? {
+        Owed::Guest => {
+            // The guest is entered next, as after any exit of its own, and
+            // takes whatever it is owed on the way in.
+            nested.reflect(vcpu, partition, slot, ExitInfo::reported(vcpu.control()))?;
+            return Ok(Flow::Resume);
+        }
+        Owed::Nobody => {
+            error!("exits: nothing answers the guest's guest's {code:?}, routed {routed:?}");
+            return Ok(Flow::Leave);
+        }
+        Owed::Here(answer) => answer,
+    };
+    nested.harvest(vcpu, partition, slot)?;
+    let mut raised = Raised(None);
+    let flow = match answer {
+        Answer::Nothing => Flow::Resume,
+        // The halt is stepped over first, because the wait below is what it
+        // asked for.
+        Answer::Halt => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
+            completed.apply(vcpu, raised);
+            Flow::Resume
+        }),
+        Answer::Shutdown => {
+            trace!("exits: the guest's guest shut down, and with it the guest's processor");
+            guest.pending.shut_down();
+            Flow::Resume
+        }
+        Answer::Cpuid => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
+            cpuid::exit(vcpu, Some(nested.view()), raised, completed)
+        }),
+        Answer::Msr => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
+            guest
+                .virtualization
+                .exit(vcpu, guest.mtrrs, Some(nested), raised, completed)
+        }),
+        Answer::Hypercall => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
+            // Only this hypervisor's own: the firmware's notifications come
+            // from the guest, and nothing else of the guest's guest's is
+            // answered here, so it is the invalid opcode the instruction is
+            // where nothing intercepts it.
+            hypercall::exit(vcpu, partition, raised, completed).unwrap_or_else(|| {
+                raised.exception(vcpu, Event::exception(Vector::INVALID_OPCODE), None);
+                Flow::Resume
+            })
+        }),
+        Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, &mut raised),
+        Answer::PageFault => npf::exit(vcpu, partition, None, &mut raised),
+    };
+    if let Some((event, address)) = raised.0 {
+        nested.raise_inner(vcpu, partition, guest.pending, slot, event, address)?;
+    }
+    if flow == Flow::Resume && answer == Answer::Halt && nested.inner() == Some(slot) {
+        let pending = &*guest.pending;
+        let vcpu = &*vcpu;
+        park(|| {
+            nested.inner_wakeable(vcpu, pending, slot)
+                || pending.shutdown()
+                || !vlapic::running().unwrap_or(true)
+        });
+    }
+    Ok(flow)
+}
+
+/// Answers the instruction the guest's guest is at with `answer`, once where
+/// it completes is known.
+fn completed(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    raised: &mut Raised,
+    answer: impl FnOnce(&mut Vcpu, &mut Raised, Completion) -> Flow,
+) -> Flow {
+    match instruction::completion(vcpu, partition) {
+        Ok(completion) => answer(vcpu, raised, completion),
+        Err(error) => instruction::failed(vcpu, error, raised),
+    }
+}
+
+/// The exception an answer raised in the guest's guest, held until the answer
+/// is done.
+///
+/// An answer raises one at most: a fault instead of completing, or a trap
+/// after it.
+struct Raised(Option<(Event, Option<u64>)>);
+
+impl Deliver for Raised {
+    fn exception(&mut self, _: &mut Vcpu, event: Event, address: Option<u64>) {
+        self.0.get_or_insert((event, address));
     }
 }
