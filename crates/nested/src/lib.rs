@@ -26,6 +26,10 @@
 //!   remembering which block of the guest's it was built from.
 //! - [`merge`] builds one of those blocks out of the guest's.
 //! - [`permissions`] is the register permission map those blocks run with.
+//!
+//! Which of the two levels the processor is running — the guest, or one of its
+//! guests in one of the slots — is [`Nested::inner`], and it is the first
+//! thing every exit asks.
 //! - [`validate`] is every rule a control block of the guest's has to keep for
 //!   its guest to be entered.
 //!
@@ -50,7 +54,7 @@ mod vmrun;
 use memory::MemoryError;
 use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
-use svm::{CleanBits, ControlArea, intercept::Intercepts2Flags};
+use svm::{CleanBits, ControlArea, ExitCode, intercept::Intercepts2Flags};
 use thiserror::Error;
 use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Limits, Vcpu, VcpuError};
 
@@ -58,6 +62,7 @@ use crate::{
     advertise::Advertised,
     asid::AsidMap,
     permissions::MsrMap,
+    route::Routed,
     slot::{Maps, Slots},
     virtual_svm::{Fault, VirtualSvm},
 };
@@ -83,6 +88,17 @@ pub struct Nested {
     /// Every register this hypervisor answers for the guest, which no guest
     /// of the guest's may reach unless the guest asked for it to be.
     l0_msrs: &'static MsrMap,
+    /// Which level the next entry runs.
+    level: Level,
+}
+
+/// Which of the two levels of guest the processor runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    /// The guest itself, with its own block.
+    Guest,
+    /// One of the guest's guests, with the block of this slot.
+    Inner(AuxiliarySlot),
 }
 
 impl Nested {
@@ -144,7 +160,40 @@ impl Nested {
             slots: Slots::create(vcpu, frames, window)?,
             window,
             l0_msrs,
+            level: Level::Guest,
         })
+    }
+
+    /// Which level the next entry runs.
+    #[must_use]
+    pub const fn level(&self) -> Level {
+        self.level
+    }
+
+    /// The slot whose block the processor runs the guest's guest with, or
+    /// `None` while it runs the guest itself.
+    ///
+    /// Asked first by every exit, because an exit of the guest's guest is
+    /// answered by a different path from start to finish.
+    #[must_use]
+    pub const fn inner(&self) -> Option<AuxiliarySlot> {
+        match self.level {
+            Level::Guest => None,
+            Level::Inner(slot) => Some(slot),
+        }
+    }
+
+    /// What an exit reporting `code` from the guest's guest in `slot` is
+    /// owed, decided by the route its block was built with and before any
+    /// other work for the exit.
+    #[must_use]
+    #[expect(
+        clippy::inline_always,
+        reason = "taken on every exit of a guest's guest, in the exit loop's own frame"
+    )]
+    #[inline(always)]
+    pub fn route(&self, slot: AuxiliarySlot, code: ExitCode) -> Routed {
+        route::route(self.slots.slot(slot).route(), code)
     }
 
     /// The permission maps the guest's guest whose block has `control` runs

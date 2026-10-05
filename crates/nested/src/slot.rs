@@ -35,7 +35,7 @@ use paging::{DirectMap, Frames};
 use partition::Partition;
 use svm::{
     CleanBits, ControlArea, PAGE_BYTES, Vmcb,
-    intercept::Intercepts1,
+    intercept::{InterceptBitmap, Intercepts1},
     permissions::{IOPM_BYTES, MAP_ALIGN},
 };
 use vcpu::{AUXILIARY_BLOCKS, AuxiliarySlot, BlockId, Vcpu};
@@ -44,6 +44,7 @@ use x86_64::PhysAddr;
 use crate::{
     NestedError,
     permissions::{MsrMap, compose},
+    route::{self, Inputs, Route},
     svm_insn::{described, read},
 };
 
@@ -63,6 +64,8 @@ pub struct Slots {
 /// guest's it was last built from.
 #[derive(Clone, Copy, Debug)]
 pub struct Slot {
+    /// How the guest's guest's exits are routed, read at every exit it takes.
+    route: Route,
     block: BlockId,
     vmcb12: Option<Vmcb12>,
     /// The register permission map the block runs with.
@@ -108,6 +111,7 @@ impl Slots {
         window: DirectMap,
     ) -> Result<Self, NestedError> {
         let mut slots = [Slot {
+            route: route::compose(InterceptBitmap::EMPTY, Inputs::empty()).route,
             block: BlockId::Primary,
             vmcb12: None,
             msrpm: PhysAddr::zero(),
@@ -180,6 +184,18 @@ impl Slot {
     #[must_use]
     pub const fn block(&self) -> BlockId {
         self.block
+    }
+
+    /// How the guest's guest's exits are routed.
+    #[must_use]
+    pub const fn route(&self) -> &Route {
+        &self.route
+    }
+
+    /// Routes the guest's guest's exits by `route` from here on, as its block
+    /// was built.
+    pub const fn set_route(&mut self, route: Route) {
+        self.route = route;
     }
 
     /// The block of the guest's this slot was last built from.

@@ -73,6 +73,7 @@ mod extension;
 mod firmware;
 mod hidden_svm;
 mod hypercall;
+mod inner;
 mod instruction;
 mod msr;
 pub mod mtrr;
@@ -221,7 +222,22 @@ impl Exits {
             unsafe {
                 vcpu.run(|vcpu, phase| match phase {
                     RunPhase::Enter => self.enter(vcpu),
-                    RunPhase::Exit => self.exit(vcpu),
+                    // Decided here rather than inside `exit`, because an exit of
+                    // the guest's guest owes nothing to anything that path does
+                    // first, and not even its frame is worth setting up for it.
+                    RunPhase::Exit => {
+                        if let Some(nested) = self.nested.as_mut()
+                            && let Some(slot) = nested.inner()
+                        {
+                            let flow = inner::exit(nested, slot, vcpu, self.partition);
+                            if flow == Flow::Leave {
+                                self.left = Left::Stopped;
+                            }
+                            flow
+                        } else {
+                            self.exit(vcpu)
+                        }
+                    }
                 })
             }?;
             if self.left == Left::Stopped {
