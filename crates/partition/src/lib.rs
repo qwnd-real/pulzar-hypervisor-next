@@ -47,7 +47,7 @@ use log::{error, info};
 /// [`Partition::with_memory`] needs and what a caller reads out of a virtual
 /// processor before borrowing one.
 pub use memory::Addressing;
-use memory::{Linear, Physical};
+use memory::{Composed, Linear, NestedTables, Physical, Viewed};
 use npt::{
     Answered, Change, Exposure, Npt, NptError, Outcome, RegionTag,
     nested::{Composer, RootKey, RootRef, Shadowed},
@@ -232,6 +232,12 @@ impl Partition {
     /// decisions being independent allows, and decoding an instruction to
     /// dispatch into nothing would report the wrong thing about it.
     ///
+    /// The instruction is the running guest's, and `gpa` an address of what
+    /// it calls physical: the guest's own, or where `nested` names the
+    /// guest's tables for a guest of its own that is running, that guest's —
+    /// whose instruction is decoded and performed through those tables, and
+    /// whose access reaches the device where the guest's tables send it.
+    ///
     /// # Errors
     ///
     /// [`EmulateError::NoDevice`] if nothing answers for that region, or
@@ -242,6 +248,7 @@ impl Partition {
         tag: RegionTag,
         gpa: PhysAddr,
         cause: NestedPageFault,
+        nested: Option<NestedTables>,
     ) -> Result<Performed, EmulateError> {
         let devices = self.devices.read();
         if !devices.answers(tag) {
@@ -250,8 +257,8 @@ impl Partition {
             });
         }
         let addressing = Addressing::from_vcpu(vcpu);
-        let physical = Physical::new(&self.npt, self.npt.window());
-        devices.dispatch(vcpu, Linear::new(physical, addressing), gpa, cause)
+        let running = self.running(nested);
+        devices.dispatch(vcpu, Linear::new(running, addressing), gpa, cause)
     }
 
     /// Builds the calling processor's virtual processor for this guest.
@@ -456,6 +463,31 @@ impl Partition {
     ) -> T {
         let physical = Physical::new(&self.npt, self.npt.window());
         use_memory(Linear::new(physical, addressing))
+    }
+
+    /// Borrows the memory of whichever guest is running, translated the way
+    /// that guest translates: the guest's own, or where `nested` names the
+    /// guest's tables for a guest of its own that is running, that guest's
+    /// through them.
+    ///
+    /// What decoding an instruction of the guest that exited needs, at either
+    /// level, with the same per-entry coherence as [`Partition::with_memory`].
+    pub fn with_running_memory<T>(
+        &self,
+        nested: Option<NestedTables>,
+        addressing: Addressing,
+        use_memory: impl for<'a> FnOnce(Linear<'a, Viewed<'a>>) -> T,
+    ) -> T {
+        use_memory(Linear::new(self.running(nested), addressing))
+    }
+
+    /// The physical memory of whichever guest is running, as `nested` says.
+    fn running(&self, nested: Option<NestedTables>) -> Viewed<'_> {
+        let physical = Physical::new(&self.npt, self.npt.window());
+        match nested {
+            Some(tables) => Viewed::Nested(Composed::new(physical, tables)),
+            None => Viewed::Own(physical),
+        }
     }
 
     /// Borrows this guest's memory as physical, the way the hardware behind a

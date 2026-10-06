@@ -210,11 +210,11 @@ fn emulate(
         );
         return Flow::Leave;
     };
-    match partition.dispatch(vcpu, region.tag, gpa, cause) {
+    match partition.dispatch(vcpu, region.tag, gpa, cause, None) {
         Ok(Outcome::Stepped | Outcome::Repeating) => Flow::Resume,
         Ok(Outcome::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, interrupts),
         Ok(Outcome::Faulted(fault)) => npf::raise(vcpu, fault, interrupts),
-        Err(error) => npf::unserviceable(vcpu, partition, gpa, error, interrupts),
+        Err(error) => npf::unserviceable(vcpu, partition, gpa, error, None, interrupts),
     }
 }
 

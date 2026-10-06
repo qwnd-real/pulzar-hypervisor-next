@@ -46,7 +46,7 @@ use hypercall::{
     Present, Real, RealFlags, Request, SOURCES, SourceState, Startup, Status, TimerMode, Wire,
 };
 use log::trace;
-use memory::{Linear, Written};
+use memory::{Linear, NestedTables, Viewed, Written};
 use partition::{Addressing, Partition};
 use vcpu::{Flow, Vcpu};
 use vlapic::{Acceleration, Face, Ledger, Snapshot, StartupPhase, State, Timing};
@@ -60,9 +60,14 @@ use crate::{deliver::Deliver, instruction::Completion};
 /// carries no selector of this interface, and it is not a refusal: it says the
 /// exit belongs to somebody else, and the caller goes on to whatever else in
 /// the guest issues the instruction.
+///
+/// `nested` is the guest's nested tables for its guest where that guest is
+/// the caller and runs with nested paging of the guest's, which is what the
+/// addresses it names are translated by.
 pub(crate) fn exit(
     vcpu: &mut Vcpu,
     partition: &Partition,
+    nested: Option<NestedTables>,
     deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Option<Flow> {
@@ -70,7 +75,7 @@ pub(crate) fn exit(
     let status = match hypercall::decode(command, first, second) {
         Decoded::Foreign => return None,
         Decoded::Refused(status) => status,
-        Decoded::Request(request) => serve(vcpu, partition, request),
+        Decoded::Request(request) => serve(vcpu, partition, nested, request),
     };
     // Traced rather than reported, at every level of severity, because how often
     // this happens is the guest's choice: the instruction has no privilege
@@ -84,9 +89,14 @@ pub(crate) fn exit(
 }
 
 /// Serves one validated request.
-fn serve(vcpu: &Vcpu, partition: &Partition, request: Request) -> Status {
+fn serve(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    nested: Option<NestedTables>,
+    request: Request,
+) -> Status {
     match request.command {
-        Command::APIC_DUMP => apic_dump(vcpu, partition, request),
+        Command::APIC_DUMP => apic_dump(vcpu, partition, nested, request),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than
@@ -102,10 +112,15 @@ fn serve(vcpu: &Vcpu, partition: &Partition, request: Request) -> Status {
 /// what a dump holds is as near one instant as several dozen independent reads
 /// can be, and so that nothing is being read while the nested tables are
 /// locked.
-fn apic_dump(vcpu: &Vcpu, partition: &Partition, request: Request) -> Status {
+fn apic_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    nested: Option<NestedTables>,
+    request: Request,
+) -> Status {
     let snapshot = vlapic::snapshot().ok();
     let real = real();
-    partition.with_memory(Addressing::from_vcpu(vcpu), |guest| {
+    partition.with_running_memory(nested, Addressing::from_vcpu(vcpu), |guest| {
         let buffer = Buffer {
             guest,
             at: request.buffer,
@@ -170,7 +185,7 @@ fn fill(
 /// Where a dump is being written, and how a section gets there.
 struct Buffer<'a> {
     /// The calling guest's memory, at the addresses that guest itself uses.
-    guest: Linear<'a>,
+    guest: Linear<'a, Viewed<'a>>,
     /// Where in it the dump goes.
     at: u64,
 }

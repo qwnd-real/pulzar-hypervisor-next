@@ -67,7 +67,7 @@ use thiserror::Error;
 pub use crate::{
     access::Access,
     addressing::{Addressing, Mode, Segment},
-    composed::{Composed, GuestPhysical},
+    composed::{Composed, GuestPhysical, Viewed},
     linear::Linear,
     physical::{Physical, Written},
     walk::nested::{NestedLeaf, NestedTables, Remembered, Walked, walk_nested},

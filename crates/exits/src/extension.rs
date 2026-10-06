@@ -8,6 +8,7 @@
 
 use emulate::{EmulateError, Extension, Operation};
 use log::error;
+use memory::NestedTables;
 use nested::{
     Nested,
     svm_insn::{Instruction, Performed},
@@ -58,7 +59,7 @@ fn operand(
     handed: bool,
     deliver: &mut impl Deliver,
 ) -> Flow {
-    let decoded = match decode(vcpu, partition) {
+    let decoded = match decode(vcpu, partition, nested.running()) {
         Ok(decoded) => decoded,
         Err(error) => return instruction::failed(vcpu, error, deliver),
     };
@@ -97,7 +98,7 @@ fn bare(
     instruction: Instruction,
     deliver: &mut impl Deliver,
 ) -> Flow {
-    match instruction::completion(vcpu, partition) {
+    match instruction::completion(vcpu, partition, nested.running()) {
         Ok(completed) => perform(vcpu, partition, nested, instruction, completed, deliver),
         Err(error) => instruction::failed(vcpu, error, deliver),
     }
@@ -139,7 +140,7 @@ pub(crate) fn unreached(
     if !nested.runs_vmload(vcpu) {
         return None;
     }
-    let decoded = decode(vcpu, partition).ok()??;
+    let decoded = decode(vcpu, partition, None).ok()??;
     let load = match decoded.operation {
         Operation::Vmload => true,
         Operation::Vmsave => false,
@@ -150,11 +151,17 @@ pub(crate) fn unreached(
     Some(performed_as(vcpu, performed, completed, deliver))
 }
 
-/// The instruction at the guest's instruction pointer, if it is one of the
-/// extension's that names a control block.
-fn decode(vcpu: &Vcpu, partition: &Partition) -> Result<Option<Extension>, EmulateError> {
+/// The instruction at the instruction pointer of the guest that exited, if it
+/// is one of the extension's that names a control block — read through the
+/// guest's tables `nested` where that is a guest's guest run with nested
+/// paging of the guest's.
+fn decode(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    nested: Option<NestedTables>,
+) -> Result<Option<Extension>, EmulateError> {
     let addressing = Addressing::from_vcpu(vcpu);
-    partition.with_memory(addressing, |guest| emulate::extension(vcpu, guest))
+    partition.with_running_memory(nested, addressing, |guest| emulate::extension(vcpu, guest))
 }
 
 /// What the guest is left doing once [`nested`] has answered: resumed after

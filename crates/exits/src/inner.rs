@@ -21,6 +21,7 @@
 use descriptors::Vector;
 use inject::Pending;
 use log::{error, trace};
+use memory::NestedTables;
 use nested::{
     Nested, NestedError,
     census::Outcome,
@@ -107,38 +108,63 @@ fn answer(
     };
     nested.stay(vcpu);
     nested.harvest(vcpu, partition, slot)?;
+    // What the guest's guest's addresses are translated by before the guest's
+    // memory, where the guest gives it nested paging.
+    let running = nested.tables(slot);
     let mut raised = Raised(None);
     let flow = match answer {
         Answer::Nothing => Flow::Resume,
         // The halt is stepped over first, because the wait below is what it
         // asked for.
-        Answer::Halt => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
-            completed.apply(vcpu, raised);
-            Flow::Resume
-        }),
+        Answer::Halt => completed(
+            vcpu,
+            partition,
+            running,
+            &mut raised,
+            |vcpu, raised, completed| {
+                completed.apply(vcpu, raised);
+                Flow::Resume
+            },
+        ),
         Answer::Shutdown => {
             trace!("exits: the guest's guest shut down, and with it the guest's processor");
             guest.pending.shut_down();
             Flow::Resume
         }
-        Answer::Cpuid => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
-            cpuid::exit(vcpu, Some(nested.view()), raised, completed)
-        }),
-        Answer::Msr => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
-            guest
-                .virtualization
-                .exit(vcpu, guest.mtrrs, Some(nested), raised, completed)
-        }),
-        Answer::Hypercall => completed(vcpu, partition, &mut raised, |vcpu, raised, completed| {
-            // Only this hypervisor's own: the firmware's notifications come
-            // from the guest, and nothing else of the guest's guest's is
-            // answered here, so it is the invalid opcode the instruction is
-            // where nothing intercepts it.
-            hypercall::exit(vcpu, partition, raised, completed).unwrap_or_else(|| {
-                raised.exception(vcpu, Event::exception(Vector::INVALID_OPCODE), None);
-                Flow::Resume
-            })
-        }),
+        Answer::Cpuid => completed(
+            vcpu,
+            partition,
+            running,
+            &mut raised,
+            |vcpu, raised, completed| cpuid::exit(vcpu, Some(nested.view()), raised, completed),
+        ),
+        Answer::Msr => completed(
+            vcpu,
+            partition,
+            running,
+            &mut raised,
+            |vcpu, raised, completed| {
+                guest
+                    .virtualization
+                    .exit(vcpu, guest.mtrrs, Some(nested), raised, completed)
+            },
+        ),
+        Answer::Hypercall => completed(
+            vcpu,
+            partition,
+            running,
+            &mut raised,
+            |vcpu, raised, completed| {
+                // Only this hypervisor's own: the firmware's notifications come
+                // from the guest, and nothing else of the guest's guest's is
+                // answered here, so it is the invalid opcode the instruction is
+                // where nothing intercepts it.
+                hypercall::exit(vcpu, partition, running, raised, completed).unwrap_or_else(|| {
+                    raised.exception(vcpu, Event::exception(Vector::INVALID_OPCODE), None);
+                    Flow::Resume
+                })
+            },
+        ),
         Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, &mut raised),
         Answer::PageFault => npf::exit(vcpu, partition, None, &mut raised),
     };
@@ -158,14 +184,16 @@ fn answer(
 }
 
 /// Answers the instruction the guest's guest is at with `answer`, once where
-/// it completes is known.
+/// it completes is known — decoded, where it has to be, through the guest's
+/// tables `running` where the guest gives its guest nested paging.
 fn completed(
     vcpu: &mut Vcpu,
     partition: &Partition,
+    running: Option<NestedTables>,
     raised: &mut Raised,
     answer: impl FnOnce(&mut Vcpu, &mut Raised, Completion) -> Flow,
 ) -> Flow {
-    match instruction::completion(vcpu, partition) {
+    match instruction::completion(vcpu, partition, running) {
         Ok(completion) => answer(vcpu, raised, completion),
         Err(error) => instruction::failed(vcpu, error, raised),
     }

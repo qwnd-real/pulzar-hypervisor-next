@@ -3,6 +3,7 @@
 use descriptors::Vector;
 use emulate::EmulateError;
 use log::error;
+use memory::NestedTables;
 use partition::{Addressing, Partition};
 use svm::Event;
 use vcpu::{Flow, Vcpu};
@@ -34,10 +35,16 @@ impl Completion {
 }
 
 /// The completion of the instruction the guest that exited is at, out of the
-/// exit or a full decode of the instruction through `partition`.
-pub(crate) fn completion(vcpu: &Vcpu, partition: &Partition) -> Result<Completion, EmulateError> {
+/// exit or a full decode of the instruction through `partition` — through the
+/// guest's tables `nested`, where the guest that exited is a guest's guest
+/// running with nested paging of the guest's.
+pub(crate) fn completion(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    nested: Option<NestedTables>,
+) -> Result<Completion, EmulateError> {
     let addressing = Addressing::from_vcpu(vcpu);
-    partition.with_memory(addressing, |guest| {
+    partition.with_running_memory(nested, addressing, |guest| {
         emulate::next_rip(vcpu, guest).map(|next_rip| Completion::new(vcpu, next_rip))
     })
 }

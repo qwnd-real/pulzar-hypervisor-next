@@ -463,7 +463,7 @@ impl Exits {
 
     /// Computes the complete instruction length before any emulated effects.
     fn instruction(&mut self, vcpu: &mut Vcpu, code: ExitCode) -> Flow {
-        let completed = match instruction::completion(vcpu, self.partition) {
+        let completed = match instruction::completion(vcpu, self.partition, None) {
             Ok(completed) => completed,
             Err(error) => return instruction::failed(vcpu, error, &mut self.interrupts),
         };
@@ -482,7 +482,7 @@ impl Exits {
                 completed,
             ),
             ExitCode::VMMCALL => {
-                match hypercall::exit(vcpu, self.partition, &mut self.interrupts, completed) {
+                match hypercall::exit(vcpu, self.partition, None, &mut self.interrupts, completed) {
                     Some(flow) => flow,
                     None => self.notified(vcpu, completed),
                 }

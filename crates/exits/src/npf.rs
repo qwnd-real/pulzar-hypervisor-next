@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use descriptors::Vector;
 use emulate::{EmulateError, Fault, Outcome as Performed};
 use log::error;
+use memory::NestedTables;
 use nested::Nested;
 use npt::{Outcome, RegionTag};
 use partition::{Addressing, Partition};
@@ -45,10 +46,10 @@ pub(crate) fn exit(
     };
     match partition.resolve(gpa, cause) {
         Ok(Outcome::Filled) => Flow::Resume,
-        Ok(Outcome::Refused) => step_over(vcpu, partition, deliver),
+        Ok(Outcome::Refused) => step_over(vcpu, partition, None, deliver),
         Ok(Outcome::WalkRefused) => walk_refused(vcpu, gpa, deliver),
         Ok(Outcome::Interposed { tag }) => unreached(vcpu, partition, nested, deliver)
-            .unwrap_or_else(|| interposed(vcpu, partition, tag, gpa, cause, deliver)),
+            .unwrap_or_else(|| interposed(vcpu, partition, tag, gpa, cause, None, deliver)),
         Ok(Outcome::Unaddressable) => {
             unreached(vcpu, partition, nested, deliver).unwrap_or_else(|| unaddressable(reported))
         }
@@ -103,22 +104,27 @@ fn unreached(
 /// same answer that said the address is not the hardware's to serve said which
 /// region it is in, so nothing here asks a second time and no window exists in
 /// which the two answers could differ.
+///
+/// `running` is the guest's tables for its guest where the access is that
+/// guest's, run with nested paging of the guest's: `gpa` is then the guest's
+/// guest's, and so is the instruction performed.
 fn interposed(
     vcpu: &mut Vcpu,
     partition: &Partition,
     tag: RegionTag,
     gpa: PhysAddr,
     cause: NestedPageFault,
+    running: Option<NestedTables>,
     deliver: &mut impl Deliver,
 ) -> Flow {
-    match partition.dispatch(vcpu, tag, gpa, cause) {
+    match partition.dispatch(vcpu, tag, gpa, cause, running) {
         // Done, or stopped part way through a repeated move with its progress in
         // the guest's own registers. Either way the guest resumes and needs
         // nothing from us.
         Ok(Performed::Stepped | Performed::Repeating) => Flow::Resume,
         Ok(Performed::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, deliver),
         Ok(Performed::Faulted(fault)) => raise(vcpu, fault, deliver),
-        Err(error) => unserviceable(vcpu, partition, gpa, error, deliver),
+        Err(error) => unserviceable(vcpu, partition, gpa, error, running, deliver),
     }
 }
 
@@ -206,6 +212,7 @@ pub(crate) fn unserviceable(
     partition: &Partition,
     gpa: PhysAddr,
     error: EmulateError,
+    running: Option<NestedTables>,
     deliver: &mut impl Deliver,
 ) -> Flow {
     if let Some(fault) = error.guest_fault() {
@@ -219,7 +226,7 @@ pub(crate) fn unserviceable(
              when that doubles"
         );
     }
-    step_over(vcpu, partition, deliver)
+    step_over(vcpu, partition, running, deliver)
 }
 
 /// How many accesses to a region this hypervisor answers for it has dropped
@@ -256,10 +263,18 @@ pub(crate) fn raise(vcpu: &mut Vcpu, fault: Fault, deliver: &mut impl Deliver) -
 /// memory reads as a shared page of zeroes and has no page behind it to take a
 /// write; and an access to a trapped region that no device can be asked about
 /// has nothing to perform either. So the instruction is decoded for its length
-/// alone, whatever it moved is dropped, and the guest carries on after it.
-fn step_over(vcpu: &mut Vcpu, partition: &Partition, deliver: &mut impl Deliver) -> Flow {
+/// alone, whatever it moved is dropped, and the guest carries on after it —
+/// read through the guest's tables `running` where the guest that exited is a
+/// guest's guest the guest runs with nested paging of its own.
+fn step_over(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    deliver: &mut impl Deliver,
+) -> Flow {
     let addressing = Addressing::from_vcpu(vcpu);
-    match partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest)) {
+    match partition.with_running_memory(running, addressing, |guest| emulate::next_rip(vcpu, guest))
+    {
         Ok(next) => {
             vcpu.save_mut().rip = next;
             Flow::Resume

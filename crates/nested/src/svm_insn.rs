@@ -39,7 +39,7 @@
 use core::mem::offset_of;
 
 use descriptors::Vector;
-use memory::{MemoryError, Written};
+use memory::{Access, Composed, MemoryError, Written};
 use partition::Partition;
 use svm::{
     CleanBits, Event, SaveArea, Vmcb,
@@ -173,13 +173,14 @@ impl Nested {
     /// guest's guest must never do, so each is carried out the one way that
     /// keeps it inside the guest's guest: `VMLOAD` and `VMSAVE` as the
     /// processor's own virtualization of them would, on the guest's memory —
-    /// which is its guest's — and the registers both levels share; `STGI` and
-    /// `CLGI` on a global interrupt flag of the guest's guest's own, which
-    /// holds back the interrupt the guest requests for it; `INVLPGA` as a
-    /// discard of every translation of the guest's guest, which is all an
-    /// invalidation it names can reach. Each is an invalid opcode where the
-    /// guest's guest has not enabled the extension or is outside protected
-    /// mode, and the measured launch always is.
+    /// which is its guest's, through the guest's tables for it where the
+    /// guest gives it nested paging — and the registers both levels share;
+    /// `STGI` and `CLGI` on a global interrupt flag of the guest's guest's
+    /// own, which holds back the interrupt the guest requests for it;
+    /// `INVLPGA` as a discard of every translation of the guest's guest,
+    /// which is all an invalidation it names can reach. Each is an invalid
+    /// opcode where the guest's guest has not enabled the extension or is
+    /// outside protected mode, and the measured launch always is.
     fn execute_inner(
         &mut self,
         vcpu: &mut Vcpu,
@@ -198,10 +199,14 @@ impl Nested {
                     Ok(block) => block,
                     Err(fault) => return Ok(Performed::Raised(fault)),
                 };
-                if matches!(instruction, Instruction::Vmload(_)) {
-                    vmload(vcpu, partition, block)?;
-                } else {
-                    vmsave(vcpu, partition, block)?;
+                let load = matches!(instruction, Instruction::Vmload(_));
+                match (self.reached(partition, slot, block, load)?, load) {
+                    (Some(block), true) => vmload(vcpu, partition, block)?,
+                    (Some(block), false) => vmsave(vcpu, partition, block)?,
+                    // Nothing there, as for an operand that is not ordinary
+                    // memory: a load finds zeroes and a save is dropped.
+                    (None, true) => copy_vmload_set(&SaveArea::zeroed(), vcpu.primary_save_mut()),
+                    (None, false) => {}
                 }
             }
             Instruction::Stgi => self.set_inner_gif(vcpu, slot, true),
@@ -217,6 +222,34 @@ impl Nested {
             }
         }
         Ok(Performed::Completed)
+    }
+
+    /// Where in the guest's memory the control block its guest in `slot`
+    /// named at `block` is: the same address, unless the guest gives its guest
+    /// nested paging, whose tables translate it — `None` where they refuse
+    /// the access, for a load where `load` says so and a save otherwise.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError::Memory`] if the guest's memory could not be asked about.
+    fn reached(
+        &self,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        block: PhysAddr,
+        load: bool,
+    ) -> Result<Option<PhysAddr>, NestedError> {
+        let Some(tables) = self.tables(slot) else {
+            return Ok(Some(block));
+        };
+        let access = if load { Access::Read } else { Access::Write };
+        let translated = partition
+            .with_physical(|guest| Composed::new(guest, tables).translate(block, access, true));
+        match translated {
+            Ok((there, _)) => Ok(Some(there)),
+            Err(MemoryError::NestedRefused { .. }) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Sets or clears the global interrupt flag of the guest's guest in

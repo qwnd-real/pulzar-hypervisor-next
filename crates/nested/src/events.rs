@@ -105,7 +105,11 @@ impl Nested {
         }
         let next_rip = if inject::raised_by_instruction(event) {
             let addressing = Addressing::from_vcpu(vcpu);
-            Some(partition.with_memory(addressing, |guest| emulate::next_rip(vcpu, guest))?)
+            Some(
+                partition.with_running_memory(self.tables(slot), addressing, |guest| {
+                    emulate::next_rip(vcpu, guest)
+                })?,
+            )
         } else {
             None
         };

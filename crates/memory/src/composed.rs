@@ -277,3 +277,76 @@ fn address(start: PhysAddr, at: u64, bytes: usize) -> Result<PhysAddr, MemoryErr
         bytes: as_u64(bytes),
     })
 }
+
+/// The physical memory of whichever guest is running, decided at run time: a
+/// guest's own, or its guest's through the guest's tables for it.
+///
+/// What everything decoding or performing an instruction on behalf of the
+/// guest that exited works through, because which of the two that is depends
+/// on the level the processor was running and on whether the guest gave its
+/// guest nested paging.
+#[derive(Clone, Copy, Debug)]
+pub enum Viewed<'a> {
+    /// The guest's own memory.
+    Own(Physical<'a>),
+    /// A guest's guest's, through the guest's tables.
+    Nested(Composed<'a>),
+}
+
+impl GuestPhysical for Viewed<'_> {
+    fn read(&self, gpa: PhysAddr, into: &mut [u8]) -> Result<(), MemoryError> {
+        match self {
+            Self::Own(memory) => GuestPhysical::read(memory, gpa, into),
+            Self::Nested(memory) => memory.read(gpa, into),
+        }
+    }
+
+    fn write(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError> {
+        match self {
+            Self::Own(memory) => GuestPhysical::write(memory, gpa, from),
+            Self::Nested(memory) => memory.write(gpa, from),
+        }
+    }
+
+    fn writable(&self, gpa: PhysAddr, bytes: usize) -> Result<bool, MemoryError> {
+        match self {
+            Self::Own(memory) => GuestPhysical::writable(memory, gpa, bytes),
+            Self::Nested(memory) => memory.writable(gpa, bytes),
+        }
+    }
+
+    fn device(&self, gpa: PhysAddr) -> Option<(RegionTag, u64)> {
+        match self {
+            Self::Own(memory) => memory.device(gpa),
+            Self::Nested(memory) => memory.device(gpa),
+        }
+    }
+
+    fn entry32(&self, gpa: PhysAddr) -> Result<u32, MemoryError> {
+        match self {
+            Self::Own(memory) => memory.entry32(gpa),
+            Self::Nested(memory) => memory.entry32(gpa),
+        }
+    }
+
+    fn entry64(&self, gpa: PhysAddr) -> Result<u64, MemoryError> {
+        match self {
+            Self::Own(memory) => memory.entry64(gpa),
+            Self::Nested(memory) => memory.entry64(gpa),
+        }
+    }
+
+    fn replace32(&self, gpa: PhysAddr, old: u32, new: u32) -> Result<bool, MemoryError> {
+        match self {
+            Self::Own(memory) => GuestPhysical::replace32(memory, gpa, old, new),
+            Self::Nested(memory) => GuestPhysical::replace32(memory, gpa, old, new),
+        }
+    }
+
+    fn replace64(&self, gpa: PhysAddr, old: u64, new: u64) -> Result<bool, MemoryError> {
+        match self {
+            Self::Own(memory) => GuestPhysical::replace64(memory, gpa, old, new),
+            Self::Nested(memory) => GuestPhysical::replace64(memory, gpa, old, new),
+        }
+    }
+}

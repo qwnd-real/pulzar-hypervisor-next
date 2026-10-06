@@ -68,7 +68,7 @@ pub mod virtual_svm;
 mod vmrun;
 
 use emulate::EmulateError;
-use memory::MemoryError;
+use memory::{MemoryError, NestedTables};
 use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
 use svm::{CleanBits, ControlArea, ExitCode, intercept::Intercepts2Flags};
@@ -214,6 +214,28 @@ impl Nested {
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
             census: NestedCensus::new(),
         })
+    }
+
+    /// The guest's nested tables for its guest in `slot`, where the guest
+    /// runs that guest with nested paging of its own — which is what that
+    /// guest's own addresses are translated by, before the guest's memory.
+    #[must_use]
+    pub const fn tables(&self, slot: AuxiliarySlot) -> Option<NestedTables> {
+        match self.slots.slot(slot).paging() {
+            Some(paging) => Some(paging.tables),
+            None => None,
+        }
+    }
+
+    /// The nested tables of the guest's for whichever of its guests is
+    /// running on this processor with nested paging of the guest's, or `None`
+    /// while the guest itself runs or its guest runs without.
+    #[must_use]
+    pub const fn running(&self) -> Option<NestedTables> {
+        match self.level {
+            Level::Guest => None,
+            Level::Inner(slot) => self.tables(slot),
+        }
     }
 
     /// The counts of the guest's guests' exits on this processor.

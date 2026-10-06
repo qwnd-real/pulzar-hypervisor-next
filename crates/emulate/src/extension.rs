@@ -9,7 +9,7 @@
 //! names a separate encoding for each of the three sizes.
 
 use iced_x86::Code;
-use memory::Linear;
+use memory::{GuestPhysical, Linear};
 use vcpu::Vcpu;
 
 use crate::{
@@ -75,7 +75,10 @@ impl AddressSize {
 /// [`EmulateError::Undecodable`] if the bytes available are not a whole
 /// instruction, or [`EmulateError::Memory`] if they cannot be read out of the
 /// guest.
-pub fn extension(vcpu: &Vcpu, guest: Linear<'_>) -> Result<Option<Extension>, EmulateError> {
+pub fn extension<P: GuestPhysical>(
+    vcpu: &Vcpu,
+    guest: Linear<'_, P>,
+) -> Result<Option<Extension>, EmulateError> {
     decoded(vcpu, &guest)
 }
 
