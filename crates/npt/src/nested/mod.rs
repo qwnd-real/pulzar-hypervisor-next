@@ -55,15 +55,27 @@
 //! # Describing an address, against a guest writing its tables
 //!
 //! A description reads the guest's entries and then installs what it derived
-//! from them, and a write can land in between. So once the leaf is in place,
-//! every entry the walk read is read again, and an entry that has changed means
-//! everything this description installed is taken back out. That is enough on
-//! its own: a write the second reading misses is one that comes after it, and
-//! the composed table the description used was registered for that write's
-//! page before the reading — so the write's report finds it and takes the
-//! entry away. A barrier for what these tables themselves stopped saying
-//! ([`Npt::tightened`]) and a tree emptied meanwhile take a description back
-//! the same way.
+//! from them, and a write can land in between. So the leaf goes in withheld —
+//! written where it belongs but not present, so that no page walker can use
+//! it — and every entry the walk read is read again before a compare-exchange
+//! commits it; an entry that has changed means everything this description
+//! installed is taken back out, without the leaf ever having been seen. That
+//! is enough on its own: a write the second reading misses is one that comes
+//! after it, and every composed table the description used was registered for
+//! that write's page before the reading — so the write's report finds the
+//! composed entry derived from what it overwrote, the leaf itself, withheld or
+//! committed, or a table above it, and takes it away. A barrier for what these
+//! tables themselves stopped saying ([`Npt::tightened`]) and a tree emptied
+//! meanwhile take a description back the same way.
+//!
+//! Withholding the leaf is what makes taking a description back free. One a
+//! page walker could have used for a moment would have to be flushed from
+//! every processor that might have cached it, which is a barrier — and taking
+//! back is exactly what happens when the guest has just changed its mind and
+//! may already have flushed, or when these tables have just been made stricter
+//! and the barrier for that has already passed. A table linked on the way is
+//! present at once and owes nothing of the kind: it describes nothing but the
+//! leaves descriptions commit into it, each checked on its own.
 //!
 //! # Never reused while it can be read
 //!
@@ -90,7 +102,10 @@ use core::{
 use paging::{DirectMap, Frames, cpu::PatIndex};
 use spin::Mutex;
 use svm::exit::NestedPageFault;
-use x86_64::{PhysAddr, structures::paging::PageTableIndex};
+use x86_64::{
+    PhysAddr,
+    structures::paging::{PageTableFlags, PageTableIndex},
+};
 
 pub use self::{
     layout::{Chain, Link, NptFormat},
@@ -378,11 +393,15 @@ impl Composer {
     /// something finer than the leaf is already described, the leaf is
     /// installed at the finer level, which describes the same memory.
     ///
+    /// The leaf is written withheld from the page walker, and committed only
+    /// once every entry of `chain` has been read again and found unchanged.
+    ///
     /// # Errors
     ///
     /// [`NptError::Malformed`] if `chain` is not a walk of the tree's format
-    /// to a leaf at `leaf.l2`, or [`NptError::Unreachable`] if the window does
-    /// not reach a table.
+    /// to a leaf at `leaf.l2`, or the leaf is not one a composed table can
+    /// hold — at the root's level, or for memory not aligned to its size — or
+    /// [`NptError::Unreachable`] if the window does not reach a table.
     pub fn install(
         &self,
         npt: &Npt,
@@ -391,6 +410,9 @@ impl Composer {
         chain: &Chain,
         fill: Fill,
     ) -> Result<Installed, NptError> {
+        if leaf.level == Level::Root || !leaf.frame.is_aligned(leaf.level.span()) {
+            return Err(NptError::Malformed);
+        }
         let record = self.roots.get(root).ok_or(NptError::Malformed)?;
         let key = record.key();
         let plan =
@@ -399,12 +421,16 @@ impl Composer {
         let placed = {
             let _reading = self.pool.read();
             let placed = self.descend(npt, root, record, &plan, leaf, &mut made);
+            // The withheld leaf before the entries are read again, so that a
+            // write the reading misses is one whose report finds the leaf or
+            // what it hangs from.
             fence(Ordering::SeqCst);
             let placed = placed.map(|placed| {
                 placed
                     && self.unchanged(chain, key.format.width())
                     && npt.tightened() == fill.tightened
                     && record.zaps() == fill.zaps
+                    && self.commit(&made)
             });
             if !matches!(placed, Ok(true)) {
                 self.undo(&made);
@@ -599,7 +625,9 @@ impl Composer {
     }
 
     /// Walks down the tree to where `leaf` goes, building and replacing tables
-    /// on the way, and puts it there; answers whether it was put.
+    /// on the way, and puts it there withheld; answers whether it was put, or
+    /// found there already — committed, or withheld by another description of
+    /// exactly the same leaf, whose own check decides whether it stays.
     ///
     /// Gives up — answering `false`, with whatever it did recorded in `made`
     /// to be taken back — where a table on the way is being retired, where this
@@ -629,10 +657,13 @@ impl Composer {
             let child = self.child(value, level);
             if level == leaf.level && child.is_none() {
                 let wanted = leaf.encoded();
-                if entry::unchanged(value, wanted) {
+                if entry::unchanged(value, wanted) || value == withheld(wanted) {
                     return Ok(true);
                 }
-                if self.exchange(table, index, value, wanted)?.is_none() {
+                if self
+                    .exchange(table, index, value, withheld(wanted))?
+                    .is_none()
+                {
                     made.leaf = Some((table, index, wanted));
                     return Ok(true);
                 }
@@ -798,18 +829,28 @@ impl Composer {
         self.pending.store(tracker.pending(), Ordering::Relaxed);
     }
 
-    /// Takes back everything a description installed: its leaf, unless a
-    /// write has since taken it away or replaced it, and every table it
-    /// linked, with everything below them.
+    /// Makes the leaf a description withheld present, if it is still there to
+    /// be; answers whether the description stands — `false` where something
+    /// took the leaf away or put something else in its place first.
+    fn commit(&self, made: &Made) -> bool {
+        let Some((table, index, wanted)) = made.leaf else {
+            return true;
+        };
+        matches!(
+            self.exchange(table, index, withheld(wanted), wanted),
+            Ok(None)
+        )
+    }
+
+    /// Takes back everything a description installed: its leaf, which was
+    /// never committed, unless something has since taken it away or put
+    /// something else in its place, and every table it linked, with
+    /// everything below them.
     fn undo(&self, made: &Made) {
-        if let Some((table, index, placed)) = made.leaf {
-            while let Ok(value) = self.load(table, index) {
-                if !entry::unchanged(value, placed)
-                    || !matches!(self.exchange(table, index, value, 0), Ok(Some(_)))
-                {
-                    break;
-                }
-            }
+        if let Some((table, index, wanted)) = made.leaf {
+            // Nothing writes an entry that is not present but software, so one
+            // exchange either takes the leaf back or finds it already gone.
+            let _ = self.exchange(table, index, withheld(wanted), 0);
         }
         for &(table, index, level, linked) in made.links().iter().rev() {
             while let Ok(value) = self.load(table, index) {
@@ -890,15 +931,17 @@ impl Composer {
             let Ok(value) = self.load(shadow.table, at) else {
                 continue;
             };
-            if !entry::present(value) {
-                continue;
-            }
-            let keep = match self.child(value, form.level) {
-                Some(child) => self
-                    .shadows
+            // A leaf still withheld is taken away rather than judged: the
+            // walk it was derived from may have read a page this comparison
+            // has already been through.
+            let keep = if !entry::present(value) {
+                !uncommitted(value)
+            } else if let Some(child) = self.child(value, form.level) {
+                self.shadows
                     .get(child)
-                    .is_some_and(|below| below.parent() == masked(entry)),
-                None => judge(Shadowed {
+                    .is_some_and(|below| below.parent() == masked(entry))
+            } else {
+                judge(Shadowed {
                     key,
                     leaf: ComposedLeaf::decoded(
                         value,
@@ -908,7 +951,7 @@ impl Composer {
                         ),
                     ),
                     entry,
-                }),
+                })
             };
             if !keep {
                 self.zap(shadow.table, index, form.level);
@@ -1005,10 +1048,13 @@ impl Composer {
 
     /// Takes the composed entry `index` of `table`, at `level`, away, and
     /// queues the table it named for retirement.
+    ///
+    /// A leaf still withheld is taken away like any other, so that the
+    /// description that wrote it finds it gone and never commits it.
     fn zap(&self, table: u32, index: u16, level: Level) {
         let at = PageTableIndex::new_truncate(index);
         while let Ok(value) = self.load(table, at) {
-            if !entry::present(value) {
+            if !entry::present(value) && !uncommitted(value) {
                 return;
             }
             match self.exchange(table, at, value, 0) {
@@ -1210,6 +1256,22 @@ const fn frozen(value: u64) -> bool {
 
 /// The mark: a bit the page walker ignores in an entry that is not present.
 const FROZEN: u64 = 1 << 62;
+
+/// The leaf `wanted`, written where it belongs but withheld from the page
+/// walker until the description writing it commits it.
+const fn withheld(wanted: u64) -> u64 {
+    (wanted & !PageTableFlags::PRESENT.bits()) | WITHHELD
+}
+
+/// Whether a composed entry is a leaf a description has written and not yet
+/// committed.
+const fn uncommitted(value: u64) -> bool {
+    value & WITHHELD != 0 && !entry::present(value)
+}
+
+/// What marks a leaf withheld: another bit the page walker ignores in an entry
+/// that is not present, and not the one that marks a table being retired.
+const WITHHELD: u64 = 1 << 61;
 
 /// The registration a five-level root depends on the first entry of its
 /// key's page by, as a whole.
@@ -1624,6 +1686,76 @@ mod tests {
             None,
             "and nothing derived from what it overwrote is left"
         );
+    }
+
+    #[test]
+    fn a_leaf_is_withheld_from_the_page_walker_until_it_is_committed() {
+        let (_frames, machine, root) = Machine::held();
+        let composer = &machine.composer;
+        let record = composer.roots.get(root).expect("a root");
+        let key = record.key();
+        let chain = machine.chain();
+        let plan = super::plan(key.format, key.l1_ncr3, &chain, L2).expect("a walk");
+        let leaf = Machine::leaf(&chain);
+
+        let mut made = super::Made::new();
+        assert_eq!(
+            composer.descend(&machine.npt, root, record, &plan, leaf, &mut made),
+            Ok(true)
+        );
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "a leaf written and not committed describes nothing"
+        );
+        let mut again = super::Made::new();
+        assert_eq!(
+            composer.descend(&machine.npt, root, record, &plan, leaf, &mut again),
+            Ok(true),
+            "a second description of the same leaf finds it on its way"
+        );
+        assert!(again.leaf.is_none(), "and writes nothing of its own");
+
+        // The guest rewrites the entry with what it already said, which the
+        // report treats as any write: the withheld leaf is taken away, and
+        // the description finds it gone when it comes to commit it.
+        machine.write(TABLES[3], 5, TARGETS[0]);
+        assert!(!composer.commit(&made));
+        composer.undo(&made);
+        assert_eq!(machine.composed(root), None);
+
+        assert_eq!(machine.describe(root), Installed::Placed { settle: false });
+        assert_eq!(
+            machine.composed(root),
+            Some(machine.ram + TARGETS[0]),
+            "a description nothing overtook commits its leaf"
+        );
+    }
+
+    #[test]
+    fn a_leaf_a_composed_table_cannot_hold_is_refused() {
+        let (_frames, machine, root) = Machine::held();
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        let chain = machine.chain();
+        let leaf = Machine::leaf(&chain);
+        for refused in [
+            ComposedLeaf {
+                level: Level::Root,
+                ..leaf
+            },
+            ComposedLeaf {
+                level: Level::Directory,
+                ..leaf
+            },
+        ] {
+            assert_eq!(
+                machine
+                    .composer
+                    .install(&machine.npt, root, refused, &chain, fill),
+                Err(crate::NptError::Malformed),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
