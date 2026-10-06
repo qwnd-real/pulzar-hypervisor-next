@@ -561,6 +561,12 @@ impl Composer {
     /// Asked at every entry of a guest's guest, after the processor has said
     /// it is entering: a barrier it was not made to leave for is one it reads
     /// here.
+    ///
+    /// Which is also why the tables it takes away are only queued, for
+    /// whatever the composer does next to retire: a processor that has said
+    /// it is entering is one every barrier waits for, so it takes no lock
+    /// anything waiting for a barrier could hold, and does nothing that takes
+    /// long.
     pub fn refresh(&self, npt: &Npt, root: RootRef) {
         let Some(record) = self.roots.get(root) else {
             return;
@@ -571,7 +577,6 @@ impl Composer {
         }
         self.empty(record);
         record.emptied_for(now);
-        self.retire(npt);
     }
 
     /// Frees every retired frame, and takes trees apart — those no slot holds
@@ -1047,8 +1052,9 @@ impl Composer {
     /// them taken away in turn, and its registrations given up.
     ///
     /// Done outside every other lock, by whoever took the tables away, as soon
-    /// as it has let go of what it held: a page whose last table has gone stops
-    /// being watched here.
+    /// as it has let go of what it held — but for an entry of a guest's
+    /// guest, which leaves them to whatever comes next: a page whose last
+    /// table has gone stops being watched here.
     fn retire(&self, npt: &Npt) {
         while let Some(table) = self.dequeue() {
             let level = self
@@ -2007,8 +2013,20 @@ mod tests {
                 bytes: PAGE,
             })
             .expect("a barrier");
+        let retired = machine.composer.pool.retired();
         machine.composer.refresh(&machine.npt, root);
         assert_eq!(machine.composed(root), None);
+        assert_eq!(
+            machine.composer.pool.retired(),
+            retired,
+            "on the way into the guest's guest, what was taken away is only queued"
+        );
+        machine.describe(root);
+        assert_eq!(
+            machine.composer.pool.retired(),
+            retired + 3,
+            "and retired by whatever comes next"
+        );
     }
 
     #[test]
