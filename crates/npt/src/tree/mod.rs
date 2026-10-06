@@ -64,7 +64,7 @@ use paging::{DirectMap, as_usize, cpu::PatIndex};
 use x86_64::{PhysAddr, structures::paging::PageTableIndex};
 
 use crate::{
-    NptError, Translation,
+    Access, Leaf, NptError, Translation,
     frames::FrameCache,
     map::{Kind, Verdict},
     tree::{
@@ -179,6 +179,30 @@ impl Tree {
                 Ok(written)
             }
         }
+    }
+
+    /// The leaf describing the region `gpa` is in, or `None` if nothing
+    /// describes it yet.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Unreachable`] if the window does not reach one of these
+    /// tables.
+    pub(crate) fn leaf(&self, gpa: PhysAddr) -> Result<Option<Leaf>, NptError> {
+        let at = self.find(gpa)?;
+        if !entry::present(at.value) {
+            return Ok(None);
+        }
+        let mut access = Access::empty();
+        access.set(Access::WRITE, entry::writable(at.value));
+        access.set(Access::EXECUTE, entry::executable(at.value));
+        Ok(Some(Leaf {
+            base: gpa.align_down(at.level.span()),
+            level: at.level,
+            frame: entry::leaf_frame(at.value, at.level),
+            access,
+            tracked: entry::tracked(at.value),
+        }))
     }
 
     /// Where a guest physical address really is, or `None` if nothing describes

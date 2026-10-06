@@ -517,6 +517,26 @@ impl Npt {
         self.tree.translate(gpa)
     }
 
+    /// The leaf these tables describe the region `gpa` is in with, or `None`
+    /// if nothing describes it yet.
+    ///
+    /// What a table composed out of these and a guest's own nested tables
+    /// for a guest of its own may say of the memory there is no more than
+    /// this: the same frames, at most these permissions, and a region no
+    /// larger. Unlike [`Npt::translate`] a page whose writes are watched is
+    /// not writable here, because a composed table writing it would write it
+    /// unseen.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Unreachable`] if the window does not reach one of these
+    /// tables.
+    pub fn leaf(&self, gpa: PhysAddr) -> Result<Option<Leaf>, NptError> {
+        // Held for the reason `translate` holds it: the tree standing still.
+        let _held = self.map.read();
+        self.tree.leaf(gpa)
+    }
+
     /// Discharges what a mutation made stricter, so that no processor can begin
     /// a guest access with a translation the mutation invalidated.
     ///
@@ -1463,6 +1483,29 @@ pub struct Translation {
     /// one per 4 KiB: the caller can move this many bytes before it has to ask
     /// again.
     pub span: u64,
+}
+
+/// One leaf of a guest's nested tables, as [`Npt::leaf`] answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Leaf {
+    /// Where the region it describes begins, in the guest's memory.
+    pub base: PhysAddr,
+    /// The level it describes the region at, which is how large it is.
+    pub level: Level,
+    /// Where the memory behind the region begins.
+    pub frame: PhysAddr,
+    /// What the guest may do there without an exit.
+    pub access: Access,
+    /// Whether the guest's writes there are watched.
+    pub tracked: bool,
+}
+
+impl Leaf {
+    /// How many bytes it describes.
+    #[must_use]
+    pub const fn size(&self) -> u64 {
+        self.level.span()
+    }
 }
 
 /// Why a guest physical address could not be described.
