@@ -285,18 +285,12 @@ impl Composer {
             shadow.build_root(root.0);
             let record = self.roots.get(root).ok_or(NptError::OutOfFrames)?;
             record.build(key, table, npt.tightened(), now);
-            let page = key.l1_ncr3.align_down(PAGE);
-            let watched = match key.format {
-                NptFormat::Long4 => {
-                    // What the root shadows is the key's own page, which
-                    // nothing moves.
-                    shadow.resource(page, 0);
-                    self.register(npt, page, table, 0, Mapping::WHOLE)
-                }
-                NptFormat::Long5 => self.register(npt, page, table, 1, Mapping::FIRST),
-                NptFormat::Pae3 | NptFormat::Legacy2 { .. } => true,
-            };
-            record.flush_on_flush(!watched);
+            if key.format == NptFormat::Long4 {
+                // What the root shadows is the key's own page, which nothing
+                // moves.
+                shadow.resource(key.l1_ncr3.align_down(PAGE), 0);
+            }
+            record.flush_on_flush(!self.watch(npt, record));
             root
         };
         self.retire(npt);
@@ -533,7 +527,7 @@ impl Composer {
 
     /// Answers a point at which the guest is entitled to see its edits to the
     /// tables of tree `root`: a tree in which something could not be watched
-    /// is emptied, and starts watching again.
+    /// is emptied, and starts watching again where its root can be watched.
     ///
     /// Answers whether it was emptied.
     pub fn flush(&self, npt: &Npt, root: RootRef) -> bool {
@@ -543,7 +537,14 @@ impl Composer {
         if !record.flushed() {
             return false;
         }
-        record.flush_on_flush(false);
+        // The root watched again before it is emptied rather than after: what
+        // it held was derived while nothing reported the guest's writes to its
+        // table, and only an emptying after the registration leaves nothing of
+        // that behind — a page someone else already watches reports a write
+        // only to the tables registered for it when the write is made.
+        if self.watch(npt, record) {
+            record.flush_on_flush(false);
+        }
         self.empty(record);
         self.retire(npt);
         true
@@ -788,6 +789,45 @@ impl Composer {
             record.flush_on_flush(true);
         }
         Some(table)
+    }
+
+    /// Registers whatever the root of tree `record` is derived from of the
+    /// guest's pages and is not registered for yet; answers whether all of it
+    /// is now.
+    ///
+    /// A four-level root shadows the key's page. A five-level root depends on
+    /// the first entry of the key's page as a whole, and shadows the table
+    /// that entry named when a description last moved it — nothing, until
+    /// one has. The roots of the two legacy formats are derived from nothing
+    /// of the guest's.
+    fn watch(&self, npt: &Npt, record: &Root) -> bool {
+        let table = record.table();
+        let Some(shadow) = self.shadows.get(table) else {
+            return false;
+        };
+        let key = record.key();
+        let page = key.l1_ncr3.align_down(PAGE);
+        let derived = match key.format {
+            NptFormat::Long4 => [Some((0, page, Mapping::WHOLE)), None],
+            NptFormat::Long5 => [
+                Some((WHOLE, page, Mapping::FIRST)),
+                // A root no description has moved still has the parent it was
+                // built with, which no present entry of the guest's is.
+                (shadow.parent() != 0).then(|| (0, shadow.page(), Mapping::WHOLE)),
+            ],
+            NptFormat::Pae3 | NptFormat::Legacy2 { .. } => [None, None],
+        };
+        let mut tracker = self.tracker.lock();
+        let mut watched = true;
+        for (which, page, mapping) in derived.into_iter().flatten() {
+            if shadow.registration(which).is_none() {
+                watched &= tracker
+                    .register(&self.shadows, npt, page, Shadow { table, which }, mapping)
+                    .is_ok();
+            }
+        }
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        watched
     }
 
     /// Registers the table `table` for the guest's page `page`, which starts
@@ -1910,6 +1950,38 @@ mod tests {
         );
         assert!(!record.flushed(), "and starts watching again");
         assert!(!machine.composer.flush(&machine.npt, root));
+    }
+
+    #[test]
+    fn a_root_that_could_not_be_watched_is_watched_from_the_flush_point_on() {
+        let (mut frames, machine) = Machine::new();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        let table = PhysAddr::new(machine.ram + TABLES[0]);
+        // The guest's root table is somewhere these tables trap for a while,
+        // which is not the guest's memory and cannot be watched.
+        let (_, change) = npt
+            .protect(&mut frames, table, PAGE, crate::Trap::Everything)
+            .expect("a region");
+        npt.barrier(change)
+            .expect("a barrier with nobody inside the guest");
+        let root = composer.root(npt, machine.key()).expect("a root");
+        let record = composer.roots.get(root).expect("a root");
+        assert!(record.flushed(), "a tree whose root is not watched");
+        let change = npt.release(table, PAGE).expect("the region");
+        npt.barrier(change).expect("nothing owed");
+
+        machine.describe(root);
+        assert!(composer.flush(npt, root), "a flush point empties it");
+        assert!(!record.flushed(), "and finds the root watchable now");
+        machine.describe(root);
+        assert!(machine.composed(root).is_some());
+        machine.write(TABLES[0], 0, TABLES[1]);
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "so that a write to the guest's root table takes away what was \
+             derived from it"
+        );
     }
 
     #[test]
