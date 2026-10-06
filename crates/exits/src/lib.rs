@@ -482,7 +482,17 @@ impl Exits {
                 completed,
             ),
             ExitCode::VMMCALL => {
-                match hypercall::exit(vcpu, self.partition, None, &mut self.interrupts, completed) {
+                let sources = hypercall::Sources {
+                    nested: self.nested.as_ref(),
+                };
+                match hypercall::exit(
+                    vcpu,
+                    self.partition,
+                    None,
+                    sources,
+                    &mut self.interrupts,
+                    completed,
+                ) {
                     Some(flow) => flow,
                     None => self.notified(vcpu, completed),
                 }

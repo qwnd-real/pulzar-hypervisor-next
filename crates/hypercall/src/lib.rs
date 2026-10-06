@@ -46,7 +46,9 @@
 #![no_std]
 
 mod apic;
+mod dump;
 mod issue;
+mod nested;
 
 use core::{
     fmt::{self, Display, Formatter},
@@ -59,7 +61,12 @@ pub use crate::{
         LOGICAL_ENTRIES, LVT_ENTRIES, Mismatch, Mode, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real,
         RealFlags, SOURCES, SourceState, Startup, TimerMode,
     },
-    issue::{Answer, apic_dump, issue},
+    dump::{Dump, DumpHeader, UNKNOWN},
+    issue::{Answer, apic_dump, issue, nested_dump},
+    nested::{
+        GuestFlags, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest,
+        NestedPresent, NestedSlot, SlotFlags,
+    },
 };
 
 /// Names this interface in the command register.
@@ -76,7 +83,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -114,12 +121,21 @@ impl Command {
     /// the processor is driving that controller itself.
     pub const APIC_DUMP: Self = Self(1);
 
+    /// What the calling processor holds for its guest's own guests, written
+    /// into the caller's buffer.
+    ///
+    /// The guest's state as a hypervisor, and — where the caller is one of
+    /// those guests — the slot it runs in, the block and the nested tables the
+    /// processor runs it with, and what has been counted of its exits.
+    pub const NESTED_DUMP: Self = Self(2);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
     pub const fn from_code(code: u16) -> Option<Self> {
         match code {
             code if code == Self::APIC_DUMP.0 => Some(Self::APIC_DUMP),
+            code if code == Self::NESTED_DUMP.0 => Some(Self::NESTED_DUMP),
             _ => None,
         }
     }
@@ -141,6 +157,7 @@ impl Command {
     pub const fn bytes(self) -> u64 {
         match self {
             Self::APIC_DUMP => size_of::<ApicDump>() as u64,
+            Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
             // Every command this interface defines is answered above; a value
             // that reached here would be one `from_code` had accepted and this
             // had not, which is a mistake in this crate rather than in a caller.
@@ -345,7 +362,8 @@ impl Display for Status {
 
 /// A structure of this interface, as the bytes it travels in a buffer as.
 ///
-/// Implemented for the sections of a dump and for nothing else. Every one of
+/// Implemented for the sections of a dump, and for the arrays of counts some
+/// dumps carry whole, and for nothing else. Every one of
 /// them is a `#[repr(C)]` layout of unsigned integers and arrays of them, with
 /// no padding anywhere — which the assertions beside each of them enforce — so
 /// every byte of one is an initialized byte of a field, and no arrangement of
@@ -361,6 +379,9 @@ pub trait Wire: Sized {
     }
 }
 
+/// A run of quadwords has no padding and no invalid arrangement of its bytes.
+impl<const N: usize> Wire for [u64; N] {}
+
 #[cfg(test)]
 mod tests {
     //! What both sides depend on being the same statement: a command word that
@@ -370,7 +391,7 @@ mod tests {
     use super::{
         ALIGNMENT, Arguments, Command, Decoded, Request, SELECTOR, Status, VERSION, claims, decode,
     };
-    use crate::ApicDump;
+    use crate::{ApicDump, NestedDump};
 
     /// A command word with the parts of it this suite varies spelled out, so
     /// that a test naming a wrong version or a wrong code is not building one
@@ -381,9 +402,14 @@ mod tests {
 
     #[test]
     fn a_command_travels_as_the_selector_the_version_and_its_own_code() {
-        let dump = Command::APIC_DUMP;
-        assert_eq!(dump.word(), word(SELECTOR, VERSION, dump.code()));
-        assert_eq!(Command::from_code(dump.code()), Some(dump));
+        for (command, bytes) in [
+            (Command::APIC_DUMP, size_of::<ApicDump>()),
+            (Command::NESTED_DUMP, size_of::<NestedDump>()),
+        ] {
+            assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
+            assert_eq!(Command::from_code(command.code()), Some(command));
+            assert_eq!(command.bytes(), bytes as u64);
+        }
     }
 
     #[test]
@@ -444,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::APIC_DUMP.code() + 1, u16::MAX] {
+        for code in [0, Command::NESTED_DUMP.code() + 1, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), 0x1_0000, u64::MAX),
                 Decoded::Refused(Status::UnknownCommand),

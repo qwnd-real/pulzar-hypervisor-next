@@ -81,10 +81,10 @@ use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Invalid, Limits, Vcpu, VcpuError}
 use crate::{
     advertise::Advertised,
     asid::AsidMap,
-    census::NestedCensus,
+    census::{Counts, NestedCensus},
     permissions::MsrMap,
     route::Routed,
-    slot::{Maps, Slots},
+    slot::{Maps, Slot, Slots},
     virtual_svm::{Fault, VirtualSvm},
 };
 
@@ -252,6 +252,19 @@ impl Nested {
     /// The counts of the guest's guests' exits on this processor.
     pub const fn census(&mut self) -> &mut NestedCensus {
         &mut self.census
+    }
+
+    /// Everything counted of the guest's guests' exits since this processor
+    /// started.
+    #[must_use]
+    pub const fn counts(&self) -> &Counts {
+        self.census.lifetime()
+    }
+
+    /// What this processor keeps for the guest's guest it runs in `slot`.
+    #[must_use]
+    pub const fn slot(&self, slot: AuxiliarySlot) -> &Slot {
+        self.slots.slot(slot)
     }
 
     /// Which level the next entry runs.

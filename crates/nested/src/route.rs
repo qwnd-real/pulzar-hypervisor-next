@@ -161,6 +161,18 @@ impl Route {
     pub const fn reflects(&self, code: ExitCode) -> bool {
         InterceptBitmap::from_words(self.reflect).intercepts(code)
     }
+
+    /// Every code an exit of which goes to the guest outright.
+    #[must_use]
+    pub const fn reflected(&self) -> InterceptBitmap {
+        InterceptBitmap::from_words(self.reflect)
+    }
+
+    /// Every code an exit of which needs a closer look.
+    #[must_use]
+    pub const fn decided(&self) -> InterceptBitmap {
+        InterceptBitmap::from_words(self.decide)
+    }
 }
 
 /// What an exit of the guest's guest is owed.

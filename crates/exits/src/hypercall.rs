@@ -23,11 +23,16 @@
 //! guest needs no driver, and a hypervisor that refused ring three would be
 //! inventing a restriction the architecture does not have.
 //!
-//! What that costs is that any process in the guest can read the guest's own
-//! controllers. Nothing here reads or writes anything the guest does not
-//! already own — every register in a dump is a register of the guest's own
-//! controller, or of the hardware serving it, and the buffer is memory the
-//! guest named and is checked to be the guest's to write.
+//! What that costs is that any process in the guest — or in a guest of the
+//! guest's, which reaches here the same way — can read the guest's own
+//! controllers and the blocks and tables it and its guests are run with.
+//! Nothing here writes anything the caller does not already own: every value
+//! in a dump is state of the guest's own or of the hardware serving it, and
+//! the buffer is memory the caller named and is checked to be its to write.
+//! Some of those values are addresses of this hypervisor's own pages — the
+//! backing page and tables hardware delivery runs on, the composed tables and
+//! permission maps a guest's guest runs with — which a guest can name but not
+//! reach.
 //!
 //! # Nothing here may stop the guest
 //!
@@ -41,14 +46,19 @@ use core::mem::offset_of;
 use apic::{LocalApic, Source};
 use descriptors::Vector;
 use hypercall::{
-    ABSENT, ApicDump, Avic, AvicFlags, BANK_SLOTS, Command, DebtKind, Decoded, Emulated,
-    EmulatedFlags, Header, LOGICAL_ENTRIES, LVT_ENTRIES, Mode, PAGE_BYTES, PHYSICAL_ENTRIES,
-    Present, Real, RealFlags, Request, SOURCES, SourceState, Startup, Status, TimerMode, Wire,
+    ABSENT, ApicDump, Avic, AvicFlags, BANK_SLOTS, Command, DebtKind, Decoded, Dump, DumpHeader,
+    Emulated, EmulatedFlags, GuestFlags, Header, LOGICAL_ENTRIES, LVT_ENTRIES, Mode, NESTED_CODES,
+    NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest, NestedPresent, NestedSlot,
+    PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SlotFlags,
+    SourceState, Startup, Status, TimerMode, UNKNOWN, Wire,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
-use partition::{Addressing, Partition};
-use vcpu::{Flow, Vcpu};
+use nested::{Nested, census::INTERCEPTED_CODES};
+use npt::nested::NptFormat;
+use partition::{Addressing, AsidBlock, Partition};
+use svm::ControlArea;
+use vcpu::{AuxiliarySlot, Flow, Vcpu};
 use vlapic::{Acceleration, Face, Ledger, Snapshot, StartupPhase, State, Timing};
 
 use crate::{deliver::Deliver, instruction::Completion};
@@ -61,13 +71,15 @@ use crate::{deliver::Deliver, instruction::Completion};
 /// exit belongs to somebody else, and the caller goes on to whatever else in
 /// the guest issues the instruction.
 ///
-/// `nested` is the guest's nested tables for its guest where that guest is
+/// `tables` is the guest's nested tables for its guest where that guest is
 /// the caller and runs with nested paging of the guest's, which is what the
-/// addresses it names are translated by.
+/// addresses it names are translated by. `sources` is what the dumps beyond
+/// the interrupt controllers' are read out of.
 pub(crate) fn exit(
     vcpu: &mut Vcpu,
     partition: &Partition,
-    nested: Option<NestedTables>,
+    tables: Option<NestedTables>,
+    sources: Sources<'_>,
     deliver: &mut impl Deliver,
     completed: Completion,
 ) -> Option<Flow> {
@@ -75,7 +87,7 @@ pub(crate) fn exit(
     let status = match hypercall::decode(command, first, second) {
         Decoded::Foreign => return None,
         Decoded::Refused(status) => status,
-        Decoded::Request(request) => serve(vcpu, partition, nested, request),
+        Decoded::Request(request) => serve(vcpu, partition, tables, sources, request),
     };
     // Traced rather than reported, at every level of severity, because how often
     // this happens is the guest's choice: the instruction has no privilege
@@ -88,15 +100,26 @@ pub(crate) fn exit(
     Some(Flow::Resume)
 }
 
+/// What the dumps beyond the interrupt controllers' are read out of: the
+/// calling processor's own records, which only its exit path holds.
+#[derive(Clone, Copy)]
+pub(crate) struct Sources<'a> {
+    /// This processor's share of the guest's own guests, where the guest may
+    /// run any.
+    pub(crate) nested: Option<&'a Nested>,
+}
+
 /// Serves one validated request.
 fn serve(
     vcpu: &Vcpu,
     partition: &Partition,
-    nested: Option<NestedTables>,
+    tables: Option<NestedTables>,
+    sources: Sources<'_>,
     request: Request,
 ) -> Status {
     match request.command {
-        Command::APIC_DUMP => apic_dump(vcpu, partition, nested, request),
+        Command::APIC_DUMP => apic_dump(vcpu, partition, tables, request),
+        Command::NESTED_DUMP => nested_dump(vcpu, partition, tables, sources.nested, request),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than
@@ -115,43 +138,73 @@ fn serve(
 fn apic_dump(
     vcpu: &Vcpu,
     partition: &Partition,
-    nested: Option<NestedTables>,
+    tables: Option<NestedTables>,
     request: Request,
 ) -> Status {
     let snapshot = vlapic::snapshot().ok();
     let real = real();
-    partition.with_running_memory(nested, Addressing::from_vcpu(vcpu), |guest| {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<ApicDump>(),
+        |buffer| fill(buffer, vcpu, snapshot.as_ref(), real.as_ref()),
+    )
+}
+
+/// Writes a dump of `bytes` into the buffer `request` names, through `fill`,
+/// and
+/// answers with what the guest is owed.
+///
+/// The order is what makes a partly written dump unreadable. The whole of the
+/// buffer is checked first, `fill` writes every section that could be read
+/// next, and the header — which says which of them landed — last. So a reader
+/// that finds the magic knows the sections the header claims are really there,
+/// and one that finds a refusal knows nothing was written at all.
+///
+/// The buffer is the caller's own linear address at whichever level the caller
+/// runs: the guest's, through its own page tables; or its guest's, through
+/// that guest's page tables and then the guest's nested tables `tables`. So
+/// what a refusal means is the same at both levels: [`Status::Unreachable`]
+/// where some page of the buffer is not translated by the tables on the way —
+/// the guest's guest's own, or the guest's nested tables for it not mapping it
+/// or not letting it be written — or where the guest's memory it lands in has
+/// not been described yet; [`Status::Unwritable`] where it lands in memory that
+/// is not the guest's to write; and [`Status::Faulted`] where that changed
+/// while it was being written.
+fn copy_out(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+    bytes: usize,
+    fill: impl FnOnce(&Buffer<'_>) -> Result<(), Status>,
+) -> Status {
+    partition.with_running_memory(tables, Addressing::from_vcpu(vcpu), |guest| {
         let buffer = Buffer {
             guest,
             at: request.buffer,
         };
-        match fill(&buffer, vcpu, snapshot.as_ref(), real.as_ref()) {
+        match buffer.reserved(bytes).and_then(|()| fill(&buffer)) {
             Ok(()) => Status::Ok,
             Err(status) => status,
         }
     })
 }
 
-/// Fills the buffer in the order that makes a partly written one unreadable.
-///
-/// The whole of it is checked first, every section that could be read is
-/// written next, and the header — which says which of them landed — is written
-/// last. So a reader that finds the magic knows the sections the header claims
-/// are really there, and one that finds a refusal knows nothing was written at
-/// all.
+/// Fills an interrupt-controller dump into a buffer already checked whole.
 ///
 /// # Errors
 ///
-/// The [`Status`] the guest is owed: [`Status::Unwritable`] or
-/// [`Status::Unreachable`] for a buffer that is not the guest's to write, and
-/// [`Status::Faulted`] where it stopped being so while it was being written.
+/// [`Status::Faulted`] where the buffer stopped being the guest's to write
+/// while it was being written.
 fn fill(
     buffer: &Buffer<'_>,
     vcpu: &Vcpu,
     snapshot: Option<&Snapshot>,
     real: Option<&Real>,
 ) -> Result<(), Status> {
-    buffer.reserved()?;
     let mut present = Present::empty();
     if let Some(snapshot) = snapshot {
         buffer.section(offset_of!(ApicDump, emulated), emulated(snapshot).wire())?;
@@ -191,7 +244,8 @@ struct Buffer<'a> {
 }
 
 impl Buffer<'_> {
-    /// Whether the whole of the dump is the guest's own memory to write.
+    /// Whether `bytes` of the buffer, the whole of a dump, are the guest's own
+    /// memory to write.
     ///
     /// Asked once, before a byte is written, and it is what stands between a
     /// guest and the rest of the machine: the address is a number out of a
@@ -205,8 +259,8 @@ impl Buffer<'_> {
     ///
     /// [`Status::Unwritable`] where the range is not the guest's to write, or
     /// [`Status::Unreachable`] where its own tables do not describe it.
-    fn reserved(&self) -> Result<(), Status> {
-        match self.guest.writable(self.at, size_of::<ApicDump>()) {
+    fn reserved(&self, bytes: usize) -> Result<(), Status> {
+        match self.guest.writable(self.at, bytes) {
             Ok(true) => Ok(()),
             Ok(false) => Err(Status::Unwritable),
             Err(_) => Err(Status::Unreachable),
@@ -504,6 +558,215 @@ fn logical(buffer: &Buffer<'_>) -> Result<Option<usize>, Status> {
     Ok(Some(bytes / size_of::<u32>()))
 }
 
+/// Writes what the calling processor holds for its guest's guests into the
+/// buffer the caller named.
+///
+/// `nested` is that processor's share of them, where the guest may run guests
+/// at all; where it may not, only the header is written, naming no section.
+/// What is read is read before the guest's memory is reached, as for every
+/// dump.
+fn nested_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    nested: Option<&Nested>,
+    request: Request,
+) -> Status {
+    let mut dump = NestedDump::zeroed();
+    let mut present = NestedPresent::empty();
+    if let Some(nested) = nested {
+        dump.guest = nested_guest(vcpu, partition, nested);
+        present |= NestedPresent::GUEST;
+        // Only where the caller is the guest's guest: the guest's own call is
+        // made with no guest of its running here, and no slot or block is the
+        // one it runs in.
+        if let Some(slot) = nested.inner() {
+            dump.slot = nested_slot(partition, nested, slot);
+            present |= NestedPresent::SLOT;
+            if vcpu.selected() == nested.slot(slot).block() {
+                dump.block = nested_block(vcpu.control());
+                present |= NestedPresent::BLOCK;
+            }
+        }
+        let counts = nested.counts();
+        dump.counts = nested_counts(counts);
+        dump.codes = counts.codes;
+        present |= NestedPresent::COUNTS;
+    }
+    let header = dump_header::<NestedDump>(vcpu, present);
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<NestedDump>(),
+        |buffer| {
+            for (flag, offset, bytes) in [
+                (
+                    NestedPresent::GUEST,
+                    offset_of!(NestedDump, guest),
+                    dump.guest.wire(),
+                ),
+                (
+                    NestedPresent::SLOT,
+                    offset_of!(NestedDump, slot),
+                    dump.slot.wire(),
+                ),
+                (
+                    NestedPresent::BLOCK,
+                    offset_of!(NestedDump, block),
+                    dump.block.wire(),
+                ),
+                (
+                    NestedPresent::COUNTS,
+                    offset_of!(NestedDump, counts),
+                    dump.counts.wire(),
+                ),
+                (
+                    NestedPresent::COUNTS,
+                    offset_of!(NestedDump, codes),
+                    dump.codes.wire(),
+                ),
+            ] {
+                if present.contains(flag) {
+                    buffer.section(offset, bytes)?;
+                }
+            }
+            buffer.section(offset_of!(NestedDump, header), header.wire())
+        },
+    )
+}
+
+/// The guest's own state as a hypervisor on this processor.
+fn nested_guest(vcpu: &Vcpu, partition: &Partition, nested: &Nested) -> NestedGuest {
+    let svm = nested.svm();
+    let mut flags = GuestFlags::empty();
+    flags.set(GuestFlags::SVME, svm.enabled());
+    flags.set(GuestFlags::GIF, svm.gif());
+    flags.set(GuestFlags::COMPOSER, partition.composing().is_some());
+    flags.set(GuestFlags::INNER, nested.inner().is_some());
+    let own = vcpu.primary_control();
+    let block = partition.l2_asids();
+    NestedGuest {
+        flags,
+        host_save: svm.host_save(),
+        nested_cr3: own.nested_cr3,
+        asid: own.asid,
+        asid_base: block.map_or(UNKNOWN, AsidBlock::base),
+        asid_count: block.map_or(UNKNOWN, AsidBlock::count),
+        asids_advertised: nested.asids().advertised(),
+    }
+}
+
+/// What this hypervisor keeps for the guest's guest running in `slot`.
+fn nested_slot(partition: &Partition, nested: &Nested, slot: AuxiliarySlot) -> NestedSlot {
+    let held = nested.slot(slot);
+    let paging = held.paging();
+    let composed = paging
+        .zip(partition.composing())
+        .and_then(|(paging, composing)| composing.root_address(paging.root));
+    let mut flags = SlotFlags::empty();
+    for (holds, flag) in [
+        (held.vmcb12().is_some(), SlotFlags::HELD),
+        (paging.is_some(), SlotFlags::NESTED_PAGING),
+        (
+            paging.is_some_and(|paging| paging.tables.nxe),
+            SlotFlags::NXE,
+        ),
+        (composed.is_some(), SlotFlags::COMPOSED),
+        (held.asid12().is_some(), SlotFlags::ASID12),
+        (held.svme(), SlotFlags::SVME),
+        (held.gif(), SlotFlags::GIF),
+        (held.parked(), SlotFlags::PARKED),
+        (held.injected().is_some(), SlotFlags::INJECTED),
+        (held.has_interrupted(), SlotFlags::INTERRUPTED),
+    ] {
+        flags.set(flag, holds);
+    }
+    NestedSlot {
+        flags,
+        vmcb12: held.vmcb12().map_or(0, |vmcb12| vmcb12.gpa().as_u64()),
+        guest_nested_cr3: paging.map_or(0, |paging| paging.tables.root),
+        composed_root: address(composed),
+        msrpm12: held.msrpm12().as_u64(),
+        reflect: held.route().reflected().words(),
+        decide: held.route().decided().words(),
+        index: slot as u32,
+        format: paging.map_or(UNKNOWN, |paging| format(paging.tables.format).word()),
+        asid12: held.asid12().unwrap_or(0),
+        physical_bits: paging.map_or(0, |paging| u32::from(paging.tables.physical_bits)),
+    }
+}
+
+/// The block the processor runs the guest's guest with, as `control` holds it.
+fn nested_block(control: &ControlArea) -> NestedBlock {
+    NestedBlock {
+        intercepts: control.intercept_bitmap().words(),
+        nested_cr3: control.nested_cr3,
+        nested_paging: control.nested_paging.into_bits(),
+        interrupt_control: control.interrupt_control.into_bits(),
+        virtualization_control: control.virtualization_control.into_bits(),
+        msr_permissions: control.msr_permissions,
+        io_permissions: control.io_permissions,
+        asid: control.asid,
+        tlb_control: u32::from(control.tlb_control.into_bits()),
+    }
+}
+
+/// What this processor has counted of its guest's guests' exits.
+fn nested_counts(counts: &nested::census::Counts) -> NestedCounts {
+    let [reflected, answered, unanswered] = counts.outcomes;
+    let [faults_described, faults_handed, faults_served] = counts.faults;
+    NestedCounts {
+        exits: counts.exits,
+        reflected,
+        answered,
+        unanswered,
+        synthesized: counts.synthesized,
+        entered: counts.entered,
+        refused: counts.refused,
+        faults_described,
+        faults_handed,
+        faults_served,
+        flush_points: counts.flush_points,
+        page_faults: counts.page_faults,
+        others: counts.others,
+    }
+}
+
+/// The format of a guest's nested tables, as the interface names it.
+fn format(format: NptFormat) -> NestedFormat {
+    match format {
+        NptFormat::Legacy2 { pse: false } => NestedFormat::Legacy,
+        NptFormat::Legacy2 { pse: true } => NestedFormat::LegacyLarge,
+        NptFormat::Pae3 => NestedFormat::Pae,
+        NptFormat::Long4 => NestedFormat::Long4,
+        NptFormat::Long5 => NestedFormat::Long5,
+    }
+}
+
+/// The header of a dump `D` naming the sections in `present`, for the
+/// processor this runs on and a caller at the privilege level `vcpu` was at.
+///
+/// The processor is found by the identifier its own controller answers to,
+/// looked up in the roster firmware published; whatever of that cannot be read
+/// is [`UNKNOWN`] rather than a processor it is not.
+fn dump_header<D: Dump>(vcpu: &Vcpu, present: D::Present) -> DumpHeader<D::Present> {
+    let apic_id = apic::local().ok().map(LocalApic::id);
+    let roster = cpu::roster().ok();
+    let cpu_index = apic_id
+        .zip(roster)
+        .and_then(|(apic_id, roster)| roster.find(apic_id))
+        .map_or(UNKNOWN, |entry| count(entry.index().get()));
+    DumpHeader::new::<D>(
+        present,
+        cpu_index,
+        apic_id.map_or(UNKNOWN, cpu::ApicId::get),
+        u32::from(vcpu.save().cpl),
+        roster.map_or(UNKNOWN, |roster| count(roster.count())),
+    )
+}
+
 /// A vector as a dump carries one, which is [`ABSENT`] where there is none.
 fn vector(vector: Option<Vector>) -> u32 {
     vector.map_or(ABSENT, |vector| u32::from(vector.number()))
@@ -590,4 +853,11 @@ const _: () = assert!(
         && SOURCES == Source::ALL.len(),
     "the interface and this hypervisor's controllers disagree about a bank, the entry table or the \
      sources",
+);
+
+/// The same for the counts of a guest's guests' exits by code: the interface
+/// carries one per code with an intercept bit, which is what the census counts.
+const _: () = assert!(
+    NESTED_CODES == INTERCEPTED_CODES,
+    "the interface and the census disagree about how many exit codes are counted one by one",
 );

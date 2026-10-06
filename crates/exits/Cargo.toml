@@ -10,6 +10,8 @@ bitflags = { workspace = true }
 inject = { workspace = true }
 descriptors = { workspace = true }
 apic = { workspace = true }
+# Which processor answered a dump, by the roster firmware published.
+cpu = { workspace = true }
 emulate = { workspace = true }
 # The interface a guest's own debugging tool reaches this hypervisor through,
 # and the layout of what it is answered with.

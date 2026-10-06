@@ -24,7 +24,7 @@
 
 use core::arch::asm;
 
-use crate::{ApicDump, Arguments, Command, Status};
+use crate::{ApicDump, Arguments, Command, Dump, NestedDump, Status};
 
 /// Asks for everything the calling processor's interrupt controllers hold.
 ///
@@ -48,6 +48,25 @@ pub fn apic_dump(into: &mut ApicDump) -> Answer {
     // valid value of it, so whatever the host leaves behind is a value the
     // caller may go on to read.
     unsafe { issue(Command::APIC_DUMP, arguments) }
+}
+
+/// Asks for what the calling processor holds for its guest's own guests.
+///
+/// Safe for the reasons [`apic_dump`] is; [`Dump::validate`] is what says the
+/// buffer holds a dump this build reads.
+pub fn nested_dump(into: &mut NestedDump) -> Answer {
+    copy_out(Command::NESTED_DUMP, into)
+}
+
+/// Issues `command`, whose answer is a `D`, into the borrowed `into`.
+fn copy_out<D: Dump>(command: Command, into: &mut D) -> Answer {
+    let arguments = Arguments::buffer(core::ptr::from_mut(into) as u64, size_of::<D>() as u64);
+    // SAFETY: the arguments name the borrowed structure itself, so the address
+    // is memory the caller owns for exactly the capacity given, and it is
+    // borrowed mutably for the whole of the call. Every dump is a padding-free
+    // run of unsigned integers, so whatever the host leaves behind is a value of
+    // it the caller may go on to read.
+    unsafe { issue(command, arguments) }
 }
 
 /// Issues `command` with `arguments`, and answers with what came back.

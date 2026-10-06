@@ -164,10 +164,14 @@ fn answer(
                 // from the guest, and nothing else of the guest's guest's is
                 // answered here, so it is the invalid opcode the instruction is
                 // where nothing intercepts it.
-                hypercall::exit(vcpu, partition, running, raised, completed).unwrap_or_else(|| {
-                    raised.exception(vcpu, Event::exception(Vector::INVALID_OPCODE), None);
-                    Flow::Resume
-                })
+                let sources = hypercall::Sources {
+                    nested: Some(nested),
+                };
+                hypercall::exit(vcpu, partition, running, sources, raised, completed)
+                    .unwrap_or_else(|| {
+                        raised.exception(vcpu, Event::exception(Vector::INVALID_OPCODE), None);
+                        Flow::Resume
+                    })
             },
         ),
         Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, &mut raised),

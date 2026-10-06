@@ -29,31 +29,79 @@ pub enum Outcome {
 }
 
 /// One processor's counts of its guest's guests' exits.
+///
+/// Every count is kept twice: once for the summary, which starts afresh each
+/// time one is written, and once for as long as the processor runs, which is
+/// what a reader asking after the fact is owed. The second costs an addition
+/// beside each of the first on every exit of a guest's guest.
 #[derive(Debug)]
 pub struct NestedCensus {
-    /// Counts for the codes with an intercept bit, indexed by the code.
-    codes: [u32; INTERCEPTED_CODES],
+    /// The counts since the last summary.
+    window: Counts,
+    /// The counts since this processor started.
+    lifetime: Counts,
+}
+
+/// Counts of a guest's guests' exits over some span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Counts {
+    /// Exits counted.
+    pub exits: u64,
+    /// Exits by the code they report, for every code with an intercept bit.
+    pub codes: [u64; INTERCEPTED_CODES],
     /// Nested page faults, the one code above those that occurs.
-    page_faults: u32,
+    pub page_faults: u64,
     /// Every other code above them.
-    others: u32,
+    pub others: u64,
     /// Exits by where they went, in [`Outcome`] order.
-    outcomes: [u64; OUTCOMES],
+    pub outcomes: [u64; OUTCOMES],
     /// Exits the guest was told of that the processor never took.
-    synthesized: u64,
+    pub synthesized: u64,
     /// The guest's `VMRUN`s that entered its guest.
-    entered: u64,
+    pub entered: u64,
     /// The guest's `VMRUN`s refused with `VMEXIT_INVALID`.
-    refused: u64,
+    pub refused: u64,
     /// Nested page faults of a guest's guest on composed tables, by how they
     /// were answered: described, handed to the guest, served here.
-    faults: [u64; FAULTED],
+    pub faults: [u64; FAULTED],
     /// Points at which the guest relied on its edits to its nested tables.
-    flush_points: u64,
-    /// Exits counted since the last summary.
-    counted: u64,
-    /// Exits counted since this processor started.
-    lifetime: u64,
+    pub flush_points: u64,
+}
+
+impl Counts {
+    /// Nothing counted.
+    const ZERO: Self = Self {
+        exits: 0,
+        codes: [0; INTERCEPTED_CODES],
+        page_faults: 0,
+        others: 0,
+        outcomes: [0; OUTCOMES],
+        synthesized: 0,
+        entered: 0,
+        refused: 0,
+        faults: [0; FAULTED],
+        flush_points: 0,
+    };
+
+    /// Counts one exit reporting `code` that went where `outcome` says.
+    ///
+    /// Saturating, because a counter that wrapped would report a busy guest
+    /// as an idle one.
+    fn exit(&mut self, code: ExitCode, outcome: Outcome) {
+        if let Some(count) = usize::try_from(code.bits())
+            .ok()
+            .and_then(|index| self.codes.get_mut(index))
+        {
+            *count = count.saturating_add(1);
+        } else if code == ExitCode::NPF {
+            self.page_faults = self.page_faults.saturating_add(1);
+        } else {
+            self.others = self.others.saturating_add(1);
+        }
+        let outcome = &mut self.outcomes[outcome as usize];
+        *outcome = outcome.saturating_add(1);
+        self.exits = self.exits.saturating_add(1);
+    }
 }
 
 impl NestedCensus {
@@ -67,41 +115,24 @@ impl NestedCensus {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            codes: [0; INTERCEPTED_CODES],
-            page_faults: 0,
-            others: 0,
-            outcomes: [0; OUTCOMES],
-            synthesized: 0,
-            entered: 0,
-            refused: 0,
-            faults: [0; FAULTED],
-            flush_points: 0,
-            counted: 0,
-            lifetime: 0,
+            window: Counts::ZERO,
+            lifetime: Counts::ZERO,
         }
+    }
+
+    /// Everything counted since this processor started.
+    #[must_use]
+    pub const fn lifetime(&self) -> &Counts {
+        &self.lifetime
     }
 
     /// Counts one exit of a guest's guest reporting `code` that went where
     /// `outcome` says, and writes a summary if enough have accumulated —
     /// answering whether it did, for whatever reports beside it.
     pub fn exit(&mut self, code: ExitCode, outcome: Outcome) -> bool {
-        // Saturating, because a counter that wrapped would report a busy guest
-        // as an idle one.
-        if let Some(count) = usize::try_from(code.bits())
-            .ok()
-            .and_then(|index| self.codes.get_mut(index))
-        {
-            *count = count.saturating_add(1);
-        } else if code == ExitCode::NPF {
-            self.page_faults = self.page_faults.saturating_add(1);
-        } else {
-            self.others = self.others.saturating_add(1);
-        }
-        let outcome = &mut self.outcomes[outcome as usize];
-        *outcome = outcome.saturating_add(1);
-        self.counted = self.counted.saturating_add(1);
-        self.lifetime = self.lifetime.saturating_add(1);
-        let due = self.counted >= Self::INTERVAL;
+        self.window.exit(code, outcome);
+        self.lifetime.exit(code, outcome);
+        let due = self.window.exits >= Self::INTERVAL;
         if due {
             self.summarize();
         }
@@ -116,43 +147,48 @@ impl NestedCensus {
             Faulted::Reflected => 1,
             Faulted::Served(_) => 2,
         };
-        self.faults[index] = self.faults[index].saturating_add(1);
+        self.window.faults[index] = self.window.faults[index].saturating_add(1);
+        self.lifetime.faults[index] = self.lifetime.faults[index].saturating_add(1);
     }
 
     /// Counts a point at which the guest relied on its edits to the nested
     /// tables of a guest it runs with nested paging of its own.
     pub const fn flush_point(&mut self) {
-        self.flush_points = self.flush_points.saturating_add(1);
+        self.window.flush_points = self.window.flush_points.saturating_add(1);
+        self.lifetime.flush_points = self.lifetime.flush_points.saturating_add(1);
     }
 
     /// Counts an exit the guest was told of that the processor never took.
     pub const fn synthesized(&mut self) {
-        self.synthesized = self.synthesized.saturating_add(1);
+        self.window.synthesized = self.window.synthesized.saturating_add(1);
+        self.lifetime.synthesized = self.lifetime.synthesized.saturating_add(1);
     }
 
     /// Counts a `VMRUN` of the guest's, entered where `entered` says so and
     /// refused otherwise.
     pub const fn vmrun(&mut self, entered: bool) {
         if entered {
-            self.entered = self.entered.saturating_add(1);
+            self.window.entered = self.window.entered.saturating_add(1);
+            self.lifetime.entered = self.lifetime.entered.saturating_add(1);
         } else {
-            self.refused = self.refused.saturating_add(1);
+            self.window.refused = self.window.refused.saturating_add(1);
+            self.lifetime.refused = self.lifetime.refused.saturating_add(1);
         }
     }
 
-    /// Writes one summary and starts counting afresh, but for the lifetime
-    /// total.
+    /// Writes one summary and starts the window afresh.
     fn summarize(&mut self) {
-        let [reflected, answered, unanswered] = self.outcomes;
+        let window = &mut self.window;
+        let [reflected, answered, unanswered] = window.outcomes;
         info!(
             "nested: {} exits of the guest's guest ({} in all): {reflected} to the guest, \
              {answered} answered here, {unanswered} unanswered; {} synthesized; {} VMRUNs \
              entered, {} refused",
-            self.counted, self.lifetime, self.synthesized, self.entered, self.refused
+            window.exits, self.lifetime.exits, window.synthesized, window.entered, window.refused
         );
         for _ in 0..Self::NAMED {
             let Some((code, count)) = (0..)
-                .zip(&mut self.codes)
+                .zip(&mut window.codes)
                 .filter(|(_, count)| **count != 0)
                 .max_by_key(|(_, count)| **count)
                 .map(|(code, count)| (ExitCode::from_bits(code), core::mem::take(count)))
@@ -164,24 +200,21 @@ impl NestedCensus {
                 None => info!("nested:   {count} of undocumented code {:#x}", code.bits()),
             }
         }
-        if self.page_faults != 0 {
-            info!("nested:   {} nested page faults", self.page_faults);
+        if window.page_faults != 0 {
+            info!("nested:   {} nested page faults", window.page_faults);
         }
-        if self.others != 0 {
-            info!("nested:   {} of other codes", self.others);
+        if window.others != 0 {
+            info!("nested:   {} of other codes", window.others);
         }
-        let [described, handed, served] = self.faults;
-        if described + handed + served + self.flush_points != 0 {
+        let [described, handed, served] = window.faults;
+        if described + handed + served + window.flush_points != 0 {
             info!(
                 "nested:   on composed tables, {described} faults described, {handed} handed to \
                  the guest, {served} served here; {} flush points",
-                self.flush_points
+                window.flush_points
             );
         }
-        *self = Self {
-            lifetime: self.lifetime,
-            ..Self::new()
-        };
+        self.window = Counts::ZERO;
     }
 }
 
@@ -192,13 +225,13 @@ impl Default for NestedCensus {
 }
 
 /// How many exit codes have an intercept bit.
-const INTERCEPTED_CODES: usize = 0xC0;
+pub const INTERCEPTED_CODES: usize = 0xC0;
 
 /// How many places an exit can go.
-const OUTCOMES: usize = 3;
+pub const OUTCOMES: usize = 3;
 
 /// How many ways a nested page fault on composed tables is answered.
-const FAULTED: usize = 3;
+pub const FAULTED: usize = 3;
 
 #[cfg(test)]
 mod tests {
@@ -215,21 +248,27 @@ mod tests {
         census.exit(ExitCode::CPUID, Outcome::Answered);
         census.exit(ExitCode::NPF, Outcome::Answered);
         census.exit(ExitCode::INVALID, Outcome::Unanswered);
-        assert_eq!(census.codes[0x72], 2, "CPUID");
-        assert_eq!((census.page_faults, census.others), (1, 1));
-        assert_eq!(census.outcomes, [1, 2, 1]);
-        assert_eq!(census.lifetime, 4);
+        for counts in [&census.window, &census.lifetime] {
+            assert_eq!(counts.codes[0x72], 2, "CPUID");
+            assert_eq!((counts.page_faults, counts.others), (1, 1));
+            assert_eq!(counts.outcomes, [1, 2, 1]);
+            assert_eq!(counts.exits, 4);
+        }
     }
 
     #[test]
-    fn a_summary_starts_the_count_afresh_but_for_the_lifetime() {
+    fn a_summary_starts_the_window_afresh_and_keeps_the_lifetime() {
         let mut census = NestedCensus::new();
         census.vmrun(true);
+        census.flush_point();
         for _ in 0..NestedCensus::INTERVAL {
             census.exit(ExitCode::HLT, Outcome::Answered);
         }
-        assert_eq!(census.counted, 0);
-        assert_eq!(census.entered, 0);
-        assert_eq!(census.lifetime, NestedCensus::INTERVAL);
+        assert_eq!(census.window.exits, 0);
+        assert_eq!(census.window.entered, 0);
+        let lifetime = census.lifetime();
+        assert_eq!(lifetime.exits, NestedCensus::INTERVAL);
+        assert_eq!(lifetime.codes[0x78], NestedCensus::INTERVAL, "HLT");
+        assert_eq!((lifetime.entered, lifetime.flush_points), (1, 1));
     }
 }
