@@ -38,6 +38,8 @@
 
 extern crate alloc;
 
+use core::ops::Range;
+
 mod asid;
 
 use cpu::CpuIndex;
@@ -50,7 +52,7 @@ pub use memory::Addressing;
 use memory::{Composed, Linear, NestedTables, Physical, Viewed};
 use npt::{
     Answered, Change, Exposure, Leaf, Npt, NptError, Outcome, RegionTag,
-    nested::{Chain, ComposedLeaf, Composer, Fill, Installed, RootKey, RootRef, Shadowed},
+    nested::{Chain, ComposedLeaf, Composer, Fill, Installed, RootKey, RootRef, Shadowed, Written},
 };
 use paging::AddressSpace;
 use spin::{Once, RwLock};
@@ -610,6 +612,14 @@ impl Composing<'_> {
     /// [`PartitionError::Npt`] if the tables could not be walked.
     pub fn leaf(&self, gpa: PhysAddr) -> Result<Option<Leaf>, PartitionError> {
         Ok(self.npt.leaf(gpa)?)
+    }
+
+    /// Takes away every composed entry derived from what the guest's write of
+    /// the bytes `bytes` of its watched page `page` overwrote, now that the
+    /// write has been performed.
+    #[must_use]
+    pub fn written(&self, page: PhysAddr, bytes: Range<u16>) -> Written {
+        self.composer.written(self.npt, page, bytes)
     }
 
     /// Stops relying on the guest's page `page` being watched: every tree
