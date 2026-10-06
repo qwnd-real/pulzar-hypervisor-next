@@ -48,7 +48,10 @@ use log::{error, info};
 /// processor before borrowing one.
 pub use memory::Addressing;
 use memory::{Linear, Physical};
-use npt::{Answered, Change, Exposure, Npt, NptError, Outcome, RegionTag};
+use npt::{
+    Answered, Change, Exposure, Npt, NptError, Outcome, RegionTag,
+    nested::{Composer, RootKey, RootRef},
+};
 use paging::AddressSpace;
 use spin::{Once, RwLock};
 use svm::exit::NestedPageFault;
@@ -68,8 +71,20 @@ pub struct Partition {
     nested_cr3: PhysAddr,
     asid: Asid,
     l2_asids: Option<AsidBlock>,
+    /// The nested tables composed for the guest's guests the guest runs with
+    /// nested paging of its own, where it may run any.
+    composer: Option<Composer>,
     avic: Option<vcpu::AvicTables>,
     devices: RwLock<Mmio>,
+}
+
+/// What running a guest's guest with nested paging of the guest's needs of the
+/// guest: the nested tables composed for its guests, together with the
+/// guest's own they are composed out of.
+#[derive(Clone, Copy, Debug)]
+pub struct Composing<'a> {
+    npt: &'a Npt,
+    composer: &'a Composer,
 }
 
 impl Partition {
@@ -87,7 +102,10 @@ impl Partition {
     /// `nested` says whether the guest may run guests of its own. If it may,
     /// the identifiers its guests are tagged with are set aside here, in one
     /// block right behind the guest's own and before anything else could take
-    /// one: every identifier the processor has left, up to a cap.
+    /// one: every identifier the processor has left, up to a cap — and the
+    /// frames the nested tables composed for those guests are built out of
+    /// are carved from the chunk, once, sized for every processor the machine
+    /// has.
     ///
     /// # Errors
     ///
@@ -107,11 +125,16 @@ impl Partition {
             .transpose()?;
         let window = space.direct_map();
         let npt = Npt::create(space.frames(), window)?;
+        let processors = cpu::roster().map_or(1, cpu::Roster::count);
+        let composer = nested
+            .then(|| Composer::create(space.frames(), window, processors))
+            .transpose()?;
         Ok(Self {
             nested_cr3: npt.root(),
             npt,
             asid,
             l2_asids,
+            composer,
             avic,
             devices: RwLock::new(Mmio::new()),
         })
@@ -467,6 +490,16 @@ impl Partition {
         self.l2_asids
     }
 
+    /// The nested tables composed for this guest's guests, or `None` where it
+    /// may not run any.
+    #[must_use]
+    pub fn composing(&self) -> Option<Composing<'_>> {
+        Some(Composing {
+            npt: &self.npt,
+            composer: self.composer.as_ref()?,
+        })
+    }
+
     /// Logs what the guest is, which is its memory and its tags and nothing
     /// else.
     pub fn describe(&self, who: &str) {
@@ -480,6 +513,40 @@ impl Partition {
         }
         self.npt.describe(who);
         self.devices.read().describe(who);
+    }
+}
+
+impl Composing<'_> {
+    /// Holds the tree composed from what `key` names, building it where none
+    /// is built.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if there is no frame for its root table even
+    /// once frames have been reclaimed, or reclaiming them could not be
+    /// finished.
+    pub fn root(&self, key: RootKey) -> Result<RootRef, PartitionError> {
+        Ok(self.composer.root(self.npt, key)?)
+    }
+
+    /// Lets go of a tree a slot held.
+    pub fn release(&self, root: RootRef) {
+        self.composer.release(self.npt, root);
+    }
+
+    /// The address a block names the tree `root` by, or `None` for a
+    /// reference to no tree.
+    #[must_use]
+    pub fn root_address(&self, root: RootRef) -> Option<PhysAddr> {
+        self.composer.root_address(root)
+    }
+
+    /// Empties the tree `root` where the guest's own tables have been made
+    /// stricter since it was last emptied for that — asked on the way into
+    /// the guest's guest that runs on it, after the processor has said it is
+    /// entering.
+    pub fn refresh(&self, root: RootRef) {
+        self.composer.refresh(self.npt, root);
     }
 }
 

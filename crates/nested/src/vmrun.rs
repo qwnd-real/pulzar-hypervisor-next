@@ -169,12 +169,25 @@ impl Nested {
     ) -> Result<(), NestedError> {
         let slot = accepted.slot;
         let maps = self.maps(partition, slot, &accepted.control)?;
+        // With nested paging of the guest's, its guest runs on the tree
+        // composed from the guest's tables, with a page-attribute table of its
+        // own; without, on the guest's memory, with the guest's.
+        let (nested_cr3, pat) = match self.paging(vcpu, partition, slot, &accepted.control)? {
+            Some(paging) => (
+                partition
+                    .composing()
+                    .and_then(|composing| composing.root_address(paging.root))
+                    .ok_or(NestedError::Uncomposed)?,
+                accepted.save.g_pat,
+            ),
+            None => (partition.nested_cr3(), vcpu.primary_save().g_pat),
+        };
         let guest = vcpu.primary_save();
         let context = Context {
             tsc_offset: vcpu.primary_control().tsc_offset,
-            pat: guest.g_pat,
+            pat,
             spec_ctrl: guest.spec_ctrl,
-            nested_cr3: partition.nested_cr3(),
+            nested_cr3,
             asid: accepted.asid,
             maps,
             invlpgb: self.invlpgb,
@@ -239,7 +252,7 @@ impl Nested {
                 None => return Ok(None),
             },
         };
-        let slot = self.slots.take(vcpu, gpa);
+        let slot = self.slots.take(vcpu, partition, gpa);
         self.slots.slot_mut(slot).hold(vmcb12);
         Ok(Some((slot, vmcb12)))
     }

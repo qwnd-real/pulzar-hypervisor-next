@@ -47,6 +47,7 @@ use crate::{
     permissions::{MsrMap, compose},
     route::{self, Inputs, Route},
     svm_insn::{described, read},
+    tree::Paging,
 };
 
 /// How many blocks of the guest's this processor keeps a block of its own for.
@@ -94,6 +95,9 @@ pub struct Slot {
     /// Where the guest's register permission map was at the entry, which an
     /// access its guest made is judged against.
     msrpm12: PhysAddr,
+    /// The tree of composed nested tables the guest's guest runs on, where
+    /// the guest runs it with nested paging of its own.
+    paging: Option<Paging>,
 }
 
 /// The permission maps a guest's guest runs with.
@@ -143,6 +147,7 @@ impl Slots {
             gif: true,
             parked: false,
             msrpm12: PhysAddr::zero(),
+            paging: None,
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -168,17 +173,17 @@ impl Slots {
     /// emptied.
     ///
     /// An emptied slot's block caches nothing from here on: whatever the
-    /// processor holds of it was built from another block of the guest's.
-    pub fn take(&mut self, vcpu: &mut Vcpu, gpa: PhysAddr) -> AuxiliarySlot {
+    /// processor holds of it was built from another block of the guest's. It
+    /// lets go of the tree of composed tables it held, which was composed for
+    /// that block's guest.
+    pub fn take(&mut self, vcpu: &mut Vcpu, partition: &Partition, gpa: PhysAddr) -> AuxiliarySlot {
         let held = self
             .recent
             .iter()
             .position(|&slot| self.slot(slot).vmcb12.is_some_and(|held| held.gpa == gpa));
         let slot = promote(&mut self.recent, held.unwrap_or(SLOTS - 1));
         if held.is_none() {
-            let emptied = &mut self.slots[slot as usize];
-            emptied.vmcb12 = None;
-            vcpu.soil_block(emptied.block, CleanBits::ALL_CACHED);
+            self.slots[slot as usize].empty(vcpu, partition);
         }
         slot
     }
@@ -194,19 +199,42 @@ impl Slots {
         &mut self.slots[slot as usize]
     }
 
-    /// Makes every slot forget the block of the guest's it was built from.
+    /// Makes every slot forget the block of the guest's it was built from,
+    /// and let go of the tree of composed tables it held.
     ///
     /// What a guest that can no longer have any guest running is owed: none of
     /// its blocks is to be believed any more.
-    pub fn forget(&mut self, vcpu: &mut Vcpu) {
+    pub fn forget(&mut self, vcpu: &mut Vcpu, partition: &Partition) {
         for slot in &mut self.slots {
-            slot.vmcb12 = None;
-            vcpu.soil_block(slot.block, CleanBits::ALL_CACHED);
+            slot.empty(vcpu, partition);
         }
     }
 }
 
 impl Slot {
+    /// Forgets the block of the guest's the slot was built from, and lets go
+    /// of the tree it held.
+    fn empty(&mut self, vcpu: &mut Vcpu, partition: &Partition) {
+        self.vmcb12 = None;
+        if let (Some(paging), Some(composing)) = (self.paging.take(), partition.composing()) {
+            composing.release(paging.root);
+        }
+        vcpu.soil_block(self.block, CleanBits::ALL_CACHED);
+    }
+
+    /// The tree of composed nested tables the guest's guest runs on, where
+    /// the guest runs it with nested paging of its own.
+    #[must_use]
+    pub const fn paging(&self) -> Option<Paging> {
+        self.paging
+    }
+
+    /// Records the tree the guest's guest runs on from here on, or that it
+    /// runs on none; the tree is the caller's to have held, or let go of.
+    pub const fn set_paging(&mut self, paging: Option<Paging>) {
+        self.paging = paging;
+    }
+
     /// The block this processor runs the guest's guest with.
     #[must_use]
     pub const fn block(&self) -> BlockId {

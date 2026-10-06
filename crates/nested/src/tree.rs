@@ -1,0 +1,258 @@
+//! The nested paging a guest's guest runs with, where the guest runs it with
+//! nested paging of its own.
+//!
+//! The guest's guest's physical addresses are what the guest's nested tables
+//! translate, into what the guest calls physical — which means nothing to the
+//! processor. So the guest's guest runs on tables composed of the guest's and
+//! this hypervisor's ([`npt::nested`]), one tree for every set of the guest's
+//! tables, found by everything its contents depend on: the guest's root table,
+//! the format the guest's paging mode gives its tables, whether those can deny
+//! execution, and the guest's page-attribute table, whose entries the guest's
+//! leaves select their memory types from.
+//!
+//! A slot holds the tree its block names for as long as the guest's block it
+//! was built from asks for nested paging and names the same tables, and lets
+//! go of it when that stops: when the block no longer asks for it or names
+//! others, when the slot is emptied for another block of the guest's, and when
+//! the guest's processor is reset. A tree no slot holds is kept for a while, on
+//! the chance that the guest runs that guest again.
+//!
+//! The guest's guest's own page-attribute table is its own here, as it is on a
+//! machine of the guest's: the processor takes the guest's guest's memory
+//! types from it and the guest's tables, and the guest's own table is no part
+//! of what its guest runs with.
+
+use memory::NestedTables;
+use npt::nested::{NptFormat, RootKey, RootRef};
+use partition::Partition;
+use svm::{ControlArea, SaveArea};
+use vcpu::{AuxiliarySlot, Vcpu};
+use x86_64::{
+    PhysAddr,
+    registers::control::{Cr0Flags, Cr4Flags, EferFlags},
+};
+
+use crate::{Nested, NestedError};
+
+/// The tree a slot's guest's guest runs on, and the guest's tables it is
+/// composed from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Paging {
+    /// What the tree is found by.
+    pub key: RootKey,
+    /// The tree, held by the slot.
+    pub root: RootRef,
+    /// The guest's tables, as they are walked for its guest.
+    pub tables: NestedTables,
+}
+
+/// The format the guest's nested tables have, under the paging state `save`
+/// holds — or `None` where paging is off, which leaves nested tables no
+/// format at all.
+#[must_use]
+pub fn format(save: &SaveArea) -> Option<NptFormat> {
+    let cr0 = Cr0Flags::from_bits_retain(save.cr0);
+    let cr4 = Cr4Flags::from_bits_retain(save.cr4);
+    let efer = EferFlags::from_bits_retain(save.efer);
+    if !cr0.contains(Cr0Flags::PAGING) {
+        return None;
+    }
+    Some(if !cr4.contains(Cr4Flags::PHYSICAL_ADDRESS_EXTENSION) {
+        NptFormat::Legacy2 {
+            pse: cr4.contains(Cr4Flags::PAGE_SIZE_EXTENSION),
+        }
+    } else if !efer.contains(EferFlags::LONG_MODE_ACTIVE) {
+        NptFormat::Pae3
+    } else if cr4.contains(Cr4Flags::L5_PAGING) {
+        NptFormat::Long5
+    } else {
+        NptFormat::Long4
+    })
+}
+
+/// The guest's nested tables rooted where `nested_cr3` says, in the shape the
+/// guest's own state `save` gives them and judged against `physical_bits` of
+/// physical address — or `None` where the guest's paging is off.
+///
+/// The root is kept to the bits that name it in that format: a page below
+/// four gigabytes for legacy tables, the 32 bytes of the four pointers for
+/// tables of the physical-address extension, and a page inside the physical
+/// address width for long-mode tables. What the rest of the field holds is
+/// the caching of the root's own access, or nothing.
+#[must_use]
+pub fn tables(nested_cr3: u64, save: &SaveArea, physical_bits: u8) -> Option<NestedTables> {
+    let format = format(save)?;
+    let width = (1u64 << physical_bits.min(MAXIMUM_PHYSICAL_BITS)) - 1;
+    let root = nested_cr3
+        & match format {
+            NptFormat::Legacy2 { .. } => LEGACY_ROOT,
+            NptFormat::Pae3 => POINTERS_ROOT,
+            NptFormat::Long4 | NptFormat::Long5 => width & !PAGE_OFFSET,
+        };
+    Some(NestedTables {
+        format,
+        root,
+        nxe: save.efer & EferFlags::NO_EXECUTE_ENABLE.bits() != 0,
+        physical_bits,
+        gib_pages: processor::features().contains(processor::Features::GIB_PAGES),
+    })
+}
+
+/// The key the tree for `tables` is found by, with `pat` the guest's
+/// page-attribute table.
+#[must_use]
+pub const fn key(tables: &NestedTables, pat: u64) -> RootKey {
+    RootKey {
+        l1_ncr3: PhysAddr::new_truncate(tables.root),
+        format: tables.format,
+        nxe: tables.nxe,
+        l1_pat: pat,
+    }
+}
+
+impl Nested {
+    /// The tree the guest's guest whose block has `control` runs on in
+    /// `slot`, held by the slot from here on — or `None` where the block does
+    /// not ask for nested paging, in which case the slot lets go of whatever
+    /// tree it held.
+    ///
+    /// A tree already held for the same tables is kept as it is. A new one is
+    /// held before the old is let go of, so that a tree both name is never
+    /// taken apart in between.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError::Uncomposed`] for a guest with no composed tables to run
+    /// its guest on, or [`NestedError::Partition`] if no tree could be built.
+    pub(crate) fn paging(
+        &mut self,
+        vcpu: &Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        control: &ControlArea,
+    ) -> Result<Option<Paging>, NestedError> {
+        let held = self.slots.slot(slot).paging();
+        let guest = vcpu.primary_save();
+        let wanted = control
+            .nested_paging
+            .enabled()
+            .then(|| tables(control.nested_cr3, guest, self.limits.physical_bits))
+            .flatten();
+        let Some(tables) = wanted else {
+            if let (Some(held), Some(composing)) = (held, partition.composing()) {
+                composing.release(held.root);
+            }
+            self.slots.slot_mut(slot).set_paging(None);
+            return Ok(None);
+        };
+        let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
+        let key = key(&tables, guest.g_pat);
+        if let Some(held) = held.filter(|held| held.key == key) {
+            return Ok(Some(held));
+        }
+        let root = composing.root(key)?;
+        if let Some(held) = held {
+            composing.release(held.root);
+        }
+        let paging = Paging { key, root, tables };
+        self.slots.slot_mut(slot).set_paging(Some(paging));
+        Ok(Some(paging))
+    }
+
+    /// Readies the tree the guest's guest in `slot` runs on for its entry,
+    /// where it runs on one.
+    ///
+    /// Asked after this processor has said it is entering, which is what
+    /// lets a tightening of the guest's own tables that it was not made to
+    /// leave for be read here.
+    pub fn entering(&self, partition: &Partition, slot: AuxiliarySlot) {
+        if let (Some(paging), Some(composing)) =
+            (self.slots.slot(slot).paging(), partition.composing())
+        {
+            composing.refresh(paging.root);
+        }
+    }
+}
+
+/// The bits of a legacy root naming its table: a page below four gigabytes.
+const LEGACY_ROOT: u64 = 0xFFFF_F000;
+
+/// The bits of a root naming the four pointers of the physical-address
+/// extension: 32 bytes below four gigabytes.
+const POINTERS_ROOT: u64 = 0xFFFF_FFE0;
+
+/// The bits of an address below its page.
+const PAGE_OFFSET: u64 = 0xFFF;
+
+/// The widest physical address any format names.
+const MAXIMUM_PHYSICAL_BITS: u8 = 52;
+
+#[cfg(test)]
+mod tests {
+    //! The format and root of the guest's tables, out of the guest's state.
+
+    use npt::nested::NptFormat;
+    use svm::SaveArea;
+    use x86_64::registers::control::{Cr0Flags, Cr4Flags, EferFlags};
+
+    use super::{format, key, tables};
+
+    /// A guest's state with paging on, under `cr4` and `efer`.
+    fn paged(cr4: Cr4Flags, efer: EferFlags) -> SaveArea {
+        let mut save = SaveArea::zeroed();
+        save.cr0 = (Cr0Flags::PAGING | Cr0Flags::PROTECTED_MODE_ENABLE).bits();
+        save.cr4 = cr4.bits();
+        save.efer = efer.bits();
+        save
+    }
+
+    #[test]
+    fn the_guests_paging_mode_gives_its_tables_their_format() {
+        let long = EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE;
+        let pae = Cr4Flags::PHYSICAL_ADDRESS_EXTENSION;
+        for (cr4, efer, expected) in [
+            (
+                Cr4Flags::empty(),
+                EferFlags::empty(),
+                NptFormat::Legacy2 { pse: false },
+            ),
+            (
+                Cr4Flags::PAGE_SIZE_EXTENSION,
+                EferFlags::empty(),
+                NptFormat::Legacy2 { pse: true },
+            ),
+            (pae, EferFlags::empty(), NptFormat::Pae3),
+            (pae, long, NptFormat::Long4),
+            (pae | Cr4Flags::L5_PAGING, long, NptFormat::Long5),
+        ] {
+            assert_eq!(format(&paged(cr4, efer)), Some(expected));
+        }
+        assert_eq!(format(&SaveArea::zeroed()), None, "paging off");
+    }
+
+    #[test]
+    fn the_root_is_kept_to_the_bits_that_name_it() {
+        let legacy = paged(Cr4Flags::empty(), EferFlags::empty());
+        let named = tables(0x1_2345_6018, &legacy, 48).expect("paging on");
+        assert_eq!(named.root, 0x2345_6000, "a page below four gigabytes");
+        let pae = paged(
+            Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
+            EferFlags::NO_EXECUTE_ENABLE,
+        );
+        let named = tables(0x1_2345_6FF8, &pae, 48).expect("paging on");
+        assert_eq!(named.root, 0x2345_6FE0, "the pointers' 32 bytes");
+        assert!(named.nxe);
+        let long = paged(
+            Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
+            EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE,
+        );
+        let named = tables(0xFFF0_1234_5678_9018, &long, 40).expect("paging on");
+        assert_eq!(named.root, 0x34_5678_9000, "a page inside the width");
+        assert!(!named.nxe);
+        assert_eq!(
+            key(&named, 7).l1_pat,
+            7,
+            "the guest's attribute table is part of the key"
+        );
+    }
+}

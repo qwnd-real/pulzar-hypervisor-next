@@ -20,6 +20,10 @@
 //! the page-attribute table, which are registers both levels share there. Its
 //! general-purpose registers and the registers `VMLOAD` carries already hold
 //! its guest's, which is what the processor leaves a hypervisor with.
+//!
+//! With nested paging for its guest the page-attribute table is its guest's
+//! own, which goes back into the guest's block as the processor writes it
+//! there, and the guest's own is left as it was.
 
 use core::mem::offset_of;
 
@@ -108,10 +112,11 @@ impl Nested {
         if let Some(vmcb12) = target {
             self.write_back(vcpu, slot, vmcb12, &exit)?;
         }
+        let paged = self.slots.slot(slot).paging().is_some();
         self.slots.slot_mut(slot).left();
         vcpu.select(BlockId::Primary)?;
         self.level = Level::Guest;
-        self.resume_guest(vcpu);
+        self.resume_guest(vcpu, paged);
         Ok(())
     }
 
@@ -158,6 +163,9 @@ impl Nested {
             &bytes[offset_of!(SaveArea, rsp)..offset_of!(SaveArea, rax) + size_of::<u64>()],
         )?;
         put(offset_of!(SaveArea, cr2), &save.cr2.to_le_bytes())?;
+        if held.paging().is_some() {
+            put(offset_of!(SaveArea, g_pat), &save.g_pat.to_le_bytes())?;
+        }
 
         let control = vcpu.control();
         // Of the virtual interrupt word, only what the processor writes back:
@@ -212,8 +220,10 @@ impl Nested {
     }
 
     /// Gives the guest back the processor as its `VMRUN` completing leaves
-    /// it, out of the block its guest ran with.
-    fn resume_guest(&mut self, vcpu: &mut Vcpu) {
+    /// it, out of the block its guest ran with — which, where `paged` says
+    /// the guest gave its guest nested paging, had a page-attribute table of
+    /// its guest's own rather than the guest's.
+    fn resume_guest(&mut self, vcpu: &mut Vcpu, paged: bool) {
         let ran = *vcpu.save();
         let to = vcpu.primary_save_mut();
         to.rip = self.host.next_rip;
@@ -223,8 +233,10 @@ impl Nested {
         to.cr2 = ran.cr2;
         to.spec_ctrl = ran.spec_ctrl;
         to.rflags &= !RFlags::RESUME_FLAG.bits();
-        let pat = to.g_pat != ran.g_pat;
-        to.g_pat = ran.g_pat;
+        let pat = !paged && to.g_pat != ran.g_pat;
+        if pat {
+            to.g_pat = ran.g_pat;
+        }
         let control = vcpu.primary_control_mut();
         control.interrupt_state = control.interrupt_state.with_interrupt_shadow(false);
         if self.clear_rap {

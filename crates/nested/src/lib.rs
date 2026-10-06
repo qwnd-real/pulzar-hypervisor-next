@@ -25,6 +25,8 @@
 //! - [`slot`] is the blocks this processor runs the guest's guests with, each
 //!   remembering which block of the guest's it was built from.
 //! - [`merge`] builds one of those blocks out of the guest's.
+//! - [`tree`] is the tree of nested tables composed for a guest's guest the
+//!   guest runs with nested paging of its own.
 //! - [`permissions`] is the register permission map those blocks run with.
 //! - [`reflect`] hands an exit of a guest's guest to the guest.
 //! - [`events`] is what a guest's guest is owed, and what the guest is owed
@@ -57,6 +59,7 @@ pub mod reflect;
 pub mod route;
 pub mod slot;
 pub mod svm_insn;
+pub mod tree;
 pub mod validate;
 pub mod virtual_svm;
 mod vmrun;
@@ -317,10 +320,10 @@ impl Nested {
     /// # Errors
     ///
     /// [`VcpuError`] if the guest's own block could not be selected again.
-    pub fn reset(&mut self, vcpu: &mut Vcpu) -> Result<(), VcpuError> {
+    pub fn reset(&mut self, vcpu: &mut Vcpu, partition: &Partition) -> Result<(), VcpuError> {
         vcpu.select(BlockId::Primary)?;
         self.level = Level::Guest;
-        self.slots.forget(vcpu);
+        self.slots.forget(vcpu, partition);
         self.svm.reset();
         self.set_gif(vcpu, true);
         self.intercept(vcpu);
@@ -408,6 +411,10 @@ pub enum NestedError {
     /// guest wrote.
     #[error("the block built for the guest's guest would be refused: {0}")]
     Built(Invalid),
+    /// The guest asked for nested paging of its own for its guest, and there
+    /// are no composed tables to run that guest on.
+    #[error("the guest's guest asks for nested paging, and nothing composes tables for it")]
+    Uncomposed,
     /// A control block of the guest's was to be reached past its end.
     #[error("{bytes} bytes at {offset:#x} are not inside a control block")]
     OutsideBlock {

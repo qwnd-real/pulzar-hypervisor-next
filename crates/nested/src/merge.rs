@@ -54,13 +54,17 @@ use crate::{
 pub struct Context {
     /// The guest's own timestamp offset, which its guest's is counted from.
     pub tsc_offset: u64,
-    /// The guest's page-attribute table, which is its guest's too while the
-    /// guest translates its guest's memory itself.
+    /// The page-attribute table the guest's guest's memory types go through:
+    /// the guest's own, which is its guest's too while the guest translates
+    /// its guest's memory itself, or the guest's guest's own out of the
+    /// guest's block where the guest gives it nested paging.
     pub pat: u64,
     /// The guest's speculation controls, which a `VMRUN` it executed on a
     /// machine of its own would leave in force for its guest.
     pub spec_ctrl: u64,
-    /// The tables the guest's guest's physical addresses are translated by.
+    /// The tables the guest's guest's physical addresses are translated by:
+    /// the guest's memory's own, or the tree composed from the guest's tables
+    /// for its guest where the guest gives it nested paging.
     pub nested_cr3: PhysAddr,
     /// The address-space identifier its translations are tagged with.
     pub asid: u32,
@@ -172,11 +176,15 @@ fn interrupts(vmcb02: &mut ControlArea, control: &ControlArea, changed: &mut Cha
 }
 
 /// The tables the guest's guest's physical addresses are translated by, and
-/// the page-attribute table its memory types go through.
+/// the page-attribute table its memory types go through, as the context says.
 ///
-/// The guest's guest translates its own linear addresses with tables the guest
-/// maintains for it, into what the guest calls physical — so it runs on the
-/// guest's own tables, and its memory types are the guest's.
+/// Without nested paging of the guest's, the guest's guest translates its own
+/// linear addresses with tables the guest maintains for it, into what the
+/// guest calls physical — so it runs on the guest's own memory's tables, and
+/// its memory types are the guest's. With it, the guest's guest's physical
+/// addresses are the guest's tables' to translate, so it runs on the tables
+/// composed from them, and its memory types are its own table's combined with
+/// what the guest's tables select.
 fn nested_paging(vmcb02: &mut Vmcb, context: &Context, changed: &mut Changed) {
     let paging = NestedPagingControl::new()
         .with_enabled(true)

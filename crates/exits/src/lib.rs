@@ -309,7 +309,7 @@ impl Exits {
         self.interrupts.reset(vcpu);
         self.virtualization.reset();
         if let Some(nested) = &mut self.nested {
-            nested.reset(vcpu)?;
+            nested.reset(vcpu, self.partition)?;
         }
         Ok(())
     }
@@ -708,8 +708,12 @@ impl Exits {
         if entered == Entered::Inner {
             // The one thing an entry owes the guest's memory, at either level:
             // this processor says it is going in, and discards what it cached
-            // if anything was made stricter meanwhile.
+            // if anything was made stricter meanwhile — and the tree the
+            // guest's guest runs on is emptied where it was composed from
+            // something made stricter since, which only a processor that has
+            // said it is going in can read without missing a barrier.
             partition.before_entry(vcpu);
+            nested.entering(partition, slot);
         }
         Ok(entered)
     }
