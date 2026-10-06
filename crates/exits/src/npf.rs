@@ -61,6 +61,38 @@ pub(crate) fn exit(
     }
 }
 
+/// Answers a nested page fault of a guest's guest the guest runs with nested
+/// paging of its own, at an address the guest's tables `running` send to a
+/// place this hypervisor answers for itself, as `outcome` says it answers
+/// the guest's own access there.
+///
+/// The guest's guest is stepped past an access to the hypervisor's memory,
+/// and its access to a device is performed against the device — its
+/// instruction read and performed through the guest's tables, at the
+/// address it faulted on. A walk of its own page tables that has to write
+/// the hypervisor's memory raises the page fault its architecture gives it,
+/// and an address the composed tables could not hold is one no machine has.
+pub(crate) fn served(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    outcome: Outcome,
+    running: Option<NestedTables>,
+    deliver: &mut impl Deliver,
+) -> Flow {
+    let cause = NestedPageFault::from_bits(vcpu.control().exit_info_1);
+    let reported = vcpu.control().exit_info_2;
+    let gpa = PhysAddr::new_truncate(reported);
+    match outcome {
+        Outcome::Filled | Outcome::Tracked { .. } => Flow::Resume,
+        Outcome::Refused => step_over(vcpu, partition, running, deliver),
+        Outcome::WalkRefused => walk_refused(vcpu, gpa, deliver),
+        Outcome::Interposed { tag } => {
+            interposed(vcpu, partition, tag, gpa, cause, running, deliver)
+        }
+        Outcome::Unaddressable => unaddressable(reported),
+    }
+}
+
 /// Lets the guest's write to a page whose writes are watched through, by
 /// watching it no longer.
 ///

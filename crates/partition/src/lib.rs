@@ -49,8 +49,8 @@ use log::{error, info};
 pub use memory::Addressing;
 use memory::{Composed, Linear, NestedTables, Physical, Viewed};
 use npt::{
-    Answered, Change, Exposure, Npt, NptError, Outcome, RegionTag,
-    nested::{Composer, RootKey, RootRef, Shadowed},
+    Answered, Change, Exposure, Leaf, Npt, NptError, Outcome, RegionTag,
+    nested::{Chain, ComposedLeaf, Composer, Fill, Installed, RootKey, RootRef, Shadowed},
 };
 use paging::AddressSpace;
 use spin::{Once, RwLock};
@@ -564,6 +564,60 @@ impl Composing<'_> {
     /// Lets go of a tree a slot held.
     pub fn release(&self, root: RootRef) {
         self.composer.release(self.npt, root);
+    }
+
+    /// Whether the tree `root` already lets the access `cause` describes
+    /// reach the guest's guest's physical address `l2`.
+    #[must_use]
+    pub fn satisfies(&self, root: RootRef, l2: PhysAddr, cause: NestedPageFault) -> bool {
+        self.composer.satisfies(root, l2, cause)
+    }
+
+    /// Starts describing an address of the guest's guest under `root`, before
+    /// the guest's tables are walked for it.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if this processor cannot be given the frames a
+    /// description can take, even once frames have been reclaimed.
+    pub fn begin(&self, root: RootRef) -> Result<Fill, PartitionError> {
+        Ok(self.composer.begin(self.npt, root)?)
+    }
+
+    /// Installs `leaf` in the tree `root`, derived from the guest's entries
+    /// `chain` in a description that began as `fill`.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if `chain` and `leaf` are not what a walk of
+    /// the tree's tables and a leaf a composed table can hold are, or a table
+    /// could not be reached.
+    pub fn install(
+        &self,
+        root: RootRef,
+        leaf: ComposedLeaf,
+        chain: &Chain,
+        fill: Fill,
+    ) -> Result<Installed, PartitionError> {
+        Ok(self.composer.install(self.npt, root, leaf, chain, fill)?)
+    }
+
+    /// The leaf the guest's own tables describe the region `gpa` is in with,
+    /// or `None` where nothing describes it yet.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if the tables could not be walked.
+    pub fn leaf(&self, gpa: PhysAddr) -> Result<Option<Leaf>, PartitionError> {
+        Ok(self.npt.leaf(gpa)?)
+    }
+
+    /// Stops relying on the guest's page `page` being watched: every tree
+    /// composed from it is emptied now and at every flush point from here
+    /// on, and its writes are given back once nothing composed from it is
+    /// left.
+    pub fn forsake(&self, page: PhysAddr) {
+        self.composer.forsake(self.npt, page);
     }
 
     /// The address a block names the tree `root` by, or `None` for a

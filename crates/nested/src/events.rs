@@ -230,7 +230,7 @@ impl Nested {
     }
 
     /// Tells the guest of `exit`, which its guest in `slot` never took.
-    fn synthesize(
+    pub(crate) fn synthesize(
         &mut self,
         vcpu: &mut Vcpu,
         partition: &Partition,
@@ -264,7 +264,7 @@ impl Nested {
     /// Takes the event the guest's guest was to be delivered next out of its
     /// hands — the one an exit interrupted, or the one its block injects — so
     /// that whatever happens instead can report it or combine with it.
-    fn undelivered(&mut self, vcpu: &mut Vcpu, slot: AuxiliarySlot) -> Event {
+    pub(crate) fn undelivered(&mut self, vcpu: &mut Vcpu, slot: AuxiliarySlot) -> Event {
         if let Some(interrupted) = self.slots.slot_mut(slot).take_interrupted() {
             return interrupted.event;
         }

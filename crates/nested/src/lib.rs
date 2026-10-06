@@ -31,6 +31,8 @@
 //!   guest runs with nested paging of its own.
 //! - [`permissions`] is the register permission map those blocks run with.
 //! - [`reflect`] hands an exit of a guest's guest to the guest.
+//! - [`npf`] answers the nested page faults of a guest's guest the guest runs
+//!   with nested paging of its own.
 //! - [`events`] is what a guest's guest is owed, and what the guest is owed
 //!   while its guest runs.
 //! - [`handle`] decides what the exits of a guest's guest this hypervisor
@@ -57,6 +59,7 @@ pub mod compose;
 pub mod events;
 pub mod handle;
 pub mod merge;
+pub mod npf;
 pub mod permissions;
 pub mod reflect;
 pub mod route;
@@ -68,7 +71,7 @@ pub mod virtual_svm;
 mod vmrun;
 
 use emulate::EmulateError;
-use memory::{MemoryError, NestedTables};
+use memory::{MemoryError, NestedTables, Remembered};
 use paging::{DirectMap, Frames, PagingError};
 use partition::{Partition, PartitionError};
 use svm::{CleanBits, ControlArea, ExitCode, intercept::Intercepts2Flags};
@@ -118,6 +121,9 @@ pub struct Nested {
     invlpgb: bool,
     /// The counts of the guest's guests' exits on this processor.
     census: NestedCensus,
+    /// What this processor found to be ordinary memory of the guest's while
+    /// walking the nested tables the guest keeps for its guests.
+    remembered: Remembered,
 }
 
 /// What a guest's `VMRUN` leaves to be restored when it ends that its own
@@ -213,6 +219,7 @@ impl Nested {
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
             census: NestedCensus::new(),
+            remembered: Remembered::new(),
         })
     }
 

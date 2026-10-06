@@ -26,6 +26,7 @@ use nested::{
     Nested, NestedError,
     census::Outcome,
     handle::{Answer, Owed},
+    npf::Faulted,
     reflect::ExitInfo,
     route::Routed,
 };
@@ -166,6 +167,16 @@ fn answer(
             },
         ),
         Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, &mut raised),
+        Answer::PageFault if running.is_some() => {
+            match nested.page_fault(vcpu, partition, slot)? {
+                Faulted::Resolved => Flow::Resume,
+                // The guest runs next, with its guest's fault to answer.
+                Faulted::Reflected => return Ok(Flow::Resume),
+                Faulted::Served(outcome) => {
+                    npf::served(vcpu, partition, outcome, running, &mut raised)
+                }
+            }
+        }
         Answer::PageFault => npf::exit(vcpu, partition, None, &mut raised),
     };
     if let Some((event, address)) = raised.0 {

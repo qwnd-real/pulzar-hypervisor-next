@@ -1,0 +1,353 @@
+//! Nested page faults of a guest's guest the guest runs with nested paging of
+//! its own.
+//!
+//! Such a guest's guest runs on tables composed of the guest's and this
+//! hypervisor's ([`crate::tree`]), and a composed table starts out describing
+//! nothing: so its nested page faults are mostly the composed tables being
+//! asked for a leaf for the first time. Each is answered in one of three ways.
+//!
+//! - **The guest's.** The guest's own tables refuse the access — an entry not
+//!   present, a reserved bit, a permission one of them withholds — and the
+//!   guest is handed the fault as its guest's exit, as the processor would hand
+//!   it on a machine of the guest's: what it says of the access is the
+//!   processor's report of it, what it says of the entry the walk stopped at is
+//!   the walk's, and the fetched instruction bytes are the processor's.
+//! - **This hypervisor's to describe.** The guest's tables permit the access
+//!   and this hypervisor's own tables describe what they arrive at: a leaf is
+//!   composed of the two ([`crate::compose`]) and installed, and the guest's
+//!   guest resumes. The leaf is as large as both levels' leaves allow, so that
+//!   a guest's guest touching a large page of memory faults once for it.
+//! - **This hypervisor's to serve.** The guest's tables permit the access and
+//!   this hypervisor answers the address they arrive at itself — a device it
+//!   answers for, its own memory, nothing at all: the access is answered as the
+//!   guest's own access there would be, with the guest's guest's instruction
+//!   read and performed through the guest's tables.
+//!
+//! A write of the guest's guest to a page of the guest's own nested tables,
+//! which the guest gave it a writable leaf onto, is the one that is neither:
+//! the page's writes are watched for the trees composed from it, and the
+//! guest's guest's write could only be reported by performing its instruction
+//! for it. So the trees stop relying on the page being watched and are
+//! emptied at the guest's flush points instead, the page's writes are given
+//! back, and the guest's guest's write goes through once it tries again.
+
+use memory::{Access, NestedLeaf, Walked, walk_nested};
+use npt::{
+    Leaf, Level, Outcome,
+    nested::{Chain, ComposedLeaf, Installed},
+};
+use partition::Partition;
+use svm::{ExitCode, exit::NestedPageFault};
+use vcpu::{AuxiliarySlot, Vcpu};
+use x86_64::PhysAddr;
+
+use crate::{Nested, NestedError, compose, reflect::ExitInfo};
+
+/// What a nested page fault of a guest's guest came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Faulted {
+    /// The tree the guest's guest runs on lets the access through now, or
+    /// the access is to be made again and asked about again.
+    Resolved,
+    /// The guest's tables refuse the access, and the guest has been handed
+    /// the fault: the guest runs next.
+    Reflected,
+    /// The guest's tables permit the access, and this hypervisor answers the
+    /// guest's own access where they arrive as `outcome` says.
+    Served(Outcome),
+}
+
+impl Nested {
+    /// Answers the nested page fault the guest's guest in `slot` exited
+    /// with, which runs with nested paging of the guest's.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError::Uncomposed`] if the slot's guest's guest runs on no
+    /// composed tables, or [`NestedError`] if the guest's memory or the
+    /// composed tables could not be reached, or the barrier settling the
+    /// guest's pages takes could not be finished.
+    pub fn page_fault(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+    ) -> Result<Faulted, NestedError> {
+        let paging = self
+            .slots
+            .slot(slot)
+            .paging()
+            .ok_or(NestedError::Uncomposed)?;
+        let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
+        let control = vcpu.control();
+        let cause = NestedPageFault::from_bits(control.exit_info_1);
+        // An address the composed tables cannot hold — past what the guest's
+        // format translates, or past the four levels the processor walks —
+        // is one the guest's guest has no memory at, as far as anything
+        // composed for it can say.
+        let Some(l2) = PhysAddr::try_new(control.exit_info_2)
+            .ok()
+            .filter(|l2| l2.as_u64() < paging.tables.format.limit())
+        else {
+            return Ok(Faulted::Served(Outcome::Unaddressable));
+        };
+        if composing.satisfies(paging.root, l2, cause) {
+            return Ok(Faulted::Resolved);
+        }
+        // A walk of the guest's guest's own page tables writes them at the
+        // nested level, to record what it did.
+        let access = if cause.write() || cause.page_table_walk() {
+            Access::Write
+        } else if cause.instruction_fetch() {
+            Access::Execute
+        } else {
+            Access::Read
+        };
+        for _ in 0..ATTEMPTS {
+            let fill = composing.begin(paging.root)?;
+            let mut chain = Chain::new();
+            let remembered = &mut self.remembered;
+            let walked = partition.with_physical(|guest| {
+                walk_nested(
+                    guest,
+                    remembered,
+                    paging.tables,
+                    l2.as_u64(),
+                    access,
+                    true,
+                    &mut chain,
+                )
+            })?;
+            let leaf = match walked {
+                Walked::Leaf(leaf) => leaf,
+                Walked::Refused { present, reserved } => {
+                    self.reflect_fault(vcpu, partition, slot, cause, l2, present, reserved)?;
+                    return Ok(Faulted::Reflected);
+                }
+                Walked::Beyond => return Ok(Faulted::Served(Outcome::Unaddressable)),
+            };
+            let l1 = leaf.base + (l2.as_u64() & (leaf.size - 1));
+            let answer = match composing.leaf(l1)? {
+                Some(answer) if permits(&answer, access) => answer,
+                // This hypervisor answers the guest's own access there as it
+                // answers it for the guest — describing it, where nothing did
+                // yet.
+                _ => match partition.resolve(l1, cause)? {
+                    Outcome::Filled => continue,
+                    Outcome::Tracked { page } => {
+                        composing.forsake(page);
+                        return Ok(Faulted::Resolved);
+                    }
+                    outcome => return Ok(Faulted::Served(outcome)),
+                },
+            };
+            let composed = composed(paging.key.l1_pat, &leaf, &answer, l2, l1);
+            match composing.install(paging.root, composed, &chain, fill)? {
+                Installed::Placed { settle } => {
+                    if settle {
+                        composing.settle_pending(compose::keeps)?;
+                    }
+                    return Ok(Faulted::Resolved);
+                }
+                Installed::Raced => {}
+            }
+        }
+        // Overtaken every time: the guest's guest makes the access again, and
+        // whatever kept changing under the descriptions is asked again then.
+        Ok(Faulted::Resolved)
+    }
+
+    /// Hands the guest the nested page fault its tables owe its guest in
+    /// `slot`, at `l2`, for the access `cause` describes: `present` and
+    /// `reserved` say what the entry the walk stopped at was.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each is one fact the exit reports, from three different places"
+    )]
+    fn reflect_fault(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        cause: NestedPageFault,
+        l2: PhysAddr,
+        present: bool,
+        reserved: bool,
+    ) -> Result<(), NestedError> {
+        let info1 = NestedPageFault::new()
+            .with_present(present)
+            .with_write(cause.write())
+            .with_user(true)
+            .with_reserved_bit(reserved)
+            .with_instruction_fetch(cause.instruction_fetch())
+            .with_final_address(cause.final_address())
+            .with_page_table_walk(cause.page_table_walk());
+        let control = vcpu.control();
+        let fetched = (control.fetched_bytes, control.instruction_bytes);
+        let interrupted = self.undelivered(vcpu, slot);
+        let exit = ExitInfo {
+            code: ExitCode::NPF,
+            info1: info1.into_bits(),
+            info2: l2.as_u64(),
+            interrupted,
+            next_rip: 0,
+            fetched,
+        };
+        self.synthesize(vcpu, partition, slot, exit)
+    }
+}
+
+/// Whether this hypervisor's leaf `answer` permits the access.
+fn permits(answer: &Leaf, access: Access) -> bool {
+    match access {
+        Access::Read => true,
+        Access::Write => answer.access.contains(npt::Access::WRITE),
+        Access::Execute => answer.access.contains(npt::Access::EXECUTE),
+    }
+}
+
+/// The composed leaf for the guest's guest's `l2`, out of the guest's `leaf`
+/// translating it to `l1` and this hypervisor's `answer` for `l1`, with `pat`
+/// the guest's page-attribute table.
+///
+/// As large as both leaves allow — a region of that size around `l2` lies in
+/// the guest's leaf and around `l1` in this hypervisor's, at the same offset,
+/// because both leaves are aligned to their own sizes — and permitting what
+/// both permit, a write only where the guest's leaf records one.
+fn composed(
+    pat: u64,
+    leaf: &NestedLeaf,
+    answer: &Leaf,
+    l2: PhysAddr,
+    l1: PhysAddr,
+) -> ComposedLeaf {
+    let room = leaf.size.min(answer.size());
+    let level = [Level::Pointer, Level::Directory, Level::Page]
+        .into_iter()
+        .find(|level| span(*level) <= room)
+        .unwrap_or(Level::Page);
+    let block = l1.align_down(span(level));
+    let mut access = npt::Access::empty();
+    access.set(
+        npt::Access::WRITE,
+        leaf.writable && leaf.dirty && answer.access.contains(npt::Access::WRITE),
+    );
+    access.set(
+        npt::Access::EXECUTE,
+        leaf.executable && answer.access.contains(npt::Access::EXECUTE),
+    );
+    ComposedLeaf {
+        l2,
+        level,
+        frame: answer.frame + (block - answer.base),
+        access,
+        memory: compose::memory(pat, leaf.memory),
+    }
+}
+
+/// Bytes a leaf at `level` describes.
+const fn span(level: Level) -> u64 {
+    match level {
+        Level::Page => 1 << 12,
+        Level::Directory => 1 << 21,
+        Level::Pointer => 1 << 30,
+        Level::Root => 1 << 39,
+    }
+}
+
+/// How many descriptions of one address are made before the guest's guest is
+/// left to fault on it again.
+const ATTEMPTS: usize = 8;
+
+#[cfg(test)]
+mod tests {
+    //! The composed leaf out of the two levels' leaves.
+
+    use memory::NestedLeaf;
+    use npt::{Access, Leaf, Level};
+    use paging::cpu::{MemoryType, PAT_AT_RESET, PatIndex};
+    use x86_64::PhysAddr;
+
+    use super::composed;
+
+    /// The guest's leaf of `size` from `base`, writable and dirty where `dirty`
+    /// says so.
+    fn guests(base: u64, size: u64, dirty: bool) -> NestedLeaf {
+        NestedLeaf {
+            base: PhysAddr::new(base),
+            size,
+            writable: true,
+            executable: true,
+            dirty,
+            memory: 0,
+        }
+    }
+
+    /// This hypervisor's leaf at `level` from `base`, to `frame`.
+    fn answer(base: u64, level: Level, frame: u64, access: Access) -> Leaf {
+        Leaf {
+            base: PhysAddr::new(base),
+            level,
+            frame: PhysAddr::new(frame),
+            access,
+            tracked: false,
+        }
+    }
+
+    #[test]
+    fn the_leaf_is_as_large_as_both_levels_allow_and_lands_where_they_send_it() {
+        // The guest maps a gigabyte at 3 GiB to its 1 GiB; this hypervisor
+        // describes its 1 GiB a 2 MiB page at a time, identically.
+        let l2 = PhysAddr::new((3 << 30) + 0x0034_5678);
+        let l1 = PhysAddr::new((1 << 30) + 0x0034_5678);
+        let leaf = guests(1 << 30, 1 << 30, true);
+        let here = answer(
+            (1 << 30) + (2 << 20),
+            Level::Directory,
+            (1 << 30) + (2 << 20),
+            Access::all(),
+        );
+        let made = composed(PAT_AT_RESET, &leaf, &here, l2, l1);
+        assert_eq!(made.level, Level::Directory);
+        assert_eq!(made.frame, PhysAddr::new((1 << 30) + (2 << 20)));
+        assert_eq!(made.access, Access::all());
+        assert_eq!(made.memory, PatIndex::WRITE_BACK);
+
+        // Where this hypervisor's leaf is a page, so is the composed one, and
+        // it goes where that page goes.
+        let page = answer(
+            l1.align_down(4096u64).as_u64(),
+            Level::Page,
+            0x7000,
+            Access::EXECUTE,
+        );
+        let made = composed(PAT_AT_RESET, &leaf, &page, l2, l1);
+        assert_eq!(
+            (made.level, made.frame),
+            (Level::Page, PhysAddr::new(0x7000))
+        );
+        assert_eq!(made.access, Access::EXECUTE, "and permits what both do");
+    }
+
+    #[test]
+    fn a_write_is_permitted_only_where_the_guests_leaf_records_one() {
+        let l1 = PhysAddr::new(0x5000);
+        let here = answer(0x5000, Level::Page, 0x5000, Access::all());
+        let clean = composed(PAT_AT_RESET, &guests(0x5000, 4096, false), &here, l1, l1);
+        assert!(!clean.access.contains(Access::WRITE));
+        let dirty = composed(PAT_AT_RESET, &guests(0x5000, 4096, true), &here, l1, l1);
+        assert!(dirty.access.contains(Access::WRITE));
+    }
+
+    #[test]
+    fn the_memory_type_is_what_the_guests_leaf_selects_of_its_table() {
+        let l1 = PhysAddr::new(0x5000);
+        let here = answer(0x5000, Level::Page, 0x5000, Access::all());
+        let leaf = NestedLeaf {
+            memory: 1,
+            ..guests(0x5000, 4096, true)
+        };
+        let made = composed(PAT_AT_RESET, &leaf, &here, l1, l1);
+        assert_eq!(made.memory, PatIndex::of(MemoryType::WriteThrough));
+    }
+}
