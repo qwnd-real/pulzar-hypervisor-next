@@ -30,8 +30,8 @@
 //! to read, and how much of it a move touches, is tested on the host without
 //! executing a vector instruction at all.
 
-use memory::{Access, Addressing, MemoryError, Segment, Written};
-use npt::Answered;
+use memory::{Access, Addressing, GuestPhysical, MemoryError, Segment, Written};
+use npt::RegionTag;
 use svm::SaveArea;
 use x86_64::PhysAddr;
 
@@ -100,7 +100,7 @@ pub(crate) trait Cpu {
 /// reads and writes, and does nothing else to a guest's memory. Anything the
 /// trait does not offer is something the emulator has no business doing.
 ///
-/// The one thing here that is not memory is [`Guest::region`], and it is here
+/// The one thing here that is not memory is [`Guest::device`], and it is here
 /// because this is the handle onto the nested tables: they hold the one record
 /// of which region of a guest's memory something other than the hardware
 /// answers for, and an emulated access has to ask before it decides where its
@@ -152,13 +152,19 @@ pub(crate) trait Guest {
     fn addressing(&self) -> &Addressing;
 
     /// The region something other than the hardware answers for that a guest
-    /// physical address is in, or `None` if the hardware answers for it.
+    /// physical address is in, and how far into the region the address is, or
+    /// `None` if the hardware answers for it.
     ///
     /// Both descriptions of such a region answer: one whose accesses fault so
     /// that this crate performs them, and one a processor serves itself and
     /// reports back only what it declines. Which of the two says how an access
     /// arrived here, not what answers for it.
-    fn region(&self, gpa: PhysAddr) -> Option<Answered>;
+    ///
+    /// How far in is the memory's own answer rather than an address minus
+    /// where the region begins, because the address may not be in the space
+    /// the region was registered in: a guest's guest's physical address is
+    /// somewhere in the guest's only through the guest's tables.
+    fn device(&self, gpa: PhysAddr) -> Option<(RegionTag, u64)>;
 }
 
 /// The hypervisor's own virtual processor, which is the only implementation
@@ -215,7 +221,7 @@ impl Cpu for vcpu::Vcpu {
     }
 }
 
-impl Guest for memory::Linear<'_> {
+impl<P: GuestPhysical> Guest for memory::Linear<'_, P> {
     fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
         Self::translate_access(self, linear, access)
     }
@@ -244,8 +250,8 @@ impl Guest for memory::Linear<'_> {
         Self::addressing(self)
     }
 
-    fn region(&self, gpa: PhysAddr) -> Option<Answered> {
-        self.physical().region(gpa)
+    fn device(&self, gpa: PhysAddr) -> Option<(RegionTag, u64)> {
+        self.physical().device(gpa)
     }
 }
 
@@ -255,10 +261,11 @@ pub(crate) mod tests {
     use core::cell::{Cell, RefCell};
 
     use memory::{Access, Addressing, MemoryError, Written};
+    use npt::{Answered, RegionTag};
     use svm::{SaveArea, SegmentAttributes};
     use x86_64::PhysAddr;
 
-    use super::{Answered, Cpu, Guest};
+    use super::{Cpu, Guest};
     use crate::{
         value::{WIDEST, Width},
         xmm::Vector,
@@ -756,11 +763,11 @@ pub(crate) mod tests {
                 .expect("a guest memory must be built from a machine")
         }
 
-        fn region(&self, gpa: PhysAddr) -> Option<Answered> {
+        fn device(&self, gpa: PhysAddr) -> Option<(RegionTag, u64)> {
             self.regions
                 .iter()
                 .find(|region| region.range.contains(gpa.as_u64()))
-                .copied()
+                .map(|region| (region.tag, gpa.as_u64() - region.range.base().as_u64()))
         }
     }
 }

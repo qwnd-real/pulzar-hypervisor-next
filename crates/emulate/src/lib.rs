@@ -83,7 +83,7 @@ mod value;
 mod xmm;
 
 use log::info;
-use memory::{Linear, MemoryError};
+use memory::{GuestPhysical, Linear, MemoryError};
 use processor::SvmFeatures;
 use svm::{Reason, exit::NestedPageFault};
 use thiserror::Error;
@@ -151,14 +151,17 @@ pub fn install() -> Result<(), EmulateError> {
 ///
 /// A nested page fault is not one of them — the architecture resets the field
 /// to zero for that class rather than describing the faulting instruction — so
-/// it is never believed there, and the instruction is decoded instead.
+/// it is never believed there, and the instruction is decoded instead, out of
+/// `guest`: the memory the instruction's own fetch reached, which for a guest's
+/// guest run with nested paging of the guest's is that guest's, through the
+/// guest's tables.
 ///
 /// # Errors
 ///
 /// [`EmulateError::Undecodable`] if the bytes available are not a whole
 /// instruction, or [`EmulateError::Memory`] if they cannot be read out of the
 /// guest.
-pub fn next_rip(vcpu: &Vcpu, guest: Linear<'_>) -> Result<u64, EmulateError> {
+pub fn next_rip<P: GuestPhysical>(vcpu: &Vcpu, guest: Linear<'_, P>) -> Result<u64, EmulateError> {
     if let Some(supplied) = supplied(vcpu) {
         return Ok(supplied);
     }
@@ -218,6 +221,11 @@ impl Mmio {
     /// pointer, the flags, the stack pointer or the accumulator, so the
     /// processor reloads them whatever this says.
     ///
+    /// `gpa` is an address of whatever `guest` calls physical, which is where
+    /// the fault reported it: the guest's own memory, or its guest's through
+    /// the guest's tables — and the device answering is found in the guest's
+    /// memory either way.
+    ///
     /// # Errors
     ///
     /// [`EmulateError::FetchFault`] if the fault was the instruction fetch
@@ -227,10 +235,10 @@ impl Mmio {
     /// anything answers for, [`EmulateError::Unsupported`] for an
     /// instruction outside the move family, and whatever decoding the
     /// instruction or reaching either end of it reports.
-    pub fn dispatch(
+    pub fn dispatch<P: GuestPhysical>(
         &self,
         vcpu: &mut Vcpu,
-        guest: Linear<'_>,
+        guest: Linear<'_, P>,
         gpa: PhysAddr,
         cause: NestedPageFault,
     ) -> Result<Outcome, EmulateError> {

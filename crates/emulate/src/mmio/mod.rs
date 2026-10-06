@@ -878,7 +878,9 @@ impl core::fmt::Debug for Mmio {
 /// Both questions are asked of the nested tables rather than of the set of
 /// devices, because the tables hold the one record of where a region is. An
 /// operand touches at most two pages, and the regions are page aligned, so the
-/// two endpoints identify every region it can touch.
+/// two endpoints identify every region it can touch. Whether the access is
+/// contiguous is asked of where its ends are in the region, which is where the
+/// device sees them, however the memory it was named through lays them out.
 ///
 /// # Errors
 ///
@@ -896,16 +898,16 @@ pub(crate) fn classify(
         bytes: width.bytes(),
         reason,
     };
-    match (guest.region(gpa), guest.region(last)) {
+    match (guest.device(gpa), guest.device(last)) {
         // RAM is copied page by page, so physically scattered backing is valid.
         (None, None) => Ok(Place::Memory(linear)),
-        (Some(region), Some(end)) if region.tag == end.tag => {
-            if last.as_u64().checked_sub(gpa.as_u64()) != Some(width.span() - 1) {
+        (Some((tag, offset)), Some((end, through))) if tag == end => {
+            if through.checked_sub(offset) != Some(width.span() - 1) {
                 return Err(span(Spanning::Discontiguous));
             }
             Ok(Place::Device {
-                tag: region.tag,
-                offset: gpa.as_u64() - region.range.base().as_u64(),
+                tag,
+                offset,
                 gpa,
                 linear,
             })
