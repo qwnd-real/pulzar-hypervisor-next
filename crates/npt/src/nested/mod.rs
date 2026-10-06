@@ -582,6 +582,10 @@ impl Composer {
     /// Frees every retired frame, and takes trees apart — those no slot holds
     /// first, then those held longest ago — until enough of the pool is free.
     ///
+    /// One barrier for all of it: trees are taken apart until what they give
+    /// back and what was retired already is enough, and only then is what is
+    /// retired freed.
+    ///
     /// # Errors
     ///
     /// [`NptError::BarrierIncomplete`] if a processor did not leave the guest,
@@ -589,13 +593,13 @@ impl Composer {
     pub fn reclaim(&self, npt: &Npt) -> Result<(), NptError> {
         let _one = self.reclaiming.lock();
         self.retire(npt);
-        self.recycle(npt)?;
+        let wanted = self.pool.count() / LOW_WATER;
         // Each tree is taken apart or emptied at most once: one emptied is
         // stamped as though just held, so the next oldest is found next.
-        for held in [false, true] {
+        'trees: for held in [false, true] {
             for _ in 0..self.roots.capacity() {
-                if self.pool.free() >= self.pool.count() / LOW_WATER {
-                    return Ok(());
+                if self.pool.free() + self.pool.retired() >= wanted {
+                    break 'trees;
                 }
                 {
                     let mut clock = self.roots.lock();
@@ -612,10 +616,9 @@ impl Composer {
                     }
                 }
                 self.retire(npt);
-                self.recycle(npt)?;
             }
         }
-        Ok(())
+        self.recycle(npt)
     }
 
     /// Makes sure this processor has the frames a description can take,
@@ -2107,7 +2110,9 @@ mod tests {
         );
         assert_eq!(pool.free(), free);
 
+        let barriers = machine.npt.epoch();
         machine.composer.reclaim(&machine.npt).expect("a barrier");
+        assert_eq!(machine.npt.epoch(), barriers + 1, "with one barrier");
         assert_eq!(pool.retired(), 0);
         assert_eq!(pool.free(), free + 3, "and freed by reclaiming");
     }
