@@ -33,6 +33,7 @@ members = [
     "crates/vlapic",
     "crates/xtask",
     "tools/apic-dump",
+    "tools/debug-dump",
 ]
 
 [workspace.package]

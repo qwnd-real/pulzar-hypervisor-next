@@ -357,6 +357,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "debug-dump"
+version = "0.1.0"
+dependencies = [
+ "hypercall",
+]
+
+[[package]]
 name = "descriptors"
 version = "0.1.0"
 dependencies = [
