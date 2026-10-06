@@ -486,7 +486,7 @@ pub(crate) fn string(code: Code) -> Option<Width> {
 /// Everything else is described by what it is not, because the useful part of
 /// the message is that it is outside the family rather than which of several
 /// thousand encodings it happens to be.
-fn name(instruction: &Instruction) -> &'static str {
+pub(crate) fn name(instruction: &Instruction) -> &'static str {
     /// One entry per family this crate has been asked about and declined.
     const KNOWN: [(Mnemonic, &str); 18] = [
         (Mnemonic::And, "and"),

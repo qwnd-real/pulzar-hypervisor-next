@@ -147,6 +147,15 @@ pub(crate) trait Guest {
     /// As [`Guest::translate`].
     fn writable(&self, linear: u64, width: Width) -> Result<bool, MemoryError>;
 
+    /// Makes the aligned word at `linear` — a doubleword where `width` says
+    /// so, a quadword otherwise — say `new` where it still says `old`, in one
+    /// locked compare-exchange, and answers whether it did.
+    ///
+    /// # Errors
+    ///
+    /// As [`Guest::translate`], and whatever reaching the memory reports.
+    fn replace(&self, linear: u64, width: Width, old: u64, new: u64) -> Result<bool, MemoryError>;
+
     /// How this guest translates: its mode, its segment bases and its address
     /// widths.
     fn addressing(&self) -> &Addressing;
@@ -244,6 +253,17 @@ impl<P: GuestPhysical> Guest for memory::Linear<'_, P> {
 
     fn writable(&self, linear: u64, width: Width) -> Result<bool, MemoryError> {
         Self::writable(self, linear, width.bytes())
+    }
+
+    fn replace(&self, linear: u64, width: Width, old: u64, new: u64) -> Result<bool, MemoryError> {
+        let gpa = Self::translate_access(self, linear, Access::Write)?;
+        let physical = self.physical();
+        if width == Width::Long {
+            let narrow = |value: u64| u32::try_from(value & Width::Long.mask()).unwrap_or(0);
+            GuestPhysical::replace32(&physical, gpa, narrow(old), narrow(new))
+        } else {
+            GuestPhysical::replace64(&physical, gpa, old, new)
+        }
     }
 
     fn addressing(&self) -> &Addressing {
@@ -495,6 +515,9 @@ pub(crate) mod tests {
         fetch_fault_bit: u32,
         touches: RefCell<Vec<(u64, Width, Access)>>,
         refused_touch: Option<(u64, u32)>,
+        /// Bytes another processor writes at an address just before the next
+        /// compare-exchange there, once.
+        race: RefCell<Option<(u64, Vec<u8>)>>,
     }
 
     /// One page of a guest's memory: where it really is, what is in it, and
@@ -531,7 +554,15 @@ pub(crate) mod tests {
                 },
                 touches: RefCell::new(Vec::new()),
                 refused_touch: None,
+                race: RefCell::new(None),
             }
+        }
+
+        /// Has another processor write `bytes` at `linear` just before the
+        /// next compare-exchange there.
+        pub(crate) fn racing(&mut self, linear: u64, bytes: &[u8]) -> &mut Self {
+            *self.race.borrow_mut() = Some((linear, bytes.to_vec()));
+            self
         }
 
         /// Records where each region something other than the hardware answers
@@ -755,6 +786,31 @@ pub(crate) mod tests {
 
         fn writable(&self, linear: u64, width: Width) -> Result<bool, MemoryError> {
             Self::writable(self, linear, width.bytes())
+        }
+
+        fn replace(
+            &self,
+            linear: u64,
+            width: Width,
+            old: u64,
+            new: u64,
+        ) -> Result<bool, MemoryError> {
+            let raced = self
+                .race
+                .borrow()
+                .as_ref()
+                .is_some_and(|(at, _)| *at == linear);
+            if raced && let Some((at, bytes)) = self.race.borrow_mut().take() {
+                Guest::write(self, at, &bytes)?;
+            }
+            let bytes = if width == Width::Long { 4 } else { 8 };
+            let mut held = [0; 8];
+            Guest::read(self, linear, &mut held[..bytes])?;
+            if u64::from_le_bytes(held) != old {
+                return Ok(false);
+            }
+            Guest::write(self, linear, &new.to_le_bytes()[..bytes])?;
+            Ok(true)
         }
 
         fn addressing(&self) -> &Addressing {

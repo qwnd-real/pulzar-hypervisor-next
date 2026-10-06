@@ -80,6 +80,7 @@ mod retire;
 mod segment;
 mod string;
 mod value;
+mod watched;
 mod xmm;
 
 use log::info;
@@ -98,6 +99,7 @@ pub use crate::{
     plan::Fault,
     retire::Retirement,
     value::{Data, Width},
+    watched::{Watched, watched},
 };
 
 /// Counts and lengths are `usize` while addresses are `u64`, and the two meet
