@@ -50,7 +50,7 @@ pub use memory::Addressing;
 use memory::{Linear, Physical};
 use npt::{
     Answered, Change, Exposure, Npt, NptError, Outcome, RegionTag,
-    nested::{Composer, RootKey, RootRef},
+    nested::{Composer, RootKey, RootRef, Shadowed},
 };
 use paging::AddressSpace;
 use spin::{Once, RwLock};
@@ -547,6 +547,32 @@ impl Composing<'_> {
     /// entering.
     pub fn refresh(&self, root: RootRef) {
         self.composer.refresh(self.npt, root);
+    }
+
+    /// Settles the guest's pages composed tables were derived from before
+    /// every processor writing them faulted: one barrier for all of them,
+    /// then every composed entry derived from each compared against what the
+    /// page says now, `judge` deciding for each leaf whether it is kept.
+    ///
+    /// `judge` is asked with the composer's locks held, and must ask nothing
+    /// of the composer itself.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if a processor did not leave the guest, which
+    /// leaves the pages unsettled.
+    pub fn settle_pending(
+        &self,
+        judge: impl FnMut(Shadowed) -> bool,
+    ) -> Result<(), PartitionError> {
+        Ok(self.composer.settle_pending(self.npt, judge)?)
+    }
+
+    /// Answers a point at which the guest is entitled to see its edits to
+    /// the tables the tree `root` is composed from: the tree is emptied where
+    /// something of them could not be watched.
+    pub fn flush(&self, root: RootRef) {
+        self.composer.flush(self.npt, root);
     }
 }
 

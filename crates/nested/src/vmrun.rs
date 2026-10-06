@@ -182,6 +182,7 @@ impl Nested {
             ),
             None => (partition.nested_cr3(), vcpu.primary_save().g_pat),
         };
+        self.flush_at_entry(partition, slot, &accepted.control)?;
         let guest = vcpu.primary_save();
         let context = Context {
             tsc_offset: vcpu.primary_control().tsc_offset,

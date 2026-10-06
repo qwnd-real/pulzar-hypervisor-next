@@ -20,6 +20,8 @@
 //!   from a table composed when the guest's guest is entered.
 //! - [`asid`] is how the address-space identifiers the guest hands its own
 //!   guests become identifiers the processor tags translations with.
+//! - [`compose`] is what a leaf of the tables composed for a guest's guest may
+//!   say, out of the guest's tables and this hypervisor's.
 //! - [`svm_insn`] performs the extension's instructions the guest executes
 //!   where the processor does not, `VMRUN` among them.
 //! - [`slot`] is the blocks this processor runs the guest's guests with, each
@@ -51,6 +53,7 @@
 pub mod advertise;
 pub mod asid;
 pub mod census;
+pub mod compose;
 pub mod events;
 pub mod handle;
 pub mod merge;

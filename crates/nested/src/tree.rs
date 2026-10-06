@@ -21,18 +21,31 @@
 //! machine of the guest's: the processor takes the guest's guest's memory
 //! types from it and the guest's tables, and the guest's own table is no part
 //! of what its guest runs with.
+//!
+//! # Flush points
+//!
+//! A guest edits its nested tables with ordinary stores and is entitled to
+//! see its edits take effect for its guest only where it flushes its guest's
+//! translations: a `VMRUN` whose block asks for a flush, a `VMRUN` that moves
+//! its guest to another address-space identifier — a flush by another name,
+//! and the one some hypervisors use — and an `INVLPGA`, which names a linear
+//! address and so cannot name the guest's tables, but is taken as one all the
+//! same. At each, the guest's pages composed tables were derived from before
+//! every processor writing them faulted are settled, and a tree in which
+//! something could not be watched is emptied: so no edit of the guest's
+//! survives one in a composed table that does not follow it.
 
 use memory::NestedTables;
 use npt::nested::{NptFormat, RootKey, RootRef};
 use partition::Partition;
-use svm::{ControlArea, SaveArea};
+use svm::{ControlArea, SaveArea, intercept::TlbControl};
 use vcpu::{AuxiliarySlot, Vcpu};
 use x86_64::{
     PhysAddr,
     registers::control::{Cr0Flags, Cr4Flags, EferFlags},
 };
 
-use crate::{Nested, NestedError};
+use crate::{Nested, NestedError, compose, slot::SLOTS};
 
 /// The tree a slot's guest's guest runs on, and the guest's tables it is
 /// composed from.
@@ -159,6 +172,51 @@ impl Nested {
         Ok(Some(paging))
     }
 
+    /// Answers the flush point the guest's `VMRUN` of a block with `control`
+    /// in `slot` is, where it is one and the slot's guest's guest runs with
+    /// nested paging of the guest's: the block asks for a flush, or names
+    /// another address-space identifier than the slot's last entry did.
+    ///
+    /// # Errors
+    ///
+    /// As [`flush_point`].
+    pub(crate) fn flush_at_entry(
+        &mut self,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+        control: &ControlArea,
+    ) -> Result<(), NestedError> {
+        let held = self.slots.slot(slot);
+        let Some(paging) = held.paging() else {
+            return Ok(());
+        };
+        let flushes =
+            control.tlb_control != TlbControl::DoNothing || held.asid12() != Some(control.asid);
+        self.slots.slot_mut(slot).set_asid12(control.asid);
+        if flushes {
+            flush_point(partition, paging.root)?;
+        }
+        Ok(())
+    }
+
+    /// Answers the guest's `INVLPGA` in `asid` as a flush point for every
+    /// slot of this processor whose guest's guest last entered with it under
+    /// nested paging of the guest's.
+    ///
+    /// # Errors
+    ///
+    /// As [`flush_point`].
+    pub(crate) fn flush_asid(&self, partition: &Partition, asid: u32) -> Result<(), NestedError> {
+        for slot in &self.slots.all()[..SLOTS] {
+            if let Some(paging) = slot.paging()
+                && slot.asid12() == Some(asid)
+            {
+                flush_point(partition, paging.root)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Readies the tree the guest's guest in `slot` runs on for its entry,
     /// where it runs on one.
     ///
@@ -172,6 +230,24 @@ impl Nested {
             composing.refresh(paging.root);
         }
     }
+}
+
+/// Answers a flush point of the guest's for the tree `root`: every page of
+/// the guest's composed tables were derived from before watching it was in
+/// force everywhere is settled, and the tree is emptied where something it
+/// was composed from could not be watched.
+///
+/// # Errors
+///
+/// [`NestedError::Uncomposed`] for a guest with no composed tables, or
+/// [`NestedError::Partition`] if a processor did not leave the guest for
+/// the barrier settling takes — which leaves edits of the guest's that a
+/// processor still holding a writable translation made unseen.
+fn flush_point(partition: &Partition, root: RootRef) -> Result<(), NestedError> {
+    let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
+    composing.settle_pending(compose::keeps)?;
+    composing.flush(root);
+    Ok(())
 }
 
 /// The bits of a legacy root naming its table: a page below four gigabytes.

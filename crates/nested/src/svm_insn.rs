@@ -152,11 +152,14 @@ impl Nested {
             Instruction::Stgi => self.set_gif(vcpu, true),
             Instruction::Clgi => self.set_gif(vcpu, false),
             // An identifier the guest was never told of tags nothing, so there
-            // is nothing to invalidate.
+            // is nothing to invalidate. Where the guest runs a guest in it
+            // with nested paging of its own, the instruction is also a point
+            // at which the guest may rely on its edits to that guest's tables.
             Instruction::Invlpga { address, asid } => {
                 if let Some(asid) = self.asids.invalidated(asid) {
                     vcpu.invalidate_page(address, asid);
                 }
+                self.flush_asid(partition, asid)?;
             }
             Instruction::Skinit => return Ok(Performed::Raised(invalid_opcode())),
         }

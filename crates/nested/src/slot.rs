@@ -98,6 +98,10 @@ pub struct Slot {
     /// The tree of composed nested tables the guest's guest runs on, where
     /// the guest runs it with nested paging of its own.
     paging: Option<Paging>,
+    /// The identifier the guest last entered its guest with in this slot
+    /// with nested paging of its own: a guest moving its guest to another
+    /// one is flushing that guest's translations.
+    asid12: Option<u32>,
 }
 
 /// The permission maps a guest's guest runs with.
@@ -148,6 +152,7 @@ impl Slots {
             parked: false,
             msrpm12: PhysAddr::zero(),
             paging: None,
+            asid12: None,
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -194,6 +199,12 @@ impl Slots {
         &self.slots[slot as usize]
     }
 
+    /// Every slot.
+    #[must_use]
+    pub const fn all(&self) -> &[Slot; SLOTS] {
+        &self.slots
+    }
+
     /// The same, to change.
     pub const fn slot_mut(&mut self, slot: AuxiliarySlot) -> &mut Slot {
         &mut self.slots[slot as usize]
@@ -216,6 +227,7 @@ impl Slot {
     /// of the tree it held.
     fn empty(&mut self, vcpu: &mut Vcpu, partition: &Partition) {
         self.vmcb12 = None;
+        self.asid12 = None;
         if let (Some(paging), Some(composing)) = (self.paging.take(), partition.composing()) {
             composing.release(paging.root);
         }
@@ -233,6 +245,21 @@ impl Slot {
     /// runs on none; the tree is the caller's to have held, or let go of.
     pub const fn set_paging(&mut self, paging: Option<Paging>) {
         self.paging = paging;
+        if paging.is_none() {
+            self.asid12 = None;
+        }
+    }
+
+    /// The identifier the guest last entered its guest with in this slot with
+    /// nested paging of its own, if it has.
+    #[must_use]
+    pub const fn asid12(&self) -> Option<u32> {
+        self.asid12
+    }
+
+    /// Records the identifier the guest enters its guest with.
+    pub const fn set_asid12(&mut self, asid: u32) {
+        self.asid12 = Some(asid);
     }
 
     /// The block this processor runs the guest's guest with.
