@@ -319,11 +319,12 @@ impl Composer {
         self.retire(npt);
     }
 
-    /// The value a block names the tree by, in its nested table root field.
+    /// The value a block names the tree by, in its nested table root field,
+    /// or `None` for a reference to no tree.
     #[must_use]
     pub fn root_address(&self, root: RootRef) -> Option<PhysAddr> {
         let record = self.roots.get(root)?;
-        Some(self.pool.frame(record.table()))
+        record.built().then(|| self.pool.frame(record.table()))
     }
 
     /// Whether the tree already lets the access `cause` describes reach `l2`:
