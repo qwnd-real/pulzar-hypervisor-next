@@ -96,9 +96,10 @@ mod tracker;
 
 use core::{
     ops::Range,
-    sync::atomic::{AtomicU32, Ordering, fence},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
 };
 
+use log::info;
 use paging::{DirectMap, Frames, cpu::PatIndex};
 use spin::Mutex;
 use svm::exit::NestedPageFault;
@@ -149,6 +150,29 @@ pub struct Composer {
     /// How many of the guest's pages are pending, for a reader without the
     /// tracker's lock.
     pending: AtomicU32,
+    /// What has happened to the composed tables, for whoever reports on them.
+    counts: Counts,
+}
+
+/// Counts of what has happened to the composed tables since they were made,
+/// each relaxed and read by nothing but a report.
+#[derive(Debug)]
+struct Counts {
+    /// Leaves put in place.
+    placed: AtomicU64,
+    /// Descriptions overtaken by a change and taken back.
+    raced: AtomicU64,
+    /// Tables written too often to watch.
+    flooded: AtomicU64,
+    /// Pages whose watching was given up on.
+    forsaken: AtomicU64,
+    /// Times frames were reclaimed.
+    reclaimed: AtomicU64,
+}
+
+/// One more of something counted.
+fn count(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// What a description of one address of a guest's guest is to say.
@@ -246,7 +270,51 @@ impl Composer {
             settling: Mutex::new(()),
             reclaiming: Mutex::new(()),
             pending: AtomicU32::new(0),
+            counts: Counts {
+                placed: AtomicU64::new(0),
+                raced: AtomicU64::new(0),
+                flooded: AtomicU64::new(0),
+                forsaken: AtomicU64::new(0),
+                reclaimed: AtomicU64::new(0),
+            },
         })
+    }
+
+    /// Logs what the composed tables hold and have come to: the pool, the
+    /// trees, the guest's pages watched for them and what watching has cost
+    /// the guest's own tables, and what has happened since they were made.
+    pub fn describe(&self, npt: &Npt, who: &str) {
+        let (trees, held, flushed) = {
+            let clock = self.roots.lock();
+            self.roots.census(&clock)
+        };
+        let watched = self.tracker.lock().used();
+        info!(
+            "{who}: composed nested tables hold {} of {} pool frames, {} retired; {trees} trees, \
+             {held} held and {flushed} emptied at flush points",
+            self.pool
+                .count()
+                .saturating_sub(self.pool.free())
+                .saturating_sub(self.pool.retired()),
+            self.pool.count(),
+            self.pool.retired(),
+        );
+        info!(
+            "{who}: {watched} of the guest's pages are watched for them, {} not yet everywhere, \
+             at {} frames of the guest's own tables",
+            self.pending(),
+            npt.tracking(),
+        );
+        let counts = &self.counts;
+        info!(
+            "{who}: {} leaves composed, {} descriptions overtaken, {} tables written too often to \
+             watch, {} pages given up on, {} reclaims",
+            counts.placed.load(Ordering::Relaxed),
+            counts.raced.load(Ordering::Relaxed),
+            counts.flooded.load(Ordering::Relaxed),
+            counts.forsaken.load(Ordering::Relaxed),
+            counts.reclaimed.load(Ordering::Relaxed),
+        );
     }
 
     /// Holds the tree for `key`, building it where none is built.
@@ -434,10 +502,12 @@ impl Composer {
         };
         self.retire(npt);
         Ok(if placed? {
+            count(&self.counts.placed);
             Installed::Placed {
                 settle: self.pending() > PENDING_LIMIT,
             }
         } else {
+            count(&self.counts.raced);
             Installed::Raced
         })
     }
@@ -476,6 +546,7 @@ impl Composer {
                 if writes > FLOOD
                     && let Some(tree) = self.roots.get(RootRef(form.root))
                 {
+                    count(&self.counts.flooded);
                     flooded = true;
                     tree.flush_on_flush(true);
                     self.empty(tree);
@@ -501,6 +572,7 @@ impl Composer {
     /// again at the flush point that clears the mode; every other table
     /// composed from it goes with the emptying.
     pub fn forsake(&self, npt: &Npt, page: PhysAddr) {
+        count(&self.counts.forsaken);
         {
             let mut tracker = self.tracker.lock();
             for shadow in tracker.shadows(&self.shadows, page) {
@@ -639,6 +711,7 @@ impl Composer {
     /// in which case the frames stay retired.
     pub fn reclaim(&self, npt: &Npt) -> Result<(), NptError> {
         let _one = self.reclaiming.lock();
+        count(&self.counts.reclaimed);
         self.retire(npt);
         let wanted = self.pool.count() / LOW_WATER;
         // Each tree is taken apart or emptied at most once: one emptied is
@@ -1704,6 +1777,12 @@ mod tests {
         assert_eq!(machine.composed(root), None, "a tree starts empty");
 
         assert_eq!(machine.describe(root), Installed::Placed { settle: false });
+        assert_eq!(
+            machine.composer.counts.placed.load(Ordering::Relaxed),
+            1,
+            "and is counted"
+        );
+        machine.composer.describe(&machine.npt, "test");
 
         assert_eq!(machine.composed(root), Some(machine.ram + TARGETS[0]));
         assert!(machine.composer.satisfies(root, PhysAddr::new(L2), read()));

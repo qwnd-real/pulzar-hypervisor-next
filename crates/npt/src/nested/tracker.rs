@@ -174,6 +174,11 @@ impl Tracker {
         self.pending
     }
 
+    /// How many pages are in the table.
+    pub(crate) const fn used(&self) -> usize {
+        self.used
+    }
+
     /// Registers `shadow` for `page`, which `shadows` keeps the list of, and
     /// starts watching the page's writes where nothing was watching them.
     ///

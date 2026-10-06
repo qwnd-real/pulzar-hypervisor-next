@@ -93,7 +93,11 @@ fn answer(
         Owed::Here(_) => Outcome::Answered,
         Owed::Nobody => Outcome::Unanswered,
     };
-    nested.census().exit(code, outcome);
+    if nested.census().exit(code, outcome)
+        && let Some(composing) = partition.composing()
+    {
+        composing.describe("nested");
+    }
     let answer = match owed {
         Owed::Guest => {
             // The guest is entered next, as after any exit of its own, and
@@ -168,14 +172,7 @@ fn answer(
         ),
         Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, &mut raised),
         Answer::PageFault if running.is_some() => {
-            match nested.page_fault(vcpu, partition, slot)? {
-                Faulted::Resolved => Flow::Resume,
-                // The guest runs next, with its guest's fault to answer.
-                Faulted::Reflected => return Ok(Flow::Resume),
-                Faulted::Served(outcome) => {
-                    npf::served(vcpu, partition, outcome, running, &mut raised)
-                }
-            }
+            composed_fault(nested, slot, vcpu, partition, running, &mut raised)?
         }
         Answer::PageFault => npf::exit(vcpu, partition, None, &mut raised),
     };
@@ -192,6 +189,27 @@ fn answer(
         });
     }
     Ok(flow)
+}
+
+/// Answers a nested page fault of the guest's guest in `slot`, which runs on
+/// tables composed from the guest's `running` and this hypervisor's.
+///
+/// One the guest's tables owe the guest has been handed to it by the time
+/// this returns, and the guest is what runs next.
+fn composed_fault(
+    nested: &mut Nested,
+    slot: AuxiliarySlot,
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    raised: &mut Raised,
+) -> Result<Flow, NestedError> {
+    let faulted = nested.page_fault(vcpu, partition, slot)?;
+    nested.census().fault(&faulted);
+    Ok(match faulted {
+        Faulted::Resolved | Faulted::Reflected => Flow::Resume,
+        Faulted::Served(outcome) => npf::served(vcpu, partition, outcome, running, raised),
+    })
 }
 
 /// Answers the instruction the guest's guest is at with `answer`, once where

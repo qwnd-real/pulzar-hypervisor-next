@@ -546,6 +546,9 @@ impl Partition {
             );
         }
         self.npt.describe(who);
+        if let Some(composer) = &self.composer {
+            composer.describe(&self.npt, who);
+        }
         self.devices.read().describe(who);
     }
 }
@@ -566,6 +569,11 @@ impl Composing<'_> {
     /// Lets go of a tree a slot held.
     pub fn release(&self, root: RootRef) {
         self.composer.release(self.npt, root);
+    }
+
+    /// Logs what the composed tables hold and have come to.
+    pub fn describe(&self, who: &str) {
+        self.composer.describe(self.npt, who);
     }
 
     /// Whether the tree `root` already lets the access `cause` describes

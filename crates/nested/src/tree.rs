@@ -194,6 +194,7 @@ impl Nested {
             control.tlb_control != TlbControl::DoNothing || held.asid12() != Some(control.asid);
         self.slots.slot_mut(slot).set_asid12(control.asid);
         if flushes {
+            self.census.flush_point();
             flush_point(partition, paging.root)?;
         }
         Ok(())
@@ -206,11 +207,16 @@ impl Nested {
     /// # Errors
     ///
     /// As [`flush_point`].
-    pub(crate) fn flush_asid(&self, partition: &Partition, asid: u32) -> Result<(), NestedError> {
+    pub(crate) fn flush_asid(
+        &mut self,
+        partition: &Partition,
+        asid: u32,
+    ) -> Result<(), NestedError> {
         for slot in &self.slots.all()[..SLOTS] {
             if let Some(paging) = slot.paging()
                 && slot.asid12() == Some(asid)
             {
+                self.census.flush_point();
                 flush_point(partition, paging.root)?;
             }
         }

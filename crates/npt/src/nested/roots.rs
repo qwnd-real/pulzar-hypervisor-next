@@ -157,6 +157,21 @@ impl Roots {
         self.records.len()
     }
 
+    /// How many roots are built, how many of those a slot holds, and how
+    /// many are emptied at every flush point.
+    pub(crate) fn census(&self, _held: &MutexGuard<'_, u64>) -> (usize, usize, usize) {
+        self.records.iter().filter(|record| record.built()).fold(
+            (0, 0, 0),
+            |(built, held, flushed), record| {
+                (
+                    built + 1,
+                    held + usize::from(record.refs() != 0),
+                    flushed + usize::from(record.flushed()),
+                )
+            },
+        )
+    }
+
     /// Every record, with the reference a slot would hold it by.
     fn indexed(&self) -> impl Iterator<Item = (RootRef, &Root)> {
         (0..=u16::MAX).map(RootRef).zip(self.records.iter())
