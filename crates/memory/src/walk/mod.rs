@@ -4,9 +4,13 @@
 //! occurred. Guest accesses check every entry before using its address,
 //! accumulate rights, and preserve the original linear address and access in
 //! page-fault reports.
+//!
+//! The same walkers walk a guest's nested page tables for a guest of its own
+//! ([`nested`]), with the access rules of the nested level.
 
 mod legacy;
 mod long;
+pub(crate) mod nested;
 mod pae;
 mod tables;
 

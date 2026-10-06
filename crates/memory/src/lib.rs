@@ -24,6 +24,10 @@
 //! protection state. Runtime capture also reads live protection-key rights;
 //! introspection can instead use a saved control block or firmware snapshot.
 //!
+//! A guest that runs guests of its own with nested paging keeps their
+//! physical memory's translation in tables of its own, which
+//! [`walk_nested`] walks the way the processor walks them.
+//!
 //! # Why this is safe to call
 //!
 //! Reading arbitrary physical memory is not a safe operation and
@@ -62,6 +66,7 @@ pub use crate::{
     addressing::{Addressing, Mode, Segment},
     linear::Linear,
     physical::{Physical, Written},
+    walk::nested::{NestedLeaf, NestedTables, Remembered, Walked, walk_nested},
 };
 
 /// Counts and lengths are `usize` while addresses are `u64`, and the two are

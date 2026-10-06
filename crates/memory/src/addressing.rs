@@ -12,6 +12,7 @@
 //! protection-key rights left live in the physical processor by the world
 //! switch.
 
+use npt::nested::NptFormat;
 use svm::SaveArea;
 use x86_64::registers::{
     control::{Cr0Flags, Cr4Flags, EferFlags},
@@ -29,6 +30,9 @@ const LA57: u64 = 1 << 12;
 /// Bit of `EFER` that says the processor is really in long mode, as opposed to
 /// having merely been told to enter it.
 const LMA: u64 = 1 << 10;
+
+/// The privilege of a user access, which every access at the nested level is.
+const USER: u8 = 3;
 
 /// How a guest translates its addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +86,50 @@ impl Addressing {
             rflags: save.rflags,
             physical_bits: processor::physical_address_bits().min(52),
             gib_pages: processor::features().contains(processor::Features::GIB_PAGES),
+            pkru: None,
+        }
+    }
+
+    /// How the processor translates through a guest's nested page tables of
+    /// `format` rooted at `root`: in the shape the guest's own paging mode
+    /// gives them, as a user access that the guest's write protection does
+    /// not concern, with no-execute where `nxe` says the guest enabled it and
+    /// nothing else of the guest's protection state.
+    ///
+    /// `physical_bits` and `gib_pages` are what the guest is shown of the
+    /// machine, which is what its entries are judged against.
+    pub(crate) const fn nested(
+        format: NptFormat,
+        root: u64,
+        nxe: bool,
+        physical_bits: u8,
+        gib_pages: bool,
+    ) -> Self {
+        let no_execute = if nxe {
+            EferFlags::NO_EXECUTE_ENABLE.bits()
+        } else {
+            0
+        };
+        let long = EferFlags::LONG_MODE_ENABLE.bits() | LMA | no_execute;
+        let (cr4, efer) = match format {
+            NptFormat::Legacy2 { pse: true } => (PSE, 0),
+            NptFormat::Legacy2 { pse: false } => (0, 0),
+            NptFormat::Pae3 => (PAE, no_execute),
+            NptFormat::Long4 => (PAE, long),
+            NptFormat::Long5 => (PAE | LA57, long),
+        };
+        Self {
+            cr0: PG | Cr0Flags::PROTECTED_MODE_ENABLE.bits(),
+            cr3: root,
+            cr4,
+            efer,
+            bases: [0; 6],
+            long: false,
+            default_size: false,
+            cpl: USER,
+            rflags: 0,
+            physical_bits,
+            gib_pages,
             pkru: None,
         }
     }

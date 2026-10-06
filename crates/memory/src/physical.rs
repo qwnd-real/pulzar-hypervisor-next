@@ -10,8 +10,9 @@
 //! identity mapping can include a physical hole. Every piece therefore proves
 //! its host mapping before forming a pointer.
 
-use npt::Npt;
+use npt::{Npt, Outcome};
 use paging::{DirectMap, PagingError};
+use svm::exit::NestedPageFault;
 use x86_64::PhysAddr;
 
 use crate::{MemoryError, as_u64, reachable};
@@ -154,6 +155,51 @@ impl<'a> Physical<'a> {
         Ok(true)
     }
 
+    /// Whether the guest's page at `page` is ordinary memory of its own at
+    /// that very address — and if so, whether the guest may write it — or
+    /// `None` for a page that is anything else: the hypervisor's memory the
+    /// guest sees as zeroes, a device, a page given to the guest over a frame
+    /// of its own, or nothing at all.
+    ///
+    /// A page nothing describes yet is described first, the way the guest
+    /// reading it would describe it.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Npt`] if the nested tables could not be walked or
+    /// described, or [`MemoryError::Paging`] if the hypervisor's own could
+    /// not be asked.
+    pub(crate) fn own(&self, page: PhysAddr) -> Result<Option<bool>, MemoryError> {
+        let there = match self.translate(page) {
+            Err(MemoryError::Undescribed { .. }) => match self.npt.fault(page, read())? {
+                Outcome::Filled => self.translate(page),
+                _ => return Ok(None),
+            },
+            translated => translated,
+        };
+        let there = match there {
+            Ok(there) if there.spa == page => there,
+            Ok(_) | Err(MemoryError::Undescribed { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        match self.ram_span(page, there) {
+            Ok(_) => Ok(Some(there.writable)),
+            Err(MemoryError::NonRam { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The window the guest's memory is reached through.
+    pub(crate) const fn window(&self) -> DirectMap {
+        self.window
+    }
+
+    /// How many times the description of the guest's memory has been made
+    /// stricter, which is how long something found about it can be believed.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.npt.epoch()
+    }
+
     /// Reads a naturally aligned guest page-table entry without tearing.
     pub(crate) fn table32(&self, gpa: PhysAddr) -> Result<u32, MemoryError> {
         let spa = self.table_address::<u32>(gpa, false)?;
@@ -245,6 +291,12 @@ fn checked_ram_span(
         return Err(non_ram);
     }
     Ok(there.span.min(PAGE - (there.spa.as_u64() & (PAGE - 1))))
+}
+
+/// A read of a guest's memory, as the nested tables are told of one when it
+/// has to be described.
+fn read() -> NestedPageFault {
+    NestedPageFault::new().with_final_address(true)
 }
 
 /// What became of a write to a guest.
