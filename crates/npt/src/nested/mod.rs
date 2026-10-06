@@ -229,7 +229,7 @@ impl Composer {
     ) -> Result<Self, NptError> {
         let pool = Pool::create(frames, window, processors)?;
         let shadows = Shadows::create(frames, window, pool.count())?;
-        let tracker = Tracker::create(frames, window, TRACKED)?;
+        let tracker = Tracker::create(frames, window, TRACKED, NOTED)?;
         // A root for every slot of every processor at once, and the roots kept
         // unheld besides, so that a slot asking for a root always finds room.
         let roots = Roots::create(
@@ -495,7 +495,8 @@ impl Composer {
     /// passed, so a write the comparison does not catch is one that is
     /// reported. A composed entry linking a table below is compared here,
     /// against the entry of the guest's that named the table; `judge` decides
-    /// for every leaf.
+    /// for every leaf, asked with the composer's locks held, and so must ask
+    /// nothing of the composer itself.
     ///
     /// # Errors
     ///
@@ -507,10 +508,13 @@ impl Composer {
         mut judge: impl FnMut(Shadowed) -> bool,
     ) -> Result<(), NptError> {
         let _one = self.settling.lock();
-        if self.tracker.lock().settle() == 0 {
+        if self.pending() == 0 || self.tracker.lock().settle() == 0 {
             return Ok(());
         }
-        npt.settle()?;
+        if let Err(cause) = npt.settle() {
+            self.tracker.lock().unsettled();
+            return Err(cause);
+        }
         {
             let mut tracker = self.tracker.lock();
             for page in tracker.settling() {
@@ -1324,6 +1328,11 @@ const ENTRIES: u16 = 512;
 /// than half full while every table shadows a page of its own.
 const TRACKED: usize = 16_384;
 
+/// How many of the guest's pages not yet watched everywhere the tracker notes
+/// between two barriers for them: one frame of notes, and many times the
+/// pages that ask for a barrier without waiting for a flush point.
+const NOTED: usize = 512;
+
 /// How many of the guest's pages may be pending before the barrier for them
 /// is passed without waiting for a flush point.
 const PENDING_LIMIT: u32 = 64;
@@ -2022,11 +2031,85 @@ mod tests {
     }
 
     #[test]
+    fn the_tracker_settles_what_it_noted_and_looks_at_every_slot_past_that() {
+        let (mut frames, machine) = Machine::new();
+        let shadows = &machine.composer.shadows;
+        let mut tracker =
+            super::Tracker::create(&mut frames, machine.window, 32, 4).expect("a tracker");
+        let page = |at: u32| PhysAddr::new(machine.ram + (16 + u64::from(at)) * PAGE);
+        let mut register = |tracker: &mut super::Tracker, at: u32| {
+            machine.npt.frames.stock(&mut frames);
+            tracker
+                .register(
+                    shadows,
+                    &machine.npt,
+                    page(at),
+                    super::Shadow {
+                        table: at,
+                        which: 0,
+                    },
+                    super::Mapping::WHOLE,
+                )
+                .expect("room");
+        };
+        let settling = |tracker: &super::Tracker| {
+            let mut pages = tracker.settling().collect::<std::vec::Vec<_>>();
+            pages.sort();
+            pages
+        };
+
+        register(&mut tracker, 0);
+        register(&mut tracker, 1);
+        assert_eq!(tracker.settle(), 2);
+        register(&mut tracker, 2);
+        assert_eq!(
+            settling(&tracker),
+            [page(0), page(1)],
+            "a page coming in while the barrier is passed is not one it is for"
+        );
+        tracker.settled();
+        assert_eq!(tracker.pending(), 1);
+
+        assert_eq!(tracker.settle(), 1);
+        tracker.unsettled();
+        assert_eq!(
+            tracker.settle(),
+            1,
+            "a barrier that could not be finished leaves its page for the next"
+        );
+        tracker.settled();
+        assert_eq!(tracker.pending(), 0);
+        assert_eq!(tracker.settle(), 0, "and with nothing pending, nothing");
+
+        for at in 3..9 {
+            register(&mut tracker, at);
+        }
+        assert_eq!(
+            tracker.settle(),
+            6,
+            "more than the note holds, and every slot is looked at"
+        );
+        assert_eq!(
+            settling(&tracker),
+            (3..9).map(page).collect::<std::vec::Vec<_>>()
+        );
+        tracker.unsettled();
+        register(&mut tracker, 9);
+        assert_eq!(
+            tracker.settle(),
+            7,
+            "and looked at again where that barrier was not finished"
+        );
+        tracker.settled();
+        assert_eq!(tracker.pending(), 0);
+    }
+
+    #[test]
     fn the_tracker_finds_every_page_after_others_have_left() {
         let (mut frames, machine) = Machine::new();
         let shadows = &machine.composer.shadows;
         let mut tracker =
-            super::Tracker::create(&mut frames, machine.window, 16).expect("a tracker");
+            super::Tracker::create(&mut frames, machine.window, 16, 4).expect("a tracker");
         let pages: [u64; 8] = core::array::from_fn(|page| {
             machine.ram + (16 + u64::try_from(page).expect("a small index")) * PAGE
         });
