@@ -431,10 +431,11 @@ fn index(l2: u64, level: Level) -> u16 {
 
 /// The byte of its page a pointer table of the physical-address extension
 /// begins at, out of the root that names it: it is 32-byte aligned rather than
-/// a page.
+/// a page, and the bits of the root below that are its caching attributes or
+/// ignored.
 fn offset(root: PhysAddr) -> u16 {
-    // Masked to the twelve bits of an offset within a page first.
-    (root.as_u64() & (PAGE - 1)) as u16
+    // Masked to an offset within a page first.
+    (root.as_u64() & (PAGE - 1) & !(PAE_ALIGN - 1)) as u16
 }
 
 /// Entries in one composed table, and in each of the guest's tables of
@@ -447,6 +448,9 @@ const LEGACY_PER_GIGABYTE: u16 = 256;
 
 /// The pointers of the physical-address extension.
 const PAE_POINTERS: u16 = 4;
+
+/// What the pointers of the physical-address extension are aligned to.
+const PAE_ALIGN: u64 = 32;
 
 /// The most entries any format's walk reads.
 const MAXIMUM_DEPTH: usize = 5;
@@ -577,7 +581,8 @@ mod tests {
             (0x2000, 0, 0x3007),
             (0x3000, 0, 0x4007),
         ]);
-        let plan = plan(NptFormat::Pae3, PhysAddr::new(0x11E0), &walk, 2 << 30).expect("a walk");
+        // The root's caching attributes are no part of where the pointers are.
+        let plan = plan(NptFormat::Pae3, PhysAddr::new(0x11F8), &walk, 2 << 30).expect("a walk");
         assert_eq!(plan.root, Source::Structural);
         assert_eq!(
             plan.below[0],
