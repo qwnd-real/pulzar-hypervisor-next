@@ -203,7 +203,11 @@ impl Nested {
         };
         Ok(Self {
             svm: VirtualSvm::new(),
-            view: Advertised::new(&machine, asids.advertised()),
+            view: Advertised::new(
+                &machine,
+                asids.advertised(),
+                partition.composing().is_some(),
+            ),
             asids,
             limits,
             slots: Slots::create(vcpu, frames, window)?,

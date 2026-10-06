@@ -9,9 +9,14 @@
 //!
 //! A block that breaks one gets `VMEXIT_INVALID`, which no guest's guest is
 //! entered for — and so does one that asks for what is not carried out for a
-//! guest's guest: nested paging of its own, its guest's interrupt flag masking
-//! the guest's interrupts, or the guest's own interrupts and non-maskable
-//! interrupts delivered into its guest rather than ending its run.
+//! guest's guest: its guest's interrupt flag masking the guest's interrupts,
+//! the guest's own interrupts and non-maskable interrupts delivered into its
+//! guest rather than ending its run, or nested paging of the guest's where the
+//! guest was not told of it.
+//!
+//! Nested paging of the guest's for its guest runs the guest's guest on the
+//! tables composed for it ([`crate::tree`]), and its nested page faults are
+//! answered on them ([`crate::npf`]).
 //!
 //! # What the exit leaves
 //!
@@ -119,7 +124,7 @@ impl Nested {
         vmcb12.read(self.window, offset_of!(Vmcb, save), save.as_bytes_mut())?;
         let paging = Cr0Flags::from_bits_retain(vcpu.primary_save().cr0).contains(Cr0Flags::PAGING);
         let judged = validate::validate(&control, &save, paging, self.view.features(), self.limits)
-            .and_then(|()| validate::supported(&control));
+            .and_then(|()| validate::supported(&control, self.view.features()));
         if let Err(refusal) = judged {
             return Ok(Err(refusal));
         }

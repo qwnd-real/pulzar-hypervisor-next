@@ -24,11 +24,14 @@ use processor::{CpuidResult, Svm, SvmFeatures};
 /// clean field, flushing one address space at a time, and the decode assists:
 /// each describes fields of a control block the processor fills in for the
 /// guest's guests exactly as it would for the guest, and that this hypervisor
-/// carries across in both directions.
+/// carries across in both directions. And nested paging, which the guest's
+/// guests run with on tables composed for them — where anything composes
+/// them, which [`Advertised::new`] is told.
 pub const ADVERTISABLE: SvmFeatures = SvmFeatures::NEXT_RIP
     .union(SvmFeatures::VMCB_CLEAN)
     .union(SvmFeatures::FLUSH_BY_ASID)
-    .union(SvmFeatures::DECODE_ASSISTS);
+    .union(SvmFeatures::DECODE_ASSISTS)
+    .union(SvmFeatures::NESTED_PAGING);
 
 /// The `CPUID` leaf describing the extension.
 pub const SVM_LEAF: u32 = 0x8000_000A;
@@ -68,13 +71,19 @@ pub struct Advertised {
 impl Advertised {
     /// The view of a machine whose extension is `host`, with `asids` address
     /// space identifiers for the guest's guests — the guest's own counted
-    /// among them, as the processor counts the host's.
+    /// among them, as the processor counts the host's — and nested paging for
+    /// them where `composed` says tables are composed for them.
     #[must_use]
-    pub const fn new(host: &Svm, asids: u32) -> Self {
+    pub const fn new(host: &Svm, asids: u32, composed: bool) -> Self {
+        let features = host.features.intersection(ADVERTISABLE);
         Self {
             revision: host.revision,
             asids,
-            features: host.features.intersection(ADVERTISABLE),
+            features: if composed {
+                features
+            } else {
+                features.difference(SvmFeatures::NESTED_PAGING)
+            },
         }
     }
 
@@ -175,23 +184,28 @@ mod tests {
     #[test]
     fn the_guest_is_told_of_the_advertisable_features_the_machine_has() {
         assert_eq!(
-            Advertised::new(&machine(SvmFeatures::all()), 16).features(),
+            Advertised::new(&machine(SvmFeatures::all()), 16, true).features(),
             ADVERTISABLE
         );
         assert_eq!(
-            Advertised::new(&machine(SvmFeatures::empty()), 16).features(),
+            Advertised::new(&machine(SvmFeatures::empty()), 16, true).features(),
             SvmFeatures::empty()
         );
         let some = SvmFeatures::NEXT_RIP | SvmFeatures::AVIC | SvmFeatures::NESTED_PAGING;
         assert_eq!(
-            Advertised::new(&machine(some), 16).features(),
-            SvmFeatures::NEXT_RIP
+            Advertised::new(&machine(some), 16, true).features(),
+            SvmFeatures::NEXT_RIP | SvmFeatures::NESTED_PAGING
+        );
+        assert_eq!(
+            Advertised::new(&machine(some), 16, false).features(),
+            SvmFeatures::NEXT_RIP,
+            "nested paging only where tables are composed for the guest's guests"
         );
     }
 
     #[test]
     fn the_extension_leaf_is_replaced_whole() {
-        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16);
+        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16, true);
         let mut answer = FULL;
         advertised.answer(SVM_LEAF, &mut answer);
         assert_eq!(
@@ -200,14 +214,14 @@ mod tests {
                 eax: 1,
                 ebx: 16,
                 ecx: 0,
-                edx: (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
+                edx: 1 | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
             }
         );
     }
 
     #[test]
     fn the_measured_launch_is_withheld_and_other_leaves_are_untouched() {
-        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16);
+        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16, true);
         let mut answer = FULL;
         advertised.answer(EXTENDED_FEATURES_LEAF, &mut answer);
         assert_eq!(answer.ecx, !SKINIT);
@@ -223,7 +237,7 @@ mod tests {
 
     #[test]
     fn only_encryption_of_the_guests_own_memory_survives() {
-        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16);
+        let advertised = Advertised::new(&machine(SvmFeatures::all()), 16, true);
         let mut answer = FULL;
         advertised.answer(MEMORY_ENCRYPTION_LEAF, &mut answer);
         assert_eq!(

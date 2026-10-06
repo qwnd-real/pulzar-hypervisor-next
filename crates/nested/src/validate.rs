@@ -53,8 +53,8 @@ pub enum Refusal {
     /// The block asks for nested paging while the guest itself runs without
     /// paging, which the processor refuses.
     NestedPagingUnpaged,
-    /// The block asks for nested paging for its guest, which is not carried
-    /// out for a guest's guest.
+    /// The block asks for nested paging for its guest, and the guest was not
+    /// told of it: nothing composes tables for its guests.
     NestedPaging,
     /// The block lets its guest's interrupt flag mask the guest's own
     /// interrupts, which is not carried out for a guest's guest.
@@ -137,13 +137,14 @@ pub fn validate(
 
 /// What a control block that keeps every rule may still ask for that is not
 /// carried out for a guest's guest, refused rather than run differently from
-/// what the guest asked.
+/// what the guest asked — nested paging among it where `features`, what the
+/// guest was told of, does not include it.
 ///
 /// # Errors
 ///
 /// The [`Refusal`] naming what is not carried out.
-pub fn supported(control: &ControlArea) -> Result<(), Refusal> {
-    if control.nested_paging.enabled() {
+pub fn supported(control: &ControlArea, features: SvmFeatures) -> Result<(), Refusal> {
+    if control.nested_paging.enabled() && !features.contains(SvmFeatures::NESTED_PAGING) {
         return Err(Refusal::NestedPaging);
     }
     if !control.interrupt_control.intercept_interrupt_masking() {
@@ -342,11 +343,21 @@ mod tests {
             .control
             .interrupt_control
             .with_intercept_interrupt_masking(true);
-        assert_eq!(supported(&vmcb.control), Ok(()));
+        let told = SvmFeatures::NESTED_PAGING;
+        assert_eq!(supported(&vmcb.control, told), Ok(()));
 
         let mut paged = vmcb;
         paged.control.nested_paging = NestedPagingControl::new().with_enabled(true);
-        assert_eq!(supported(&paged.control), Err(Refusal::NestedPaging));
+        assert_eq!(
+            supported(&paged.control, told),
+            Ok(()),
+            "nested paging, where the guest was told of it"
+        );
+        assert_eq!(
+            supported(&paged.control, SvmFeatures::empty()),
+            Err(Refusal::NestedPaging),
+            "and where it was not"
+        );
 
         let mut unmasked = vmcb;
         unmasked.control.interrupt_control = unmasked
@@ -354,7 +365,7 @@ mod tests {
             .interrupt_control
             .with_intercept_interrupt_masking(false);
         assert_eq!(
-            supported(&unmasked.control),
+            supported(&unmasked.control, told),
             Err(Refusal::UnmaskedInterrupts)
         );
 
@@ -364,7 +375,7 @@ mod tests {
         ] {
             let mut unintercepted = vmcb;
             unintercepted.control.intercept_1.remove(missing);
-            assert_eq!(supported(&unintercepted.control), Err(refusal));
+            assert_eq!(supported(&unintercepted.control, told), Err(refusal));
         }
     }
 
