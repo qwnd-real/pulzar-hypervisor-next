@@ -417,6 +417,11 @@ pub(crate) const fn masked(value: u64) -> u64 {
     value & !(ACCESSED | DIRTY)
 }
 
+/// Whether the guest's leaf `value` records a write through it.
+pub(crate) const fn dirty(value: u64) -> bool {
+    value & DIRTY != 0
+}
+
 /// The index of the entry at `level` of a composed table on the path to `l2`,
 /// as the sixteen bits a mapping counts in.
 fn index(l2: u64, level: Level) -> u16 {

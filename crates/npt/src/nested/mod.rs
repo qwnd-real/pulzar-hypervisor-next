@@ -112,7 +112,7 @@ pub use self::{
     roots::{RootKey, RootRef},
 };
 use self::{
-    layout::{Mapping, Plan, Source, masked, plan},
+    layout::{Mapping, Plan, Source, dirty, masked, plan},
     pool::{KEPT, Pool},
     roots::{Root, Roots, WARM},
     shadow::Shadows,
@@ -986,9 +986,17 @@ impl Composer {
             let keep = if !entry::present(value) {
                 !uncommitted(value)
             } else if let Some(child) = self.child(value, form.level) {
-                self.shadows
-                    .get(child)
-                    .is_some_and(|below| below.parent() == masked(entry))
+                // A split's leaves are writable only while the guest's large
+                // page records a write, which the parent leaves out: one
+                // cleaned by a write that slipped past takes them all away,
+                // so that the next write through it is the guest's to see.
+                self.shadows.get(child).is_some_and(|below| {
+                    below.parent() == masked(entry)
+                        && (dirty(entry)
+                            || below
+                                .form()
+                                .is_some_and(|form| form.kind != shadow::Kind::Split))
+                })
             } else {
                 judge(Shadowed {
                     key,
@@ -1941,6 +1949,62 @@ mod tests {
             machine.npt.epoch(),
             barriers + 1,
             "with nothing pending, settling passes no barrier"
+        );
+    }
+
+    #[test]
+    fn a_split_of_a_large_page_cleaned_unseen_is_taken_away_when_settled() {
+        /// What makes the guest's directory entry describe 2 MiB.
+        const LARGE: u64 = 1 << 7;
+        /// What records a write through it.
+        const DIRTY: u64 = 1 << 6;
+        let (_frames, machine, root) = Machine::held();
+        let large = machine.ram + (2 << 20);
+        let directory = machine.entry(TABLES[2], 0);
+        directory.store(large | OPEN | LARGE | DIRTY, Ordering::SeqCst);
+        let mut chain = Chain::new();
+        for (table, names) in [
+            (TABLES[0], Some(TABLES[1])),
+            (TABLES[1], Some(TABLES[2])),
+            (TABLES[2], None),
+        ] {
+            // SAFETY: the guest's memory is reached through the window the
+            // composer was built with.
+            assert!(unsafe {
+                chain.push(Link {
+                    page: PhysAddr::new(machine.ram + table),
+                    offset: 0,
+                    value: machine.entry(table, 0).load(Ordering::SeqCst),
+                    table: names.map(|names| PhysAddr::new(machine.ram + names)),
+                })
+            });
+        }
+        let leaf = ComposedLeaf {
+            l2: PhysAddr::new(L2),
+            level: Level::Page,
+            frame: PhysAddr::new(large + L2),
+            access: Access::all(),
+            memory: PatIndex::WRITE_BACK,
+        };
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        assert_eq!(
+            machine
+                .composer
+                .install(&machine.npt, root, leaf, &chain, fill),
+            Ok(Installed::Placed { settle: false })
+        );
+        assert_eq!(machine.composed(root), Some(large + L2));
+
+        // Cleaned by a write made before watching was in force everywhere.
+        directory.fetch_and(!DIRTY, Ordering::SeqCst);
+        machine
+            .composer
+            .settle_pending(&machine.npt, |_| true)
+            .expect("a barrier with nobody inside the guest");
+        assert_eq!(
+            machine.composed(root),
+            None,
+            "the split, whose leaves may be writable, goes"
         );
     }
 
