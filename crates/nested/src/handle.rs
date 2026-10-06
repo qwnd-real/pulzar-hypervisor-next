@@ -23,7 +23,9 @@
 //!
 //! A few exits need a closer look to say whose they are at all, and the
 //! closer look is taken here too: a register access goes to the guest exactly
-//! where the guest's own permission map asks for it.
+//! where the guest's own permission map asks for it, and a `VMMCALL` carrying
+//! this hypervisor's own selector is this hypervisor's whatever the guest
+//! intercepts.
 
 use inject::Pending;
 use partition::Partition;
@@ -94,6 +96,14 @@ impl Nested {
                 return Ok(Owed::Guest);
             }
             Routed::Decide(ExitCode::MSR) => Answer::Msr,
+            // Before the guest's own intercept is consulted: a call carrying
+            // this hypervisor's selector is made to this hypervisor from
+            // whichever level issued it, and the guest asking for the
+            // instruction is asking for its own calls, which carry no such
+            // word. Every other `VMMCALL` is decided below exactly as before.
+            Routed::Decide(ExitCode::VMMCALL) if hypercall::claims(vcpu.save().rax) => {
+                Answer::Hypercall
+            }
             Routed::Decide(code) if reflects(code) => return Ok(Owed::Guest),
             Routed::Decide(ExitCode::HLT) => Answer::Halt,
             Routed::Decide(ExitCode::VMMCALL) => Answer::Hypercall,

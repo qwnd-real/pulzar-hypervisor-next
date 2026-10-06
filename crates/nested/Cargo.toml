@@ -13,6 +13,9 @@ descriptors = { workspace = true }
 # How long an instruction of the guest's guest is, where an event it raised
 # has to be put back with the address after it.
 emulate = { workspace = true }
+# Whose a `VMMCALL` of the guest's guest is: one carrying this hypervisor's
+# selector is answered here whatever the guest intercepts.
+hypercall = { workspace = true }
 # The events a guest is owed, and how one raised by an instruction is
 # delivered — the same for a guest's guest.
 inject = { workspace = true }

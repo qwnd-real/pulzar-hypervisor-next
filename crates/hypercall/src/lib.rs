@@ -206,6 +206,20 @@ pub struct Request {
     pub capacity: u64,
 }
 
+/// Whether a command word belongs to this interface at all.
+///
+/// The selector alone decides it, before anything else in the word is read: a
+/// word carrying it is this interface's even where the rest of it is refused,
+/// and one without it is somebody else's however plausible the rest looks.
+/// This is the question a host asks before it decides whose an intercepted
+/// `VMMCALL` is, and [`decode`] asks it first.
+#[must_use]
+pub const fn claims(command: u64) -> bool {
+    // The selector is the top doubleword of the command word, which a shift
+    // leaves nothing above.
+    (command >> SELECTOR_SHIFT) as u32 == SELECTOR
+}
+
 /// What the three registers of an intercepted `VMMCALL` say.
 ///
 /// Pure, and the whole of the request-side validation: the selector, the
@@ -215,10 +229,7 @@ pub struct Request {
 /// own page tables and is the host's to answer.
 #[must_use]
 pub const fn decode(command: u64, first: u64, second: u64) -> Decoded {
-    // The selector is the top doubleword of the command word, which a shift
-    // leaves nothing above.
-    let selector = (command >> SELECTOR_SHIFT) as u32;
-    if selector != SELECTOR {
+    if !claims(command) {
         return Decoded::Foreign;
     }
     #[expect(
@@ -357,7 +368,7 @@ mod tests {
     //! that is somebody else's left alone.
 
     use super::{
-        ALIGNMENT, Arguments, Command, Decoded, Request, SELECTOR, Status, VERSION, decode,
+        ALIGNMENT, Arguments, Command, Decoded, Request, SELECTOR, Status, VERSION, claims, decode,
     };
     use crate::ApicDump;
 
@@ -405,6 +416,16 @@ mod tests {
                 "{foreign:#x}"
             );
         }
+    }
+
+    #[test]
+    fn the_selector_alone_says_whose_a_word_is() {
+        // A word this interface refuses is still this interface's: a caller from
+        // another build is owed its refusal, not somebody else's answer.
+        assert!(claims(word(SELECTOR, VERSION.wrapping_add(1), u16::MAX)));
+        assert!(claims(Command::APIC_DUMP.word()));
+        assert!(!claims(u64::from_le_bytes(*b"EBS DONE")));
+        assert!(!claims(u64::from(SELECTOR)));
     }
 
     #[test]

@@ -791,6 +791,7 @@ dependencies = [
  "bitflags",
  "descriptors",
  "emulate",
+ "hypercall",
  "inject",
  "log",
  "memory",
