@@ -450,6 +450,11 @@ impl Composer {
     /// derived from what the guest overwrote is exactly what the guest has to
     /// flush itself, and does.
     pub fn written(&self, npt: &Npt, page: PhysAddr, bytes: Range<u16>) -> Written {
+        // The write before the composed entries are read: the other half of
+        // what a description does between withholding its leaf and reading
+        // the guest's entries again, so that either the description sees the
+        // write or this sees the leaf.
+        fence(Ordering::SeqCst);
         let mut flooded = false;
         {
             let tracker = self.tracker.lock();
