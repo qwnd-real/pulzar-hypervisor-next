@@ -673,6 +673,17 @@ impl Npt {
         Ok(())
     }
 
+    /// Whether the writes of `page` are watched, as these tables say now.
+    ///
+    /// A page these tables cannot be walked to is answered as not watched,
+    /// which is the answer that makes a caller watch it rather than rely on
+    /// it.
+    pub(crate) fn watching(&self, page: PhysAddr) -> bool {
+        // Held for the reason `translate` holds it: the tree standing still.
+        let _held = self.map.read();
+        self.tree.tracked(page).unwrap_or(false)
+    }
+
     /// Stops watching the writes of one page, describing it as the guest's
     /// memory again.
     ///

@@ -177,6 +177,13 @@ impl Tracker {
     /// Registers `shadow` for `page`, which `shadows` keeps the list of, and
     /// starts watching the page's writes where nothing was watching them.
     ///
+    /// A page already in the table is asked again whether its writes are
+    /// watched, and is watched afresh where they are not: these tables
+    /// describe a page some other way when it stops being the guest's memory
+    /// for a while, and the tables shadowing it from before are emptied for
+    /// that, but its slot may outlast them in a tree no processor has entered
+    /// since.
+    ///
     /// # Errors
     ///
     /// [`Refused::Full`] if the table has no slot left, or
@@ -192,6 +199,16 @@ impl Tracker {
         mapping: Mapping,
     ) -> Result<(), Refused> {
         let slot = if let Some(slot) = self.find(page) {
+            if !npt.watching(page) {
+                npt.track(page).map_err(Refused::Untracked)?;
+                // Watched again from now, which no barrier already passed or
+                // being passed is for.
+                if self.slots[slot].tier == Tier::Tracked as u32 {
+                    self.pending += 1;
+                }
+                self.slots[slot].tier = Tier::Pending as u32;
+                self.note(page);
+            }
             slot
         } else {
             let slot = self.vacancy(page).ok_or(Refused::Full)?;
