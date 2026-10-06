@@ -26,7 +26,9 @@
 //!
 //! A guest that runs guests of its own with nested paging keeps their
 //! physical memory's translation in tables of its own, which
-//! [`walk_nested`] walks the way the processor walks them.
+//! [`walk_nested`] walks the way the processor walks them. [`Composed`] is a
+//! guest's guest's physical memory through those tables, and the linear view
+//! is the same over either physical one ([`GuestPhysical`]).
 //!
 //! # Why this is safe to call
 //!
@@ -53,6 +55,7 @@
 
 mod access;
 mod addressing;
+mod composed;
 mod linear;
 mod physical;
 mod walk;
@@ -64,6 +67,7 @@ use thiserror::Error;
 pub use crate::{
     access::Access,
     addressing::{Addressing, Mode, Segment},
+    composed::{Composed, GuestPhysical},
     linear::Linear,
     physical::{Physical, Written},
     walk::nested::{NestedLeaf, NestedTables, Remembered, Walked, walk_nested},
@@ -138,6 +142,14 @@ pub enum MemoryError {
     #[error("guest physical {gpa:#x} is not backed by direct-mapped RAM")]
     NonRam {
         /// The guest physical address whose backing could not be validated.
+        gpa: u64,
+    },
+    /// The nested tables a guest keeps for a guest of its own refuse that
+    /// guest's access, or do not reach the address — which is the guest's to
+    /// be told of, as the processor would tell it.
+    #[error("the guest's nested tables refuse its guest's access to {gpa:#x}")]
+    NestedRefused {
+        /// The guest's guest's physical address.
         gpa: u64,
     },
     /// Nested ownership does not permit the guest page-table update required

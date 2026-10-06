@@ -11,32 +11,40 @@
 //! panic is not an acceptable answer to a guest doing arithmetic. An address
 //! that cannot be walked is reported as an address that cannot be walked.
 
+use core::marker::PhantomData;
+
 use x86_64::PhysAddr;
 
 use crate::{
-    Access, Addressing, MemoryError, Physical, Written, as_u64, as_usize, reachable, walk,
+    Access, Addressing, GuestPhysical, MemoryError, Physical, Written, as_u64, as_usize, reachable,
+    walk,
 };
 
-/// A guest's memory, at the addresses the guest uses for it.
+/// A guest's memory, at the addresses the guest uses for it, over `P`, what it
+/// calls physical: its own memory, or a guest's guest's through the guest's
+/// tables for it.
 #[derive(Clone, Copy, Debug)]
-pub struct Linear<'a> {
-    physical: Physical<'a>,
+pub struct Linear<'a, P = Physical<'a>> {
+    physical: P,
     addressing: Addressing,
+    /// The memory the physical view reaches, borrowed for as long as this is.
+    memory: PhantomData<&'a ()>,
 }
 
-impl<'a> Linear<'a> {
+impl<P: GuestPhysical> Linear<'_, P> {
     /// That guest's memory, translated the way that guest translates.
     #[must_use]
-    pub const fn new(physical: Physical<'a>, addressing: Addressing) -> Self {
+    pub const fn new(physical: P, addressing: Addressing) -> Self {
         Self {
             physical,
             addressing,
+            memory: PhantomData,
         }
     }
 
     /// The same memory at the addresses the guest believes are physical.
     #[must_use]
-    pub const fn physical(&self) -> Physical<'a> {
+    pub const fn physical(&self) -> P {
         self.physical
     }
 
@@ -54,7 +62,7 @@ impl<'a> Linear<'a> {
     /// describe, an address no walk is defined for, or a failure to read the
     /// tables themselves.
     pub fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError> {
-        Ok(walk::walk(self.physical, &self.addressing, linear, None, false)?.gpa)
+        Ok(walk::walk(&self.physical, &self.addressing, linear, None, false)?.gpa)
     }
 
     /// Translates an instruction access after checking guest page permissions.
@@ -64,7 +72,14 @@ impl<'a> Linear<'a> {
     /// As [`Linear::translate`], or [`MemoryError::PageFault`] for an
     /// architectural permission or reserved-bit violation.
     pub fn translate_access(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
-        Ok(walk::walk(self.physical, &self.addressing, linear, Some(access), false)?.gpa)
+        Ok(walk::walk(
+            &self.physical,
+            &self.addressing,
+            linear,
+            Some(access),
+            false,
+        )?
+        .gpa)
     }
 
     /// Records guest paging effects immediately before an emulated access.
@@ -79,7 +94,7 @@ impl<'a> Linear<'a> {
         let mut left = as_u64(bytes);
         let mut at = linear;
         while left != 0 {
-            let there = walk::walk(self.physical, &self.addressing, at, Some(access), true)?;
+            let there = walk::walk(&self.physical, &self.addressing, at, Some(access), true)?;
             let step = there.span.min(left);
             at = at.wrapping_add(step);
             left -= step;
@@ -139,7 +154,7 @@ impl<'a> Linear<'a> {
         let mut at = linear;
         while !rest.is_empty() {
             let there = walk::walk(
-                self.physical,
+                &self.physical,
                 &self.addressing,
                 at,
                 Some(Access::Write),
@@ -179,7 +194,7 @@ impl<'a> Linear<'a> {
         let mut at = linear;
         while left != 0 {
             let there = walk::walk(
-                self.physical,
+                &self.physical,
                 &self.addressing,
                 at,
                 Some(Access::Write),
@@ -204,7 +219,7 @@ impl<'a> Linear<'a> {
         let mut at = linear;
         while !rest.is_empty() {
             let there = walk::walk(
-                self.physical,
+                &self.physical,
                 &self.addressing,
                 at,
                 access,

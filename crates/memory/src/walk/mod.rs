@@ -21,7 +21,7 @@ use x86_64::{PhysAddr, structures::idt::PageFaultErrorCode};
 
 use self::tables::Tables;
 use crate::{
-    Access, Addressing, MemoryError, Mode, Physical,
+    Access, Addressing, GuestPhysical, MemoryError, Mode,
     access::{PROTECTION, Permissions, RESERVED, fault},
 };
 
@@ -34,15 +34,16 @@ pub(crate) struct Mapped {
     pub(crate) span: u64,
 }
 
-/// Walks through nested-backed tables with optional guest access checks.
+/// Walks through tables in a guest's physical memory, however it is reached,
+/// with optional guest access checks.
 pub(crate) fn walk(
-    physical: Physical<'_>,
+    physical: &impl GuestPhysical,
     addressing: &Addressing,
     linear: u64,
     access: Option<Access>,
     update: bool,
 ) -> Result<Mapped, MemoryError> {
-    walk_tables(&physical, addressing, linear, access, update)
+    walk_tables(physical, addressing, linear, access, update)
 }
 
 fn walk_tables(
