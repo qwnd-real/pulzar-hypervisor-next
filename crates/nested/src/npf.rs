@@ -7,11 +7,12 @@
 //! asked for a leaf for the first time. Each is answered in one of three ways.
 //!
 //! - **The guest's.** The guest's own tables refuse the access — an entry not
-//!   present, a reserved bit, a permission one of them withholds — and the
-//!   guest is handed the fault as its guest's exit, as the processor would hand
-//!   it on a machine of the guest's: what it says of the access is the
-//!   processor's report of it, what it says of the entry the walk stopped at is
-//!   the walk's, and the fetched instruction bytes are the processor's.
+//!   present, a reserved bit, a permission one of them withholds — or the
+//!   address is past what anything composed for the guest's guest can hold —
+//!   and the guest is handed the fault as its guest's exit, as the processor
+//!   would hand it on a machine of the guest's: what it says of the access is
+//!   the processor's report of it, what it says of the entry the walk stopped
+//!   at is the walk's, and the fetched instruction bytes are the processor's.
 //! - **This hypervisor's to describe.** The guest's tables permit the access
 //!   and this hypervisor's own tables describe what they arrive at: a leaf is
 //!   composed of the two ([`crate::compose`]) and installed, and the guest's
@@ -81,16 +82,20 @@ impl Nested {
         let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
         let control = vcpu.control();
         let cause = NestedPageFault::from_bits(control.exit_info_1);
-        // An address the composed tables cannot hold — past what the guest's
-        // format translates, or past the four levels the processor walks —
-        // is one the guest's guest has no memory at, as far as anything
-        // composed for it can say.
-        let Some(l2) = PhysAddr::try_new(control.exit_info_2)
-            .ok()
-            .filter(|l2| l2.as_u64() < paging.tables.format.limit())
-        else {
+        // Never one the processor reports, whose physical addresses all fit.
+        let Ok(l2) = PhysAddr::try_new(control.exit_info_2) else {
             return Ok(Faulted::Served(Outcome::Unaddressable));
         };
+        // An address the composed tables cannot hold — past what the guest's
+        // format translates, or past the four levels the processor walks — is
+        // one the guest's guest has no memory at as far as anything composed
+        // for it can say, and the guest is told so as a fault its tables owe.
+        // Stopping on it instead, as on an address the guest itself cannot
+        // have, would let a guest's guest stop the processor.
+        if l2.as_u64() >= paging.tables.format.limit() {
+            self.reflect_fault(vcpu, partition, slot, cause, l2, false, false)?;
+            return Ok(Faulted::Reflected);
+        }
         if composing.satisfies(paging.root, l2, cause) {
             return Ok(Faulted::Resolved);
         }
@@ -124,7 +129,10 @@ impl Nested {
                     self.reflect_fault(vcpu, partition, slot, cause, l2, present, reserved)?;
                     return Ok(Faulted::Reflected);
                 }
-                Walked::Beyond => return Ok(Faulted::Served(Outcome::Unaddressable)),
+                Walked::Beyond => {
+                    self.reflect_fault(vcpu, partition, slot, cause, l2, false, false)?;
+                    return Ok(Faulted::Reflected);
+                }
             };
             let l1 = leaf.base + (l2.as_u64() & (leaf.size - 1));
             let answer = match composing.leaf(l1)? {
