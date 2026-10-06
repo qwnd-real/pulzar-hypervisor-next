@@ -35,6 +35,7 @@ use svm::{Event, ExitCode};
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 
 use crate::{
+    census::Census,
     cpuid,
     deliver::Deliver,
     extension, hypercall,
@@ -54,6 +55,9 @@ pub(crate) struct Guest<'a> {
     pub(crate) virtualization: &'a mut Virtualization,
     /// The guest's memory-type ranges.
     pub(crate) mtrrs: &'a mut Mtrrs,
+    /// The counts of the guest's own exits on this processor, which a dump
+    /// asked for by the guest's guest reports.
+    pub(crate) census: &'a Census,
 }
 
 /// Answers one exit of the guest's guest running in `slot`.
@@ -166,6 +170,7 @@ fn answer(
                 // where nothing intercepts it.
                 let sources = hypercall::Sources {
                     nested: Some(nested),
+                    census: guest.census,
                 };
                 hypercall::exit(vcpu, partition, running, sources, raised, completed)
                     .unwrap_or_else(|| {

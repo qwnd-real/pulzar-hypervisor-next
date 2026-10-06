@@ -20,22 +20,17 @@ use svm::{ExitCode, avic::IpiFailure};
 use vcpu::Vcpu;
 use vlapic::Wakes;
 
-/// One processor's exit counts since the last summary.
+/// One processor's exit counts since the last summary, and its counts by code
+/// since it entered its guest.
 ///
-/// Keyed on the raw exit code rather than the decoded [`Reason`], because a
-/// decoded reason carries the register or vector it concerns and so is not a
-/// fixed set. The codes the architecture packs into its low range get a slot
-/// each; the sparse ones above it share [`Census::SPARSE`] slots, which is
-/// enough for every code a working guest produces and degrades by undercounting
-/// rather than by growing.
+/// The second set is what a reader asking after the fact is owed, and costs an
+/// addition beside the first on every exit.
 #[derive(Debug)]
 pub(crate) struct Census {
-    /// Counts for the codes below [`Census::DENSE`], indexed by the code.
-    dense: [u32; Self::DENSE],
-    /// Counts for the codes at or above it, paired with the code they are for.
-    sparse: [(ExitCode, u32); Self::SPARSE],
-    /// How many of [`Census::sparse`] are in use.
-    sparse_used: usize,
+    /// Exits by code since the last summary.
+    codes: Codes,
+    /// Exits by code since this processor entered its guest.
+    lifetime_codes: Codes,
     /// Incomplete inter-processor deliveries, indexed by the bucket the
     /// identifier the hardware reported falls in: the two exits the
     /// acceleration raises deserve a finer account than their code alone,
@@ -55,15 +50,115 @@ pub(crate) struct Census {
     lifetime: u64,
 }
 
+/// Exit counts keyed on the raw exit code.
+///
+/// Keyed on the raw exit code rather than the decoded [`Reason`], because a
+/// decoded reason carries the register or vector it concerns and so is not a
+/// fixed set. The codes the architecture packs into its low range get a slot
+/// each; the sparse ones above it share [`SPARSE`] slots, which is enough for
+/// every code a working guest produces and degrades by undercounting rather
+/// than by growing.
+#[derive(Debug)]
+pub(crate) struct Codes {
+    /// Counts for the codes below [`DENSE`], indexed by the code.
+    dense: [u64; DENSE],
+    /// Counts for the codes at or above it, paired with the code they are for.
+    sparse: [(ExitCode, u64); SPARSE],
+    /// How many of [`Codes::sparse`] are in use.
+    sparse_used: usize,
+}
+
+/// Exit codes below this get a counter of their own.
+pub(crate) const DENSE: usize = 0x100;
+
+/// How many distinct codes at or above [`DENSE`] are counted. The architecture
+/// defines four, and a guest reaching more than this many would be reporting
+/// codes no processor documents.
+pub(crate) const SPARSE: usize = 8;
+
+impl Codes {
+    /// Nothing counted.
+    const fn new() -> Self {
+        Self {
+            dense: [0; DENSE],
+            sparse: [(ExitCode::INVALID, 0); SPARSE],
+            sparse_used: 0,
+        }
+    }
+
+    /// The counts for the codes below [`DENSE`], indexed by the code.
+    pub(crate) const fn dense(&self) -> &[u64; DENSE] {
+        &self.dense
+    }
+
+    /// The counts for the codes above them, each with its code.
+    pub(crate) fn sparse(&self) -> &[(ExitCode, u64)] {
+        &self.sparse[..self.sparse_used]
+    }
+
+    /// Counts one exit reporting `code`.
+    ///
+    /// Saturating because a counter that wrapped would report a stuck guest as
+    /// an idle one, which is the opposite of what this is for.
+    fn count(&mut self, code: ExitCode) {
+        if let Ok(index) = usize::try_from(code.bits())
+            && index < DENSE
+        {
+            self.dense[index] = self.dense[index].saturating_add(1);
+        } else {
+            self.count_sparse(code);
+        }
+    }
+
+    /// Counts one exit whose code is outside the dense range, ignoring it if
+    /// this is already tracking [`SPARSE`] distinct such codes.
+    fn count_sparse(&mut self, code: ExitCode) {
+        for entry in &mut self.sparse[..self.sparse_used] {
+            if entry.0 == code {
+                entry.1 = entry.1.saturating_add(1);
+                return;
+            }
+        }
+        if self.sparse_used < SPARSE {
+            self.sparse[self.sparse_used] = (code, 1);
+            self.sparse_used += 1;
+        }
+    }
+
+    /// The most frequent code still counted, or `None` once none is left.
+    fn hottest(&self) -> Option<(ExitCode, u64)> {
+        let dense = self
+            .dense
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(index, count)| (ExitCode::from_bits(index as u64), *count));
+        let sparse = self
+            .sparse()
+            .iter()
+            .filter(|(_, count)| *count > 0)
+            .copied();
+        dense.chain(sparse).max_by_key(|(_, count)| *count)
+    }
+
+    /// Forgets `code`, so the next [`Codes::hottest`] names the one below it.
+    fn clear(&mut self, code: ExitCode) {
+        if let Ok(index) = usize::try_from(code.bits())
+            && index < DENSE
+        {
+            self.dense[index] = 0;
+            return;
+        }
+        for entry in &mut self.sparse[..self.sparse_used] {
+            if entry.0 == code {
+                entry.1 = 0;
+                return;
+            }
+        }
+    }
+}
+
 impl Census {
-    /// Exit codes below this get a counter of their own.
-    const DENSE: usize = 0x100;
-
-    /// How many distinct codes at or above [`Census::DENSE`] are counted. The
-    /// architecture defines four, and a guest reaching more than this many
-    /// would be reporting codes no processor documents.
-    const SPARSE: usize = 8;
-
     /// Exits between summaries. Large enough that the summary itself is not
     /// what the guest is spending its time on, small enough that a guest which
     /// is stuck says so within seconds.
@@ -91,9 +186,8 @@ impl Census {
     /// A census that has counted nothing.
     pub(crate) const fn new() -> Self {
         Self {
-            dense: [0; Self::DENSE],
-            sparse: [(ExitCode::INVALID, 0); Self::SPARSE],
-            sparse_used: 0,
+            codes: Codes::new(),
+            lifetime_codes: Codes::new(),
             incomplete_ipi: [0; Self::IPI_FAILURES],
             noaccel: [0; Self::NOACCEL_SLOTS],
             wakes: Wakes {
@@ -113,16 +207,8 @@ impl Census {
     /// that is not moving.
     pub(crate) fn record(&mut self, vcpu: &Vcpu) {
         let code = vcpu.primary_control().exit_code;
-        let raw = code.bits();
-        // Saturating because a counter that wrapped would report a stuck guest
-        // as an idle one, which is the opposite of what this is for.
-        if let Ok(index) = usize::try_from(raw)
-            && index < Self::DENSE
-        {
-            self.dense[index] = self.dense[index].saturating_add(1);
-        } else {
-            self.count_sparse(code);
-        }
+        self.codes.count(code);
+        self.lifetime_codes.count(code);
         self.counted = self.counted.saturating_add(1);
         self.lifetime = self.lifetime.saturating_add(1);
         if self.counted >= Self::INTERVAL {
@@ -130,19 +216,14 @@ impl Census {
         }
     }
 
-    /// Counts one exit whose code is outside the dense range, ignoring it if
-    /// this census is already tracking [`Census::SPARSE`] distinct such codes.
-    fn count_sparse(&mut self, code: ExitCode) {
-        for entry in &mut self.sparse[..self.sparse_used] {
-            if entry.0 == code {
-                entry.1 = entry.1.saturating_add(1);
-                return;
-            }
-        }
-        if self.sparse_used < Self::SPARSE {
-            self.sparse[self.sparse_used] = (code, 1);
-            self.sparse_used += 1;
-        }
+    /// Exits counted since this processor entered its guest.
+    pub(crate) const fn lifetime(&self) -> u64 {
+        self.lifetime
+    }
+
+    /// Those exits by code.
+    pub(crate) const fn lifetime_codes(&self) -> &Codes {
+        &self.lifetime_codes
     }
 
     /// Counts an incomplete inter-processor delivery by the failure the
@@ -185,14 +266,14 @@ impl Census {
             self.counted, self.lifetime, save.rip, save.cs.selector, save.cr3, save.rflags
         );
         for _ in 0..Self::NAMED {
-            let Some((code, count)) = self.hottest() else {
+            let Some((code, count)) = self.codes.hottest() else {
                 break;
             };
             match code.reason() {
                 Some(reason) => info!("exits:   {count} of {reason:?}"),
                 None => info!("exits:   {count} of undocumented code {:#x}", code.bits()),
             }
-            self.clear(code);
+            self.codes.clear(code);
         }
         // The acceleration's own account, which the exit codes cannot give.
         // Every number below is work the acceleration did not do for itself: a
@@ -248,8 +329,7 @@ impl Census {
                 info!("exits:   {count} host interrupts to make a target look at {what}");
             }
         }
-        self.dense.fill(0);
-        self.sparse_used = 0;
+        self.codes = Codes::new();
         self.incomplete_ipi.fill(0);
         self.noaccel.fill(0);
         self.counted = 0;
@@ -276,37 +356,6 @@ impl Census {
         self.wakes = now;
         sent
     }
-
-    /// The most frequent code still counted, or `None` once none is left.
-    fn hottest(&self) -> Option<(ExitCode, u32)> {
-        let dense = self
-            .dense
-            .iter()
-            .enumerate()
-            .filter(|(_, count)| **count > 0)
-            .map(|(index, count)| (ExitCode::from_bits(index as u64), *count));
-        let sparse = self.sparse[..self.sparse_used]
-            .iter()
-            .filter(|(_, count)| *count > 0)
-            .copied();
-        dense.chain(sparse).max_by_key(|(_, count)| *count)
-    }
-
-    /// Forgets `code`, so the next [`Census::hottest`] names the one below it.
-    fn clear(&mut self, code: ExitCode) {
-        if let Ok(index) = usize::try_from(code.bits())
-            && index < Self::DENSE
-        {
-            self.dense[index] = 0;
-            return;
-        }
-        for entry in &mut self.sparse[..self.sparse_used] {
-            if entry.0 == code {
-                entry.1 = 0;
-                return;
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -316,10 +365,36 @@ mod tests {
     //! here that need no guest: everything else this type does is counting, and
     //! what it counts is an exit code the architecture assigns.
 
-    use svm::avic::IpiFailure;
+    use svm::{ExitCode, avic::IpiFailure};
     use vlapic::Wakes;
 
-    use super::Census;
+    use super::{Census, Codes, SPARSE};
+
+    #[test]
+    fn a_code_is_counted_in_its_own_slot_or_beside_its_code() {
+        let mut codes = Codes::new();
+        codes.count(ExitCode::CPUID);
+        codes.count(ExitCode::CPUID);
+        codes.count(ExitCode::NPF);
+        assert_eq!(codes.dense()[0x72], 2, "CPUID");
+        assert_eq!(codes.sparse(), [(ExitCode::NPF, 1)]);
+        assert_eq!(codes.hottest(), Some((ExitCode::CPUID, 2)));
+    }
+
+    #[test]
+    fn a_code_past_the_sparse_slots_is_undercounted_rather_than_misplaced() {
+        let mut codes = Codes::new();
+        for code in 0..=SPARSE as u64 {
+            codes.count(ExitCode::from_bits(0x1000 + code));
+        }
+        assert_eq!(codes.sparse().len(), SPARSE);
+        assert!(
+            codes
+                .sparse()
+                .iter()
+                .all(|&(code, count)| count == 1 && code.bits() < 0x1000 + SPARSE as u64)
+        );
+    }
 
     /// How often a bucket has been counted.
     fn counted(census: &Census, bucket: usize) -> u32 {
@@ -389,11 +464,9 @@ mod tests {
         // summary — where a machine-wide counter differenced against a
         // per-processor last-seen value put every wake on the machine into every
         // processor's next summary, each of them presenting it as its own.
-        let mut censuses = [const { Census::new() }; 4];
-        let named: u32 = censuses
-            .iter_mut()
-            .map(|census| {
-                let sent = census.since(Wakes {
+        let named: u32 = (0..4)
+            .map(|_| {
+                let sent = Census::new().since(Wakes {
                     kicks: 1,
                     nudges: 1,
                 });

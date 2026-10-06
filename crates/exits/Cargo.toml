@@ -10,6 +10,9 @@ bitflags = { workspace = true }
 inject = { workspace = true }
 descriptors = { workspace = true }
 apic = { workspace = true }
+# How long the hypervisor has been running, and by what counter, for a dump of
+# the machine's own numbers.
+clock = { workspace = true }
 # Which processor answered a dump, by the roster firmware published.
 cpu = { workspace = true }
 emulate = { workspace = true }

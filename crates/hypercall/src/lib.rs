@@ -48,6 +48,7 @@
 mod apic;
 mod dump;
 mod issue;
+mod machine;
 mod nested;
 
 use core::{
@@ -62,7 +63,11 @@ pub use crate::{
         RealFlags, SOURCES, SourceState, Startup, TimerMode,
     },
     dump::{Dump, DumpHeader, UNKNOWN},
-    issue::{Answer, apic_dump, issue, nested_dump},
+    issue::{Answer, apic_dump, issue, machine_dump, nested_dump},
+    machine::{
+        ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, NestedExits,
+        SPARSE_CODES, SparseCount, Time, TimeFlags,
+    },
     nested::{
         GuestFlags, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest,
         NestedPresent, NestedSlot, SlotFlags,
@@ -83,7 +88,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -129,6 +134,14 @@ impl Command {
     /// processor runs it with, and what has been counted of its exits.
     pub const NESTED_DUMP: Self = Self(2);
 
+    /// The machine's own numbers, written into the caller's buffer.
+    ///
+    /// How long the hypervisor has been running and by what clock, the calling
+    /// processor's exits by code, the machine's hypercalls by how each was
+    /// answered, and the exits of the guest's own guests on the calling
+    /// processor.
+    pub const MACHINE_DUMP: Self = Self(3);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -136,6 +149,7 @@ impl Command {
         match code {
             code if code == Self::APIC_DUMP.0 => Some(Self::APIC_DUMP),
             code if code == Self::NESTED_DUMP.0 => Some(Self::NESTED_DUMP),
+            code if code == Self::MACHINE_DUMP.0 => Some(Self::MACHINE_DUMP),
             _ => None,
         }
     }
@@ -158,6 +172,7 @@ impl Command {
         match self {
             Self::APIC_DUMP => size_of::<ApicDump>() as u64,
             Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
+            Self::MACHINE_DUMP => size_of::<MachineDump>() as u64,
             // Every command this interface defines is answered above; a value
             // that reached here would be one `from_code` had accepted and this
             // had not, which is a mistake in this crate rather than in a caller.
@@ -315,7 +330,22 @@ pub enum Status {
     Faulted = 7,
 }
 
+/// How many statuses this interface defines.
+pub const STATUSES: usize = Status::ALL.len();
+
 impl Status {
+    /// Every status, in the order of the words they travel as.
+    pub const ALL: [Self; 8] = [
+        Self::Ok,
+        Self::Version,
+        Self::UnknownCommand,
+        Self::Misaligned,
+        Self::TooSmall,
+        Self::Unreachable,
+        Self::Unwritable,
+        Self::Faulted,
+    ];
+
     /// The status a word names, or `None` for one this interface does not
     /// define — which is what a caller reads if it is talking to something
     /// other than this hypervisor.
@@ -391,7 +421,7 @@ mod tests {
     use super::{
         ALIGNMENT, Arguments, Command, Decoded, Request, SELECTOR, Status, VERSION, claims, decode,
     };
-    use crate::{ApicDump, NestedDump};
+    use crate::{ApicDump, MachineDump, NestedDump};
 
     /// A command word with the parts of it this suite varies spelled out, so
     /// that a test naming a wrong version or a wrong code is not building one
@@ -405,6 +435,7 @@ mod tests {
         for (command, bytes) in [
             (Command::APIC_DUMP, size_of::<ApicDump>()),
             (Command::NESTED_DUMP, size_of::<NestedDump>()),
+            (Command::MACHINE_DUMP, size_of::<MachineDump>()),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -470,7 +501,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::NESTED_DUMP.code() + 1, u16::MAX] {
+        for code in [0, Command::MACHINE_DUMP.code() + 1, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), 0x1_0000, u64::MAX),
                 Decoded::Refused(Status::UnknownCommand),
@@ -509,17 +540,9 @@ mod tests {
 
     #[test]
     fn every_status_round_trips_through_the_register_it_travels_in() {
-        for status in [
-            Status::Ok,
-            Status::Version,
-            Status::UnknownCommand,
-            Status::Misaligned,
-            Status::TooSmall,
-            Status::Unreachable,
-            Status::Unwritable,
-            Status::Faulted,
-        ] {
+        for (index, status) in Status::ALL.into_iter().enumerate() {
             assert_eq!(Status::from_word(status.word()), Some(status));
+            assert_eq!(status.word(), index as u64, "the list is in word order");
         }
         // And a word from something that is not this hypervisor is not silently
         // read as one of them.

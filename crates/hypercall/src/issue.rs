@@ -24,7 +24,7 @@
 
 use core::arch::asm;
 
-use crate::{ApicDump, Arguments, Command, Dump, NestedDump, Status};
+use crate::{ApicDump, Arguments, Command, Dump, MachineDump, NestedDump, Status};
 
 /// Asks for everything the calling processor's interrupt controllers hold.
 ///
@@ -56,6 +56,14 @@ pub fn apic_dump(into: &mut ApicDump) -> Answer {
 /// buffer holds a dump this build reads.
 pub fn nested_dump(into: &mut NestedDump) -> Answer {
     copy_out(Command::NESTED_DUMP, into)
+}
+
+/// Asks for the machine's own numbers.
+///
+/// Safe for the reasons [`apic_dump`] is; [`Dump::validate`] is what says the
+/// buffer holds a dump this build reads.
+pub fn machine_dump(into: &mut MachineDump) -> Answer {
+    copy_out(Command::MACHINE_DUMP, into)
 }
 
 /// Issues `command`, whose answer is a `D`, into the borrowed `into`.

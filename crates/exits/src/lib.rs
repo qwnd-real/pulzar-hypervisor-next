@@ -235,6 +235,7 @@ impl Exits {
                                 pending: &mut self.interrupts,
                                 virtualization: &mut self.virtualization,
                                 mtrrs: &mut self.mtrrs,
+                                census: &self.census,
                             };
                             let flow = inner::exit(nested, slot, vcpu, guest);
                             if flow == Flow::Leave {
@@ -484,6 +485,7 @@ impl Exits {
             ExitCode::VMMCALL => {
                 let sources = hypercall::Sources {
                     nested: self.nested.as_ref(),
+                    census: &self.census,
                 };
                 match hypercall::exit(
                     vcpu,
