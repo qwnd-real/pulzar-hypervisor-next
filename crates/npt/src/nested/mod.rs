@@ -47,10 +47,15 @@
 //! guest is entitled to see its edits.
 //!
 //! A page that cannot be watched — the budget for watching is spent, or the
-//! guest writes it without pause — puts its tree's root into a mode in which
-//! the whole tree is emptied at every point the guest flushes its guest's
-//! translations instead ([`Composer::flush`]): exactly what the guest is owed
-//! of a translation buffer, at the price of describing everything again.
+//! guest writes it without pause — is unsynced instead: its writes go
+//! unreported, and at every point the guest flushes its guest's translations
+//! every composed entry derived from it is compared against what it says then
+//! and taken away where it no longer follows ([`Composer::sync`]) — exactly
+//! what the guest is owed of a translation buffer. A page that comes through
+//! such a point unchanged is watched again. Only where no more pages can be
+//! unsynced does its tree's root go into a mode in which the whole tree is
+//! emptied at every such point instead ([`Composer::flush`]), at the price of
+//! describing everything again.
 //!
 //! # Pages held for what they say
 //!
@@ -162,6 +167,9 @@ pub struct Composer {
     /// How many of the guest's pages are pending, for a reader without the
     /// tracker's lock.
     pending: AtomicU32,
+    /// How many of the guest's pages the list of unsynced pages names, for a
+    /// reader without the tracker's lock.
+    unsynced: AtomicU32,
     /// How many writes have been reported to pages held for their contents,
     /// and how many times watching one was given up.
     rewritten: AtomicU64,
@@ -279,7 +287,7 @@ impl Composer {
     ) -> Result<Self, NptError> {
         let pool = Pool::create(frames, window, processors)?;
         let shadows = Shadows::create(frames, window, pool.count())?;
-        let tracker = Tracker::create(frames, window, TRACKED, NOTED)?;
+        let tracker = Tracker::create(frames, window, TRACKED, NOTED, UNSYNCED)?;
         // A root for every slot of every processor at once, and the roots kept
         // unheld besides, so that a slot asking for a root always finds room.
         let roots = Roots::create(
@@ -296,6 +304,7 @@ impl Composer {
             settling: Mutex::new(()),
             reclaiming: Mutex::new(()),
             pending: AtomicU32::new(0),
+            unsynced: AtomicU32::new(0),
             rewritten: AtomicU64::new(0),
             counts: Counts {
                 placed: AtomicU64::new(0),
@@ -328,8 +337,9 @@ impl Composer {
         );
         info!(
             "{who}: {watched} of the guest's pages are watched for them, {} not yet everywhere, \
-             at {} frames of the guest's own tables",
+             {} unsynced, at {} frames of the guest's own tables",
             self.pending(),
+            self.unsynced.load(Ordering::Relaxed),
             npt.tracking(),
         );
         let counts = &self.counts;
@@ -554,7 +564,7 @@ impl Composer {
         fence(Ordering::SeqCst);
         let mut flooded = false;
         {
-            let tracker = self.tracker.lock();
+            let mut tracker = self.tracker.lock();
             for shadow in tracker.shadows(&self.shadows, page) {
                 let Some(record) = self.shadows.get(shadow.table) else {
                     continue;
@@ -569,15 +579,17 @@ impl Composer {
                         self.zap(shadow.table, index, form.level);
                     }
                 }
-                let writes = record.writes.fetch_add(1, Ordering::Relaxed) + 1;
-                if writes > FLOOD
-                    && let Some(tree) = self.roots.get(RootRef(form.root))
-                {
-                    count(&self.counts.flooded);
-                    flooded = true;
-                    tree.flush_on_flush(true);
-                    self.empty(tree);
+                flooded |= record.writes.fetch_add(1, Ordering::Relaxed) >= FLOOD;
+            }
+            // Not worth watching: unsynced, and where it cannot be, every
+            // tree composed from it that was written too often gives up
+            // watching anything.
+            if flooded {
+                count(&self.counts.flooded);
+                if !tracker.unsync(npt, page) {
+                    self.give_up(&tracker, page);
                 }
+                self.publish(&tracker);
             }
             // Releasing, after the write: a holder that finds the count moved
             // finds the write in the page.
@@ -633,7 +645,7 @@ impl Composer {
             if tracker.unwatch(npt, page) {
                 self.rewritten.fetch_add(1, Ordering::Release);
             }
-            self.pending.store(tracker.pending(), Ordering::Relaxed);
+            self.publish(&tracker);
         }
         self.retire(npt);
     }
@@ -647,7 +659,7 @@ impl Composer {
     pub fn hold(&self, npt: &Npt, page: PhysAddr) -> Option<Held> {
         let mut tracker = self.tracker.lock();
         let held = tracker.hold(npt, page).ok();
-        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        self.publish(&tracker);
         held.map(|everywhere| {
             if everywhere {
                 Held::Everywhere
@@ -662,7 +674,7 @@ impl Composer {
     pub fn unhold(&self, npt: &Npt, page: PhysAddr) {
         let mut tracker = self.tracker.lock();
         tracker.unhold(npt, page);
-        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        self.publish(&tracker);
     }
 
     /// How many writes have been reported to pages held for their contents,
@@ -673,6 +685,51 @@ impl Composer {
     #[must_use]
     pub fn rewritten(&self) -> u64 {
         self.rewritten.load(Ordering::Acquire)
+    }
+
+    /// Answers a point at which the guest is entitled to see its edits to its
+    /// tables, for the pages unsynced: every composed entry derived from each
+    /// is compared against what the page says now, and taken away where
+    /// `judge` does not keep it — and a page whose entries were all kept is
+    /// watched again, from now.
+    ///
+    /// Every unsynced page is compared, not only those of the tree the point
+    /// is for: a page watched again stops being compared at the points of
+    /// every tree composed from it, so each has to have been brought up to
+    /// date first. Watching it again takes effect everywhere at the barrier
+    /// [`Composer::settle_pending`] passes, which is asked next at the same
+    /// point and compares the page once more, against a write that slipped in
+    /// between.
+    ///
+    /// One load where nothing is unsynced. `judge` is asked with the
+    /// composer's locks held, and so must ask nothing of the composer itself.
+    pub fn sync(&self, npt: &Npt, mut judge: impl FnMut(Shadowed) -> bool) {
+        if self.unsynced.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        {
+            let mut tracker = self.tracker.lock();
+            for at in 0..tracker.listed() {
+                let Some(page) = tracker.unsynced(at) else {
+                    continue;
+                };
+                let mut kept = true;
+                for shadow in tracker.shadows(&self.shadows, page) {
+                    kept &= self.resync(page, shadow, &mut judge);
+                }
+                if kept && tracker.rewatch(npt, page) {
+                    // Counted afresh, now that its writes are reported again.
+                    for shadow in tracker.shadows(&self.shadows, page) {
+                        if let Some(record) = self.shadows.get(shadow.table) {
+                            record.writes.store(0, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            tracker.prune();
+            self.publish(&tracker);
+        }
+        self.retire(npt);
     }
 
     /// How many of the guest's pages are pending: watched only on the
@@ -718,7 +775,7 @@ impl Composer {
                 }
             }
             tracker.settled();
-            self.pending.store(tracker.pending(), Ordering::Relaxed);
+            self.publish(&tracker);
         }
         self.retire(npt);
         Ok(())
@@ -964,7 +1021,7 @@ impl Composer {
         {
             record.flush_on_flush(true);
         }
-        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        self.publish(&tracker);
         // The tree was emptied for the move, which this description began
         // before: it is described again.
         false
@@ -1034,7 +1091,7 @@ impl Composer {
                     .is_ok();
             }
         }
-        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        self.publish(&tracker);
         watched
     }
 
@@ -1052,7 +1109,7 @@ impl Composer {
         let registered = tracker
             .register(&self.shadows, npt, page, Shadow { table, which }, mapping)
             .is_ok();
-        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        self.publish(&tracker);
         registered
     }
 
@@ -1074,7 +1131,7 @@ impl Composer {
                 tracker.unregister(&self.shadows, npt, page, Shadow { table, which });
             }
         }
-        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        self.publish(&tracker);
     }
 
     /// Makes the leaf a description withheld present, if it is still there to
@@ -1139,20 +1196,25 @@ impl Composer {
 
     /// Compares every composed entry registration `shadow` derives from the
     /// guest's page `page` against what the page says now, taking away those
-    /// that no longer follow from it.
+    /// that no longer follow from it; answers whether none was taken away.
     ///
     /// Called with the tracker's lock held, which keeps every table it reaches
     /// from being retired meanwhile.
-    fn resync(&self, page: PhysAddr, shadow: Shadow, judge: &mut impl FnMut(Shadowed) -> bool) {
+    fn resync(
+        &self,
+        page: PhysAddr,
+        shadow: Shadow,
+        judge: &mut impl FnMut(Shadowed) -> bool,
+    ) -> bool {
         let Some(record) = self.shadows.get(shadow.table) else {
-            return;
+            return true;
         };
         let (Some((_, mapping)), Some(form)) = (record.registration(shadow.which), record.form())
         else {
-            return;
+            return true;
         };
         let Some(tree) = self.roots.get(RootRef(form.root)) else {
-            return;
+            return true;
         };
         let key = tree.key();
         // A table that depends on one entry of the guest's as a whole — a
@@ -1164,13 +1226,15 @@ impl Composer {
                 .is_some_and(|entry| record.parent() != masked(entry))
             {
                 self.empty(tree);
+                return false;
             }
-            return;
+            return true;
         }
         let end = mapping.base + mapping.width * mapping.count;
         let Some(indices) = mapping.derived(mapping.base, end) else {
-            return;
+            return true;
         };
+        let mut kept = true;
         for index in indices {
             let Some(entry) = self.guests(page, mapping.source(index), mapping.width) else {
                 continue;
@@ -1211,8 +1275,35 @@ impl Composer {
             };
             if !keep {
                 self.zap(shadow.table, index, form.level);
+                kept = false;
             }
         }
+        kept
+    }
+
+    /// Makes every tree a table composed from the guest's page `page` that was
+    /// written too often is under give up watching anything: emptied now, and
+    /// at every flush point from here on.
+    fn give_up(&self, tracker: &Tracker, page: PhysAddr) {
+        for shadow in tracker.shadows(&self.shadows, page) {
+            if let Some(tree) = self
+                .shadows
+                .get(shadow.table)
+                .filter(|record| record.writes.load(Ordering::Relaxed) > FLOOD)
+                .and_then(shadow::Record::form)
+                .and_then(|form| self.roots.get(RootRef(form.root)))
+            {
+                tree.flush_on_flush(true);
+                self.empty(tree);
+            }
+        }
+    }
+
+    /// Publishes what the tracker counts for readers without its lock.
+    fn publish(&self, tracker: &Tracker) {
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        let listed = u32::try_from(tracker.listed()).unwrap_or(u32::MAX);
+        self.unsynced.store(listed, Ordering::Relaxed);
     }
 
     /// The guest's entry of `width` bytes at byte `offset` of its page `page`,
@@ -1545,6 +1636,11 @@ const TRACKED: usize = 16_384;
 /// between two barriers for them: one frame of notes, and many times the
 /// pages that ask for a barrier without waiting for a flush point.
 const NOTED: usize = 512;
+
+/// How many of the guest's pages may be unsynced at once: each costs a
+/// comparison of every entry derived from it at every flush point, so the
+/// pages past this many give their trees up to being emptied there instead.
+const UNSYNCED: usize = 128;
 
 /// How many of the guest's pages may be pending before the barrier for them
 /// is passed without waiting for a flush point.
@@ -2214,8 +2310,11 @@ mod tests {
     }
 
     #[test]
-    fn a_table_written_without_pause_gives_its_tree_up_to_being_emptied_at_flushes() {
+    fn a_table_written_without_pause_is_unsynced_and_compared_at_flush_points() {
         let (_frames, machine, root) = Machine::held();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        let table = PhysAddr::new(machine.ram + TABLES[3]);
+        let follows = |shadowed: Shadowed| shadowed.leaf.frame.as_u64() == shadowed.entry & !0xFFF;
         machine.describe(root);
         for write in 1..=FLOOD {
             assert!(
@@ -2224,16 +2323,71 @@ mod tests {
             );
         }
         assert!(machine.write(TABLES[3], 9, TARGETS[0]).flooded);
-        assert_eq!(machine.composed(root), None, "the tree is emptied");
-        let record = machine.composer.roots.get(root).expect("a root");
-        assert!(record.flushed());
-
-        assert!(
-            machine.composer.flush(&machine.npt, root),
-            "a flush point empties it"
+        assert!(!npt.watching(table), "its writes are given back");
+        let record = composer.roots.get(root).expect("a root");
+        assert!(!record.flushed(), "and its tree goes on being watched");
+        assert_eq!(
+            machine.composed(root),
+            Some(machine.ram + TARGETS[0]),
+            "and keeps what it holds"
         );
-        assert!(!record.flushed(), "and starts watching again");
-        assert!(!machine.composer.flush(&machine.npt, root));
+
+        // A write nothing reports, which the next flush point catches.
+        machine.put(TABLES[3], 5, TARGETS[1]);
+        composer.sync(npt, follows);
+        assert_eq!(machine.composed(root), None, "what it made stale is gone");
+        assert!(
+            !npt.watching(table),
+            "and a page that changed stays unsynced"
+        );
+
+        composer.sync(npt, follows);
+        assert!(npt.watching(table), "one found unchanged is watched again");
+        assert_eq!(
+            composer.unsynced.load(Ordering::Relaxed),
+            0,
+            "and is no longer unsynced"
+        );
+        assert!(
+            composer.pending() > 0,
+            "from now, which a barrier is owed for"
+        );
+    }
+
+    #[test]
+    fn a_page_is_unsynced_only_where_it_has_no_holder_and_there_is_room() {
+        let (mut frames, machine) = Machine::new();
+        let (npt, shadows) = (&machine.npt, &machine.composer.shadows);
+        let mut tracker =
+            super::Tracker::create(&mut frames, machine.window, 16, 4, 1).expect("a tracker");
+        let page = |at: u64| PhysAddr::new(machine.ram + (16 + at) * PAGE);
+        for at in 0..2 {
+            npt.frames.stock(&mut frames);
+            tracker
+                .register(
+                    shadows,
+                    npt,
+                    page(at),
+                    super::Shadow {
+                        table: u32::try_from(at).expect("a small index"),
+                        which: 0,
+                    },
+                    super::Mapping::WHOLE,
+                )
+                .expect("room");
+        }
+        npt.frames.stock(&mut frames);
+        tracker.hold(npt, page(1)).expect("room");
+        assert!(!tracker.unsync(npt, page(1)), "a held page stays watched");
+        assert!(tracker.unsync(npt, page(0)));
+        assert!(!npt.watching(page(0)));
+        assert_eq!(tracker.pending(), 1, "only the held page is pending now");
+        tracker.unhold(npt, page(1));
+        assert!(
+            !tracker.unsync(npt, page(1)),
+            "and no page is unsynced past the list's room"
+        );
+        assert_eq!(tracker.unsynced(0), Some(page(0)));
     }
 
     #[test]
@@ -2353,7 +2507,7 @@ mod tests {
         let (mut frames, machine) = Machine::new();
         let shadows = &machine.composer.shadows;
         let mut tracker =
-            super::Tracker::create(&mut frames, machine.window, 32, 4).expect("a tracker");
+            super::Tracker::create(&mut frames, machine.window, 32, 4, 4).expect("a tracker");
         let page = |at: u32| PhysAddr::new(machine.ram + (16 + u64::from(at)) * PAGE);
         let mut register = |tracker: &mut super::Tracker, at: u32| {
             machine.npt.frames.stock(&mut frames);
@@ -2428,7 +2582,7 @@ mod tests {
         let npt = &machine.npt;
         let shadows = &machine.composer.shadows;
         let mut tracker =
-            super::Tracker::create(&mut frames, machine.window, 16, 4).expect("a tracker");
+            super::Tracker::create(&mut frames, machine.window, 16, 4, 4).expect("a tracker");
         let page = PhysAddr::new(machine.ram + 16 * PAGE);
         let register = |tracker: &mut super::Tracker, frames: &mut Frames, table: u32| {
             npt.frames.stock(frames);
@@ -2545,7 +2699,7 @@ mod tests {
         let (mut frames, machine) = Machine::new();
         let shadows = &machine.composer.shadows;
         let mut tracker =
-            super::Tracker::create(&mut frames, machine.window, 16, 4).expect("a tracker");
+            super::Tracker::create(&mut frames, machine.window, 16, 4, 4).expect("a tracker");
         let pages: [u64; 8] = core::array::from_fn(|page| {
             machine.ram + (16 + u64::try_from(page).expect("a small index")) * PAGE
         });
