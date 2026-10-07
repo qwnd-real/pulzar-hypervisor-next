@@ -100,10 +100,9 @@ pub struct NestedLeaf {
     pub base: PhysAddr,
     /// How many bytes the leaf describes.
     pub size: u64,
-    /// Whether every entry on the way to it, and it, permits a write.
-    pub writable: bool,
-    /// Whether no entry on the way to it, nor it, denies execution.
-    pub executable: bool,
+    /// What the entries on the way to it, and it, permit: a write where every
+    /// one of them does, execution where none denies it.
+    pub access: npt::Access,
     /// Whether the leaf records a write through it, this walk's included.
     pub dirty: bool,
     /// The entry of the guest's page-attribute table the leaf selects.
@@ -292,10 +291,14 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
         .iter()
         .skip(usize::from(format == NptFormat::Pae3))
         .map(|&(_, value)| value);
-    let (mut writable, mut executable) = (true, true);
+    let mut access = npt::Access::all();
     for value in permitting {
-        writable &= value & WRITE != 0;
-        executable &= value & NO_EXECUTE == 0;
+        if value & WRITE == 0 {
+            access.remove(npt::Access::WRITE);
+        }
+        if value & NO_EXECUTE != 0 {
+            access.remove(npt::Access::EXECUTE);
+        }
     }
     let attribute = if shift == PAGE_SHIFT {
         PAT_SMALL
@@ -308,8 +311,7 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
     NestedLeaf {
         base: PhysAddr::new_truncate(mapped.gpa.as_u64() & !(size - 1)),
         size,
-        writable,
-        executable,
+        access,
         dirty: leaf & DIRTY != 0,
         memory,
     }

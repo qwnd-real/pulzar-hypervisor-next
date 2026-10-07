@@ -256,15 +256,10 @@ fn composed(
         .find(|level| span(*level) <= room)
         .unwrap_or(Level::Page);
     let block = l1.align_down(span(level));
-    let mut access = npt::Access::empty();
-    access.set(
-        npt::Access::WRITE,
-        leaf.writable && leaf.dirty && answer.access.contains(npt::Access::WRITE),
-    );
-    access.set(
-        npt::Access::EXECUTE,
-        leaf.executable && answer.access.contains(npt::Access::EXECUTE),
-    );
+    let mut access = leaf.access.intersection(answer.access);
+    if !leaf.dirty {
+        access.remove(npt::Access::WRITE);
+    }
     ComposedLeaf {
         l2,
         level,
@@ -305,8 +300,7 @@ mod tests {
         NestedLeaf {
             base: PhysAddr::new(base),
             size,
-            writable: true,
-            executable: true,
+            access: Access::all(),
             dirty,
             memory: 0,
         }

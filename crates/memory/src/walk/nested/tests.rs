@@ -195,8 +195,7 @@ fn every_format_and_leaf_size_translates_to_the_region_its_leaf_describes() {
             Walked::Leaf(NestedLeaf {
                 base: PhysAddr::new(TARGET),
                 size,
-                writable: true,
-                executable: true,
+                access: npt::Access::all(),
                 dirty: false,
                 memory: 0,
             }),
@@ -314,7 +313,7 @@ fn a_write_needs_every_entry_writable_and_a_read_learns_it_is_not() {
                 },
                 "{format:?} after {levels}, level {level}"
             );
-            assert!(!fixture.leaf().writable);
+            assert!(!fixture.leaf().access.contains(npt::Access::WRITE));
         }
     }
 }
@@ -351,7 +350,7 @@ fn execution_is_denied_where_the_guest_enabled_no_execute_and_reserved_where_not
                     reserved: false
                 }
             );
-            assert!(!fixture.leaf().executable);
+            assert!(!fixture.leaf().access.contains(npt::Access::EXECUTE));
             fixture.tables.nxe = false;
             assert_eq!(
                 fixture.walk(Access::Read, true).0,
@@ -446,10 +445,7 @@ fn a_walk_overtaken_by_the_guest_starts_over_from_what_the_guest_wrote() {
     let (walked, links) = fixture.walk(Access::Read, true);
     assert!(matches!(
         walked,
-        Walked::Leaf(NestedLeaf {
-            writable: false,
-            ..
-        })
+        Walked::Leaf(leaf) if !leaf.access.contains(npt::Access::WRITE)
     ));
     assert_eq!(links.len(), 4, "one walk's worth, not two");
     assert_eq!(links[3].1, read_only | ACCESSED);
