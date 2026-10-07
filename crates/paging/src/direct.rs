@@ -121,7 +121,12 @@ impl DirectMap {
     /// [`DirectMap::reach`], which answers for the whole of it.
     #[must_use]
     pub fn virt(&self, phys: PhysAddr) -> Option<VirtAddr> {
-        (phys.as_u64() < self.size).then(|| self.base + phys.as_u64())
+        // Inside the window, which its construction proved one run of
+        // canonical addresses: the sum neither wraps nor leaves the run, so
+        // neither check an address's own addition makes could fail — and
+        // neither is paid for, or left as a panic, on every access.
+        (phys.as_u64() < self.size)
+            .then(|| VirtAddr::new_truncate(self.base.as_u64().wrapping_add(phys.as_u64())))
     }
 
     /// Where a run of `len` bytes from `phys` begins, provided every byte of it
