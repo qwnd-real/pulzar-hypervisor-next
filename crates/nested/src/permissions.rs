@@ -21,11 +21,23 @@ pub type MsrMap = [u8; MSRPM_BYTES];
 
 /// Adds every register `l0` intercepts to `map`, which holds what the guest
 /// asked for — or nothing, where it asked for no register to be intercepted.
+///
+/// A quadword at a time: the image has no vector registers, and a byte at a
+/// time is eight times the operations for the same bits.
 pub fn compose(map: &mut MsrMap, l0: &MsrMap) {
-    for (byte, required) in map.iter_mut().zip(l0) {
-        *byte |= required;
+    let words = map.as_chunks_mut::<QUADWORD>().0;
+    for (word, required) in words.iter_mut().zip(l0.as_chunks::<QUADWORD>().0) {
+        *word = (u64::from_ne_bytes(*word) | u64::from_ne_bytes(*required)).to_ne_bytes();
     }
 }
+
+/// Bytes in a quadword.
+const QUADWORD: usize = size_of::<u64>();
+
+const _: () = assert!(
+    MSRPM_BYTES.is_multiple_of(QUADWORD),
+    "a map is whole quadwords, so composing them leaves no byte out"
+);
 
 /// Whether `map` intercepts `access` of register `msr`, or `None` for a
 /// register no map covers — which a map that is in force intercepts always.
