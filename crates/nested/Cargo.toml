@@ -35,6 +35,9 @@ partition = { workspace = true }
 # The host's own virtualization features and the raw `CPUID` answer, which is
 # what the guest's view of the extension is cut down from.
 processor = { workspace = true }
+# The guest's user shadow-stack controls, which the processor holds outside any
+# control block and checks at its guest's entry.
+probe = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
 # The guest's own control block, which its instructions of the extension read

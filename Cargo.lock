@@ -808,6 +808,7 @@ dependencies = [
  "npt",
  "paging",
  "partition",
+ "probe",
  "processor",
  "svm",
  "thiserror",

@@ -138,6 +138,12 @@ impl Nested {
                 return Ok(Err(invalid.into()));
             }
         }
+        // The register is the guest's own whichever level runs: neither entry
+        // swaps it, and the processor checks it at its guest's entry as it is.
+        // A machine refusing the read has no shadow stacks to enable.
+        if let Some(invalid) = vcpu::user_shadow_stack(&save, || probe::read(U_CET).unwrap_or(0)) {
+            return Ok(Err(invalid.into()));
+        }
         // Inside the block the guest was told of, which the rules above
         // already hold the identifier to.
         let Some(asid) = self.asids.translated(control.asid) else {
@@ -330,3 +336,6 @@ const EXIT_CODE: u64 = offset_of!(ControlArea, exit_code) as u64;
 
 /// Bytes in the four page-directory-pointer entries.
 const PDPT_BYTES: usize = 32;
+
+/// The user control-flow enforcement register.
+const U_CET: u32 = 0x6A0;
