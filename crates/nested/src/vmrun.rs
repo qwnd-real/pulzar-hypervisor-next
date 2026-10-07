@@ -42,7 +42,7 @@ use x86_64::{
 
 use crate::{
     Host, Level, Nested, NestedError,
-    events::{Gate, Intercepted},
+    events::{Gate, Intercepted, Virtualized},
     merge::{self, Context},
     reflect::BREAKPOINTS_DISABLED,
     slot::Vmcb12,
@@ -186,6 +186,7 @@ impl Nested {
             None => (partition.nested_cr3(), vcpu.primary_save().g_pat),
         };
         self.flush_at_entry(partition, slot, &accepted.control)?;
+        let virtualized = Virtualized::of(accepted.control.interrupt_control, self.view.features());
         let guest = vcpu.primary_save();
         let context = Context {
             tsc_offset: vcpu.primary_control().tsc_offset,
@@ -197,6 +198,7 @@ impl Nested {
             invlpgb: self.invlpgb,
             tlbsync: self.view.features().contains(SvmFeatures::INVLPGB_TLBSYNC),
             clear_rap: self.clear_rap,
+            virtualized,
         };
         let interruptible = RFlags::from_bits_retain(guest.rflags).contains(RFlags::INTERRUPT_FLAG);
         let block = self.slots.slot(slot).block();
@@ -231,6 +233,7 @@ impl Nested {
             accepted.control.event_injection,
             gate,
             Intercepted::of(accepted.control.intercept_1),
+            virtualized,
         );
         // The guest's intercepts were composed afresh, without the return
         // this hypervisor may still be waiting for from the guest's guest.

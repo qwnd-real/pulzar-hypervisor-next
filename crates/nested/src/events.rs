@@ -61,6 +61,7 @@ use descriptors::Vector;
 use inject::{Combined, Pending};
 use log::warn;
 use partition::{Addressing, Partition};
+use processor::SvmFeatures;
 use svm::{
     CleanBits, Event, ExitCode,
     control::InterruptControl,
@@ -130,6 +131,39 @@ bitflags! {
         const INTR = 1 << 0;
         /// Non-maskable interrupts.
         const NMI = 1 << 1;
+    }
+}
+
+bitflags! {
+    /// What the processor keeps for the guest's guest out of its block, where
+    /// the guest asked for it and was told it may.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Virtualized: u8 {
+        /// Its global interrupt flag, which its `STGI` and `CLGI` set and
+        /// clear without an exit, and which holds its virtual interrupts.
+        const GIF = 1 << 0;
+        /// Its non-maskable-interrupt masking, with a non-maskable interrupt
+        /// the guest posts for it.
+        const NMI = 1 << 1;
+    }
+}
+
+impl Virtualized {
+    /// What a block with `interrupts` asks for of what the guest was told of,
+    /// `features`: a feature it was not told of is one a machine without it
+    /// would have ignored.
+    #[must_use]
+    pub fn of(interrupts: InterruptControl, features: SvmFeatures) -> Self {
+        let mut virtualized = Self::empty();
+        virtualized.set(
+            Self::GIF,
+            interrupts.virtual_gif_enable() && features.contains(SvmFeatures::VGIF),
+        );
+        virtualized.set(
+            Self::NMI,
+            interrupts.virtual_nmi_enable() && features.contains(SvmFeatures::VNMI),
+        );
+        virtualized
     }
 }
 
@@ -534,8 +568,20 @@ impl Nested {
         let control = vcpu.control();
         !control.event_injection.valid()
             && !held.has_interrupted()
-            && held.gif()
+            && self.inner_gif(vcpu, slot)
             && (halted || !control.interrupt_state.interrupt_shadow())
+    }
+
+    /// The global interrupt flag of the guest's guest in `slot`: the block's
+    /// own, where the processor keeps it for that guest, and the one this
+    /// hypervisor keeps for it otherwise.
+    pub(crate) fn inner_gif(&self, vcpu: &Vcpu, slot: AuxiliarySlot) -> bool {
+        let held = self.slots.slot(slot);
+        if held.virtualized().contains(Virtualized::GIF) {
+            vcpu.control().interrupt_control.virtual_gif()
+        } else {
+            held.gif()
+        }
     }
 
     /// Arms this hypervisor's window in the block of the guest's guest in
@@ -665,9 +711,10 @@ mod tests {
     //! The gate against every combination it is made from, and a request
     //! taken out of a block and put back.
 
+    use processor::SvmFeatures;
     use svm::{control::InterruptControl, intercept::Intercepts1};
 
-    use super::{Gate, Intercepted, Request, WINDOW};
+    use super::{Gate, Intercepted, Request, Virtualized, WINDOW};
 
     #[test]
     fn the_gate_follows_who_masks_the_guests_interrupts() {
@@ -688,6 +735,22 @@ mod tests {
             Intercepted::INTR | Intercepted::NMI
         );
         assert_eq!(Intercepted::of(Intercepts1::HLT), Intercepted::empty());
+    }
+
+    #[test]
+    fn only_what_the_guest_was_told_of_is_kept_for_its_guest() {
+        let both = InterruptControl::new()
+            .with_virtual_gif_enable(true)
+            .with_virtual_nmi_enable(true);
+        assert_eq!(
+            Virtualized::of(both, SvmFeatures::VGIF | SvmFeatures::VNMI),
+            Virtualized::GIF | Virtualized::NMI
+        );
+        assert_eq!(Virtualized::of(both, SvmFeatures::VGIF), Virtualized::GIF);
+        assert_eq!(
+            Virtualized::of(InterruptControl::new(), SvmFeatures::all()),
+            Virtualized::empty()
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ use svm::{
 use vcpu::{AuxiliarySlot, BlockId, Vcpu};
 use x86_64::registers::{model_specific::EferFlags, rflags::RFlags};
 
-use crate::{Level, Nested, NestedError, slot::Vmcb12};
+use crate::{Level, Nested, NestedError, events::Virtualized, slot::Vmcb12};
 
 /// Why the guest's guest stopped, as the guest is to be told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,8 +171,10 @@ impl Nested {
         // Of the virtual interrupt word, only what the processor writes back:
         // the task priority and whether the requested interrupt is still
         // pending — the guest's own request where it is held out of the block,
-        // not whatever this hypervisor put there in its place. The rest stays
-        // as the guest wrote it.
+        // not whatever this hypervisor put there in its place — and the global
+        // interrupt flag and non-maskable-interrupt state where the processor
+        // kept them for the guest's guest. The rest stays as the guest wrote
+        // it.
         let mut word = [0; size_of::<u64>()];
         let interrupts = offset_of!(ControlArea, interrupt_control);
         vmcb12.read(window, interrupts, &mut word)?;
@@ -181,9 +183,18 @@ impl Nested {
             .map_or(control.interrupt_control.virtual_irq_pending(), |request| {
                 request.pending
             });
-        let written = InterruptControl::from_bits(u64::from_le_bytes(word))
-            .with_virtual_tpr(control.interrupt_control.virtual_tpr())
+        let ran = control.interrupt_control;
+        let mut written = InterruptControl::from_bits(u64::from_le_bytes(word))
+            .with_virtual_tpr(ran.virtual_tpr())
             .with_virtual_irq_pending(requested);
+        if held.virtualized().contains(Virtualized::GIF) {
+            written = written.with_virtual_gif(ran.virtual_gif());
+        }
+        if held.virtualized().contains(Virtualized::NMI) {
+            written = written
+                .with_virtual_nmi_pending(ran.virtual_nmi_pending() || held.parked_nmi())
+                .with_virtual_nmi_masked(ran.virtual_nmi_masked());
+        }
         vmcb12.write(window, interrupts, &written.into_bits().to_le_bytes())?;
         // Of the interrupt state, only the shadow.
         let state = offset_of!(ControlArea, interrupt_state);

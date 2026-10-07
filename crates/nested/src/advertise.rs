@@ -24,13 +24,18 @@ use processor::{CpuidResult, Svm, SvmFeatures};
 /// clean field, flushing one address space at a time, and the decode assists:
 /// each describes fields of a control block the processor fills in for the
 /// guest's guests exactly as it would for the guest, and that this hypervisor
-/// carries across in both directions. And nested paging, which the guest's
-/// guests run with on tables composed for them — where anything composes
-/// them, which [`Advertised::new`] is told.
+/// carries across in both directions. The virtual global interrupt flag and
+/// virtual non-maskable-interrupt masking, which the processor keeps for the
+/// guest's guests out of the same fields of their blocks, carried across the
+/// same way. And nested paging, which the guest's guests run with on tables
+/// composed for them — where anything composes them, which
+/// [`Advertised::new`] is told.
 pub const ADVERTISABLE: SvmFeatures = SvmFeatures::NEXT_RIP
     .union(SvmFeatures::VMCB_CLEAN)
     .union(SvmFeatures::FLUSH_BY_ASID)
     .union(SvmFeatures::DECODE_ASSISTS)
+    .union(SvmFeatures::VGIF)
+    .union(SvmFeatures::VNMI)
     .union(SvmFeatures::NESTED_PAGING);
 
 /// The `CPUID` leaf describing the extension.
@@ -214,7 +219,7 @@ mod tests {
                 eax: 1,
                 ebx: 16,
                 ecx: 0,
-                edx: 1 | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7),
+                edx: 1 | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 7) | (1 << 16) | (1 << 25),
             }
         );
     }

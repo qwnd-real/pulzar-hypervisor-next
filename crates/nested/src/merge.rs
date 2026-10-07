@@ -44,6 +44,7 @@ use x86_64::{
 };
 
 use crate::{
+    events::Virtualized,
     route::{self, Inputs, Route},
     slot::Maps,
 };
@@ -77,6 +78,8 @@ pub struct Context {
     /// Whether the return-address predictor is emptied on the way in, so that
     /// nothing the guest left in it steers its guest's returns.
     pub clear_rap: bool,
+    /// What the processor keeps for the guest's guest out of its block.
+    pub virtualized: Virtualized,
 }
 
 /// What building a guest's guest's block produced besides the block.
@@ -113,7 +116,12 @@ pub fn merge(
         maps.msr.as_u64(),
     );
     changed.put(group, &mut vmcb02.control.io_permissions, maps.io);
-    interrupts(&mut vmcb02.control, control, &mut changed);
+    interrupts(
+        &mut vmcb02.control,
+        control,
+        context.virtualized,
+        &mut changed,
+    );
     nested_paging(vmcb02, context, &mut changed);
     registers(&mut vmcb02.save, save, &mut changed);
     uncached(vmcb02, control, save, context);
@@ -139,6 +147,10 @@ fn intercepts(
         Inputs::INTERRUPT_MASKING,
         control.interrupt_control.intercept_interrupt_masking(),
     );
+    inputs.set(
+        Inputs::VGIF_VIRTUALIZED,
+        context.virtualized.contains(Virtualized::GIF),
+    );
     let composed = route::compose(control.intercept_bitmap(), inputs);
     if vmcb02.intercept_bitmap() != composed.intercepts {
         vmcb02.set_intercept_bitmap(composed.intercepts);
@@ -154,20 +166,37 @@ fn intercepts(
 
 /// The guest's guest's virtual interrupt state: the guest's request for an
 /// interrupt in it and its task priority, with interrupt masking virtualized
-/// whatever the guest asked.
+/// whatever the guest asked — and its global interrupt flag and
+/// non-maskable-interrupt masking, with the non-maskable interrupt the guest
+/// posts for it, where `virtualized` says the processor keeps them.
 ///
-/// Nothing else of the word is carried. The guest is not told of a global
-/// interrupt flag or non-maskable-interrupt masking for its guest, nor of
+/// Nothing else of the word is carried. The guest is not told of
 /// hardware-driven interrupt delivery.
-fn interrupts(vmcb02: &mut ControlArea, control: &ControlArea, changed: &mut Changed) {
+fn interrupts(
+    vmcb02: &mut ControlArea,
+    control: &ControlArea,
+    virtualized: Virtualized,
+    changed: &mut Changed,
+) {
     let from = control.interrupt_control;
-    let interrupts = InterruptControl::new()
+    let mut interrupts = InterruptControl::new()
         .with_virtual_tpr(from.virtual_tpr())
         .with_virtual_irq_pending(from.virtual_irq_pending())
         .with_virtual_priority(from.virtual_priority())
         .with_ignore_virtual_tpr(from.ignore_virtual_tpr())
         .with_virtual_vector(from.virtual_vector())
         .with_intercept_interrupt_masking(true);
+    if virtualized.contains(Virtualized::GIF) {
+        interrupts = interrupts
+            .with_virtual_gif_enable(true)
+            .with_virtual_gif(from.virtual_gif());
+    }
+    if virtualized.contains(Virtualized::NMI) {
+        interrupts = interrupts
+            .with_virtual_nmi_enable(true)
+            .with_virtual_nmi_pending(from.virtual_nmi_pending())
+            .with_virtual_nmi_masked(from.virtual_nmi_masked());
+    }
     changed.put(
         CleanBits::INTERRUPT,
         &mut vmcb02.interrupt_control,
@@ -319,7 +348,7 @@ mod tests {
     };
 
     use super::{Context, merge};
-    use crate::{route::L0_REQUIRED, slot::Maps};
+    use crate::{events::Virtualized, route::L0_REQUIRED, slot::Maps};
 
     /// A guest whose own state is distinct in every field the build takes.
     const CONTEXT: Context = Context {
@@ -335,6 +364,7 @@ mod tests {
         invlpgb: true,
         tlbsync: false,
         clear_rap: true,
+        virtualized: Virtualized::empty(),
     };
 
     /// A guest's block for a guest in protected mode at privilege three.
@@ -405,6 +435,40 @@ mod tests {
                 | CleanBits::CONTROL_REGISTERS
                 | CleanBits::SEGMENTS
         ));
+    }
+
+    #[test]
+    fn what_the_processor_keeps_for_the_guests_guest_is_carried() {
+        let mut from = guest();
+        from.control.interrupt_control = from
+            .control
+            .interrupt_control
+            .with_virtual_gif(true)
+            .with_virtual_nmi_enable(true)
+            .with_virtual_nmi_pending(true)
+            .with_virtual_nmi_masked(true);
+        from.control.intercept_2 = Intercepts2::from_flags(Intercepts2Flags::VMRUN);
+        let mut vmcb02 = Vmcb::zeroed();
+        let context = Context {
+            virtualized: Virtualized::GIF | Virtualized::NMI,
+            ..CONTEXT
+        };
+        merge(&mut vmcb02, &from.control, &from.save, &context);
+        let interrupts = vmcb02.control.interrupt_control;
+        assert!(interrupts.virtual_gif_enable() && interrupts.virtual_gif());
+        assert!(interrupts.virtual_nmi_enable());
+        assert!(interrupts.virtual_nmi_pending() && interrupts.virtual_nmi_masked());
+        let intercepts = vmcb02.control.intercept_bitmap();
+        assert!(
+            !intercepts.intercepts(ExitCode::STGI) && !intercepts.intercepts(ExitCode::CLGI),
+            "the processor runs them against the block's own flag"
+        );
+
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        let interrupts = vmcb02.control.interrupt_control;
+        assert!(!interrupts.virtual_gif_enable() && !interrupts.virtual_nmi_enable());
+        assert!(!interrupts.virtual_nmi_pending());
+        assert!(vmcb02.control.intercept_bitmap().intercepts(ExitCode::STGI));
     }
 
     #[test]

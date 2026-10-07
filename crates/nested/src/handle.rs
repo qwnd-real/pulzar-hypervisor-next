@@ -197,7 +197,7 @@ impl Nested {
         let control = vcpu.control();
         let interrupts = control.interrupt_control;
         let request = held.request().unwrap_or_else(|| Request::of(interrupts));
-        let requested = held.gif()
+        let requested = self.inner_gif(vcpu, slot)
             && RFlags::from_bits_retain(vcpu.save().rflags).contains(RFlags::INTERRUPT_FLAG)
             && request.admitted(interrupts.virtual_tpr());
         matches!(

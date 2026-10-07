@@ -43,7 +43,7 @@ use x86_64::PhysAddr;
 
 use crate::{
     NestedError,
-    events::{Gate, Intercepted, Interrupted, Request},
+    events::{Gate, Intercepted, Interrupted, Request, Virtualized},
     permissions::{MsrMap, compose},
     route::{self, Inputs, Route},
     svm_insn::{described, read},
@@ -86,8 +86,9 @@ pub struct Slot {
     /// answered interrupted, which goes back in at its next entry.
     interrupted: Option<Interrupted>,
     /// The global interrupt flag of a guest's guest that sets and clears its
-    /// own with instructions the guest leaves to this hypervisor.
-    gif: bool,
+    /// own with instructions the guest leaves to this hypervisor, and what
+    /// clearing it held back.
+    gif: Gif,
     /// The interrupt the guest requested for its guest, while it is held out
     /// of the block: because that flag is clear, and the processor would
     /// deliver it whatever the flag says, or because this hypervisor's window
@@ -104,6 +105,8 @@ pub struct Slot {
     /// Where the guest's guest stands with a non-maskable interrupt this
     /// hypervisor delivered into it.
     nmi: NmiBlocking,
+    /// What the processor keeps for the guest's guest out of its block.
+    virtualized: Virtualized,
     /// Where the guest's register permission map was at the entry, which an
     /// access its guest made is judged against.
     msrpm12: PhysAddr,
@@ -114,6 +117,20 @@ pub struct Slot {
     /// with nested paging of its own: a guest moving its guest to another
     /// one is flushing that guest's translations.
     asid12: Option<u32>,
+}
+
+/// The global interrupt flag of a guest's guest kept by this hypervisor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gif {
+    /// Set.
+    Set,
+    /// Clear, holding back the non-maskable interrupt the guest posted for its
+    /// guest where `nmi` says so — the processor would deliver it whatever the
+    /// flag says.
+    Clear {
+        /// Whether one is held back.
+        nmi: bool,
+    },
 }
 
 /// Where a guest's guest stands with a non-maskable interrupt this hypervisor
@@ -173,12 +190,13 @@ impl Slots {
             svme: false,
             injected: None,
             interrupted: None,
-            gif: true,
+            gif: Gif::Set,
             request: None,
             window: false,
             gate: Gate::Closed,
             intercepted: Intercepted::empty(),
             nmi: NmiBlocking::Open,
+            virtualized: Virtualized::empty(),
             msrpm12: PhysAddr::zero(),
             paging: None,
             asid12: None,
@@ -326,21 +344,29 @@ impl Slot {
     }
 
     /// Starts a run of the guest's guest whose block injects `injected`, the
-    /// guest's own interrupts counting while it runs as `gate` says, and those
-    /// of the guest's own events `intercepted` names ending its run.
+    /// guest's own interrupts counting while it runs as `gate` says, those of
+    /// the guest's own events `intercepted` names ending its run, and the
+    /// processor keeping what `virtualized` names for it.
     ///
     /// The block the guest wrote has the extension's enable bit set, because
     /// the processor refuses one without it — so that is what its guest sees
     /// at first.
-    pub fn begin(&mut self, injected: Event, gate: Gate, intercepted: Intercepted) {
+    pub fn begin(
+        &mut self,
+        injected: Event,
+        gate: Gate,
+        intercepted: Intercepted,
+        virtualized: Virtualized,
+    ) {
         self.svme = true;
         self.injected = injected.valid().then_some(injected);
         self.interrupted = None;
-        self.gif = true;
+        self.gif = Gif::Set;
         self.request = None;
         self.window = false;
         self.gate = gate;
         self.intercepted = intercepted;
+        self.virtualized = virtualized;
     }
 
     /// Ends the run, which has taken the injected event out of the guest's
@@ -372,19 +398,35 @@ impl Slot {
     /// this hypervisor.
     #[must_use]
     pub const fn gif(&self) -> bool {
-        self.gif
+        matches!(self.gif, Gif::Set)
     }
 
-    /// Sets or clears that flag.
-    pub const fn set_gif(&mut self, gif: bool) {
-        self.gif = gif;
+    /// Sets that flag, answering whether clearing it held back a
+    /// non-maskable interrupt the guest posted for its guest.
+    pub const fn set_gif(&mut self) -> bool {
+        let held = matches!(self.gif, Gif::Clear { nmi: true });
+        self.gif = Gif::Set;
+        held
+    }
+
+    /// Clears that flag, holding back the non-maskable interrupt the guest
+    /// posted for its guest where `nmi` says one is posted.
+    pub const fn clear_gif(&mut self, nmi: bool) {
+        self.gif = Gif::Clear { nmi };
+    }
+
+    /// Whether clearing that flag holds back a non-maskable interrupt the
+    /// guest posted for its guest.
+    #[must_use]
+    pub const fn parked_nmi(&self) -> bool {
+        matches!(self.gif, Gif::Clear { nmi: true })
     }
 
     /// Whether the guest's request for an interrupt in its guest is held back
     /// because its guest's global interrupt flag is clear.
     #[must_use]
     pub const fn parked(&self) -> bool {
-        self.request.is_some() && !self.gif
+        self.request.is_some() && !self.gif()
     }
 
     /// The guest's request for an interrupt in its guest, while it is held
@@ -421,6 +463,12 @@ impl Slot {
     #[must_use]
     pub const fn intercepted(&self) -> Intercepted {
         self.intercepted
+    }
+
+    /// What the processor keeps for the guest's guest out of its block.
+    #[must_use]
+    pub const fn virtualized(&self) -> Virtualized {
+        self.virtualized
     }
 
     /// Whether the guest's guest is inside the handler of a non-maskable
