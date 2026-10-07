@@ -33,6 +33,14 @@
 //! guest's interrupt flag is clear, nothing opens until it is set, and the
 //! interrupt goes in at the first exit after that, or the window.
 //!
+//! An `INIT` the guest's processor is sent while its guest runs is taken as
+//! the architecture takes one with the global interrupt flag set, which it is
+//! while a guest runs: an exit of the guest's guest where the guest intercepts
+//! `INIT`, the `INIT` staying pending for the guest to take once its own flag
+//! allows; a security exception in the guest's guest where the guest asked for
+//! `INIT`s to arrive as one, which consumes it; and otherwise the reset of the
+//! guest's processor, which is the guest's own and its guest's with it.
+//!
 //! A non-maskable interrupt of the guest's own is told of or delivered the
 //! same way, first. One delivered into the guest's guest starts that guest's
 //! blocking, which only its `IRET` ends — and nothing in the processor keeps
@@ -91,6 +99,21 @@ pub enum Entered {
     /// The guest, which was told of an exit of its guest instead and is entered
     /// in its place.
     Guest,
+    /// Neither: an `INIT` reset the guest's processor, which waits to be
+    /// started again.
+    Reset,
+}
+
+/// What the guest's processor does about an `INIT` it was sent, at an entry of
+/// the guest itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Init {
+    /// Holds it pending: the guest's global interrupt flag is clear.
+    Hold,
+    /// Takes it as a security exception, as the guest asked.
+    Redirect,
+    /// Resets.
+    Reset,
 }
 
 /// When a maskable interrupt of the guest's own counts while its guest runs.
@@ -131,6 +154,8 @@ bitflags! {
         const INTR = 1 << 0;
         /// Non-maskable interrupts.
         const NMI = 1 << 1;
+        /// `INIT`.
+        const INIT = 1 << 2;
     }
 }
 
@@ -174,6 +199,7 @@ impl Intercepted {
         let mut intercepted = Self::empty();
         intercepted.set(Self::INTR, intercepts.contains(Intercepts1::INTR));
         intercepted.set(Self::NMI, intercepts.contains(Intercepts1::NMI));
+        intercepted.set(Self::INIT, intercepts.contains(Intercepts1::INIT));
         intercepted
     }
 }
@@ -263,10 +289,13 @@ impl Nested {
     /// with this hypervisor's window armed where the guest is owed an
     /// interrupt its guest cannot take yet, and closed where it is not.
     ///
+    /// An `INIT` the guest's processor was sent goes before all of it.
+    ///
     /// # Errors
     ///
     /// As [`Nested::reflect`], and [`NestedError::Vlapic`] if the guest's
-    /// controller could not be reached for the interrupt it injects.
+    /// controller could not be reached for the interrupt it injects or the
+    /// `INIT` it redirects.
     pub fn enter_inner(
         &mut self,
         vcpu: &mut Vcpu,
@@ -275,6 +304,11 @@ impl Nested {
         slot: AuxiliarySlot,
     ) -> Result<Entered, NestedError> {
         self.reinject(vcpu, slot);
+        if !vlapic::running().unwrap_or(true)
+            && let Some(entered) = self.init_inner(vcpu, partition, pending, slot)?
+        {
+            return Ok(entered);
+        }
         let decision = self.decide(vcpu, pending, slot, false);
         match decision {
             Decision::Exit(code) => {
@@ -300,6 +334,52 @@ impl Nested {
         }
         self.audit(vcpu, decision);
         Ok(Entered::Inner)
+    }
+
+    /// Takes an `INIT` the guest's processor was sent while its guest in
+    /// `slot` runs, answering which level the entry runs instead — or `None`
+    /// where the guest's guest is still entered, with the security exception
+    /// the `INIT` became put into it.
+    fn init_inner(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        pending: &mut Pending,
+        slot: AuxiliarySlot,
+    ) -> Result<Option<Entered>, NestedError> {
+        if self
+            .slots
+            .slot(slot)
+            .intercepted()
+            .contains(Intercepted::INIT)
+        {
+            let interrupted = self.undelivered(vcpu, slot);
+            let exit = ExitInfo::synthesized(ExitCode::INIT, 0, 0, interrupted);
+            self.synthesize(vcpu, partition, slot, exit)?;
+            return Ok(Some(Entered::Guest));
+        }
+        if !self.svm.init_redirect() {
+            return Ok(Some(Entered::Reset));
+        }
+        if vlapic::redirect_init()? {
+            self.raise_inner(vcpu, partition, pending, slot, redirected(), None)?;
+        }
+        Ok(self.inner().is_none().then_some(Entered::Guest))
+    }
+
+    /// What the guest's processor does at an entry of the guest itself about
+    /// an `INIT` it was sent: holds it while the guest's global interrupt flag
+    /// is clear, and otherwise takes it as the guest asked, as a reset or as a
+    /// security exception.
+    #[must_use]
+    pub fn guest_init(&self, vcpu: &Vcpu) -> Init {
+        if !self.gif(vcpu) {
+            Init::Hold
+        } else if self.svm.init_redirect() {
+            Init::Redirect
+        } else {
+            Init::Reset
+        }
     }
 
     /// Counts an entry of the guest's guest that was decided to arm this
@@ -662,6 +742,15 @@ fn interrupt_owed(vcpu: &Vcpu) -> bool {
         || (vlapic::avic_accelerated(vcpu) && vlapic::avic_deliverable().unwrap_or(false))
 }
 
+/// The security exception an `INIT` is redirected as.
+#[must_use]
+pub const fn redirected() -> Event {
+    Event::exception_with_code(Vector::SECURITY, REDIRECTED_INIT)
+}
+
+/// The error code of a security exception an `INIT` became.
+const REDIRECTED_INIT: u32 = 1;
+
 /// Injects the guest's highest deliverable interrupt into its guest, putting
 /// it in service in the guest's controller as a delivery into the guest would:
 /// out of the backing page where the hardware drives the guest's controller,
@@ -731,8 +820,8 @@ mod tests {
             Intercepted::INTR
         );
         assert_eq!(
-            Intercepted::of(Intercepts1::NMI | Intercepts1::INTR),
-            Intercepted::INTR | Intercepted::NMI
+            Intercepted::of(Intercepts1::NMI | Intercepts1::INTR | Intercepts1::INIT),
+            Intercepted::all()
         );
         assert_eq!(Intercepted::of(Intercepts1::HLT), Intercepted::empty());
     }

@@ -86,7 +86,10 @@ use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
 use log::{error, info, trace};
-use nested::{Nested, events::Entered};
+use nested::{
+    Nested,
+    events::{self, Entered, Init},
+};
 use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, Event, ExitCode};
@@ -563,6 +566,10 @@ impl Exits {
             match Self::enter_inner(nested, slot, vcpu, self.partition, &mut self.interrupts) {
                 Ok(Entered::Inner) => return Flow::Resume,
                 Ok(Entered::Guest) => {}
+                Ok(Entered::Reset) => {
+                    self.left = Left::Held;
+                    return Flow::Leave;
+                }
                 Err(left) => {
                     self.left = left;
                     return Flow::Leave;
@@ -612,10 +619,30 @@ impl Exits {
         // A startup message is not something an entry can carry: it says this
         // processor's guest no longer exists, so the loop takes the processor
         // back rather than entering a guest that has been reset out from under
-        // it.
-        if !vlapic::running().unwrap_or(true) {
-            self.left = Left::Held;
-            return Flow::Leave;
+        // it — unless the guest runs guests of its own, whose global interrupt
+        // flag holds the INIT off while it is clear, and who may have asked
+        // for INITs to arrive as an exception instead.
+        let init = if vlapic::running().unwrap_or(true) {
+            None
+        } else {
+            Some(
+                self.nested
+                    .as_ref()
+                    .map_or(Init::Reset, |nested| nested.guest_init(vcpu)),
+            )
+        };
+        if let Some(nested) = &mut self.nested {
+            nested.hold_init(vcpu, init == Some(Init::Hold));
+        }
+        match init {
+            Some(Init::Reset) => {
+                self.left = Left::Held;
+                return Flow::Leave;
+            }
+            Some(Init::Redirect) if vlapic::redirect_init().unwrap_or(false) => {
+                self.interrupts.raise_exception(vcpu, events::redirected());
+            }
+            Some(Init::Hold | Init::Redirect) | None => {}
         }
         // Selected and committed as two steps, because only the second knows
         // whether the guest was actually given anything. The controller
@@ -692,7 +719,8 @@ impl Exits {
     ///
     /// What the entry of a guest's guest has in common with the guest's is
     /// what is about the guest's processor: a non-maskable interrupt another
-    /// processor sent it, and a startup message that reset it. What it does
+    /// processor sent it, and an `INIT` — which the guest's own block decides
+    /// the fate of, and [`Nested::enter_inner`] answers. What it does
     /// not have is everything about the guest's controller, which is not the
     /// one running — the hardware never drives a controller for the guest's
     /// guest, so the acceleration is neither reconciled nor published here,
@@ -707,9 +735,6 @@ impl Exits {
     ) -> Result<Entered, Left> {
         while vlapic::take_nmi().unwrap_or(false) {
             interrupts.raise_nmi();
-        }
-        if !vlapic::running().unwrap_or(true) {
-            return Err(Left::Held);
         }
         let entered = nested
             .enter_inner(vcpu, partition, interrupts, slot)
@@ -787,13 +812,14 @@ impl Exits {
     /// instead is one after which this is not asked again.
     ///
     /// A guest whose global interrupt flag is clear takes no maskable
-    /// interrupt at all, so none is a reason either: on real hardware such a
-    /// processor halts until something it can take arrives.
+    /// interrupt at all, and holds an `INIT` off, so neither is a reason
+    /// either: on real hardware such a processor halts until something it can
+    /// take arrives.
     fn wakeable(&self, vcpu: &Vcpu) -> bool {
         // A directly queued exception lives in EVENTINJ rather than Pending.
         vcpu.primary_control().event_injection.valid()
             || self.interrupts.owed()
-            || !vlapic::running().unwrap_or(true)
+            || (!vlapic::running().unwrap_or(true) && inject::gif(vcpu, self.software_gif()))
             || (inject::interrupts_unmasked(vcpu, self.software_gif())
                 && (vlapic::nominate().unwrap_or_default().deliverable.is_some()
                     || (vlapic::avic_accelerated(vcpu)

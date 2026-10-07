@@ -65,6 +65,10 @@ impl Vector {
     /// `#MC`, the one vector this hypervisor stops on by policy.
     pub const MACHINE_CHECK: Self = Self(18);
 
+    /// `#SX`, the security exception: what an `INIT` arrives as on a processor
+    /// whose virtualization extension was asked to redirect it.
+    pub const SECURITY: Self = Self(30);
+
     /// `#GP`, which is what the processor raises for an instruction that is
     /// legal but was asked to do something the machine does not allow — and so
     /// the exception a hypervisor both recovers from on its own behalf and

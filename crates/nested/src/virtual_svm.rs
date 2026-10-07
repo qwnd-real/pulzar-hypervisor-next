@@ -96,6 +96,13 @@ impl VirtualSvm {
         self.gif = gif;
     }
 
+    /// Whether the guest asked for an `INIT` that nothing intercepts to arrive
+    /// as a security exception rather than a reset.
+    #[must_use]
+    pub const fn init_redirect(&self) -> bool {
+        self.vm_cr.init_redirect()
+    }
+
     /// The guest's host save address.
     #[must_use]
     pub const fn host_save(&self) -> u64 {

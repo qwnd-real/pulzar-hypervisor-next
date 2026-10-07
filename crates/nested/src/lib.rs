@@ -120,6 +120,9 @@ pub struct Nested {
     /// Whether the machine lets a guest execute the broadcast invalidations
     /// only where its block says so, rather than always.
     invlpgb: bool,
+    /// Whether an `INIT` is held for the guest's global interrupt flag, which
+    /// keeps its `STGI` intercepted to say when the flag is set.
+    init_held: bool,
     /// The counts of the guest's guests' exits on this processor.
     census: NestedCensus,
     /// What this processor found to be ordinary memory of the guest's while
@@ -219,6 +222,7 @@ impl Nested {
             invlpgb: machine
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
+            init_held: false,
             census: NestedCensus::new(),
             remembered: Remembered::new(),
         })
@@ -371,9 +375,22 @@ impl Nested {
         self.level = Level::Guest;
         self.slots.forget(vcpu, partition);
         self.svm.reset();
+        self.init_held = false;
         self.set_gif(vcpu, true);
         self.intercept(vcpu);
         Ok(())
+    }
+
+    /// Records whether an `INIT` is held for the guest's global interrupt
+    /// flag, and keeps the guest's `STGI` intercepted while it is: where the
+    /// guest's own block keeps the flag the instruction otherwise sets it
+    /// without an exit, and nothing would say the `INIT` can be taken.
+    pub fn hold_init(&mut self, vcpu: &mut Vcpu, held: bool) {
+        if self.init_held == held {
+            return;
+        }
+        self.init_held = held;
+        self.intercept(vcpu);
     }
 
     /// Brings the guest's own block's intercepts of the extension's
@@ -389,7 +406,8 @@ impl Nested {
     ///
     /// Two pairs are run for the guest that way: `VMLOAD` and `VMSAVE` where
     /// the guest's block has their virtualization on, and `STGI` and `CLGI`
-    /// where it has its own global interrupt flag.
+    /// where it has its own global interrupt flag — but for `STGI` while an
+    /// `INIT` is held for that flag.
     fn intercept(&self, vcpu: &mut Vcpu) {
         let control = vcpu.primary_control();
         let mut run = Intercepts2Flags::empty();
@@ -402,8 +420,16 @@ impl Nested {
         if run.is_empty() {
             return;
         }
+        let held = if self.init_held {
+            run.intersection(Intercepts2Flags::STGI)
+        } else {
+            Intercepts2Flags::empty()
+        };
         let intercepts = if self.svm.enabled() {
-            control.intercept_2.without_flags(run)
+            control
+                .intercept_2
+                .without_flags(run.difference(held))
+                .with_flags(held)
         } else {
             control.intercept_2.with_flags(run)
         };
