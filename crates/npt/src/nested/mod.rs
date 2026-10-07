@@ -52,6 +52,18 @@
 //! translations instead ([`Composer::flush`]): exactly what the guest is owed
 //! of a translation buffer, at the price of describing everything again.
 //!
+//! # Pages held for what they say
+//!
+//! Something other than a tree may be built out of a page of the guest's — a
+//! map of the guest's that the processor is to consult, combined with one of
+//! this hypervisor's — and be worth keeping for as long as the page says the
+//! same. Such a page is held ([`Composer::hold`]): its writes are watched and
+//! reported as a shadowed page's are, and every write reported to it, and
+//! watching it given up, moves one count ([`Composer::rewritten`]). What was
+//! built out of the page while the count read some value is current for as
+//! long as it still does — once watching the page is in force on every
+//! processor, which it is not while it is pending.
+//!
 //! # Describing an address, against a guest writing its tables
 //!
 //! A description reads the guest's entries and then installs what it derived
@@ -150,6 +162,9 @@ pub struct Composer {
     /// How many of the guest's pages are pending, for a reader without the
     /// tracker's lock.
     pending: AtomicU32,
+    /// How many writes have been reported to pages held for their contents,
+    /// and how many times watching one was given up.
+    rewritten: AtomicU64,
     /// What has happened to the composed tables, for whoever reports on them.
     counts: Counts,
 }
@@ -217,6 +232,17 @@ pub enum Installed {
     Raced,
 }
 
+/// How far watching a page held for its contents has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// Every processor writing it faults.
+    Everywhere,
+    /// Only the processors that entered the guest since watching began:
+    /// [`Composer::settle_pending`] is owed before its contents can be built
+    /// on.
+    Pending,
+}
+
 /// What a write the guest made to one of its watched pages came to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Written {
@@ -270,6 +296,7 @@ impl Composer {
             settling: Mutex::new(()),
             reclaiming: Mutex::new(()),
             pending: AtomicU32::new(0),
+            rewritten: AtomicU64::new(0),
             counts: Counts {
                 placed: AtomicU64::new(0),
                 raced: AtomicU64::new(0),
@@ -552,6 +579,11 @@ impl Composer {
                     self.empty(tree);
                 }
             }
+            // Releasing, after the write: a holder that finds the count moved
+            // finds the write in the page.
+            if tracker.held(page) {
+                self.rewritten.fetch_add(1, Ordering::Release);
+            }
         }
         self.retire(npt);
         Written { flooded }
@@ -571,6 +603,10 @@ impl Composer {
     /// emptying leaves where it is, lets go of the page now and is registered
     /// again at the flush point that clears the mode; every other table
     /// composed from it goes with the emptying.
+    ///
+    /// A page held for its contents has its writes given back now, whatever
+    /// still holds it, and its holders are told by [`Composer::rewritten`]:
+    /// what they built on it is no longer kept current.
     pub fn forsake(&self, npt: &Npt, page: PhysAddr) {
         count(&self.counts.forsaken);
         {
@@ -594,9 +630,49 @@ impl Composer {
             }) {
                 tracker.unregister(&self.shadows, npt, page, root);
             }
+            if tracker.unwatch(npt, page) {
+                self.rewritten.fetch_add(1, Ordering::Release);
+            }
             self.pending.store(tracker.pending(), Ordering::Relaxed);
         }
         self.retire(npt);
+    }
+
+    /// Holds the guest's page `page` for its contents: its writes are watched,
+    /// from now where they were not, until it is let go of with
+    /// [`Composer::unhold`] — and answers how far watching it has come, or
+    /// `None` where it cannot be watched at all: it is not the guest's memory,
+    /// watching it would take more than the budget has left, or there is no
+    /// room to note it. Nothing is held then.
+    pub fn hold(&self, npt: &Npt, page: PhysAddr) -> Option<Held> {
+        let mut tracker = self.tracker.lock();
+        let held = tracker.hold(npt, page).ok();
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+        held.map(|everywhere| {
+            if everywhere {
+                Held::Everywhere
+            } else {
+                Held::Pending
+            }
+        })
+    }
+
+    /// Lets go of one hold of the guest's page `page`, and stops watching its
+    /// writes where nothing else holds it and no composed table shadows it.
+    pub fn unhold(&self, npt: &Npt, page: PhysAddr) {
+        let mut tracker = self.tracker.lock();
+        tracker.unhold(npt, page);
+        self.pending.store(tracker.pending(), Ordering::Relaxed);
+    }
+
+    /// How many writes have been reported to pages held for their contents,
+    /// and how many times watching one of them was given up.
+    ///
+    /// Acquiring, so that whoever reads the pages after finding this as it
+    /// was finds every write it counted.
+    #[must_use]
+    pub fn rewritten(&self) -> u64 {
+        self.rewritten.load(Ordering::Acquire)
     }
 
     /// How many of the guest's pages are pending: watched only on the
@@ -1522,7 +1598,7 @@ mod tests {
     use x86_64::{PhysAddr, VirtAddr};
 
     use super::{
-        Chain, ComposedLeaf, Composer, FLOOD, Installed, Link, NptFormat, RootKey, RootRef,
+        Chain, ComposedLeaf, Composer, FLOOD, Held, Installed, Link, NptFormat, RootKey, RootRef,
         Shadowed, WARM,
     };
     use crate::{Access, Level, Npt, Outcome, tree::entry};
@@ -2394,6 +2470,74 @@ mod tests {
             (1, 1),
             "from now, which the barrier passed before is not for"
         );
+    }
+
+    #[test]
+    fn a_page_held_for_its_contents_is_watched_until_let_go_and_its_writes_counted() {
+        let (mut frames, machine) = Machine::new();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        let page = PhysAddr::new(machine.ram + 16 * PAGE);
+        let write = NestedPageFault::new().with_write(true);
+
+        npt.frames.stock(&mut frames);
+        assert_eq!(composer.hold(npt, page), Some(Held::Pending));
+        assert_eq!(npt.fault(page, write), Ok(Outcome::Tracked { page }));
+        composer
+            .settle_pending(npt, |_| true)
+            .expect("a barrier with nobody else running");
+        assert_eq!(
+            composer.hold(npt, page),
+            Some(Held::Everywhere),
+            "held again, once watching is in force everywhere"
+        );
+
+        let before = composer.rewritten();
+        let _ = composer.written(npt, page, 0..8);
+        assert_eq!(composer.rewritten(), before + 1, "a write is counted");
+
+        composer.unhold(npt, page);
+        assert_eq!(
+            npt.fault(page, write),
+            Ok(Outcome::Tracked { page }),
+            "watched while anything holds it"
+        );
+        composer.unhold(npt, page);
+        assert!(!npt.watching(page), "and given back once nothing does");
+        let _ = composer.written(npt, page, 0..8);
+        assert_eq!(
+            composer.rewritten(),
+            before + 1,
+            "the writes of a page nothing holds are not counted"
+        );
+    }
+
+    #[test]
+    fn a_held_page_given_up_on_is_given_back_and_its_holders_told() {
+        let (mut frames, machine) = Machine::new();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        let page = PhysAddr::new(machine.ram + 16 * PAGE);
+
+        npt.frames.stock(&mut frames);
+        assert_eq!(composer.hold(npt, page), Some(Held::Pending));
+        let before = composer.rewritten();
+        composer.forsake(npt, page);
+        assert!(
+            !npt.watching(page),
+            "its writes are given back however many hold it"
+        );
+        assert_eq!(composer.rewritten(), before + 1, "and its holders are told");
+        assert_eq!(composer.pending(), 0, "nothing is pending for it any more");
+
+        npt.frames.stock(&mut frames);
+        assert_eq!(
+            composer.hold(npt, page),
+            Some(Held::Pending),
+            "the next hold watches it again"
+        );
+        composer.unhold(npt, page);
+        composer.unhold(npt, page);
+        assert!(!npt.watching(page));
+        assert_eq!(composer.pending(), 0);
     }
 
     #[test]

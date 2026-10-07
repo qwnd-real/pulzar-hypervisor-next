@@ -13,6 +13,13 @@
 //! takes write permission away, which a processor still holding the writable
 //! translation does not notice until a barrier has passed.
 //!
+//! A page may also be held for its contents rather than for a table: by
+//! something that keeps what it built out of the page for as long as no write
+//! to it is reported. A held page stays in the table, watched, until the last
+//! holder lets go of it as well — and where its writes have to be given back
+//! while it is still held, it stays in a fourth tier, unwatched, so that
+//! nothing takes its being in the table for its being watched.
+//!
 //! The pages not yet watched everywhere are also noted, in the order they
 //! entered the table, so that settling them costs what there is to settle
 //! rather than a look at every slot — which settling, asked at every point the
@@ -21,9 +28,9 @@
 //! next settling looks at every slot instead.
 //!
 //! Everything here is done under one lock, taken to build or retire a
-//! composed table, to pass on a write the guest made to a watched page, and to
-//! compare composed tables against the guest's — never to describe an address
-//! under tables that already exist.
+//! composed table, to hold a page or let it go, to pass on a write the guest
+//! made to a watched page, and to compare composed tables against the guest's
+//! — never to describe an address under tables that already exist.
 
 use core::sync::atomic::Ordering;
 
@@ -69,7 +76,7 @@ enum Settling {
 }
 
 /// One page, and the tables shadowing it.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 struct Slot {
     /// The page, or zero for a slot that holds none. Physical zero is never a
@@ -79,7 +86,9 @@ struct Slot {
     /// The first table on the page's list, as a [`Shadow`] number.
     head: u32,
     /// Which tier the page is in, as [`Tier`] numbers it.
-    tier: u32,
+    tier: u16,
+    /// How many hold the page for its contents.
+    holders: u16,
 }
 
 /// One registration of a composed table: which table, and which of its two.
@@ -122,6 +131,9 @@ pub(crate) enum Tier {
     Settling = 1,
     /// Every processor writing it faults.
     Tracked = 2,
+    /// Its writes were given back while it is still held: nothing about it
+    /// is reported.
+    Unwatched = 3,
 }
 
 /// Why a page could not be registered.
@@ -203,31 +215,7 @@ impl Tracker {
         shadow: Shadow,
         mapping: Mapping,
     ) -> Result<(), Refused> {
-        let slot = if let Some(slot) = self.find(page) {
-            if !npt.watching(page) {
-                npt.track(page).map_err(Refused::Untracked)?;
-                // Watched again from now, which no barrier already passed or
-                // being passed is for.
-                if self.slots[slot].tier == Tier::Tracked as u32 {
-                    self.pending += 1;
-                }
-                self.slots[slot].tier = Tier::Pending as u32;
-                self.note(page);
-            }
-            slot
-        } else {
-            let slot = self.vacancy(page).ok_or(Refused::Full)?;
-            npt.track(page).map_err(Refused::Untracked)?;
-            self.slots[slot] = Slot {
-                key: key(page),
-                head: END,
-                tier: Tier::Pending as u32,
-            };
-            self.used += 1;
-            self.pending += 1;
-            self.note(page);
-            slot
-        };
+        let slot = self.enter(npt, page)?;
         if let Some(record) = shadows.get(shadow.table) {
             record.links[shadow.which].store(self.slots[slot].head, Ordering::Relaxed);
             record.registered(shadow.which, page, mapping);
@@ -237,11 +225,7 @@ impl Tracker {
     }
 
     /// Takes `shadow`'s registration for `page` away, and stops watching the
-    /// page's writes where that was the last one.
-    ///
-    /// Giving the writes back grants permission, so it owes nothing; a failure
-    /// to give them back leaves the page watched by nothing, whose writes fault
-    /// and are let through by whoever answers them.
+    /// page's writes where that was the last one and nothing holds the page.
     pub(crate) fn unregister(
         &mut self,
         shadows: &Shadows,
@@ -278,20 +262,61 @@ impl Tracker {
         if let Some(record) = shadows.get(shadow.table) {
             record.unregistered(shadow.which);
         }
-        if self.slots[slot].head != END {
+        self.leave(npt, slot, page);
+    }
+
+    /// Holds `page` for its contents, and starts watching its writes where
+    /// nothing was watching them; answers whether watching it is in force on
+    /// every processor already.
+    ///
+    /// # Errors
+    ///
+    /// As [`Tracker::register`], and [`Refused::Full`] for a page held as
+    /// often as a count of holders can say. Nothing is held either way.
+    pub(crate) fn hold(&mut self, npt: &Npt, page: PhysAddr) -> Result<bool, Refused> {
+        let slot = self.enter(npt, page)?;
+        let held = &mut self.slots[slot];
+        held.holders = held.holders.checked_add(1).ok_or(Refused::Full)?;
+        Ok(held.tier == Tier::Tracked as u16)
+    }
+
+    /// Lets go of one hold of `page`, and stops watching its writes where
+    /// nothing else held or shadowed it.
+    pub(crate) fn unhold(&mut self, npt: &Npt, page: PhysAddr) {
+        let Some(slot) = self.find(page) else {
             return;
+        };
+        let held = &mut self.slots[slot];
+        held.holders = held.holders.saturating_sub(1);
+        self.leave(npt, slot, page);
+    }
+
+    /// Whether anything holds `page` for its contents.
+    pub(crate) fn held(&self, page: PhysAddr) -> bool {
+        self.find(page)
+            .is_some_and(|slot| self.slots[slot].holders != 0)
+    }
+
+    /// Gives the writes of `page` back now, where something holds it for its
+    /// contents, which leaves it unwatched until something watches it again;
+    /// answers whether anything held it.
+    ///
+    /// Giving them back grants permission, so it owes nothing.
+    pub(crate) fn unwatch(&mut self, npt: &Npt, page: PhysAddr) -> bool {
+        let Some(slot) = self.find(page) else {
+            return false;
+        };
+        if self.slots[slot].holders == 0 {
+            return false;
         }
-        if self.slots[slot].tier != Tier::Tracked as u32 {
-            self.pending -= 1;
+        if self.slots[slot].tier != Tier::Unwatched as u16 {
+            if self.slots[slot].tier != Tier::Tracked as u16 {
+                self.pending -= 1;
+            }
+            self.slots[slot].tier = Tier::Unwatched as u16;
+            give_back(npt, page);
         }
-        self.vacate(slot);
-        match npt.untrack(page).and_then(|change| npt.barrier(change)) {
-            Ok(()) => {}
-            Err(cause) => error!(
-                "npt: the writes of guest physical {page:#x} could not be given back once nothing \
-                 shadowed it: {cause}"
-            ),
-        }
+        true
     }
 
     /// The tables registered for `page`, in no particular order.
@@ -325,8 +350,10 @@ impl Tracker {
         let mut settling = 0;
         if self.overflowed {
             for slot in self.slots.iter_mut() {
-                if slot.key != 0 && slot.tier != Tier::Tracked as u32 {
-                    slot.tier = Tier::Settling as u32;
+                if slot.key != 0
+                    && (slot.tier == Tier::Pending as u16 || slot.tier == Tier::Settling as u16)
+                {
+                    slot.tier = Tier::Settling as u16;
                     settling += 1;
                 }
             }
@@ -344,9 +371,9 @@ impl Tracker {
         for at in 0..self.logged {
             let key = self.log[at];
             if let Some(slot) = self.find(page(key))
-                && self.slots[slot].tier == Tier::Pending as u32
+                && self.slots[slot].tier == Tier::Pending as u16
             {
-                self.slots[slot].tier = Tier::Settling as u32;
+                self.slots[slot].tier = Tier::Settling as u16;
                 self.log[kept] = key;
                 kept += 1;
                 settling += 1;
@@ -366,7 +393,7 @@ impl Tracker {
         };
         let slots = self.slots[..everything]
             .iter()
-            .filter(|slot| slot.key != 0 && slot.tier == Tier::Settling as u32)
+            .filter(|slot| slot.key != 0 && slot.tier == Tier::Settling as u16)
             .map(|slot| page(slot.key));
         let log = self.log[..noted]
             .iter()
@@ -383,9 +410,9 @@ impl Tracker {
             Settling::Noted(noted) => {
                 for at in 0..noted {
                     if let Some(slot) = self.find(page(self.log[at]))
-                        && self.slots[slot].tier == Tier::Settling as u32
+                        && self.slots[slot].tier == Tier::Settling as u16
                     {
-                        self.slots[slot].tier = Tier::Tracked as u32;
+                        self.slots[slot].tier = Tier::Tracked as u16;
                         self.pending -= 1;
                     }
                 }
@@ -394,8 +421,8 @@ impl Tracker {
             }
             Settling::Everything => {
                 for slot in self.slots.iter_mut() {
-                    if slot.key != 0 && slot.tier == Tier::Settling as u32 {
-                        slot.tier = Tier::Tracked as u32;
+                    if slot.key != 0 && slot.tier == Tier::Settling as u16 {
+                        slot.tier = Tier::Tracked as u16;
                         self.pending -= 1;
                     }
                 }
@@ -432,8 +459,8 @@ impl Tracker {
     /// Puts the page in `slot` back among those pending, if a barrier was
     /// being passed for it.
     fn unsettle(&mut self, slot: usize) {
-        if self.slots[slot].key != 0 && self.slots[slot].tier == Tier::Settling as u32 {
-            self.slots[slot].tier = Tier::Pending as u32;
+        if self.slots[slot].key != 0 && self.slots[slot].tier == Tier::Settling as u16 {
+            self.slots[slot].tier = Tier::Pending as u16;
         }
     }
 
@@ -443,8 +470,57 @@ impl Tracker {
         Some(match self.slots[slot].tier {
             0 => Tier::Pending,
             1 => Tier::Settling,
+            3 => Tier::Unwatched,
             _ => Tier::Tracked,
         })
+    }
+
+    /// The slot holding `page`, put in the table where it is not, with its
+    /// writes watched — from now, where they were not.
+    fn enter(&mut self, npt: &Npt, page: PhysAddr) -> Result<usize, Refused> {
+        if let Some(slot) = self.find(page) {
+            let tier = self.slots[slot].tier;
+            if tier == Tier::Unwatched as u16 || !npt.watching(page) {
+                npt.track(page).map_err(Refused::Untracked)?;
+                // Watched again from now, which no barrier already passed or
+                // being passed is for.
+                if tier == Tier::Tracked as u16 || tier == Tier::Unwatched as u16 {
+                    self.pending += 1;
+                }
+                self.slots[slot].tier = Tier::Pending as u16;
+                self.note(page);
+            }
+            return Ok(slot);
+        }
+        let slot = self.vacancy(page).ok_or(Refused::Full)?;
+        npt.track(page).map_err(Refused::Untracked)?;
+        self.slots[slot] = Slot {
+            key: key(page),
+            head: END,
+            tier: Tier::Pending as u16,
+            holders: 0,
+        };
+        self.used += 1;
+        self.pending += 1;
+        self.note(page);
+        Ok(slot)
+    }
+
+    /// Takes the page in `slot`, which is `page`, out of the table where no
+    /// table shadows it and nothing holds it any more, and stops watching its
+    /// writes.
+    fn leave(&mut self, npt: &Npt, slot: usize, page: PhysAddr) {
+        let left = self.slots[slot];
+        if left.head != END || left.holders != 0 {
+            return;
+        }
+        if left.tier == Tier::Pending as u16 || left.tier == Tier::Settling as u16 {
+            self.pending -= 1;
+        }
+        self.vacate(slot);
+        if left.tier != Tier::Unwatched as u16 {
+            give_back(npt, page);
+        }
     }
 
     /// Notes `page` as not yet watched everywhere, or that one went unnoted.
@@ -513,8 +589,20 @@ impl Tracker {
             key: 0,
             head: END,
             tier: 0,
+            holders: 0,
         };
         self.used -= 1;
+    }
+}
+
+/// Gives the writes of `page` back, which grants permission and so owes
+/// nothing.
+///
+/// A failure leaves the page watched by nothing, whose writes fault and are
+/// let through by whoever answers them.
+fn give_back(npt: &Npt, page: PhysAddr) {
+    if let Err(cause) = npt.untrack(page).and_then(|change| npt.barrier(change)) {
+        error!("npt: the writes of guest physical {page:#x} could not be given back: {cause}");
     }
 }
 
