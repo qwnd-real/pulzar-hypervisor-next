@@ -92,8 +92,12 @@ pub const RULED: CleanBits = CleanBits::CONTROL_REGISTERS
     .union(CleanBits::CONTROL_FLOW);
 
 /// The first rule the control block with `control` and `save` breaks, judged
-/// against `limits` for a guest that was told of `features` and runs with
-/// paging on where `paging` says so.
+/// against `limits` for a guest that runs with paging on where `paging` says
+/// so.
+///
+/// `control` is judged as [`mask`] leaves it: the enables of features the
+/// guest was not told of cleared, as the processor of the machine it is shown
+/// would ignore them.
 ///
 /// The rules about the registers alone are judged where `registers` says so,
 /// and otherwise taken as kept: by registers out of a block judged before, or
@@ -106,7 +110,6 @@ pub fn validate(
     control: &ControlArea,
     save: &SaveArea,
     paging: bool,
-    features: SvmFeatures,
     limits: Limits,
     registers: bool,
 ) -> Result<(), Refusal> {
@@ -123,11 +126,10 @@ pub fn validate(
     if control.nested_paging.enabled() && !paging {
         return Err(Refusal::NestedPagingUnpaged);
     }
-    let control = masked(control, features);
     let invalid = if registers {
-        vcpu::check(&control, save, limits)
+        vcpu::check(control, save, limits)
     } else {
-        vcpu::controls(&control, save, limits)
+        vcpu::controls(control, save, limits)
     };
     match invalid {
         Some(invalid) => Err(invalid.into()),
@@ -165,10 +167,12 @@ pub fn pdpt(control: &ControlArea, save: &SaveArea) -> Option<PhysAddr> {
     .then(|| PhysAddr::new_truncate(save.cr3 & PDPT_ADDRESS))
 }
 
-/// `control` with the enable bits of features the guest was not told of
-/// cleared, as a processor without them ignores them.
-fn masked(control: &ControlArea, features: SvmFeatures) -> ControlArea {
-    let mut masked = *control;
+/// Clears in `control` the enable bits of features the guest was not told of,
+/// of all it was told of `features`, as a processor without them ignores them.
+///
+/// In place, and before anything else reads the block: nothing that follows
+/// owes such a feature anything either.
+pub fn mask(control: &mut ControlArea, features: SvmFeatures) {
     let mut interrupts = control
         .interrupt_control
         .with_avic_enable(false)
@@ -179,8 +183,7 @@ fn masked(control: &ControlArea, features: SvmFeatures) -> ControlArea {
     if !features.contains(SvmFeatures::VGIF) {
         interrupts = interrupts.with_virtual_gif_enable(false);
     }
-    masked.interrupt_control = interrupts;
-    masked
+    control.interrupt_control = interrupts;
 }
 
 /// `CR4`'s flexible return and event delivery bit.
@@ -210,7 +213,7 @@ mod tests {
         },
     };
 
-    use super::{FRED, Refusal, pdpt, supported, validate};
+    use super::{FRED, Refusal, mask, pdpt, supported, validate};
 
     /// A guest shown 48 bits of physical address, sixteen identifiers, and no
     /// feature of the controller.
@@ -242,14 +245,21 @@ mod tests {
 
     /// What `validate` says of `vmcb` for a paging guest told of nothing.
     fn verdict(vmcb: &Vmcb) -> Result<(), Refusal> {
-        validate(
-            &vmcb.control,
-            &vmcb.save,
-            true,
-            SvmFeatures::empty(),
-            LIMITS,
-            true,
-        )
+        judged(vmcb, true, SvmFeatures::empty(), true)
+    }
+
+    /// What `validate` says of `vmcb`, masked for a guest told of `features`,
+    /// running with paging where `paging` says so and judged on its registers
+    /// where `registers` does.
+    fn judged(
+        vmcb: &Vmcb,
+        paging: bool,
+        features: SvmFeatures,
+        registers: bool,
+    ) -> Result<(), Refusal> {
+        let mut control = vmcb.control;
+        mask(&mut control, features);
+        validate(&control, &vmcb.save, paging, LIMITS, registers)
     }
 
     #[test]
@@ -272,14 +282,7 @@ mod tests {
         vmcb.save.cr4 |= FRED;
         assert_eq!(verdict(&vmcb), Err(Refusal::Fred));
         assert_eq!(
-            validate(
-                &vmcb.control,
-                &vmcb.save,
-                true,
-                SvmFeatures::empty(),
-                LIMITS,
-                false,
-            ),
+            judged(&vmcb, true, SvmFeatures::empty(), false),
             Err(Refusal::Fred),
             "even in registers judged before, for state this hypervisor does not carry"
         );
@@ -290,27 +293,10 @@ mod tests {
         let mut vmcb = valid();
         vmcb.save.cr3 = 1 << 52;
         assert!(matches!(verdict(&vmcb), Err(Refusal::Invalid(_))));
-        assert_eq!(
-            validate(
-                &vmcb.control,
-                &vmcb.save,
-                true,
-                SvmFeatures::empty(),
-                LIMITS,
-                false,
-            ),
-            Ok(())
-        );
+        assert_eq!(judged(&vmcb, true, SvmFeatures::empty(), false), Ok(()));
         vmcb.control.asid = 0;
         assert_eq!(
-            validate(
-                &vmcb.control,
-                &vmcb.save,
-                true,
-                SvmFeatures::empty(),
-                LIMITS,
-                false,
-            ),
+            judged(&vmcb, true, SvmFeatures::empty(), false),
             Err(Refusal::Invalid(Invalid::AsidZero)),
             "and everything else is"
         );
@@ -323,14 +309,7 @@ mod tests {
         vmcb.control.nested_paging = NestedPagingControl::new().with_enabled(true);
         assert_eq!(verdict(&vmcb), Ok(()));
         assert_eq!(
-            validate(
-                &vmcb.control,
-                &vmcb.save,
-                false,
-                SvmFeatures::empty(),
-                LIMITS,
-                true,
-            ),
+            judged(&vmcb, false, SvmFeatures::empty(), true),
             Err(Refusal::NestedPagingUnpaged)
         );
     }
@@ -347,29 +326,12 @@ mod tests {
             .with_virtual_gif_enable(true);
         assert_eq!(verdict(&vmcb), Ok(()));
         assert_eq!(
-            validate(
-                &vmcb.control,
-                &vmcb.save,
-                true,
-                SvmFeatures::VNMI,
-                LIMITS,
-                true
-            ),
+            judged(&vmcb, true, SvmFeatures::VNMI, true),
             Err(Refusal::Invalid(Invalid::VirtualNmiUnintercepted)),
             "told of virtual NMIs, the guest is held to their rule"
         );
         vmcb.control.intercept_1 |= Intercepts1::NMI;
-        assert_eq!(
-            validate(
-                &vmcb.control,
-                &vmcb.save,
-                true,
-                SvmFeatures::VNMI,
-                LIMITS,
-                true
-            ),
-            Ok(())
-        );
+        assert_eq!(judged(&vmcb, true, SvmFeatures::VNMI, true), Ok(()));
     }
 
     #[test]

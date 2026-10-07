@@ -84,9 +84,42 @@ impl Nested {
                 0,
             )));
         }
-        match self.judged(vcpu, partition, block, handed)? {
-            Ok(accepted) => {
-                self.run(vcpu, partition, &accepted, address, next_rip)?;
+        // Before the block is read at all: whatever is in it, nothing is
+        // entered for a guest still running on firmware's services.
+        let located = if handed {
+            self.located(vcpu, partition, block)?
+                .ok_or(Refusal::NotMemory)
+        } else {
+            Err(Refusal::BeforeHandover)
+        };
+        let judged = match located {
+            Ok((slot, vmcb12)) => {
+                // Read once, whole, and judged and used as read: the guest may
+                // be writing the block on another of its processors meanwhile,
+                // and what is entered has to be exactly what was judged. Kept
+                // here and only lent from here on, because every move of it
+                // copies a kilobyte.
+                let mut bytes = [0; CONTROL_AREA_BYTES];
+                vmcb12.read(self.window, 0, &mut bytes)?;
+                let mut control = ControlArea::from_bytes(&bytes);
+                validate::mask(&mut control, self.view.features());
+                let judged = self.judged(vcpu, partition, slot, vmcb12, &control)?;
+                if let Ok(asid) = judged {
+                    self.run(
+                        vcpu,
+                        partition,
+                        Accepted { slot, asid },
+                        &control,
+                        address,
+                        next_rip,
+                    )?;
+                }
+                judged.map(|_| ())
+            }
+            Err(refusal) => Err(refusal),
+        };
+        match judged {
+            Ok(()) => {
                 self.census.vmrun(true);
                 Ok(Performed::Entered)
             }
@@ -99,33 +132,21 @@ impl Nested {
         }
     }
 
-    /// The guest's block at `block` as it was read, or the first rule it
-    /// breaks.
+    /// The identifier the processor tags the guest's guest's translations
+    /// with, for the guest's block `vmcb12` with `control` held in `slot` — or
+    /// the first rule the block breaks.
     ///
-    /// The block's registers are loaded into the block of the slot that holds
-    /// it, which is the one selected from here on where the block keeps every
-    /// rule — and the guest's own, as it was, where it breaks one.
+    /// The block's registers are loaded into the block of the slot, which is
+    /// the one selected from here on where the block keeps every rule — and
+    /// the guest's own, as it was, where it breaks one.
     fn judged(
         &mut self,
         vcpu: &mut Vcpu,
         partition: &Partition,
-        block: PhysAddr,
-        handed: bool,
-    ) -> Result<Result<Accepted, Refusal>, NestedError> {
-        // Before the block is read at all: whatever is in it, nothing is
-        // entered for a guest still running on firmware's services.
-        if !handed {
-            return Ok(Err(Refusal::BeforeHandover));
-        }
-        let Some((slot, vmcb12)) = self.located(vcpu, partition, block)? else {
-            return Ok(Err(Refusal::NotMemory));
-        };
-        // Read once, whole, and judged and used as read: the guest may be
-        // writing the block on another of its processors meanwhile, and what
-        // is entered has to be exactly what was judged.
-        let mut bytes = [0; CONTROL_AREA_BYTES];
-        vmcb12.read(self.window, 0, &mut bytes)?;
-        let control = ControlArea::from_bytes(&bytes);
+        slot: AuxiliarySlot,
+        vmcb12: Vmcb12,
+        control: &ControlArea,
+    ) -> Result<Result<u32, Refusal>, NestedError> {
         // The registers each read once as well, into the block that runs them,
         // where they are judged: so what is judged is what is entered there
         // too.
@@ -139,18 +160,14 @@ impl Nested {
             control.nested_paging.enabled(),
         );
         vcpu.soil(loaded);
-        let judged = self.judge(vcpu, partition, &control, reread)?;
+        let judged = self.judge(vcpu, partition, control, reread)?;
         if judged.is_err() {
             // What was loaded is nothing a guest's guest ran with, and is not
             // to be taken for what the guest's block held at the next entry.
             self.slots.slot_mut(slot).set_registers(CleanBits::empty());
             vcpu.select(BlockId::Primary)?;
         }
-        Ok(judged.map(|asid| Accepted {
-            slot,
-            asid,
-            control,
-        }))
+        Ok(judged)
     }
 
     /// The identifier the processor tags the guest's guest's translations
@@ -174,7 +191,6 @@ impl Nested {
             control,
             save,
             paging,
-            self.view.features(),
             self.limits,
             reread.intersects(validate::RULED),
         )
@@ -211,9 +227,10 @@ impl Nested {
             })))
     }
 
-    /// Enters the guest's guest `accepted` describes, whose registers the
-    /// selected block was loaded with: builds the rest of that block out of the
-    /// guest's, and makes it the one the processor runs next.
+    /// Enters the guest's guest `accepted` describes, whose block has
+    /// `control` and whose registers the selected block was loaded with:
+    /// builds the rest of that block out of the guest's, and makes it the one
+    /// the processor runs next.
     ///
     /// The guest's `VMRUN` is not complete until its guest exits to it, so
     /// what it resumes with then — the block's address, as named in its
@@ -225,17 +242,18 @@ impl Nested {
         &mut self,
         vcpu: &mut Vcpu,
         partition: &Partition,
-        accepted: &Accepted,
+        accepted: Accepted,
+        control: &ControlArea,
         address: u64,
         next_rip: u64,
     ) -> Result<(), NestedError> {
         let slot = accepted.slot;
-        let maps = self.maps(partition, slot, &accepted.control)?;
+        let maps = self.maps(partition, slot, control)?;
         // With nested paging of the guest's, its guest runs on the tree
         // composed from the guest's tables, with a page-attribute table of its
         // own, loaded with its registers; without, on the guest's memory, with
         // the guest's.
-        let (nested_cr3, pat) = match self.paging(vcpu, partition, slot, &accepted.control)? {
+        let (nested_cr3, pat) = match self.paging(vcpu, partition, slot, control)? {
             Some(paging) => (
                 partition
                     .composing()
@@ -245,8 +263,8 @@ impl Nested {
             ),
             None => (partition.nested_cr3(), vcpu.primary_save().g_pat),
         };
-        self.flush_at_entry(partition, slot, &accepted.control)?;
-        let virtualized = Virtualized::of(accepted.control.interrupt_control, self.view.features());
+        self.flush_at_entry(partition, slot, control)?;
+        let virtualized = Virtualized::of(control.interrupt_control, self.view.features());
         let guest = vcpu.primary_save();
         let context = Context {
             tsc_offset: vcpu.primary_control().tsc_offset,
@@ -267,7 +285,7 @@ impl Nested {
         let guest_rflags = guest.rflags;
         let interruptible = RFlags::from_bits_retain(guest_rflags).contains(RFlags::INTERRUPT_FLAG);
         let block = self.slots.slot(slot).block();
-        let merged = merge::merge(vcpu.block_mut(), &accepted.control, &context);
+        let merged = merge::merge(vcpu.block_mut(), control, &context);
         // A block the processor would refuse is this hypervisor's mistake, never
         // the guest's: everything the guest wrote was judged above. Named here,
         // where the rule it breaks is known, rather than by the processor's
@@ -280,19 +298,16 @@ impl Nested {
         vcpu.soil(merged.soiled);
         vcpu.flush_block(block, merged.flush);
         let gate = Gate::of(
-            accepted
-                .control
-                .interrupt_control
-                .intercept_interrupt_masking(),
+            control.interrupt_control.intercept_interrupt_masking(),
             interruptible,
         );
         let held = self.slots.slot_mut(slot);
         held.set_registers(merge::REGISTERS);
         held.set_route(merged.route);
         held.begin(
-            accepted.control.event_injection,
+            control.event_injection,
             gate,
-            Intercepted::of(accepted.control.intercept_1),
+            Intercepted::of(control.intercept_1),
             virtualized,
         );
         // The guest's intercepts were composed afresh, without the return
@@ -369,15 +384,13 @@ impl Nested {
     }
 }
 
-/// A control block of the guest's that keeps every rule, as it was read, and
-/// what it is run with.
+/// Where a control block of the guest's that keeps every rule is run.
+#[derive(Clone, Copy)]
 struct Accepted {
     /// The slot its guest is run in.
     slot: AuxiliarySlot,
     /// The processor's identifier for the one the block names.
     asid: u32,
-    /// The block's control area.
-    control: ControlArea,
 }
 
 /// Where in a control block its exit code is.
