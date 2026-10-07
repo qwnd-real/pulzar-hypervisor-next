@@ -48,7 +48,7 @@ use npt::nested::Held;
 use paging::{DirectMap, Frames};
 use partition::Partition;
 use svm::{
-    CleanBits, ControlArea, Event, PAGE_BYTES, Vmcb, VmcbView,
+    CleanBits, ControlArea, Event, PAGE_BYTES, Vmcb, VmcbPlace, VmcbView,
     intercept::{InterceptBitmap, Intercepts1},
     permissions::{IOPM_BYTES, MAP_ALIGN},
 };
@@ -797,6 +797,19 @@ impl Vmcb12 {
         Ok(unsafe { VmcbView::new(block) })
     }
 
+    /// The block, to be written a field at a time through `window`.
+    ///
+    /// # Errors
+    ///
+    /// [`NestedError::Paging`] if `window` does not reach it.
+    pub fn place(&self, window: DirectMap) -> Result<VmcbPlace<'static>, NestedError> {
+        let block = window.ptr::<Vmcb>(self.host)?;
+        // SAFETY: as in `view`, and `find` proved the page one the guest may
+        // write — which it owns, and this hypervisor writes on its behalf only
+        // what a processor would write there.
+        Ok(unsafe { VmcbPlace::new(block) })
+    }
+
     /// Copies the block's bytes from `offset` on, through `window`.
     ///
     /// # Errors
@@ -814,18 +827,6 @@ impl Vmcb12 {
         // never given to anything else, so it is still the guest's even where a
         // later change to the description stopped showing it to the guest.
         unsafe { window.read(self.at(offset, into.len())?, into) }?;
-        Ok(())
-    }
-
-    /// Copies `from` into the block from `offset` on, through `window`.
-    ///
-    /// # Errors
-    ///
-    /// [`NestedError::Paging`] if `window` does not reach them.
-    pub fn write(&self, window: DirectMap, offset: usize, from: &[u8]) -> Result<(), NestedError> {
-        // SAFETY: as in `read`, and `find` proved the page one the guest may
-        // write.
-        unsafe { window.write(self.at(offset, from.len())?, from) }?;
         Ok(())
     }
 

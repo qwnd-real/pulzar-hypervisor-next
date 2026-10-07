@@ -27,13 +27,8 @@
 //! own, which goes back into the guest's block as the processor writes it
 //! there, and the guest's own is left as it was.
 
-use core::mem::offset_of;
-
 use partition::Partition;
-use svm::{
-    CleanBits, ControlArea, Event, ExitCode, SaveArea, Segment, Vmcb, control::InterruptControl,
-    intercept::ErapControl,
-};
+use svm::{CleanBits, ControlArea, Event, ExitCode, intercept::ErapControl};
 use vcpu::{AuxiliarySlot, BlockId, Vcpu};
 use x86_64::registers::{debug::Dr6Flags, model_specific::EferFlags, rflags::RFlags};
 
@@ -124,6 +119,10 @@ impl Nested {
 
     /// Writes into the guest's block everything the processor writes on an
     /// exit, out of the block its guest ran with, and `exit`.
+    ///
+    /// The block is found once and written a field at a time, each with one
+    /// store: the guest may be reading it meanwhile, and nothing of it the
+    /// processor would leave alone is touched.
     fn write_back(
         &self,
         vcpu: &Vcpu,
@@ -131,42 +130,40 @@ impl Nested {
         vmcb12: Vmcb12,
         exit: &ExitInfo,
     ) -> Result<(), NestedError> {
-        let window = self.window;
         let held = self.slots.slot(slot);
         let save = vcpu.save();
-        let bytes = save.as_bytes();
-        let put = |offset: usize, from: &[u8]| vmcb12.write(window, SAVE + offset, from);
+        let to = vmcb12.place(self.window)?;
 
-        // The four segments, whole.
-        put(
-            offset_of!(SaveArea, es),
-            &bytes[offset_of!(SaveArea, es)..offset_of!(SaveArea, fs)],
-        )?;
+        to.set_es(save.es);
+        to.set_cs(save.cs);
+        to.set_ss(save.ss);
+        to.set_ds(save.ds);
         // The descriptor tables' limits and bases, which are all of them.
-        for table in [offset_of!(SaveArea, gdtr), offset_of!(SaveArea, idtr)] {
-            let limit = table + offset_of!(Segment, limit);
-            put(limit, &bytes[limit..table + size_of::<Segment>()])?;
-        }
-        put(offset_of!(SaveArea, cpl), &[save.cpl])?;
-        let efer = if held.svme() {
+        to.set_gdtr_limit(save.gdtr.limit);
+        to.set_gdtr_base(save.gdtr.base);
+        to.set_idtr_limit(save.idtr.limit);
+        to.set_idtr_base(save.idtr.base);
+        to.set_cpl(save.cpl);
+        to.set_efer(if held.svme() {
             save.efer | SVME
         } else {
             save.efer & !SVME
-        };
-        put(offset_of!(SaveArea, efer), &efer.to_le_bytes())?;
-        // CR4, CR3, CR0, DR7, DR6, RFLAGS and RIP lie in one run.
-        put(
-            offset_of!(SaveArea, cr4),
-            &bytes[offset_of!(SaveArea, cr4)..offset_of!(SaveArea, rip) + size_of::<u64>()],
-        )?;
-        // RSP, the control-flow state and RAX lie in another.
-        put(
-            offset_of!(SaveArea, rsp),
-            &bytes[offset_of!(SaveArea, rsp)..offset_of!(SaveArea, rax) + size_of::<u64>()],
-        )?;
-        put(offset_of!(SaveArea, cr2), &save.cr2.to_le_bytes())?;
+        });
+        to.set_cr4(save.cr4);
+        to.set_cr3(save.cr3);
+        to.set_cr0(save.cr0);
+        to.set_dr7(save.dr7);
+        to.set_dr6(save.dr6);
+        to.set_rflags(save.rflags);
+        to.set_rip(save.rip);
+        to.set_rsp(save.rsp);
+        to.set_s_cet(save.s_cet);
+        to.set_ssp(save.ssp);
+        to.set_isst_addr(save.isst_addr);
+        to.set_rax(save.rax);
+        to.set_cr2(save.cr2);
         if held.paging().is_some() {
-            put(offset_of!(SaveArea, g_pat), &save.g_pat.to_le_bytes())?;
+            to.set_g_pat(save.g_pat);
         }
 
         let control = vcpu.control();
@@ -177,16 +174,15 @@ impl Nested {
         // interrupt flag and non-maskable-interrupt state where the processor
         // kept them for the guest's guest. The rest stays as the guest wrote
         // it.
-        let mut word = [0; size_of::<u64>()];
-        let interrupts = offset_of!(ControlArea, interrupt_control);
-        vmcb12.read(window, interrupts, &mut word)?;
         let requested = held
             .request()
             .map_or(control.interrupt_control.virtual_irq_pending(), |request| {
                 request.pending
             });
         let ran = control.interrupt_control;
-        let mut written = InterruptControl::from_bits(u64::from_le_bytes(word))
+        let mut written = to
+            .view()
+            .interrupt_control()
             .with_virtual_tpr(ran.virtual_tpr())
             .with_virtual_irq_pending(requested);
         if held.virtualized().contains(Virtualized::GIF) {
@@ -197,44 +193,27 @@ impl Nested {
                 .with_virtual_nmi_pending(ran.virtual_nmi_pending() || held.parked_nmi())
                 .with_virtual_nmi_masked(ran.virtual_nmi_masked());
         }
-        vmcb12.write(window, interrupts, &written.into_bits().to_le_bytes())?;
+        to.set_interrupt_control(written);
         // Of the interrupt state, only the shadow.
-        let state = offset_of!(ControlArea, interrupt_state);
-        vmcb12.read(window, state, &mut word)?;
-        let shadow = u64::from(control.interrupt_state.interrupt_shadow());
-        let written = (u64::from_le_bytes(word) & !SHADOW) | shadow;
-        vmcb12.write(window, state, &written.to_le_bytes())?;
+        to.set_interrupt_state(
+            to.view()
+                .interrupt_state()
+                .with_interrupt_shadow(control.interrupt_state.interrupt_shadow()),
+        );
 
-        let mut reported = [0; EXIT_FIELDS];
-        for (field, value) in reported
-            .as_chunks_mut::<{ size_of::<u64>() }>()
-            .0
-            .iter_mut()
-            .zip([
-                exit.code.bits(),
-                exit.info1,
-                exit.info2,
-                exit.interrupted.into_bits(),
-            ])
-        {
-            field.copy_from_slice(&value.to_le_bytes());
-        }
-        vmcb12.write(window, offset_of!(ControlArea, exit_code), &reported)?;
+        to.set_exit_code(exit.code);
+        to.set_exit_info_1(exit.info1);
+        to.set_exit_info_2(exit.info2);
+        to.set_exit_interrupt_info(exit.interrupted);
         // The event the guest injected has left its block either way: it was
         // delivered, or it is the event the exit reports.
         if let Some(injected) = held.injected() {
-            let consumed = injected.with_valid(false).into_bits();
-            vmcb12.write(
-                window,
-                offset_of!(ControlArea, event_injection),
-                &consumed.to_le_bytes(),
-            )?;
+            to.set_event_injection(injected.with_valid(false));
         }
-        let mut decoded = [0; DECODE_FIELDS];
-        decoded[..size_of::<u64>()].copy_from_slice(&exit.next_rip.to_le_bytes());
-        decoded[size_of::<u64>()] = exit.fetched.0;
-        decoded[size_of::<u64>() + 1..].copy_from_slice(&exit.fetched.1);
-        vmcb12.write(window, offset_of!(ControlArea, next_rip), &decoded)
+        to.set_next_rip(exit.next_rip);
+        to.set_fetched_bytes(exit.fetched.0);
+        to.set_instruction_bytes(exit.fetched.1);
+        Ok(())
     }
 
     /// Gives the guest back the processor as its `VMRUN` completing leaves
@@ -273,39 +252,12 @@ impl Nested {
     }
 }
 
-/// Where in a control block its state-save area starts.
-const SAVE: usize = offset_of!(Vmcb, save);
-
 /// How many instruction bytes a control block has room for.
 const INSTRUCTION_BYTES: usize = 15;
-
-/// Bytes of the four exit fields: the code, both information fields and the
-/// interrupted event.
-const EXIT_FIELDS: usize =
-    offset_of!(ControlArea, nested_paging) - offset_of!(ControlArea, exit_code);
-
-/// Bytes of the next instruction's address, the fetched-byte count and the
-/// fetched bytes.
-const DECODE_FIELDS: usize =
-    offset_of!(ControlArea, avic_backing_page) - offset_of!(ControlArea, next_rip);
 
 /// The extended feature register's enable bit for the extension.
 const SVME: u64 = EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits();
 
-/// The interrupt state's shadow bit.
-const SHADOW: u64 = 1;
-
 /// The debug control register with every breakpoint disabled, which is what
 /// an exit leaves a hypervisor with.
 pub(crate) const BREAKPOINTS_DISABLED: u64 = 0x400;
-
-const _: () = assert!(
-    EXIT_FIELDS == 4 * size_of::<u64>()
-        && DECODE_FIELDS == size_of::<u64>() + 1 + INSTRUCTION_BYTES,
-    "the exit fields and the decode fields each lie in one run",
-);
-const _: () = assert!(
-    offset_of!(SaveArea, rip) - offset_of!(SaveArea, cr4) == 6 * size_of::<u64>()
-        && offset_of!(SaveArea, rax) - offset_of!(SaveArea, rsp) == 4 * size_of::<u64>(),
-    "the registers written back in one run lie in one run",
-);
