@@ -132,6 +132,9 @@ impl Nested {
             // for it again once the request is back in the block.
             Routed::Decide(ExitCode::VINTR) if held.window() => Answer::Window,
             Routed::Decide(code) if reflects(code) => return Ok(Owed::Guest),
+            // The return this hypervisor intercepted, which it has let
+            // through once and goes on to execute.
+            Routed::Decide(ExitCode::IRET) if held.nmi_blocked() => Answer::Nothing,
             Routed::Decide(CR8_READ) => Answer::TaskPriority { write: false },
             Routed::Decide(CR8_WRITE) => Answer::TaskPriority { write: true },
             Routed::Decide(ExitCode::HLT) => Answer::Halt,

@@ -101,6 +101,9 @@ pub struct Slot {
     /// Which of the guest's own events end its guest's run rather than going
     /// into its guest.
     intercepted: Intercepted,
+    /// Where the guest's guest stands with a non-maskable interrupt this
+    /// hypervisor delivered into it.
+    nmi: NmiBlocking,
     /// Where the guest's register permission map was at the entry, which an
     /// access its guest made is judged against.
     msrpm12: PhysAddr,
@@ -111,6 +114,19 @@ pub struct Slot {
     /// with nested paging of its own: a guest moving its guest to another
     /// one is flushing that guest's translations.
     asid12: Option<u32>,
+}
+
+/// Where a guest's guest stands with a non-maskable interrupt this hypervisor
+/// delivered into it, which blocks any other until its handler returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NmiBlocking {
+    /// Not inside such a handler.
+    Open,
+    /// Inside one, its return not yet seen.
+    Blocked,
+    /// Inside one, its return intercepted at this instruction pointer and let
+    /// through, until an exit elsewhere proves it executed.
+    Returning(u64),
 }
 
 /// The permission maps a guest's guest runs with.
@@ -162,6 +178,7 @@ impl Slots {
             window: false,
             gate: Gate::Closed,
             intercepted: Intercepted::empty(),
+            nmi: NmiBlocking::Open,
             msrpm12: PhysAddr::zero(),
             paging: None,
             asid12: None,
@@ -237,9 +254,14 @@ impl Slots {
 impl Slot {
     /// Forgets the block of the guest's the slot was built from, and lets go
     /// of the tree it held.
+    ///
+    /// A non-maskable interrupt's blocking goes with the block: it was the
+    /// guest's guest's that ran in it, and outlives that guest's runs only for
+    /// as long as the guest goes on entering the same guest.
     fn empty(&mut self, vcpu: &mut Vcpu, partition: &Partition) {
         self.vmcb12 = None;
         self.asid12 = None;
+        self.unblock_nmi();
         if let (Some(paging), Some(composing)) = (self.paging.take(), partition.composing()) {
             composing.release(paging.root);
         }
@@ -399,6 +421,40 @@ impl Slot {
     #[must_use]
     pub const fn intercepted(&self) -> Intercepted {
         self.intercepted
+    }
+
+    /// Whether the guest's guest is inside the handler of a non-maskable
+    /// interrupt this hypervisor delivered into it.
+    #[must_use]
+    pub const fn nmi_blocked(&self) -> bool {
+        !matches!(self.nmi, NmiBlocking::Open)
+    }
+
+    /// Records that this hypervisor delivered one, whose handler's return is
+    /// to be watched for afresh.
+    pub const fn block_nmi(&mut self) {
+        self.nmi = NmiBlocking::Blocked;
+    }
+
+    /// Records that the handler's return executed, or that the guest's guest
+    /// whose handler it was is gone.
+    pub const fn unblock_nmi(&mut self) {
+        self.nmi = NmiBlocking::Open;
+    }
+
+    /// Where the guest's guest was when its return from the handler was
+    /// intercepted, if it has been and has not been proved executed.
+    #[must_use]
+    pub const fn iret_awaiting(&self) -> Option<u64> {
+        match self.nmi {
+            NmiBlocking::Returning(rip) => Some(rip),
+            NmiBlocking::Open | NmiBlocking::Blocked => None,
+        }
+    }
+
+    /// Records that the return at `rip` was intercepted and let through.
+    pub const fn await_iret(&mut self, rip: u64) {
+        self.nmi = NmiBlocking::Returning(rip);
     }
 
     /// Where the guest's register permission map was at the entry.

@@ -70,6 +70,7 @@ pub(crate) fn exit(
     // First, as for any exit: a change to the guest's memory waits for every
     // processor inside the guest at any level, and this one has left.
     guest.partition.after_exit();
+    nested.exiting(vcpu, slot);
     let code = vcpu.control().exit_code;
     let routed = nested.route(slot, code);
     match answer(nested, slot, vcpu, &mut guest, code, routed) {

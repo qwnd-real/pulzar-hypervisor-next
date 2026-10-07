@@ -22,7 +22,7 @@
 use core::fmt;
 
 use processor::SvmFeatures;
-use svm::{ControlArea, SaveArea, intercept::Intercepts1};
+use svm::{ControlArea, SaveArea};
 use vcpu::{Invalid, Limits};
 use x86_64::{
     PhysAddr,
@@ -56,10 +56,6 @@ pub enum Refusal {
     /// The block asks for nested paging for its guest, and the guest was not
     /// told of it: nothing composes tables for its guests.
     NestedPaging,
-    /// The block does not intercept non-maskable interrupts, so one of the
-    /// guest's own arriving while its guest runs would have to be delivered
-    /// into that guest, which is not carried out.
-    NmisUnintercepted,
     /// The block breaks one of the processor's own rules.
     Invalid(Invalid),
 }
@@ -76,9 +72,6 @@ impl fmt::Display for Refusal {
                 f.write_str("the control block enables nested paging with the guest's paging off")
             }
             Self::NestedPaging => f.write_str("the control block enables nested paging"),
-            Self::NmisUnintercepted => {
-                f.write_str("the control block does not intercept non-maskable interrupts")
-            }
             Self::Invalid(invalid) => invalid.fmt(f),
         }
     }
@@ -134,9 +127,6 @@ pub fn validate(
 pub fn supported(control: &ControlArea, features: SvmFeatures) -> Result<(), Refusal> {
     if control.nested_paging.enabled() && !features.contains(SvmFeatures::NESTED_PAGING) {
         return Err(Refusal::NestedPaging);
-    }
-    if !control.intercept_1.contains(Intercepts1::NMI) {
-        return Err(Refusal::NmisUnintercepted);
     }
     Ok(())
 }
@@ -338,16 +328,11 @@ mod tests {
         );
 
         let mut unintercepted = vmcb;
-        unintercepted.control.intercept_1.remove(Intercepts1::NMI);
-        assert_eq!(
-            supported(&unintercepted.control, told),
-            Err(Refusal::NmisUnintercepted)
-        );
-        unintercepted.control.intercept_1 = vmcb.control.intercept_1 - Intercepts1::INTR;
+        unintercepted.control.intercept_1 -= Intercepts1::INTR | Intercepts1::NMI;
         assert_eq!(
             supported(&unintercepted.control, told),
             Ok(()),
-            "interrupts are delivered into the guest's guest"
+            "interrupts and non-maskable interrupts are delivered into the guest's guest"
         );
     }
 

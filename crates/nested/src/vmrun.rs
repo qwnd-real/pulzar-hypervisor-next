@@ -8,10 +8,8 @@
 //! holds it, and that block is what the processor enters next.
 //!
 //! A block that breaks one gets `VMEXIT_INVALID`, which no guest's guest is
-//! entered for — and so does one that asks for what is not carried out for a
-//! guest's guest: the guest's own non-maskable interrupts delivered into its
-//! guest rather than ending its run, or nested paging of the guest's where the
-//! guest was not told of it.
+//! entered for — and so does one that asks for nested paging of the guest's
+//! where the guest was not told of it, which nothing composes tables for.
 //!
 //! Nested paging of the guest's for its guest runs the guest's guest on the
 //! tables composed for it ([`crate::tree`]), and its nested page faults are
@@ -234,6 +232,9 @@ impl Nested {
             gate,
             Intercepted::of(accepted.control.intercept_1),
         );
+        // The guest's intercepts were composed afresh, without the return
+        // this hypervisor may still be waiting for from the guest's guest.
+        self.watch_iret(vcpu, slot);
         // Spent: the guest has run since its guest last exited to it.
         let own = vcpu.primary_control_mut();
         own.erap_control = own.erap_control.difference(ErapControl::CLEAR_RAP);
