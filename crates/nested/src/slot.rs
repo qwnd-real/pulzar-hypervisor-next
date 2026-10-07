@@ -839,7 +839,10 @@ impl Vmcb12 {
         {
             return Err(NestedError::OutsideBlock { offset, bytes });
         }
-        Ok(self.host + offset as u64)
+        // Inside the block's own page of physical memory, which no width cuts
+        // through: the address arithmetic can neither overflow nor leave the
+        // width, and is left without the panic it would otherwise carry.
+        Ok(PhysAddr::new_truncate(self.host.as_u64() + offset as u64))
     }
 }
 
