@@ -121,8 +121,8 @@ pub use crate::{
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
-            committed, held_task_priority, nominate, observe_task_priority, raise_nmi, set_away,
-            set_held_task_priority, take_nmi, task_priority,
+            committed, held_task_priority, news, nominate, observe_task_priority, raise_nmi,
+            set_away, set_held_task_priority, take_nmi, task_priority,
         },
         install::install,
         ownership::{Joining, bring_up_finished, claim_processor},

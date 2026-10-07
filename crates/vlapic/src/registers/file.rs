@@ -79,6 +79,7 @@ impl Vlapic {
             epoch: AtomicU64::new(0),
             startup: Startup::new(Phase::Running),
             away: AtomicBool::new(false),
+            news: AtomicU32::new(0),
             nmi: AtomicU8::new(0),
             owned: AtomicBool::new(false),
             avic_inhibited: AtomicBool::new(false),

@@ -45,6 +45,29 @@ pub fn nominate() -> Result<Nomination, VlapicError> {
     current().map(Vlapic::nominate)
 }
 
+/// How many times something has happened that may have given this processor's
+/// controller an interrupt its guest would take where it had none: a request
+/// accepted from anywhere, a request the hardware put in its backing page, or
+/// one of its registers written on its guest's behalf.
+///
+/// What lets this processor skip a [`nominate`] it already made: one that found
+/// nothing deliverable while this read some value finds nothing again while
+/// this still reads it — so long as the guest has not run in between, because
+/// a running guest moves its own task priority and retires its own interrupts
+/// without this hearing of it, and a running guest under the acceleration is
+/// handed requests by the hardware directly.
+///
+/// The load half of the same handshake [`nominate`]'s scan takes part in: read
+/// after [`set_away`] has said this processor stopped looking, a request this
+/// misses is one whose sender sees it away and interrupts it.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`].
+pub fn news() -> Result<u32, VlapicError> {
+    current().map(Vlapic::news)
+}
+
 /// Records that the guest really has been given `vector`, moving it from
 /// requested to in service.
 ///
@@ -194,6 +217,7 @@ pub fn held_task_priority(accelerated: bool) -> Result<Priority, VlapicError> {
 /// As [`crate::read_msr`].
 pub fn set_held_task_priority(accelerated: bool, class: u8) -> Result<(), VlapicError> {
     let vlapic = current()?;
+    vlapic.heard();
     vlapic.observe_task_priority(class);
     match TaskPriority::owner(accelerated) {
         TaskPriority::Backing => {

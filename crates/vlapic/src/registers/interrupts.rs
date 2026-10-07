@@ -100,14 +100,31 @@ impl Vlapic {
             };
             let coalesced = self.request.set(vector);
             if self.epoch.load(Ordering::SeqCst) == epoch {
+                // A request already there was counted when it was made.
                 return if coalesced {
                     Accepted::Coalesced
                 } else {
+                    self.heard();
                     Accepted::Requested
                 };
             }
         }
         Accepted::Resetting
+    }
+
+    /// Counts something that may have given this controller an interrupt its
+    /// guest would take where it had none — see [`Vlapic::news`].
+    pub(crate) fn heard(&self) {
+        self.news.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many times something has happened that may have given this
+    /// controller an interrupt its guest would take where it had none.
+    ///
+    /// Sequentially consistent, as the load half of the handshake the count
+    /// takes part in.
+    pub(crate) fn news(&self) -> u32 {
+        self.news.load(Ordering::SeqCst)
     }
 
     /// What this controller has for its guest, left where it is.

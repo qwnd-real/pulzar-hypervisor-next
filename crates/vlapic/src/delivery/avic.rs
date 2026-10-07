@@ -516,6 +516,9 @@ const fn owed(sender: bool, owned: bool, running: bool) -> bool {
 /// Nothing is re-examined here. The two are counted apart because which
 /// authority is holding the interrupt decides where the target finds it.
 fn kick(from: &Vlapic, target: &Vlapic) {
+    // The hardware put the request in the target's page, where nothing counted
+    // it.
+    target.heard();
     doorbell::interrupt(from, target);
     // Counted against the sender, in the sender's own controller, because this
     // is the sender's path: the target is parked and is not executing anything
@@ -590,7 +593,9 @@ pub(crate) fn arrive(
         }
     };
     let requested = activation::request(vector, trigger)?;
-    if !requested {
+    if requested {
+        vlapic.heard();
+    } else {
         trace!(
             "vlapic: {vector} coalesced into {}'s backing page",
             vlapic.index()

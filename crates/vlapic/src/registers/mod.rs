@@ -136,6 +136,20 @@ pub(crate) struct Vlapic {
     epoch: AtomicU64,
     startup: Startup,
     away: AtomicBool,
+    /// How many times something has happened that may have given this
+    /// controller an interrupt its guest would take where it had none:
+    /// a request accepted, a request the hardware put in the backing page
+    /// and woke the owner for, or a register written.
+    ///
+    /// What lets the owner skip a look at the register file that a previous
+    /// look already answered with nothing: while this reads what it read
+    /// then, and the guest has not run since, nothing has arrived and nothing
+    /// that holds an interrupt back has moved. Advanced after whatever it
+    /// counts and before the sender reads [`Vlapic::away`], sequentially
+    /// consistent on both sides, so the owner that misses an advance is one
+    /// the sender sees away and interrupts — the handshake the request
+    /// register itself takes part in.
+    news: AtomicU32,
     nmi: AtomicU8,
     owned: AtomicBool,
     /// Whether this controller has been demoted back to software delivery by

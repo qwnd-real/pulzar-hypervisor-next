@@ -104,6 +104,10 @@ pub(crate) fn read(vlapic: &Vlapic, register: Register) -> u32 {
 /// sending an interrupt, reprogramming real hardware — so that the faces above
 /// can report it without knowing what any register means.
 pub(crate) fn write(vlapic: &Vlapic, register: Register, value: u32) -> Written {
+    // Any write may let through an interrupt something held back — the task
+    // priority lowered, one in service retired, the controller enabled — and
+    // what counts that is cheaper than telling which writes can.
+    vlapic.heard();
     match register {
         Register::TASK_PRIORITY => {
             vlapic.set_task_priority(value);
