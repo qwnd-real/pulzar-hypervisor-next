@@ -30,7 +30,9 @@
 //! its guest to another address-space identifier — a flush by another name,
 //! and the one some hypervisors use — and an `INVLPGA`, which names a linear
 //! address and so cannot name the guest's tables, but is taken as one all the
-//! same. At each, the guest's pages composed tables were derived from before
+//! same. At each, the guest's pages that are unsynced — written too often to
+//! watch, or past what watching can afford — have what was composed from them
+//! compared against them, the pages composed tables were derived from before
 //! every processor writing them faulted are settled, and a tree in which
 //! something could not be watched is emptied: so no edit of the guest's
 //! survives one in a composed table that does not follow it.
@@ -239,9 +241,10 @@ impl Nested {
 }
 
 /// Answers a flush point of the guest's for the tree `root`: every page of
-/// the guest's composed tables were derived from before watching it was in
-/// force everywhere is settled, and the tree is emptied where something it
-/// was composed from could not be watched.
+/// the guest's that is unsynced has what was composed from it compared against
+/// it, every page composed tables were derived from before watching it was in
+/// force everywhere is settled, and the tree is emptied where something it was
+/// composed from could not be watched.
 ///
 /// # Errors
 ///
@@ -251,6 +254,7 @@ impl Nested {
 /// processor still holding a writable translation made unseen.
 fn flush_point(partition: &Partition, root: RootRef) -> Result<(), NestedError> {
     let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
+    composing.sync(compose::keeps);
     composing.settle_pending(compose::keeps)?;
     composing.flush(root);
     Ok(())
