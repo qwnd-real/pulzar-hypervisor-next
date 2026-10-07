@@ -710,6 +710,18 @@ impl Composing<'_> {
         Ok(self.composer.settle_pending(self.npt, judge)?)
     }
 
+    /// Compares every composed entry derived from a page of the guest's that
+    /// is unsynced against what the page says now, at a point at which the
+    /// guest is entitled to see its edits: `judge` decides for each leaf
+    /// whether it is kept, and a page whose entries were all kept is watched
+    /// again.
+    ///
+    /// `judge` is asked with the composer's locks held, and must ask nothing
+    /// of the composer itself.
+    pub fn sync(&self, judge: impl FnMut(Shadowed) -> bool) {
+        self.composer.sync(self.npt, judge);
+    }
+
     /// Answers a point at which the guest is entitled to see its edits to
     /// the tables the tree `root` is composed from: the tree is emptied where
     /// something of them could not be watched.
