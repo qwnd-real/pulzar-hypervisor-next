@@ -208,6 +208,9 @@ pub struct NestedCounts {
     pub page_faults: u64,
     /// Exits reporting any other code above them.
     pub others: u64,
+    /// Entries of the guest's guest with an interrupt of the guest's owed and
+    /// nothing armed to deliver it, which should never happen.
+    pub unarmed: u64,
 }
 
 impl Wire for NestedCounts {}
@@ -336,7 +339,7 @@ const _: () = assert!(
         && size_of::<NestedGuest>() == 40
         && size_of::<NestedSlot>() == 104
         && size_of::<NestedBlock>() == 80
-        && size_of::<NestedCounts>() == 104,
+        && size_of::<NestedCounts>() == 112,
     "a section of the nested dump has changed size, so its fields no longer pack without padding",
 );
 

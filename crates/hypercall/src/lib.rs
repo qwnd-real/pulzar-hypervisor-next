@@ -88,7 +88,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 4;
+pub const VERSION: u16 = 5;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;

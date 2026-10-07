@@ -762,6 +762,7 @@ fn nested_counts(counts: &nested::census::Counts) -> NestedCounts {
         flush_points: counts.flush_points,
         page_faults: counts.page_faults,
         others: counts.others,
+        unarmed: counts.unarmed,
     }
 }
 

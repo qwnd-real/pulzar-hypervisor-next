@@ -320,6 +320,7 @@ fn nested_counts(section: &NestedCounts) {
         ("flush points", section.flush_points),
         ("nested page faults", section.page_faults),
         ("other codes", section.others),
+        ("entries owed and unarmed", section.unarmed),
     ] {
         row(name, &count.to_string());
     }
