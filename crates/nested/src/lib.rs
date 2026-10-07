@@ -305,7 +305,8 @@ impl Nested {
     }
 
     /// The permission maps the guest's guest whose block has `control` runs
-    /// with in `slot`, built afresh.
+    /// with in `slot`: those the slot last built where nothing they were built
+    /// from has changed, and built afresh otherwise.
     ///
     /// # Errors
     ///
