@@ -448,11 +448,10 @@ impl Partition {
     /// stricter.
     ///
     /// Narrower than [`Partition::epoch`], which also moves for barriers that
-    /// change no meaning — those that make watching a page's writes take
-    /// effect everywhere, and those that free what the tables gave up. What
-    /// was found out about an address while this read some value still holds
-    /// for as long as it reads that value, against every change that could
-    /// have made it false.
+    /// change no meaning — those that free what the tables gave up. What was
+    /// found out about an address while this read some value still holds for
+    /// as long as it reads that value, against every change that could have
+    /// made it false.
     #[must_use]
     pub fn tightened(&self) -> u64 {
         self.npt.tightened()
