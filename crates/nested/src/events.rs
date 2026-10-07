@@ -571,7 +571,7 @@ impl Nested {
             }
         }
         let gate = held.gate();
-        if gate == Gate::Closed || !interrupt_owed(vcpu) {
+        if gate == Gate::Closed || !self.interrupt_owed(vcpu) {
             return if waiting {
                 Decision::Window
             } else {
@@ -591,6 +591,28 @@ impl Nested {
         } else {
             Decision::Window
         }
+    }
+
+    /// Whether the guest's controller has a maskable interrupt the guest would
+    /// take now, asked of the controller only where something may have given
+    /// it one since it last answered no.
+    ///
+    /// An entry of the guest's guest after an exit this hypervisor answered is
+    /// the most frequent entry there is, and almost always finds nothing owed;
+    /// one load answers it then, where the look it replaces scans two banks of
+    /// the controller and, under the acceleration, the backing page.
+    fn interrupt_owed(&self, vcpu: &Vcpu) -> bool {
+        // Before the look, so that whatever arrives during it moves this past
+        // what the look answered.
+        let news = vlapic::news().ok();
+        if news.is_some() && news == self.quiet.get() {
+            return false;
+        }
+        let owed = interrupt_owed(vcpu);
+        if !owed {
+            self.quiet.set(news);
+        }
+        owed
     }
 
     /// Intercepts the return of the guest's guest in `slot` from a

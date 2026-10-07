@@ -306,6 +306,9 @@ impl Nested {
             next_rip,
             stepped: RFlags::from_bits_retain(guest_rflags).contains(RFlags::TRAP_FLAG),
         };
+        // The guest ran up to its `VMRUN`, which may have changed what its
+        // controller holds back without anything counting it.
+        self.quiet.set(None);
         self.level = Level::Inner(slot);
         Ok(())
     }

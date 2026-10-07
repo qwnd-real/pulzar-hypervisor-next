@@ -70,6 +70,8 @@ pub mod validate;
 pub mod virtual_svm;
 mod vmrun;
 
+use core::cell::Cell;
+
 use emulate::EmulateError;
 use memory::{MemoryError, NestedTables, Remembered};
 use paging::{DirectMap, Frames, PagingError};
@@ -128,6 +130,14 @@ pub struct Nested {
     /// What this processor found to be ordinary memory of the guest's while
     /// walking the nested tables the guest keeps for its guests.
     remembered: Remembered,
+    /// What [`vlapic::news`] read when the guest's controller last had no
+    /// interrupt the guest would take, while the guest's guest ran: the same
+    /// answer for as long as it reads the same. Forgotten whenever the guest
+    /// runs, which changes what its controller holds back without a word.
+    ///
+    /// A cell, because the question is asked by the decisions about the
+    /// guest's guest's entries, which only read everything else.
+    quiet: Cell<Option<u32>>,
 }
 
 /// What a guest's `VMRUN` leaves to be restored when it ends that its own
@@ -229,6 +239,7 @@ impl Nested {
             init_held: false,
             census: NestedCensus::new(),
             remembered: Remembered::new(),
+            quiet: Cell::new(None),
         })
     }
 
@@ -382,6 +393,7 @@ impl Nested {
         self.svm.reset();
         self.init_held = false;
         self.host.stepped = false;
+        self.quiet.set(None);
         self.set_gif(vcpu, true);
         self.intercept(vcpu);
         Ok(())
