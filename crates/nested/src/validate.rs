@@ -22,7 +22,7 @@
 use core::fmt;
 
 use processor::SvmFeatures;
-use svm::{ControlArea, SaveArea};
+use svm::{CleanBits, ControlArea, SaveArea};
 use vcpu::{Invalid, Limits};
 use x86_64::{
     PhysAddr,
@@ -83,9 +83,21 @@ impl From<Invalid> for Refusal {
     }
 }
 
+/// The groups of registers a rule is about on its own: the control, debug and
+/// feature registers, the segments whose attributes decide the mode, and the
+/// supervisor shadow-stack controls.
+pub const RULED: CleanBits = CleanBits::CONTROL_REGISTERS
+    .union(CleanBits::DEBUG_REGISTERS)
+    .union(CleanBits::SEGMENTS)
+    .union(CleanBits::CONTROL_FLOW);
+
 /// The first rule the control block with `control` and `save` breaks, judged
 /// against `limits` for a guest that was told of `features` and runs with
 /// paging on where `paging` says so.
+///
+/// The rules about the registers alone are judged where `registers` says so,
+/// and otherwise taken as kept: by registers out of a block judged before, or
+/// left by the processor at its guest's exit.
 ///
 /// # Errors
 ///
@@ -96,6 +108,7 @@ pub fn validate(
     paging: bool,
     features: SvmFeatures,
     limits: Limits,
+    registers: bool,
 ) -> Result<(), Refusal> {
     let encryption = control.nested_paging;
     if encryption.encrypted_memory() {
@@ -110,7 +123,13 @@ pub fn validate(
     if control.nested_paging.enabled() && !paging {
         return Err(Refusal::NestedPagingUnpaged);
     }
-    match vcpu::check(&masked(control, features), save, limits) {
+    let control = masked(control, features);
+    let invalid = if registers {
+        vcpu::check(&control, save, limits)
+    } else {
+        vcpu::controls(&control, save, limits)
+    };
+    match invalid {
         Some(invalid) => Err(invalid.into()),
         None => Ok(()),
     }
@@ -229,6 +248,7 @@ mod tests {
             true,
             SvmFeatures::empty(),
             LIMITS,
+            true,
         )
     }
 
@@ -251,6 +271,49 @@ mod tests {
         let mut vmcb = valid();
         vmcb.save.cr4 |= FRED;
         assert_eq!(verdict(&vmcb), Err(Refusal::Fred));
+        assert_eq!(
+            validate(
+                &vmcb.control,
+                &vmcb.save,
+                true,
+                SvmFeatures::empty(),
+                LIMITS,
+                false,
+            ),
+            Err(Refusal::Fred),
+            "even in registers judged before, for state this hypervisor does not carry"
+        );
+    }
+
+    #[test]
+    fn registers_judged_before_are_not_judged_again() {
+        let mut vmcb = valid();
+        vmcb.save.cr3 = 1 << 52;
+        assert!(matches!(verdict(&vmcb), Err(Refusal::Invalid(_))));
+        assert_eq!(
+            validate(
+                &vmcb.control,
+                &vmcb.save,
+                true,
+                SvmFeatures::empty(),
+                LIMITS,
+                false,
+            ),
+            Ok(())
+        );
+        vmcb.control.asid = 0;
+        assert_eq!(
+            validate(
+                &vmcb.control,
+                &vmcb.save,
+                true,
+                SvmFeatures::empty(),
+                LIMITS,
+                false,
+            ),
+            Err(Refusal::Invalid(Invalid::AsidZero)),
+            "and everything else is"
+        );
     }
 
     #[test]
@@ -265,7 +328,8 @@ mod tests {
                 &vmcb.save,
                 false,
                 SvmFeatures::empty(),
-                LIMITS
+                LIMITS,
+                true,
             ),
             Err(Refusal::NestedPagingUnpaged)
         );
@@ -283,13 +347,27 @@ mod tests {
             .with_virtual_gif_enable(true);
         assert_eq!(verdict(&vmcb), Ok(()));
         assert_eq!(
-            validate(&vmcb.control, &vmcb.save, true, SvmFeatures::VNMI, LIMITS),
+            validate(
+                &vmcb.control,
+                &vmcb.save,
+                true,
+                SvmFeatures::VNMI,
+                LIMITS,
+                true
+            ),
             Err(Refusal::Invalid(Invalid::VirtualNmiUnintercepted)),
             "told of virtual NMIs, the guest is held to their rule"
         );
         vmcb.control.intercept_1 |= Intercepts1::NMI;
         assert_eq!(
-            validate(&vmcb.control, &vmcb.save, true, SvmFeatures::VNMI, LIMITS),
+            validate(
+                &vmcb.control,
+                &vmcb.save,
+                true,
+                SvmFeatures::VNMI,
+                LIMITS,
+                true
+            ),
             Ok(())
         );
     }
