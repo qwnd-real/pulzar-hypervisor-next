@@ -19,7 +19,7 @@ use x86_64::PhysAddr;
 
 use crate::{
     Access, MemoryError, Physical, Written, as_u64, as_usize, discarded_after, reachable,
-    walk::nested::{NestedTables, Remembered, Walked, walk_nested},
+    walk::nested::{NestedAccess, NestedTables, Remembered, Walked, walk_nested},
 };
 
 /// What a guest calls its physical memory, however this hypervisor reaches
@@ -153,7 +153,9 @@ impl<'a> Composed<'a> {
     /// Where the guest's guest's physical address `l2` is in the guest's
     /// memory, and how many bytes from there the same leaf of the guest's
     /// tables goes on describing — for `access`, recorded where `update`
-    /// says so.
+    /// says so, and judged as a user's: what this view reads and writes is
+    /// the guest's guest's data, whose privilege the guest's tables do not
+    /// tell apart even under the guest-mode execute trap.
     ///
     /// # Errors
     ///
@@ -172,7 +174,10 @@ impl<'a> Composed<'a> {
             &mut Remembered::new(),
             self.tables,
             l2.as_u64(),
-            access,
+            NestedAccess {
+                access,
+                supervisor: false,
+            },
             update,
             &mut chain,
         )?;

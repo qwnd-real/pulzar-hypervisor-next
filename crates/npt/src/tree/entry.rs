@@ -11,7 +11,12 @@
 //!
 //! **Present and user-accessible on every entry, leaf and table alike.** A
 //! guest's own page-table walk is a *user* access at the nested level, so a
-//! table that is not user-accessible turns every such walk into a fault.
+//! table that is not user-accessible turns every such walk into a fault. The
+//! one exception is a leaf of a tree composed for a guest's guest that runs
+//! with the guest-mode execute trap, which changes what the bit means: there
+//! an entry marked supervisor permits every access, and one marked user
+//! denies the guest's guest's supervisor code execution — so such a leaf
+//! carries what the guest's own tables say, and nothing else does.
 //!
 //! **Write-back for everything the guest's own memory is described with**,
 //! which is the absence of all three type bits rather than a bit of its own.
@@ -94,6 +99,22 @@ pub(crate) enum Entry {
         /// The nested memory type.
         memory: PatIndex,
     },
+    /// A run of the machine's memory beginning at `frame`, as much of it as
+    /// one entry of `level` describes, permitting `access`, of the memory type
+    /// the page attribute table's entry `memory` names — and marked
+    /// supervisor: a leaf of a tree composed for a guest's guest running with
+    /// the guest-mode execute trap, whose supervisor code may execute from it.
+    /// Under no other tree does such a leaf permit anything at all.
+    Supervisor {
+        /// The level the entry sits at.
+        level: Level,
+        /// Where the run really is.
+        frame: PhysAddr,
+        /// What the guest's guest may do there.
+        access: Access,
+        /// The nested memory type.
+        memory: PatIndex,
+    },
 }
 
 /// The quadword the processor's page walker reads for one entry.
@@ -121,6 +142,17 @@ pub(crate) const fn encode(entry: Entry) -> u64 {
             Some(access) => leaf_quadword(permissions(access), level, frame.as_u64(), memory),
             None => 0,
         },
+        Entry::Supervisor {
+            level,
+            frame,
+            access,
+            memory,
+        } => leaf_quadword(
+            permissions(access).difference(PageTableFlags::USER_ACCESSIBLE),
+            level,
+            frame.as_u64(),
+            memory,
+        ),
     }
 }
 
@@ -169,6 +201,12 @@ pub(crate) const fn memory(value: u64, level: Level) -> PatIndex {
 /// Whether a guest may execute from what a leaf describes.
 pub(crate) const fn executable(value: u64) -> bool {
     value & PageTableFlags::NO_EXECUTE.bits() == 0
+}
+
+/// Whether the entry marks what it describes user, which every entry does but
+/// a [`Entry::Supervisor`] leaf.
+pub(crate) const fn user(value: u64) -> bool {
+    value & PageTableFlags::USER_ACCESSIBLE.bits() != 0
 }
 
 /// Whether the entry describes a page whose writes are watched.
@@ -541,6 +579,22 @@ const _: () = assert!(
     "the bit saying an entry describes memory belongs to every leaf above the \
      page table and to no entry in one, where an entry describes memory without \
      it",
+);
+const _: () = assert!(
+    encode(Entry::Supervisor {
+        level: Level::Directory,
+        frame: SOMEWHERE,
+        access: Access::all(),
+        memory: PatIndex::WRITE_BACK,
+    }) == leaf_of(OPEN, Level::Directory) & !PageTableFlags::USER_ACCESSIBLE.bits()
+        && !user(encode(Entry::Supervisor {
+            level: Level::Page,
+            frame: SOMEWHERE,
+            access: Access::empty(),
+            memory: PatIndex::WRITE_BACK,
+        })),
+    "a leaf marked supervisor must say exactly what the same leaf of the machine's \
+     memory says, but for the mark",
 );
 const _: () = assert!(
     ADDRESS.trailing_zeros() == Level::Page.span().trailing_zeros()

@@ -184,6 +184,9 @@ pub fn mask(control: &mut ControlArea, features: SvmFeatures) {
         interrupts = interrupts.with_virtual_gif_enable(false);
     }
     control.interrupt_control = interrupts;
+    if !features.contains(SvmFeatures::GUEST_MODE_EXECUTE_TRAP) {
+        control.nested_paging = control.nested_paging.with_guest_mode_execute_trap(false);
+    }
 }
 
 /// `CR4`'s flexible return and event delivery bit.

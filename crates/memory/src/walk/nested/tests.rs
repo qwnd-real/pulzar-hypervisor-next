@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, vec::Vec};
 use npt::nested::NptFormat;
 use x86_64::PhysAddr;
 
-use super::{Entries, NestedLeaf, NestedTables, Recording, Replaced, Walked, walk};
+use super::{Entries, NestedAccess, NestedLeaf, NestedTables, Recording, Replaced, Walked, walk};
 use crate::{Access, MemoryError};
 
 /// Present, writable and user-accessible.
@@ -26,6 +26,16 @@ const NO_EXECUTE: u64 = 1 << 63;
 const TARGET: u64 = 0x4000_0000;
 /// The guest's guest's physical address every walk here is for.
 const L2: u64 = 0x1234_5678;
+/// What marks an entry user.
+const USER: u64 = 0b100;
+
+/// `access`, made at the user privilege.
+const fn user(access: Access) -> NestedAccess {
+    NestedAccess {
+        access,
+        supervisor: false,
+    }
+}
 
 /// The guest's memory as a map of entries, with pages the guest may not write
 /// and one write of the guest's to land in the middle of a walk.
@@ -128,6 +138,7 @@ impl Fixture {
                 nxe: true,
                 physical_bits: 48,
                 gib_pages: true,
+                gmet: false,
             },
             addresses,
         }
@@ -150,6 +161,12 @@ impl Fixture {
     /// Walks for `access`, recording it where `update` says so, and answers
     /// what the walk read.
     fn walk(&self, access: Access, update: bool) -> (Walked, Vec<(u64, u64)>) {
+        self.walk_as(user(access), update)
+    }
+
+    /// Walks for `access` as [`Fixture::walk`] does, at whichever privilege
+    /// it says.
+    fn walk_as(&self, access: NestedAccess, update: bool) -> (Walked, Vec<(u64, u64)>) {
         let recording = Recording::new(&self.memory);
         let walked = walk(&recording, self.tables, L2, access, update).expect("a walk");
         let links = recording
@@ -196,6 +213,7 @@ fn every_format_and_leaf_size_translates_to_the_region_its_leaf_describes() {
                 base: PhysAddr::new(TARGET),
                 size,
                 access: npt::Access::all(),
+                user: true,
                 dirty: false,
                 memory: 0,
             }),
@@ -213,7 +231,7 @@ fn every_format_and_leaf_size_translates_to_the_region_its_leaf_describes() {
 fn the_chain_names_each_table_and_the_pointers_place_in_its_page() {
     let fixture = Fixture::new(NptFormat::Pae3, 3);
     let recording = Recording::new(&fixture.memory);
-    walk(&recording, fixture.tables, L2, Access::Read, false).expect("a walk");
+    walk(&recording, fixture.tables, L2, user(Access::Read), false).expect("a walk");
     let links = recording.links().collect::<Vec<_>>();
     assert_eq!(links.len(), 3);
     assert_eq!(links[0].page, PhysAddr::new(0x1000));
@@ -281,7 +299,7 @@ fn every_entry_must_permit_a_user_access() {
     for (format, levels, _) in every_shape() {
         for level in usize::from(format == NptFormat::Pae3)..levels {
             let fixture = Fixture::new(format, levels);
-            fixture.change(level, |entry| entry & !0b100);
+            fixture.change(level, |entry| entry & !USER);
             assert_eq!(
                 fixture.walk(Access::Read, true).0,
                 Walked::Refused {
@@ -297,6 +315,100 @@ fn every_entry_must_permit_a_user_access() {
             );
         }
     }
+}
+
+#[test]
+fn under_the_execute_trap_an_entry_marked_supervisor_permits_every_access() {
+    for (format, levels, _) in every_shape() {
+        for level in usize::from(format == NptFormat::Pae3)..levels {
+            let mut fixture = Fixture::new(format, levels);
+            fixture.tables.gmet = true;
+            fixture.change(level, |entry| entry & !USER);
+            for access in [Access::Read, Access::Write, Access::Execute] {
+                for supervisor in [false, true] {
+                    assert!(
+                        matches!(
+                            fixture.walk_as(NestedAccess { access, supervisor }, true).0,
+                            Walked::Leaf(NestedLeaf { user: false, .. })
+                        ),
+                        "{format:?} after {levels}, level {level}: {access:?},                          supervisor {supervisor}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn under_the_execute_trap_supervisor_code_executes_only_from_what_is_marked_supervisor() {
+    for (format, levels, _) in every_shape() {
+        let mut fixture = Fixture::new(format, levels);
+        fixture.tables.gmet = true;
+        let fetch = |supervisor| NestedAccess {
+            access: Access::Execute,
+            supervisor,
+        };
+        assert_eq!(
+            fixture.walk_as(fetch(true), true).0,
+            Walked::Refused {
+                present: true,
+                reserved: false
+            },
+            "{format:?} after {levels}"
+        );
+        assert!(matches!(
+            fixture.walk_as(fetch(false), true).0,
+            Walked::Leaf(NestedLeaf { user: true, .. })
+        ));
+        for access in [Access::Read, Access::Write] {
+            assert!(
+                matches!(
+                    fixture
+                        .walk_as(
+                            NestedAccess {
+                                access,
+                                supervisor: true
+                            },
+                            true
+                        )
+                        .0,
+                    Walked::Leaf(_)
+                ),
+                "a supervisor's {access:?} is not the trap's"
+            );
+        }
+        let leaf = levels - 1;
+        fixture.change(leaf, |entry| entry & !0b10);
+        assert_eq!(
+            fixture
+                .walk_as(
+                    NestedAccess {
+                        access: Access::Write,
+                        supervisor: true
+                    },
+                    true
+                )
+                .0,
+            Walked::Refused {
+                present: true,
+                reserved: false
+            },
+            "and a read-only entry still refuses a supervisor's write"
+        );
+    }
+}
+
+#[test]
+fn without_the_execute_trap_the_privilege_changes_nothing() {
+    let fixture = Fixture::new(NptFormat::Long4, 4);
+    let fetch = NestedAccess {
+        access: Access::Execute,
+        supervisor: true,
+    };
+    assert!(matches!(
+        fixture.walk_as(fetch, true).0,
+        Walked::Leaf(NestedLeaf { user: true, .. })
+    ));
 }
 
 #[test]
@@ -413,7 +525,7 @@ fn addresses_past_what_a_format_translates_are_beyond_it() {
         let fixture = Fixture::new(format, format.depth());
         let recording = Recording::new(&fixture.memory);
         assert_eq!(
-            walk(&recording, fixture.tables, beyond, Access::Read, true),
+            walk(&recording, fixture.tables, beyond, user(Access::Read), true),
             Ok(Walked::Beyond)
         );
     }

@@ -19,6 +19,8 @@ use x86_64::registers::{
     rflags::RFlags,
 };
 
+use crate::NestedTables;
+
 /// Bit of `CR0` that turns the guest's own page tables on.
 const PG: u64 = 1 << 31;
 /// Bit of `CR4` that widens a page table entry to eight bytes and adds a level.
@@ -31,8 +33,13 @@ const LA57: u64 = 1 << 12;
 /// having merely been told to enter it.
 const LMA: u64 = 1 << 10;
 
-/// The privilege of a user access, which every access at the nested level is.
+/// The privilege of a user access, which every access at the nested level is
+/// but under the guest-mode execute trap.
 const USER: u8 = 3;
+
+/// The privilege a walk under the guest-mode execute trap is made at, which
+/// no entry's user bit restricts.
+const SUPERVISOR: u8 = 0;
 
 /// How a guest translates its addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,21 +97,29 @@ impl Addressing {
         }
     }
 
-    /// How the processor translates through a guest's nested page tables of
-    /// `format` rooted at `root`: in the shape the guest's own paging mode
-    /// gives them, as a user access that the guest's write protection does
-    /// not concern, with no-execute where `nxe` says the guest enabled it and
-    /// nothing else of the guest's protection state.
+    /// How the processor translates through a guest's nested page tables
+    /// `tables`: in the shape the guest's own paging mode gives them, as a
+    /// user access that the guest's write protection does not concern, with
+    /// no-execute where the guest enabled it and nothing else of the guest's
+    /// protection state.
     ///
-    /// `physical_bits` and `gib_pages` are what the guest is shown of the
-    /// machine, which is what its entries are judged against.
-    pub(crate) const fn nested(
-        format: NptFormat,
-        root: u64,
-        nxe: bool,
-        physical_bits: u8,
-        gib_pages: bool,
-    ) -> Self {
+    /// Under the guest-mode execute trap the access is a supervisor's instead,
+    /// which every entry's user bit permits and a read-only entry still
+    /// refuses a write — with the protection from executing user pages
+    /// standing for the trap where `supervisor` says the guest's guest made
+    /// it at a supervisor privilege.
+    ///
+    /// The physical address width and 1 GiB pages are what the guest is shown
+    /// of the machine, which is what its entries are judged against.
+    pub(crate) const fn nested(tables: &NestedTables, supervisor: bool) -> Self {
+        let NestedTables {
+            format,
+            root,
+            nxe,
+            physical_bits,
+            gib_pages,
+            gmet,
+        } = *tables;
         let no_execute = if nxe {
             EferFlags::NO_EXECUTE_ENABLE.bits()
         } else {
@@ -118,15 +133,24 @@ impl Addressing {
             NptFormat::Long4 => (PAE, long),
             NptFormat::Long5 => (PAE | LA57, long),
         };
+        let (cr0, cr4, cpl) = match (gmet, supervisor) {
+            (false, _) => (0, cr4, USER),
+            (true, false) => (Cr0Flags::WRITE_PROTECT.bits(), cr4, SUPERVISOR),
+            (true, true) => (
+                Cr0Flags::WRITE_PROTECT.bits(),
+                cr4 | Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION.bits(),
+                SUPERVISOR,
+            ),
+        };
         Self {
-            cr0: PG | Cr0Flags::PROTECTED_MODE_ENABLE.bits(),
+            cr0: PG | Cr0Flags::PROTECTED_MODE_ENABLE.bits() | cr0,
             cr3: root,
             cr4,
             efer,
             bases: [0; 6],
             long: false,
             default_size: false,
-            cpl: USER,
+            cpl,
             rflags: 0,
             physical_bits,
             gib_pages,

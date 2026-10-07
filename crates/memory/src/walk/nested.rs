@@ -7,7 +7,11 @@
 //! tables:
 //!
 //! - every access is a user access, so every entry has to permit one, and the
-//!   guest's write protection does not come into it;
+//!   guest's write protection does not come into it — except under the
+//!   guest-mode execute trap, where an entry marked supervisor permits every
+//!   access and one marked user denies only the guest's guest's supervisor code
+//!   execution, as the processor's own protection from executing user pages
+//!   would;
 //! - an access the guest's guest makes to its own page tables is a write,
 //!   because the processor may have to record an access in them;
 //! - execution is denied only where the guest has enabled no-execute, and the
@@ -71,6 +75,21 @@ pub struct NestedTables {
     pub physical_bits: u8,
     /// Whether the guest is shown 1 GiB pages.
     pub gib_pages: bool,
+    /// Whether the guest's guest runs with the guest-mode execute trap, which
+    /// changes what the guest's entries' user bits mean.
+    pub gmet: bool,
+}
+
+/// An access of a guest's guest, as the guest's nested tables judge it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NestedAccess {
+    /// What the access is: a write for one to the guest's guest's own page
+    /// tables.
+    pub access: Access,
+    /// Whether the guest's guest makes it at a supervisor privilege, which
+    /// the tables tell apart only under the guest-mode execute trap, and there
+    /// only for an instruction fetch.
+    pub supervisor: bool,
 }
 
 /// What a walk of a guest's nested tables came to.
@@ -103,6 +122,11 @@ pub struct NestedLeaf {
     /// What the entries on the way to it, and it, permit: a write where every
     /// one of them does, execution where none denies it.
     pub access: npt::Access,
+    /// Whether every entry on the way to it, and it, marks the region user:
+    /// what the guest-mode execute trap denies the guest's guest's supervisor
+    /// code execution from. Without the trap the walk refuses every access
+    /// through an entry that does not.
+    pub user: bool,
     /// Whether the leaf records a write through it, this walk's included.
     pub dirty: bool,
     /// The entry of the guest's page-attribute table the leaf selects.
@@ -179,8 +203,7 @@ impl Default for Remembered {
 }
 
 /// Walks the guest's nested tables `tables` for the guest's guest's physical
-/// address `l2`, for `access` — a write for an access to its own page tables —
-/// through `physical`, the guest's memory.
+/// address `l2`, for `access`, through `physical`, the guest's memory.
 ///
 /// Where `update` says so, the access is recorded in the entries as the
 /// processor records it; otherwise the walk only reads. Every entry of a walk
@@ -196,7 +219,7 @@ pub fn walk_nested(
     remembered: &mut Remembered,
     tables: NestedTables,
     l2: u64,
-    access: Access,
+    access: NestedAccess,
     update: bool,
     chain: &mut Chain,
 ) -> Result<Walked, MemoryError> {
@@ -227,26 +250,20 @@ fn walk<E: Entries>(
     recording: &Recording<'_, E>,
     tables: NestedTables,
     l2: u64,
-    access: Access,
+    access: NestedAccess,
     update: bool,
 ) -> Result<Walked, MemoryError> {
     if l2 >= reach(tables.format) {
         return Ok(Walked::Beyond);
     }
-    let addressing = Addressing::nested(
-        tables.format,
-        tables.root,
-        tables.nxe,
-        tables.physical_bits,
-        tables.gib_pages,
-    );
+    let addressing = Addressing::nested(&tables, access.supervisor);
     loop {
         recording.clear();
         let mut walk = Walk {
             tables: recording,
             addressing: &addressing,
             linear: l2,
-            access: Some(access),
+            access: Some(access.access),
             update,
             permissions: Permissions::new(),
         };
@@ -291,7 +308,7 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
         .iter()
         .skip(usize::from(format == NptFormat::Pae3))
         .map(|&(_, value)| value);
-    let mut access = npt::Access::all();
+    let (mut access, mut user) = (npt::Access::all(), true);
     for value in permitting {
         if value & WRITE == 0 {
             access.remove(npt::Access::WRITE);
@@ -299,6 +316,7 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
         if value & NO_EXECUTE != 0 {
             access.remove(npt::Access::EXECUTE);
         }
+        user &= value & USER != 0;
     }
     let attribute = if shift == PAGE_SHIFT {
         PAT_SMALL
@@ -312,6 +330,7 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
         base: PhysAddr::new_truncate(mapped.gpa.as_u64() & !(size - 1)),
         size,
         access,
+        user,
         dirty: leaf & DIRTY != 0,
         memory,
     }
@@ -588,6 +607,9 @@ const LEGACY_INDEX_BITS: u32 = 10;
 
 /// The bit of an entry permitting a write through it.
 const WRITE: u64 = 1 << 1;
+
+/// The bit of an entry marking what it describes user.
+const USER: u64 = 1 << 2;
 
 /// The bit of an entry denying execution through it.
 const NO_EXECUTE: u64 = 1 << 63;

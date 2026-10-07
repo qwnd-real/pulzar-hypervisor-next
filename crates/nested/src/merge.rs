@@ -208,7 +208,7 @@ pub fn merge(vmcb02: &mut Vmcb, control: &ControlArea, context: &Context) -> Mer
         context.virtualized,
         &mut changed,
     );
-    nested_paging(vmcb02, context, &mut changed);
+    nested_paging(vmcb02, control, context, &mut changed);
     uncached(vmcb02, control, context);
     Merged {
         soiled: changed.0,
@@ -325,10 +325,21 @@ fn interrupts(
 /// its memory types are the guest's. With it, the guest's guest's physical
 /// addresses are the guest's tables' to translate, so it runs on the tables
 /// composed from them, and its memory types are its own table's combined with
-/// what the guest's tables select.
-fn nested_paging(vmcb02: &mut Vmcb, context: &Context, changed: &mut Changed) {
+/// what the guest's tables select — and the guest-mode execute trap is the
+/// guest's to ask for, its block `control` carrying it only where it was told
+/// of the trap: the composed tree's leaves carry what the guest's tables say
+/// of supervisor execution. Without, the trap stays off, which on the guest's
+/// memory's tables would deny the guest's guest's supervisor code every page.
+fn nested_paging(
+    vmcb02: &mut Vmcb,
+    control: &ControlArea,
+    context: &Context,
+    changed: &mut Changed,
+) {
+    let asked = control.nested_paging;
     let paging = NestedPagingControl::new()
         .with_enabled(true)
+        .with_guest_mode_execute_trap(asked.enabled() && asked.guest_mode_execute_trap())
         .with_invlpgb_enable(context.invlpgb);
     let group = CleanBits::NESTED_PAGING;
     changed.put(group, &mut vmcb02.control.nested_paging, paging);
@@ -580,6 +591,25 @@ mod tests {
     }
 
     #[test]
+    fn the_execute_trap_is_carried_only_with_the_guests_nested_paging() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        from.control.nested_paging = NestedPagingControl::new().with_guest_mode_execute_trap(true);
+        build(&mut vmcb02, &mut from, &CONTEXT);
+        assert!(
+            !vmcb02.control.nested_paging.guest_mode_execute_trap(),
+            "not on the guest's memory's own tables"
+        );
+        from.control.nested_paging = from.control.nested_paging.with_enabled(true);
+        let merged = build(&mut vmcb02, &mut from, &CONTEXT);
+        assert!(vmcb02.control.nested_paging.guest_mode_execute_trap());
+        assert!(
+            merged.soiled.contains(CleanBits::NESTED_PAGING),
+            "and turning it on is read again"
+        );
+    }
+
+    #[test]
     fn only_what_changed_is_read_again() {
         let mut from = guest();
         let mut vmcb02 = Vmcb::zeroed();
@@ -828,8 +858,9 @@ mod tests {
             built.nested_paging,
             NestedPagingControl::new()
                 .with_enabled(true)
+                .with_guest_mode_execute_trap(true)
                 .with_invlpgb_enable(CONTEXT.invlpgb),
-            "no encryption, execute trap, shadow-stack check or read-only tables"
+            "no encryption, shadow-stack check or read-only tables; the execute trap the              block asks for, which masking leaves only where the guest was told of it"
         );
         assert_eq!(built.nested_cr3, CONTEXT.nested_cr3.as_u64());
         assert_eq!(built.event_injection, control.event_injection);

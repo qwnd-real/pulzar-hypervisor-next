@@ -70,7 +70,7 @@ pub use crate::{
     composed::{Composed, GuestPhysical, Viewed},
     linear::Linear,
     physical::{Physical, Written},
-    walk::nested::{NestedLeaf, NestedTables, Remembered, Walked, walk_nested},
+    walk::nested::{NestedAccess, NestedLeaf, NestedTables, Remembered, Walked, walk_nested},
 };
 
 /// Counts and lengths are `usize` while addresses are `u64`, and the two are

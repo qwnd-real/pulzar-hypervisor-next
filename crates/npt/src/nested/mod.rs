@@ -212,6 +212,11 @@ pub struct ComposedLeaf {
     pub access: Access,
     /// Its memory type.
     pub memory: PatIndex,
+    /// Whether the leaf marks the region supervisor, as the guest's tables
+    /// do: what lets the guest's guest's supervisor code execute there under
+    /// the guest-mode execute trap. Only a tree whose key has the trap holds
+    /// such a leaf, which under any other permits nothing at all.
+    pub supervisor: bool,
 }
 
 /// When a description began, which is what it is checked against once it has
@@ -1513,14 +1518,23 @@ impl Composer {
 impl ComposedLeaf {
     /// The quadword the processor's page walker reads for the leaf.
     fn encoded(self) -> u64 {
-        encode(Entry::Leaf {
-            kind: Kind::Ram {
-                spa: self.frame,
+        encode(if self.supervisor {
+            Entry::Supervisor {
+                level: self.level,
+                frame: self.frame,
                 access: self.access,
-            },
-            level: self.level,
-            frame: self.frame,
-            memory: self.memory,
+                memory: self.memory,
+            }
+        } else {
+            Entry::Leaf {
+                kind: Kind::Ram {
+                    spa: self.frame,
+                    access: self.access,
+                },
+                level: self.level,
+                frame: self.frame,
+                memory: self.memory,
+            }
         })
     }
 
@@ -1546,6 +1560,7 @@ impl ComposedLeaf {
             frame: entry::leaf_frame(value, level),
             access,
             memory: entry::memory(value, level),
+            supervisor: !entry::user(value),
         }
     }
 }
@@ -1588,9 +1603,13 @@ impl Made {
 }
 
 /// Whether a composed leaf `value` lets the access `cause` describes through.
+///
+/// A fetch `cause` reports as a supervisor's is one under the guest-mode
+/// execute trap, which only a leaf marked supervisor lets through.
 fn permits(value: u64, cause: NestedPageFault) -> bool {
     (!cause.write() || entry::writable(value))
-        && (!cause.instruction_fetch() || entry::executable(value))
+        && (!cause.instruction_fetch()
+            || (entry::executable(value) && (cause.user() || !entry::user(value))))
 }
 
 /// The level of the tables a composed entry at `level` names.
@@ -1799,6 +1818,7 @@ mod tests {
                 l1_ncr3: PhysAddr::new(self.ram + TABLES[0]),
                 format: NptFormat::Long4,
                 nxe: true,
+                gmet: false,
                 l1_pat: paging::cpu::PAT_AT_RESET,
             }
         }
@@ -1839,6 +1859,7 @@ mod tests {
                 frame: PhysAddr::new(last.value & !0xFFF),
                 access: Access::all(),
                 memory: PatIndex::WRITE_BACK,
+                supervisor: false,
             }
         }
 
@@ -1920,6 +1941,20 @@ mod tests {
             )
             .expect("a root");
         assert_ne!(other, root, "and anything else they depend on is another");
+        let trapped = composer
+            .root(
+                npt,
+                RootKey {
+                    gmet: true,
+                    ..machine.key()
+                },
+            )
+            .expect("a root");
+        assert_ne!(
+            trapped, root,
+            "the guest-mode execute trap among it, which changes what the guest's entries mean"
+        );
+        composer.release(npt, trapped);
 
         composer.release(npt, root);
         composer.release(npt, root);
@@ -1990,6 +2025,53 @@ mod tests {
             machine.describe(root),
             Installed::Placed { settle: false },
             "and describing it again finds it described"
+        );
+    }
+
+    #[test]
+    fn a_leaf_marked_supervisor_lets_through_only_what_the_trap_permits() {
+        let (_frames, machine, root) = Machine::held();
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        let chain = machine.chain();
+        let user = Machine::leaf(&chain);
+        assert_eq!(
+            machine
+                .composer
+                .install(&machine.npt, root, user, &chain, fill),
+            Ok(Installed::Placed { settle: false })
+        );
+        let l2 = PhysAddr::new(L2);
+        let fetch = |user| read().with_instruction_fetch(true).with_user(user);
+        assert!(machine.composer.satisfies(root, l2, fetch(true)));
+        assert!(
+            !machine.composer.satisfies(root, l2, fetch(false)),
+            "a leaf marked user is no supervisor's to execute from"
+        );
+
+        let supervisor = ComposedLeaf {
+            supervisor: true,
+            ..user
+        };
+        let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+        assert_eq!(
+            machine
+                .composer
+                .install(&machine.npt, root, supervisor, &chain, fill),
+            Ok(Installed::Placed { settle: false })
+        );
+        assert_eq!(machine.composed(root), Some(machine.ram + TARGETS[0]));
+        assert!(machine.composer.satisfies(root, l2, fetch(false)));
+        assert!(machine.composer.satisfies(root, l2, fetch(true)));
+        assert!(
+            machine
+                .composer
+                .satisfies(root, l2, read().with_write(true)),
+            "and every other access too"
+        );
+        assert_eq!(
+            ComposedLeaf::decoded(supervisor.encoded(), Level::Page, l2),
+            supervisor,
+            "and the mark is read back as it was written"
         );
     }
 
@@ -2299,6 +2381,7 @@ mod tests {
             frame: PhysAddr::new(large + L2),
             access: Access::all(),
             memory: PatIndex::WRITE_BACK,
+            supervisor: false,
         };
         let fill = machine.composer.begin(&machine.npt, root).expect("frames");
         assert_eq!(

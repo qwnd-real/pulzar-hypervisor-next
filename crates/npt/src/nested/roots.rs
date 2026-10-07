@@ -3,7 +3,8 @@
 //!
 //! A root is found by everything its composition depends on — the guest's root
 //! table, the format the guest's paging mode gives its tables, whether those
-//! tables can deny execution, and the guest's page-attribute table — and held
+//! tables can deny execution, whether the guest's guest runs with the
+//! guest-mode execute trap, and the guest's page-attribute table — and held
 //! by every slot whose block names it. One no slot holds stays built, on the
 //! chance that the guest runs that guest again, until more of them are kept
 //! than [`WARM`] or the pool needs their tables back.
@@ -34,6 +35,10 @@ pub struct RootKey {
     /// Whether the guest's tables can deny execution, which its own extended
     /// feature register decides.
     pub nxe: bool,
+    /// Whether the guest's guest runs with the guest-mode execute trap, under
+    /// which an entry of the guest's marking a region supervisor permits
+    /// every access rather than none, and a composed leaf carries the mark.
+    pub gmet: bool,
     /// The guest's page-attribute table, which the memory type each of its
     /// leaves selects is an entry of.
     pub l1_pat: u64,
@@ -67,7 +72,8 @@ pub(crate) struct Root {
     refs: AtomicU32,
     /// The guest's root table.
     ncr3: AtomicU64,
-    /// The format, and whether execution can be denied, packed by [`shape`].
+    /// The format, whether execution can be denied and whether the trap is
+    /// on, packed by [`shape`].
     shape: AtomicU64,
     /// The guest's page-attribute table.
     pat: AtomicU64,
@@ -185,7 +191,7 @@ impl Root {
     pub(crate) fn build(&self, key: RootKey, table: u32, epoch: u64, now: u64) {
         self.ncr3.store(key.l1_ncr3.as_u64(), Ordering::Relaxed);
         self.shape
-            .store(shape(key.format, key.nxe), Ordering::Relaxed);
+            .store(shape(key.format, key.nxe, key.gmet), Ordering::Relaxed);
         self.pat.store(key.l1_pat, Ordering::Relaxed);
         self.refs.store(1, Ordering::Relaxed);
         self.epoch.store(epoch, Ordering::Relaxed);
@@ -213,11 +219,12 @@ impl Root {
 
     /// What the root was built for.
     pub(crate) fn key(&self) -> RootKey {
-        let (format, nxe) = unshape(self.shape.load(Ordering::Relaxed));
+        let (format, nxe, gmet) = unshape(self.shape.load(Ordering::Relaxed));
         RootKey {
             l1_ncr3: PhysAddr::new_truncate(self.ncr3.load(Ordering::Relaxed)),
             format,
             nxe,
+            gmet,
             l1_pat: self.pat.load(Ordering::Relaxed),
         }
     }
@@ -282,8 +289,9 @@ impl Root {
     }
 }
 
-/// A format and whether execution can be denied, as one word.
-const fn shape(format: NptFormat, nxe: bool) -> u64 {
+/// A format, whether execution can be denied and whether the guest-mode
+/// execute trap is on, as one word.
+const fn shape(format: NptFormat, nxe: bool, gmet: bool) -> u64 {
     let format = match format {
         NptFormat::Legacy2 { pse: false } => 1,
         NptFormat::Legacy2 { pse: true } => 2,
@@ -291,12 +299,12 @@ const fn shape(format: NptFormat, nxe: bool) -> u64 {
         NptFormat::Long4 => 4,
         NptFormat::Long5 => 5,
     };
-    format | ((nxe as u64) << 8)
+    format | ((nxe as u64) << 8) | ((gmet as u64) << 9)
 }
 
-/// The format and whether execution can be denied, out of the word [`shape`]
-/// made of them.
-const fn unshape(word: u64) -> (NptFormat, bool) {
+/// The format, whether execution can be denied and whether the trap is on,
+/// out of the word [`shape`] made of them.
+const fn unshape(word: u64) -> (NptFormat, bool, bool) {
     let format = match word & 0xFF {
         1 => NptFormat::Legacy2 { pse: false },
         2 => NptFormat::Legacy2 { pse: true },
@@ -304,7 +312,7 @@ const fn unshape(word: u64) -> (NptFormat, bool) {
         5 => NptFormat::Long5,
         _ => NptFormat::Long4,
     };
-    (format, word & (1 << 8) != 0)
+    (format, word & (1 << 8) != 0, word & (1 << 9) != 0)
 }
 
 /// How many roots no slot holds are kept built.

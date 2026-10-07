@@ -24,6 +24,14 @@
 //!   guest's own access there would be, with the guest's guest's instruction
 //!   read and performed through the guest's tables.
 //!
+//! Under the guest-mode execute trap the guest's tables tell the guest's
+//! guest's supervisor fetches from its user ones, and so does everything here:
+//! the processor reports which a fault was, and a fetch reported as a user's
+//! from a guest's guest whose block says it ran at a supervisor privilege is
+//! taken for a supervisor's — on some processors only the block says so, and
+//! taking a supervisor's fetch for a user's would answer a fault the
+//! processor raises again for ever.
+//!
 //! A write of the guest's guest to a page of the guest's own nested tables,
 //! which the guest gave it a writable leaf onto, is the one that is neither:
 //! the page's writes are watched for the trees composed from it, and the
@@ -33,7 +41,7 @@
 //! back, and the guest's guest's write goes through once it tries again.
 
 use log::warn;
-use memory::{Access, NestedLeaf, Walked, walk_nested};
+use memory::{Access, NestedAccess, NestedLeaf, Walked, walk_nested};
 use npt::{
     Leaf, Level, Outcome,
     nested::{Chain, ComposedLeaf, Installed, NptFormat},
@@ -82,7 +90,11 @@ impl Nested {
             .ok_or(NestedError::Uncomposed)?;
         let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
         let control = vcpu.control();
-        let cause = NestedPageFault::from_bits(control.exit_info_1);
+        let reported = NestedPageFault::from_bits(control.exit_info_1);
+        let supervisor =
+            paging.tables.gmet && (!reported.user() || vcpu.save().cpl < USER_PRIVILEGE);
+        // Every access is a user's at the nested level but under the trap.
+        let cause = reported.with_user(!supervisor);
         // Never one the processor reports, whose physical addresses all fit.
         let Ok(l2) = PhysAddr::try_new(control.exit_info_2) else {
             return Ok(Faulted::Served(Outcome::Unaddressable));
@@ -112,6 +124,7 @@ impl Nested {
         } else {
             Access::Read
         };
+        let access = NestedAccess { access, supervisor };
         for _ in 0..ATTEMPTS {
             let fill = composing.begin(paging.root)?;
             let mut chain = Chain::new();
@@ -140,7 +153,7 @@ impl Nested {
             };
             let l1 = leaf.base + (l2.as_u64() & (leaf.size - 1));
             let answer = match composing.leaf(l1)? {
-                Some(answer) if permits(&answer, access) => answer,
+                Some(answer) if permits(&answer, access.access) => answer,
                 // This hypervisor answers the guest's own access there as it
                 // answers it for the guest — describing it, where nothing did
                 // yet.
@@ -187,8 +200,9 @@ impl Nested {
     }
 
     /// Hands the guest the nested page fault its tables owe its guest in
-    /// `slot`, at `l2`, for the access `cause` describes: `present` and
-    /// `reserved` say what the entry the walk stopped at was.
+    /// `slot`, at `l2`, for the access `cause` describes — a user's but under
+    /// the guest-mode execute trap: `present` and `reserved` say what the
+    /// entry the walk stopped at was.
     #[expect(
         clippy::too_many_arguments,
         reason = "each is one fact the exit reports, from three different places"
@@ -206,7 +220,7 @@ impl Nested {
         let info1 = NestedPageFault::new()
             .with_present(present)
             .with_write(cause.write())
-            .with_user(true)
+            .with_user(cause.user())
             .with_reserved_bit(reserved)
             .with_instruction_fetch(cause.instruction_fetch())
             .with_final_address(cause.final_address())
@@ -242,7 +256,9 @@ fn permits(answer: &Leaf, access: Access) -> bool {
 /// As large as both leaves allow — a region of that size around `l2` lies in
 /// the guest's leaf and around `l1` in this hypervisor's, at the same offset,
 /// because both leaves are aligned to their own sizes — and permitting what
-/// both permit, a write only where the guest's leaf records one.
+/// both permit, a write only where the guest's leaf records one — and marked
+/// supervisor where the guest's leaf is, which only the guest-mode execute
+/// trap lets a walk end at.
 fn composed(
     pat: u64,
     leaf: &NestedLeaf,
@@ -266,6 +282,7 @@ fn composed(
         frame: answer.frame + (block - answer.base),
         access,
         memory: compose::memory(pat, leaf.memory),
+        supervisor: !leaf.user,
     }
 }
 
@@ -282,6 +299,9 @@ const fn span(level: Level) -> u64 {
 /// How many descriptions of one address are made before the guest's guest is
 /// left to fault on it again.
 const ATTEMPTS: usize = 8;
+
+/// The privilege of user code.
+const USER_PRIVILEGE: u8 = 3;
 
 #[cfg(test)]
 mod tests {
@@ -301,6 +321,7 @@ mod tests {
             base: PhysAddr::new(base),
             size,
             access: Access::all(),
+            user: true,
             dirty,
             memory: 0,
         }
@@ -360,6 +381,21 @@ mod tests {
         assert!(!clean.access.contains(Access::WRITE));
         let dirty = composed(PAT_AT_RESET, &guests(0x5000, 4096, true), &here, l1, l1);
         assert!(dirty.access.contains(Access::WRITE));
+    }
+
+    #[test]
+    fn the_leaf_is_marked_supervisor_where_the_guests_is() {
+        let l1 = PhysAddr::new(0x5000);
+        let here = answer(0x5000, Level::Page, 0x5000, Access::all());
+        let user = composed(PAT_AT_RESET, &guests(0x5000, 4096, true), &here, l1, l1);
+        assert!(!user.supervisor);
+        let leaf = NestedLeaf {
+            user: false,
+            ..guests(0x5000, 4096, true)
+        };
+        let supervisor = composed(PAT_AT_RESET, &leaf, &here, l1, l1);
+        assert!(supervisor.supervisor);
+        assert_eq!(supervisor.access, Access::all(), "and permits all the rest");
     }
 
     #[test]

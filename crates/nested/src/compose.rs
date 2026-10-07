@@ -14,6 +14,10 @@
 //! A write is permitted only through a guest's leaf that records one, so
 //! that the guest's guest's first write through a leaf the guest has not seen
 //! written faults, and is recorded in it before the leaf is made writable.
+//!
+//! Under the guest-mode execute trap the leaf also carries the guest's user
+//! bit, which this hypervisor's own tables never clear: marked supervisor
+//! only where the guest's tables mark the region so.
 
 use npt::{
     Level,
@@ -40,7 +44,9 @@ pub fn memory(pat: u64, index: u8) -> PatIndex {
 ///
 /// Kept only where the guest's entry is a present leaf the guest's guest may
 /// use, describing the very memory the composed leaf does with at least its
-/// permissions and the same memory type. Anything else is taken away, which
+/// permissions and the same memory type — and, for a leaf marked supervisor,
+/// still marking the region so itself: a mark that came of an entry above it
+/// is not one this comparison can see. Anything else is taken away, which
 /// is never wrong: the next access describes it again. That includes every
 /// composed leaf whose memory is not the guest's own at the address the
 /// guest's entry names — the hypervisor's memory the guest sees as zeroes, a
@@ -49,7 +55,7 @@ pub fn memory(pat: u64, index: u8) -> PatIndex {
 #[must_use]
 pub fn keeps(shadowed: Shadowed) -> bool {
     let Shadowed { key, leaf, entry } = shadowed;
-    let Some((frame, span)) = guests_leaf(key.format, leaf.level, entry) else {
+    let Some((frame, span)) = guests_leaf(key.format, key.gmet, leaf.level, entry) else {
         return false;
     };
     let offset = leaf.l2.as_u64() & (span - 1);
@@ -68,6 +74,9 @@ pub fn keeps(shadowed: Shadowed) -> bool {
     if leaf.access.contains(npt::Access::EXECUTE) && !executable {
         return false;
     }
+    if leaf.supervisor && entry & USER != 0 {
+        return false;
+    }
     let index = selected(entry, span != PAGE);
     memory(key.l1_pat, index) == leaf.memory
 }
@@ -75,9 +84,12 @@ pub fn keeps(shadowed: Shadowed) -> bool {
 /// Where the region the guest's entry `entry` describes begins, in what the
 /// guest calls physical, and how large it is — where the entry is a present
 /// leaf the guest's guest may use, of a table of the guest's whose entries a
-/// composed table's entries at `level` are slices of in `format`.
-fn guests_leaf(format: NptFormat, level: Level, entry: u64) -> Option<(u64, u64)> {
-    if entry & (PRESENT | USER) != PRESENT | USER {
+/// composed table's entries at `level` are slices of in `format`, `gmet`
+/// saying whether the guest-mode execute trap lets it use one marked
+/// supervisor.
+fn guests_leaf(format: NptFormat, gmet: bool, level: Level, entry: u64) -> Option<(u64, u64)> {
+    let needed = if gmet { PRESENT } else { PRESENT | USER };
+    if entry & needed != needed {
         return None;
     }
     let large = entry & LARGE != 0;
@@ -171,6 +183,7 @@ mod tests {
             l1_ncr3: PhysAddr::new(0x1000),
             format,
             nxe: true,
+            gmet: false,
             l1_pat: PAT_AT_RESET,
         }
     }
@@ -184,6 +197,7 @@ mod tests {
             frame: PhysAddr::new(frame),
             access: Access::all(),
             memory: PatIndex::WRITE_BACK,
+            supervisor: false,
         }
     }
 
@@ -235,6 +249,40 @@ mod tests {
             entry: FRAME | LEAF | 1 << 63,
         };
         assert!(!keeps(reserved), "nor where the bit is reserved");
+    }
+
+    #[test]
+    fn under_the_execute_trap_the_guests_supervisor_mark_is_compared_too() {
+        let page = composed(Level::Page, 0x5000, FRAME);
+        let supervisor = ComposedLeaf {
+            supervisor: true,
+            ..page
+        };
+        let trapped = |leaf, entry| {
+            keeps(Shadowed {
+                key: RootKey {
+                    gmet: true,
+                    ..key(NptFormat::Long4)
+                },
+                leaf,
+                entry,
+            })
+        };
+        let marked = FRAME | (LEAF & !0b100);
+        assert!(
+            !kept(NptFormat::Long4, supervisor, marked),
+            "without the trap an entry marked supervisor permits nothing"
+        );
+        assert!(trapped(supervisor, marked));
+        assert!(
+            trapped(page, marked),
+            "a leaf marked user permits less than the guest's entry does"
+        );
+        assert!(
+            !trapped(supervisor, FRAME | LEAF),
+            "but one marked supervisor no longer follows from an entry marked user"
+        );
+        assert!(trapped(page, FRAME | LEAF));
     }
 
     #[test]

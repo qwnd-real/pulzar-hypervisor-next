@@ -7,8 +7,14 @@
 //! this hypervisor's ([`npt::nested`]), one tree for every set of the guest's
 //! tables, found by everything its contents depend on: the guest's root table,
 //! the format the guest's paging mode gives its tables, whether those can deny
-//! execution, and the guest's page-attribute table, whose entries the guest's
-//! leaves select their memory types from.
+//! execution, whether the guest's guest runs with the guest-mode execute trap,
+//! and the guest's page-attribute table, whose entries the guest's leaves
+//! select their memory types from.
+//!
+//! The trap is the processor's to enforce, on the composed tree: its leaves
+//! carry what the guest's tables say of each region's user bit, which under
+//! the trap decides whether the guest's guest's supervisor code may execute
+//! there, and a tree without the trap never shares leaves with one under it.
 //!
 //! A slot holds the tree its block names for as long as the guest's block it
 //! was built from asks for nested paging and names the same tables, and lets
@@ -87,7 +93,8 @@ pub fn format(save: &SaveArea) -> Option<NptFormat> {
 
 /// The guest's nested tables rooted where `nested_cr3` says, in the shape the
 /// guest's own state `save` gives them and judged against `physical_bits` of
-/// physical address — or `None` where the guest's paging is off.
+/// physical address, for a guest's guest running with the guest-mode execute
+/// trap where `gmet` says so — or `None` where the guest's paging is off.
 ///
 /// The root is kept to the bits that name it in that format: a page below
 /// four gigabytes for legacy tables, the 32 bytes of the four pointers for
@@ -95,7 +102,12 @@ pub fn format(save: &SaveArea) -> Option<NptFormat> {
 /// address width for long-mode tables. What the rest of the field holds is
 /// the caching of the root's own access, or nothing.
 #[must_use]
-pub fn tables(nested_cr3: u64, save: &SaveArea, physical_bits: u8) -> Option<NestedTables> {
+pub fn tables(
+    nested_cr3: u64,
+    gmet: bool,
+    save: &SaveArea,
+    physical_bits: u8,
+) -> Option<NestedTables> {
     let format = format(save)?;
     let width = (1u64 << physical_bits.min(MAXIMUM_PHYSICAL_BITS)) - 1;
     let root = nested_cr3
@@ -110,6 +122,7 @@ pub fn tables(nested_cr3: u64, save: &SaveArea, physical_bits: u8) -> Option<Nes
         nxe: save.efer & EferFlags::NO_EXECUTE_ENABLE.bits() != 0,
         physical_bits,
         gib_pages: processor::features().contains(processor::Features::GIB_PAGES),
+        gmet,
     })
 }
 
@@ -121,6 +134,7 @@ pub const fn key(tables: &NestedTables, pat: u64) -> RootKey {
         l1_ncr3: PhysAddr::new_truncate(tables.root),
         format: tables.format,
         nxe: tables.nxe,
+        gmet: tables.gmet,
         l1_pat: pat,
     }
 }
@@ -151,7 +165,14 @@ impl Nested {
         let wanted = control
             .nested_paging
             .enabled()
-            .then(|| tables(control.nested_cr3, guest, self.limits.physical_bits))
+            .then(|| {
+                tables(
+                    control.nested_cr3,
+                    control.nested_paging.guest_mode_execute_trap(),
+                    guest,
+                    self.limits.physical_bits,
+                )
+            })
             .flatten();
         let Some(tables) = wanted else {
             if let (Some(held), Some(composing)) = (held, partition.composing()) {
@@ -319,22 +340,29 @@ mod tests {
     #[test]
     fn the_root_is_kept_to_the_bits_that_name_it() {
         let legacy = paged(Cr4Flags::empty(), EferFlags::empty());
-        let named = tables(0x1_2345_6018, &legacy, 48).expect("paging on");
+        let named = tables(0x1_2345_6018, false, &legacy, 48).expect("paging on");
         assert_eq!(named.root, 0x2345_6000, "a page below four gigabytes");
         let pae = paged(
             Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
             EferFlags::NO_EXECUTE_ENABLE,
         );
-        let named = tables(0x1_2345_6FF8, &pae, 48).expect("paging on");
+        let named = tables(0x1_2345_6FF8, false, &pae, 48).expect("paging on");
         assert_eq!(named.root, 0x2345_6FE0, "the pointers' 32 bytes");
         assert!(named.nxe);
         let long = paged(
             Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
             EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE,
         );
-        let named = tables(0xFFF0_1234_5678_9018, &long, 40).expect("paging on");
+        let named = tables(0xFFF0_1234_5678_9018, false, &long, 40).expect("paging on");
         assert_eq!(named.root, 0x34_5678_9000, "a page inside the width");
         assert!(!named.nxe);
+        let trapped = tables(0xFFF0_1234_5678_9018, true, &long, 40).expect("paging on");
+        assert!(trapped.gmet);
+        assert_ne!(
+            key(&trapped, 7),
+            key(&named, 7),
+            "the guest-mode execute trap is part of the key"
+        );
         assert_eq!(
             key(&named, 7).l1_pat,
             7,
