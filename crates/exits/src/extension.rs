@@ -160,6 +160,11 @@ fn decode(
     partition: &Partition,
     nested: Option<NestedTables>,
 ) -> Result<Option<Extension>, EmulateError> {
+    // Nearly always settled by the exit itself, which saves reading the
+    // instruction through the guest's tables a byte at a time.
+    if let Some(reported) = emulate::reported(vcpu) {
+        return Ok(Some(reported));
+    }
     let addressing = Addressing::from_vcpu(vcpu);
     partition.with_running_memory(nested, addressing, |guest| emulate::extension(vcpu, guest))
 }
