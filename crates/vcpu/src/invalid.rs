@@ -397,10 +397,21 @@ impl Limits {
 /// mode can execute this image, so there is nothing here that could be false.
 #[must_use]
 pub fn check(control: &ControlArea, save: &SaveArea, limits: Limits) -> Option<Invalid> {
+    state(save, limits).or_else(|| controls(control, save, limits))
+}
+
+/// The first rule of [`check`]'s that is about more than the block's own
+/// registers, or `None` if it breaks none of those.
+///
+/// Every rule [`check`] applies is either one of these or one about the
+/// state-save area's registers alone — the control, debug and feature
+/// registers, and the supervisor shadow-stack controls. A block whose
+/// registers are already known to keep their rules is judged in full by these:
+/// one whose registers were taken from a block judged before, or left by the
+/// processor at its guest's last exit.
+#[must_use]
+pub fn controls(control: &ControlArea, save: &SaveArea, limits: Limits) -> Option<Invalid> {
     let bits = limits.physical_bits;
-    if let Some(invalid) = state(save, limits) {
-        return Some(invalid);
-    }
     if !control
         .intercept_2
         .flags()
@@ -932,6 +943,27 @@ mod tests {
         assert_eq!(
             check(&vmcb.control, &vmcb.save, limits),
             Some(Invalid::EferReserved)
+        );
+    }
+
+    #[test]
+    fn the_rules_about_the_registers_alone_are_left_out_of_the_rest() {
+        let mut vmcb = long_mode();
+        vmcb.save.cr3 = 1 << BITS;
+        assert_eq!(
+            check(&vmcb.control, &vmcb.save, EVERYTHING),
+            Some(Invalid::Cr3TooWide { bits: BITS })
+        );
+        assert_eq!(
+            controls(&vmcb.control, &vmcb.save, EVERYTHING),
+            None,
+            "a rule about a register alone"
+        );
+        vmcb.control.event_injection = svm::Event::from_bits(INJECTED_BOUND_RANGE);
+        assert_eq!(
+            controls(&vmcb.control, &vmcb.save, EVERYTHING),
+            Some(Invalid::EventImpossible { vector: 5 }),
+            "a rule about an injection, which the registers' mode decides"
         );
     }
 
