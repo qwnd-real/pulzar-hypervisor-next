@@ -173,6 +173,18 @@ impl ExceptionIntercepts {
         Self(self.0 | (1 << vector.number()))
     }
 
+    /// The same set, less this exception.
+    ///
+    /// A vector that is not an exception leaves the set unchanged, as for
+    /// [`ExceptionIntercepts::with`].
+    #[must_use]
+    pub const fn without(self, vector: Vector) -> Self {
+        if !vector.is_exception() {
+            return self;
+        }
+        Self(self.0 & !(1 << vector.number()))
+    }
+
     /// Whether this exception is intercepted.
     #[must_use]
     pub const fn intercepts(self, vector: Vector) -> bool {

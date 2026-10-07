@@ -139,6 +139,10 @@ struct Host {
     vmcb12: u64,
     /// Where the guest resumes, after its `VMRUN`.
     next_rip: u64,
+    /// Whether the guest single-steps its `VMRUN`: its trap flag was set, so a
+    /// debug exception is owed once the instruction completes — until the
+    /// guest's first entry after its guest exits to it takes it.
+    stepped: bool,
 }
 
 /// Which of the two levels of guest the processor runs.
@@ -376,9 +380,17 @@ impl Nested {
         self.slots.forget(vcpu, partition);
         self.svm.reset();
         self.init_held = false;
+        self.host.stepped = false;
         self.set_gif(vcpu, true);
         self.intercept(vcpu);
         Ok(())
+    }
+
+    /// Takes the single step's debug exception the guest is owed for a
+    /// `VMRUN` that completed when its guest exited to it, answering whether it
+    /// was owed — for the guest's own events to raise, after the instruction.
+    pub const fn take_step(&mut self) -> bool {
+        core::mem::replace(&mut self.host.stepped, false)
     }
 
     /// Records whether an `INIT` is held for the guest's global interrupt

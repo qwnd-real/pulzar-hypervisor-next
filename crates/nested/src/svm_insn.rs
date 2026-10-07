@@ -308,10 +308,24 @@ impl Nested {
     /// Nothing the flag was holding back is delivered here: whatever the guest
     /// is owed is decided at its next entry, which is where the flag is
     /// consulted.
+    ///
+    /// Where the flag is kept here, the processor delivers the guest's
+    /// breakpoints whatever it says, so debug exceptions are intercepted
+    /// while it is clear, for the ones breakpoints raised to be discarded.
     pub(crate) fn set_gif(&mut self, vcpu: &mut Vcpu, gif: bool) {
         let interrupts = vcpu.primary_control().interrupt_control;
         if !interrupts.virtual_gif_enable() {
             self.svm.set_gif(gif);
+            let control = vcpu.primary_control_mut();
+            let exceptions = if gif {
+                control.intercept_exceptions.without(Vector::DEBUG)
+            } else {
+                control.intercept_exceptions.with(Vector::DEBUG)
+            };
+            if exceptions != control.intercept_exceptions {
+                control.intercept_exceptions = exceptions;
+                vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+            }
             return;
         }
         if interrupts.virtual_gif() == gif {

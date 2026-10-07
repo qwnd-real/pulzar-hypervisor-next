@@ -55,6 +55,10 @@ impl Vector {
     /// first one an interrupt controller may be told to deliver.
     pub const FIRST_EXTERNAL: Self = Self(EXCEPTIONS);
 
+    /// `#DB`, raised by a breakpoint, a single step, a task switch's trap or
+    /// a debug register accessed while access to them is detected.
+    pub const DEBUG: Self = Self(1);
+
     /// `#DF`, the one vector the architecture gives no way back from.
     pub const DOUBLE_FAULT: Self = Self(8);
 

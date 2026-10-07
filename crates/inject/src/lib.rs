@@ -89,6 +89,10 @@
 //! is injected past it, because an injected event is delivered whatever the
 //! flag says.
 //!
+//! While the flag is clear a debug exception raised only by breakpoints is
+//! discarded, as the processor discards one: [`discard_breakpoints`] drops one
+//! the injection field holds, wherever it came from.
+//!
 //! What lets the guest know the flag has opened differs between the two. Where
 //! the block keeps the flag, the interrupt window is armed as ever and the
 //! processor does not open it until the flag is set; a non-maskable interrupt
@@ -109,6 +113,10 @@ use processor::SvmFeatures;
 use svm::{CleanBits, Event, EventKind, control::InterruptControl, intercept::Intercepts1};
 use vcpu::{BlockId, Vcpu};
 use vlapic::Priority;
+use x86_64::registers::{
+    debug::{BreakpointCondition, DebugAddressRegisterNumber, Dr6Flags, Dr7Value},
+    rflags::RFlags,
+};
 
 /// What a guest is owed and what has been done about it, for one processor.
 ///
@@ -726,6 +734,55 @@ const fn flag(interrupts: InterruptControl, software: Option<bool>) -> bool {
         }
     }
 }
+
+/// Drops a debug exception the guest's injection field holds that only
+/// breakpoints raised, where the guest's global interrupt flag — as [`gif`]
+/// reads it with `software_gif` — is clear, as the processor discards one.
+///
+/// What raised it is read from the debug status register, which says so
+/// before the exception is delivered: a single step, a task switch's trap or a
+/// detected debug-register access alongside the breakpoints keeps it. An
+/// instruction breakpoint faults at the instruction rather than after it, so
+/// the guest resumes there with its resume flag set, which is what keeps the
+/// breakpoint from faulting again for the instruction it was discarded at.
+pub fn discard_breakpoints(vcpu: &mut Vcpu, software_gif: Option<bool>) {
+    let injected = vcpu.primary_control().event_injection;
+    if !injected.valid()
+        || injected.kind() != EventKind::Exception
+        || injected.vector() != Vector::DEBUG
+        || gif(vcpu, software_gif)
+    {
+        return;
+    }
+    let save = vcpu.primary_save();
+    let status = Dr6Flags::from_bits_truncate(save.dr6);
+    let raised = BREAKPOINTS
+        .into_iter()
+        .filter(|&register| status.contains(Dr6Flags::trap(register)));
+    if raised.clone().next().is_none()
+        || status.intersects(Dr6Flags::STEP | Dr6Flags::SWITCH | Dr6Flags::ACCESS_DETECTED)
+    {
+        return;
+    }
+    let control = Dr7Value::from_bits_truncate(save.dr7);
+    let faulted = raised
+        .into_iter()
+        .any(|register| control.condition(register) == BreakpointCondition::InstructionExecution);
+    trace!("inject: discarding a breakpoint's debug exception behind the global interrupt flag");
+    vcpu.primary_control_mut().event_injection = Event::none();
+    if faulted {
+        vcpu.primary_save_mut().rflags |= RFlags::RESUME_FLAG.bits();
+    }
+    vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
+}
+
+/// The four debug address registers, each a breakpoint.
+const BREAKPOINTS: [DebugAddressRegisterNumber; 4] = [
+    DebugAddressRegisterNumber::Dr0,
+    DebugAddressRegisterNumber::Dr1,
+    DebugAddressRegisterNumber::Dr2,
+    DebugAddressRegisterNumber::Dr3,
+];
 
 /// Whether the guest's block keeps its global interrupt flag, so that the
 /// processor itself holds virtual interrupts against it.

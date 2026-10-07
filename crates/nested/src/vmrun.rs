@@ -159,9 +159,10 @@ impl Nested {
     ///
     /// The guest's `VMRUN` is not complete until its guest exits to it, so
     /// what it resumes with then — the block's address, as named in its
-    /// accumulator, and the instruction after its `VMRUN` — is kept, and so is
-    /// whether the guest could be interrupted, in the gate that decides when
-    /// an interrupt of its own may end its guest's run.
+    /// accumulator, the instruction after its `VMRUN`, and whether it was
+    /// single-stepping the instruction — is kept, and so is whether the guest
+    /// could be interrupted, in the gate that decides when an interrupt of its
+    /// own may end its guest's run.
     fn run(
         &mut self,
         vcpu: &mut Vcpu,
@@ -200,7 +201,8 @@ impl Nested {
             clear_rap: self.clear_rap,
             virtualized,
         };
-        let interruptible = RFlags::from_bits_retain(guest.rflags).contains(RFlags::INTERRUPT_FLAG);
+        let guest_rflags = guest.rflags;
+        let interruptible = RFlags::from_bits_retain(guest_rflags).contains(RFlags::INTERRUPT_FLAG);
         let block = self.slots.slot(slot).block();
         vcpu.select(block)?;
         let merged = merge::merge(
@@ -244,6 +246,7 @@ impl Nested {
         self.host = Host {
             vmcb12: address,
             next_rip,
+            stepped: RFlags::from_bits_retain(guest_rflags).contains(RFlags::TRAP_FLAG),
         };
         self.level = Level::Inner(slot);
         Ok(())

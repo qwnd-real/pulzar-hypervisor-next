@@ -14,7 +14,9 @@
 //!
 //! It resumes after its `VMRUN`, with the address of the block it ran in the
 //! accumulator, every breakpoint disabled, its global interrupt flag clear and
-//! no interrupt shadow left over from the instruction. The fault address and
+//! no interrupt shadow or resume flag left over from the instruction — and
+//! owed a single step's debug exception after it, where it was stepping the
+//! instruction. The fault address and
 //! the debug status are its guest's, as a machine of its own leaves them, and
 //! so are the speculation controls and — without nested paging for its guest —
 //! the page-attribute table, which are registers both levels share there. Its
@@ -33,7 +35,7 @@ use svm::{
     intercept::ErapControl,
 };
 use vcpu::{AuxiliarySlot, BlockId, Vcpu};
-use x86_64::registers::{model_specific::EferFlags, rflags::RFlags};
+use x86_64::registers::{debug::Dr6Flags, model_specific::EferFlags, rflags::RFlags};
 
 use crate::{Level, Nested, NestedError, events::Virtualized, slot::Vmcb12};
 
@@ -245,7 +247,11 @@ impl Nested {
         to.rip = self.host.next_rip;
         to.rax = self.host.vmcb12;
         to.dr7 = BREAKPOINTS_DISABLED;
-        to.dr6 = ran.dr6;
+        to.dr6 = if self.host.stepped {
+            ran.dr6 | Dr6Flags::STEP.bits()
+        } else {
+            ran.dr6
+        };
         to.cr2 = ran.cr2;
         to.spec_ctrl = ran.spec_ctrl;
         to.rflags &= !RFlags::RESUME_FLAG.bits();

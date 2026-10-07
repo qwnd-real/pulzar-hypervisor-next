@@ -18,6 +18,9 @@ vcpu = { workspace = true }
 # definition of that rule, and if the two ever disagreed the guest would exit
 # forever retiring nothing.
 vlapic = { workspace = true }
+# The debug registers' flags, which say what raised a debug exception and which
+# kind of breakpoint each address register is.
+x86_64 = { workspace = true }
 
 [lints]
 workspace = true

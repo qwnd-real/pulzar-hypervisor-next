@@ -64,9 +64,6 @@ pub(crate) fn failed(vcpu: &mut Vcpu, error: EmulateError, deliver: &mut impl De
 
 /// Queues the post-commit debug event after the emulator published DR6.
 pub(crate) fn debug_trap(vcpu: &mut Vcpu, deliver: &mut impl Deliver) -> Flow {
-    deliver.exception(vcpu, Event::exception(DEBUG), None);
+    deliver.exception(vcpu, Event::exception(Vector::DEBUG), None);
     Flow::Resume
 }
-
-/// The architectural debug exception vector.
-const DEBUG: Vector = Vector::new(1);

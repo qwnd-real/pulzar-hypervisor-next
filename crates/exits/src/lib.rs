@@ -432,6 +432,14 @@ impl Exits {
                 self.interrupts.intercepted_iret(vcpu);
                 Flow::Resume
             }
+            // Intercepted only while the guest's global interrupt flag is kept
+            // here and clear: the exception goes back to the guest, and the
+            // next entry discards it where only breakpoints raised it.
+            DEBUG_EXCEPTION => {
+                self.interrupts
+                    .raise_exception(vcpu, Event::exception(Vector::DEBUG));
+                Flow::Resume
+            }
             _ => {
                 error!("exits: unhandled {code:?}");
                 Flow::Leave
@@ -616,6 +624,14 @@ impl Exits {
             self.interrupts.raise_nmi();
             trace!("exits: this processor was owed a non-maskable interrupt");
         }
+        // The single step of a `VMRUN` the guest's guest has just exited from,
+        // which completed the instruction.
+        if let Some(nested) = &mut self.nested
+            && nested.take_step()
+        {
+            self.interrupts
+                .raise_exception(vcpu, Event::exception(Vector::DEBUG));
+        }
         // A startup message is not something an entry can carry: it says this
         // processor's guest no longer exists, so the loop takes the processor
         // back rather than entering a guest that has been reset out from under
@@ -666,6 +682,7 @@ impl Exits {
         // brought in, which no controller holds in service — and it is injected
         // outright the moment the guest is willing, which is all the software
         // path owes it.
+        inject::discard_breakpoints(vcpu, self.software_gif());
         let mut nomination = vlapic::nominate().unwrap_or_default();
         if !driving.arms_a_window() {
             nomination.blocked = None;
@@ -971,6 +988,12 @@ impl Driving {
         matches!(self, Self::Hardware)
     }
 }
+
+/// The exit of a debug exception the guest raised.
+const DEBUG_EXCEPTION: ExitCode = match ExitCode::exception(Vector::DEBUG) {
+    Some(code) => code,
+    None => panic!("a debug exception has an exit code"),
+};
 
 /// Why the exit loop stopped entering the guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
