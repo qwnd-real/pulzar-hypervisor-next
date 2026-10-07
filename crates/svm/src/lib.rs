@@ -48,7 +48,8 @@
 //! - [`Vmcb`] is the page a guest is described by: a [`ControlArea`] saying how
 //!   it runs and a [`SaveArea`] holding the state it runs with.
 //!   [`HostSavePage`] is where the processor puts our own state meanwhile, and
-//!   [`VmcbView`] is how a block someone else may be writing is read.
+//!   [`VmcbView`] is how a block someone else may be writing is read, and
+//!   [`VmcbPlace`] how the fields an exit writes are written into one.
 //! - [`intercept`] is what a guest may not do without asking, [`permissions`]
 //!   the two bitmaps refining that for ports and model-specific registers.
 //! - [`exit`] is why a guest stopped, and [`event`] is what is handed to it on
@@ -118,7 +119,7 @@ pub use crate::{
     event::{Event, EventKind, InterruptState},
     exit::{ExitCode, Reason},
     save::{SaveArea, Segment, SegmentAttributes},
-    vmcb::{HostSavePage, Vmcb, VmcbView},
+    vmcb::{HostSavePage, Vmcb, VmcbPlace, VmcbView},
 };
 
 /// Bytes in the page every one of these structures is aligned to and sized by.
