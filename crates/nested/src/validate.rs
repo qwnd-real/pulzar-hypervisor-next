@@ -56,9 +56,6 @@ pub enum Refusal {
     /// The block asks for nested paging for its guest, and the guest was not
     /// told of it: nothing composes tables for its guests.
     NestedPaging,
-    /// The block lets its guest's interrupt flag mask the guest's own
-    /// interrupts, which is not carried out for a guest's guest.
-    UnmaskedInterrupts,
     /// The block does not intercept physical interrupts, so an interrupt of
     /// the guest's own arriving while its guest runs would have to be
     /// delivered into that guest, which is not carried out.
@@ -82,9 +79,6 @@ impl fmt::Display for Refusal {
                 f.write_str("the control block enables nested paging with the guest's paging off")
             }
             Self::NestedPaging => f.write_str("the control block enables nested paging"),
-            Self::UnmaskedInterrupts => {
-                f.write_str("the control block leaves interrupt masking unvirtualized")
-            }
             Self::InterruptsUnintercepted => {
                 f.write_str("the control block does not intercept interrupts")
             }
@@ -146,9 +140,6 @@ pub fn validate(
 pub fn supported(control: &ControlArea, features: SvmFeatures) -> Result<(), Refusal> {
     if control.nested_paging.enabled() && !features.contains(SvmFeatures::NESTED_PAGING) {
         return Err(Refusal::NestedPaging);
-    }
-    if !control.interrupt_control.intercept_interrupt_masking() {
-        return Err(Refusal::UnmaskedInterrupts);
     }
     if !control.intercept_1.contains(Intercepts1::INTR) {
         return Err(Refusal::InterruptsUnintercepted);
@@ -339,10 +330,6 @@ mod tests {
     fn what_is_not_carried_out_is_refused() {
         let mut vmcb = valid();
         vmcb.control.intercept_1 |= Intercepts1::INTR | Intercepts1::NMI;
-        vmcb.control.interrupt_control = vmcb
-            .control
-            .interrupt_control
-            .with_intercept_interrupt_masking(true);
         let told = SvmFeatures::NESTED_PAGING;
         assert_eq!(supported(&vmcb.control, told), Ok(()));
 
@@ -357,16 +344,6 @@ mod tests {
             supported(&paged.control, SvmFeatures::empty()),
             Err(Refusal::NestedPaging),
             "and where it was not"
-        );
-
-        let mut unmasked = vmcb;
-        unmasked.control.interrupt_control = unmasked
-            .control
-            .interrupt_control
-            .with_intercept_interrupt_masking(false);
-        assert_eq!(
-            supported(&unmasked.control, told),
-            Err(Refusal::UnmaskedInterrupts)
         );
 
         for (missing, refusal) in [

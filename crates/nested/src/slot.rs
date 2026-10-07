@@ -43,7 +43,7 @@ use x86_64::PhysAddr;
 
 use crate::{
     NestedError,
-    events::Interrupted,
+    events::{Gate, Interrupted, Request},
     permissions::{MsrMap, compose},
     route::{self, Inputs, Route},
     svm_insn::{described, read},
@@ -88,10 +88,16 @@ pub struct Slot {
     /// The global interrupt flag of a guest's guest that sets and clears its
     /// own with instructions the guest leaves to this hypervisor.
     gif: bool,
-    /// Whether the interrupt the guest requested for its guest is held back
-    /// out of the block because that flag is clear: the processor would
-    /// deliver it whatever the flag says.
-    parked: bool,
+    /// The interrupt the guest requested for its guest, while it is held out
+    /// of the block: because that flag is clear, and the processor would
+    /// deliver it whatever the flag says, or because this hypervisor's window
+    /// has the block's virtual interrupt.
+    request: Option<Request>,
+    /// Whether the block's virtual interrupt is this hypervisor's window,
+    /// armed to be told when the guest's guest can be interrupted.
+    window: bool,
+    /// When an interrupt of the guest's own counts while its guest runs.
+    gate: Gate,
     /// Where the guest's register permission map was at the entry, which an
     /// access its guest made is judged against.
     msrpm12: PhysAddr,
@@ -149,7 +155,9 @@ impl Slots {
             injected: None,
             interrupted: None,
             gif: true,
-            parked: false,
+            request: None,
+            window: false,
+            gate: Gate::Closed,
             msrpm12: PhysAddr::zero(),
             paging: None,
             asid12: None,
@@ -291,17 +299,20 @@ impl Slot {
         self.vmcb12 = Some(vmcb12);
     }
 
-    /// Starts a run of the guest's guest whose block injects `injected`.
+    /// Starts a run of the guest's guest whose block injects `injected`, the
+    /// guest's own interrupts counting while it runs as `gate` says.
     ///
     /// The block the guest wrote has the extension's enable bit set, because
     /// the processor refuses one without it — so that is what its guest sees
     /// at first.
-    pub fn begin(&mut self, injected: Event) {
+    pub fn begin(&mut self, injected: Event, gate: Gate) {
         self.svme = true;
         self.injected = injected.valid().then_some(injected);
         self.interrupted = None;
         self.gif = true;
-        self.parked = false;
+        self.request = None;
+        self.window = false;
+        self.gate = gate;
     }
 
     /// Ends the run, which has taken the injected event out of the guest's
@@ -309,6 +320,8 @@ impl Slot {
     pub const fn left(&mut self) {
         self.injected = None;
         self.interrupted = None;
+        self.request = None;
+        self.window = false;
     }
 
     /// Records the guest's guest's event whose delivery was interrupted.
@@ -339,15 +352,40 @@ impl Slot {
         self.gif = gif;
     }
 
-    /// Whether the guest's request for an interrupt in its guest is held back.
+    /// Whether the guest's request for an interrupt in its guest is held back
+    /// because its guest's global interrupt flag is clear.
     #[must_use]
     pub const fn parked(&self) -> bool {
-        self.parked
+        self.request.is_some() && !self.gif
     }
 
-    /// Holds the request back, or lets it go.
-    pub const fn set_parked(&mut self, parked: bool) {
-        self.parked = parked;
+    /// The guest's request for an interrupt in its guest, while it is held
+    /// out of the block.
+    #[must_use]
+    pub const fn request(&self) -> Option<Request> {
+        self.request
+    }
+
+    /// Records the request as held out of the block, or as back in it.
+    pub const fn set_request(&mut self, request: Option<Request>) {
+        self.request = request;
+    }
+
+    /// Whether this hypervisor's window has the block's virtual interrupt.
+    #[must_use]
+    pub const fn window(&self) -> bool {
+        self.window
+    }
+
+    /// Records the window as armed, or as withdrawn.
+    pub const fn set_window(&mut self, window: bool) {
+        self.window = window;
+    }
+
+    /// When an interrupt of the guest's own counts while its guest runs.
+    #[must_use]
+    pub const fn gate(&self) -> Gate {
+        self.gate
     }
 
     /// Where the guest's register permission map was at the entry.

@@ -9,10 +9,9 @@
 //!
 //! A block that breaks one gets `VMEXIT_INVALID`, which no guest's guest is
 //! entered for — and so does one that asks for what is not carried out for a
-//! guest's guest: its guest's interrupt flag masking the guest's interrupts,
-//! the guest's own interrupts and non-maskable interrupts delivered into its
-//! guest rather than ending its run, or nested paging of the guest's where the
-//! guest was not told of it.
+//! guest's guest: the guest's own interrupts and non-maskable interrupts
+//! delivered into its guest rather than ending its run, or nested paging of
+//! the guest's where the guest was not told of it.
 //!
 //! Nested paging of the guest's for its guest runs the guest's guest on the
 //! tables composed for it ([`crate::tree`]), and its nested page faults are
@@ -45,6 +44,7 @@ use x86_64::{
 
 use crate::{
     Host, Level, Nested, NestedError,
+    events::Gate,
     merge::{self, Context},
     reflect::BREAKPOINTS_DISABLED,
     slot::Vmcb12,
@@ -161,8 +161,8 @@ impl Nested {
     ///
     /// The guest's `VMRUN` is not complete until its guest exits to it, so
     /// what it resumes with then — the block's address, as named in its
-    /// accumulator, and the instruction after its `VMRUN` — is kept, with
-    /// whether the guest could be interrupted, which is what decides whether
+    /// accumulator, and the instruction after its `VMRUN` — is kept, and so is
+    /// whether the guest could be interrupted, in the gate that decides when
     /// an interrupt of its own may end its guest's run.
     fn run(
         &mut self,
@@ -220,16 +220,22 @@ impl Nested {
         }
         vcpu.soil(merged.soiled);
         vcpu.flush_block(block, merged.flush);
+        let gate = Gate::of(
+            accepted
+                .control
+                .interrupt_control
+                .intercept_interrupt_masking(),
+            interruptible,
+        );
         let held = self.slots.slot_mut(slot);
         held.set_route(merged.route);
-        held.begin(accepted.control.event_injection);
+        held.begin(accepted.control.event_injection, gate);
         // Spent: the guest has run since its guest last exited to it.
         let own = vcpu.primary_control_mut();
         own.erap_control = own.erap_control.difference(ErapControl::CLEAR_RAP);
         self.host = Host {
             vmcb12: address,
             next_rip,
-            interruptible,
         };
         self.level = Level::Inner(slot);
         Ok(())

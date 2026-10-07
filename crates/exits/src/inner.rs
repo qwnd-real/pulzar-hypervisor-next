@@ -25,13 +25,13 @@ use memory::NestedTables;
 use nested::{
     Nested, NestedError,
     census::Outcome,
-    handle::{Answer, Owed},
+    handle::{self, Answer, Owed},
     npf::Faulted,
     reflect::ExitInfo,
     route::Routed,
 };
-use partition::Partition;
-use svm::{Event, ExitCode};
+use partition::{Addressing, Partition};
+use svm::{Event, ExitCode, exit::MovCr};
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 
 use crate::{
@@ -117,11 +117,40 @@ fn answer(
     };
     nested.stay(vcpu);
     nested.harvest(vcpu, partition, slot)?;
+    let mut raised = Raised(None);
+    let flow = perform(nested, slot, vcpu, guest, code, answer, &mut raised)?;
+    if let Some((event, address)) = raised.0 {
+        nested.raise_inner(vcpu, partition, guest.pending, slot, event, address)?;
+    }
+    if flow == Flow::Resume && answer == Answer::Halt && nested.inner() == Some(slot) {
+        let pending = &*guest.pending;
+        let vcpu = &*vcpu;
+        park(|| {
+            nested.inner_wakeable(vcpu, pending, slot)
+                || pending.shutdown()
+                || !vlapic::running().unwrap_or(true)
+        });
+    }
+    Ok(flow)
+}
+
+/// Performs `answer`, this hypervisor's answer to the exit reporting `code`
+/// of the guest's guest in `slot`, holding an exception it raises in that
+/// guest in `raised`.
+fn perform(
+    nested: &mut Nested,
+    slot: AuxiliarySlot,
+    vcpu: &mut Vcpu,
+    guest: &mut Guest<'_>,
+    code: ExitCode,
+    answer: Answer,
+    raised: &mut Raised,
+) -> Result<Flow, NestedError> {
+    let partition = guest.partition;
     // What the guest's guest's addresses are translated by before the guest's
     // memory, where the guest gives it nested paging.
     let running = nested.tables(slot);
-    let mut raised = Raised(None);
-    let flow = match answer {
+    Ok(match answer {
         Answer::Nothing => Flow::Resume,
         // The halt is stepped over first, because the wait below is what it
         // asked for.
@@ -129,7 +158,7 @@ fn answer(
             vcpu,
             partition,
             running,
-            &mut raised,
+            raised,
             |vcpu, raised, completed| {
                 completed.apply(vcpu, raised);
                 Flow::Resume
@@ -144,14 +173,14 @@ fn answer(
             vcpu,
             partition,
             running,
-            &mut raised,
+            raised,
             |vcpu, raised, completed| cpuid::exit(vcpu, Some(nested.view()), raised, completed),
         ),
         Answer::Msr => completed(
             vcpu,
             partition,
             running,
-            &mut raised,
+            raised,
             |vcpu, raised, completed| {
                 guest
                     .virtualization
@@ -162,7 +191,7 @@ fn answer(
             vcpu,
             partition,
             running,
-            &mut raised,
+            raised,
             |vcpu, raised, completed| {
                 // Only this hypervisor's own: the firmware's notifications come
                 // from the guest, and nothing else of the guest's guest's is
@@ -179,25 +208,25 @@ fn answer(
                     })
             },
         ),
-        Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, &mut raised),
-        Answer::PageFault if running.is_some() => {
-            composed_fault(nested, slot, vcpu, partition, running, &mut raised)?
+        Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, raised),
+        Answer::TaskPriority { write } => completed(
+            vcpu,
+            partition,
+            running,
+            raised,
+            |vcpu, raised, completed| {
+                task_priority(vcpu, partition, running, write, raised, completed)
+            },
+        ),
+        Answer::Window => {
+            nested.close_window(vcpu, slot);
+            Flow::Resume
         }
-        Answer::PageFault => npf::exit(vcpu, partition, None, &mut raised),
-    };
-    if let Some((event, address)) = raised.0 {
-        nested.raise_inner(vcpu, partition, guest.pending, slot, event, address)?;
-    }
-    if flow == Flow::Resume && answer == Answer::Halt && nested.inner() == Some(slot) {
-        let pending = &*guest.pending;
-        let vcpu = &*vcpu;
-        park(|| {
-            nested.inner_wakeable(vcpu, pending, slot)
-                || pending.shutdown()
-                || !vlapic::running().unwrap_or(true)
-        });
-    }
-    Ok(flow)
+        Answer::PageFault if running.is_some() => {
+            composed_fault(nested, slot, vcpu, partition, running, raised)?
+        }
+        Answer::PageFault => npf::exit(vcpu, partition, None, raised),
+    })
 }
 
 /// Answers a nested page fault of the guest's guest in `slot`, which runs on
@@ -219,6 +248,46 @@ fn composed_fault(
         Faulted::Resolved | Faulted::Reflected => Flow::Resume,
         Faulted::Served(outcome) => npf::served(vcpu, partition, outcome, running, raised),
     })
+}
+
+/// Answers a move of the guest's guest to or from `CR8` — to it where `write`
+/// says so — that the guest left to be its own task priority, completed as
+/// `completed` says, and decoded through the guest's tables `running` where
+/// the exit does not name the register it goes through.
+fn task_priority(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    write: bool,
+    raised: &mut Raised,
+    completed: Completion,
+) -> Flow {
+    let reported = MovCr::from_bits(vcpu.control().exit_info_1);
+    let register = if reported.is_mov() {
+        reported.register()
+    } else {
+        let addressing = Addressing::from_vcpu(vcpu);
+        let decoded = partition.with_running_memory(running, addressing, |guest| {
+            emulate::control_register_operand(vcpu, guest)
+        });
+        match decoded {
+            Ok(Some(register)) => register,
+            // Not such a move any more: another processor rewrote the bytes
+            // since this one exited, and the guest's guest executes whatever
+            // is there now.
+            Ok(None) => return Flow::Resume,
+            Err(error) => return instruction::failed(vcpu, error, raised),
+        }
+    };
+    match handle::task_priority(vcpu, write, register) {
+        Ok(None) => completed.apply(vcpu, raised),
+        Ok(Some(fault)) => raised.exception(vcpu, fault, None),
+        Err(error) => {
+            error!("exits: the guest's guest's move of CR8 could not be answered: {error}");
+            return Flow::Leave;
+        }
+    }
+    Flow::Resume
 }
 
 /// Answers the instruction the guest's guest is at with `answer`, once where
