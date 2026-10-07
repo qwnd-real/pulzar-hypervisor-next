@@ -43,7 +43,7 @@ use x86_64::PhysAddr;
 
 use crate::{
     NestedError,
-    events::{Gate, Interrupted, Request},
+    events::{Gate, Intercepted, Interrupted, Request},
     permissions::{MsrMap, compose},
     route::{self, Inputs, Route},
     svm_insn::{described, read},
@@ -98,6 +98,9 @@ pub struct Slot {
     window: bool,
     /// When an interrupt of the guest's own counts while its guest runs.
     gate: Gate,
+    /// Which of the guest's own events end its guest's run rather than going
+    /// into its guest.
+    intercepted: Intercepted,
     /// Where the guest's register permission map was at the entry, which an
     /// access its guest made is judged against.
     msrpm12: PhysAddr,
@@ -158,6 +161,7 @@ impl Slots {
             request: None,
             window: false,
             gate: Gate::Closed,
+            intercepted: Intercepted::empty(),
             msrpm12: PhysAddr::zero(),
             paging: None,
             asid12: None,
@@ -300,12 +304,13 @@ impl Slot {
     }
 
     /// Starts a run of the guest's guest whose block injects `injected`, the
-    /// guest's own interrupts counting while it runs as `gate` says.
+    /// guest's own interrupts counting while it runs as `gate` says, and those
+    /// of the guest's own events `intercepted` names ending its run.
     ///
     /// The block the guest wrote has the extension's enable bit set, because
     /// the processor refuses one without it — so that is what its guest sees
     /// at first.
-    pub fn begin(&mut self, injected: Event, gate: Gate) {
+    pub fn begin(&mut self, injected: Event, gate: Gate, intercepted: Intercepted) {
         self.svme = true;
         self.injected = injected.valid().then_some(injected);
         self.interrupted = None;
@@ -313,6 +318,7 @@ impl Slot {
         self.request = None;
         self.window = false;
         self.gate = gate;
+        self.intercepted = intercepted;
     }
 
     /// Ends the run, which has taken the injected event out of the guest's
@@ -386,6 +392,13 @@ impl Slot {
     #[must_use]
     pub const fn gate(&self) -> Gate {
         self.gate
+    }
+
+    /// Which of the guest's own events end its guest's run rather than going
+    /// into its guest.
+    #[must_use]
+    pub const fn intercepted(&self) -> Intercepted {
+        self.intercepted
     }
 
     /// Where the guest's register permission map was at the entry.

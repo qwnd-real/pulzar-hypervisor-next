@@ -197,8 +197,10 @@ impl Nested {
         let requested = held.gif()
             && RFlags::from_bits_retain(vcpu.save().rflags).contains(RFlags::INTERRUPT_FLAG)
             && request.admitted(interrupts.virtual_tpr());
-        matches!(self.decide(vcpu, pending, slot, true), Decision::Exit(_))
-            || control.event_injection.valid()
+        matches!(
+            self.decide(vcpu, pending, slot, true),
+            Decision::Exit(_) | Decision::Inject(_)
+        ) || control.event_injection.valid()
             || held.has_interrupted()
             || requested
     }

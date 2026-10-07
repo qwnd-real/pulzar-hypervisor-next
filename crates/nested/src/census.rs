@@ -66,6 +66,9 @@ pub struct Counts {
     pub faults: [u64; FAULTED],
     /// Points at which the guest relied on its edits to its nested tables.
     pub flush_points: u64,
+    /// Entries of the guest's guest with an interrupt of the guest's owed and
+    /// nothing armed to deliver it. Zero.
+    pub unarmed: u64,
 }
 
 impl Counts {
@@ -81,6 +84,7 @@ impl Counts {
         refused: 0,
         faults: [0; FAULTED],
         flush_points: 0,
+        unarmed: 0,
     };
 
     /// Counts one exit reporting `code` that went where `outcome` says.
@@ -164,6 +168,15 @@ impl NestedCensus {
         self.lifetime.synthesized = self.lifetime.synthesized.saturating_add(1);
     }
 
+    /// Counts an entry of the guest's guest with an interrupt of the guest's
+    /// owed and nothing armed to deliver it, answering whether it is the first
+    /// this processor has counted.
+    pub const fn unarmed(&mut self) -> bool {
+        self.window.unarmed = self.window.unarmed.saturating_add(1);
+        self.lifetime.unarmed = self.lifetime.unarmed.saturating_add(1);
+        self.lifetime.unarmed == 1
+    }
+
     /// Counts a `VMRUN` of the guest's, entered where `entered` says so and
     /// refused otherwise.
     pub const fn vmrun(&mut self, entered: bool) {
@@ -205,6 +218,12 @@ impl NestedCensus {
         }
         if window.others != 0 {
             info!("nested:   {} of other codes", window.others);
+        }
+        if window.unarmed != 0 {
+            info!(
+                "nested:   {} entries with an interrupt owed and nothing armed",
+                window.unarmed
+            );
         }
         let [described, handed, served] = window.faults;
         if described + handed + served + window.flush_points != 0 {
@@ -261,6 +280,8 @@ mod tests {
         let mut census = NestedCensus::new();
         census.vmrun(true);
         census.flush_point();
+        assert!(census.unarmed(), "the first is reported");
+        assert!(!census.unarmed());
         for _ in 0..NestedCensus::INTERVAL {
             census.exit(ExitCode::HLT, Outcome::Answered);
         }
@@ -270,5 +291,6 @@ mod tests {
         assert_eq!(lifetime.exits, NestedCensus::INTERVAL);
         assert_eq!(lifetime.codes[0x78], NestedCensus::INTERVAL, "HLT");
         assert_eq!((lifetime.entered, lifetime.flush_points), (1, 1));
+        assert_eq!((lifetime.unarmed, census.window.unarmed), (2, 0));
     }
 }

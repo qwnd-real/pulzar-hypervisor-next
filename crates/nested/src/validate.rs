@@ -56,12 +56,9 @@ pub enum Refusal {
     /// The block asks for nested paging for its guest, and the guest was not
     /// told of it: nothing composes tables for its guests.
     NestedPaging,
-    /// The block does not intercept physical interrupts, so an interrupt of
-    /// the guest's own arriving while its guest runs would have to be
-    /// delivered into that guest, which is not carried out.
-    InterruptsUnintercepted,
-    /// The block does not intercept non-maskable interrupts, with the same
-    /// consequence for a non-maskable interrupt of the guest's own.
+    /// The block does not intercept non-maskable interrupts, so one of the
+    /// guest's own arriving while its guest runs would have to be delivered
+    /// into that guest, which is not carried out.
     NmisUnintercepted,
     /// The block breaks one of the processor's own rules.
     Invalid(Invalid),
@@ -79,9 +76,6 @@ impl fmt::Display for Refusal {
                 f.write_str("the control block enables nested paging with the guest's paging off")
             }
             Self::NestedPaging => f.write_str("the control block enables nested paging"),
-            Self::InterruptsUnintercepted => {
-                f.write_str("the control block does not intercept interrupts")
-            }
             Self::NmisUnintercepted => {
                 f.write_str("the control block does not intercept non-maskable interrupts")
             }
@@ -140,9 +134,6 @@ pub fn validate(
 pub fn supported(control: &ControlArea, features: SvmFeatures) -> Result<(), Refusal> {
     if control.nested_paging.enabled() && !features.contains(SvmFeatures::NESTED_PAGING) {
         return Err(Refusal::NestedPaging);
-    }
-    if !control.intercept_1.contains(Intercepts1::INTR) {
-        return Err(Refusal::InterruptsUnintercepted);
     }
     if !control.intercept_1.contains(Intercepts1::NMI) {
         return Err(Refusal::NmisUnintercepted);
@@ -346,14 +337,18 @@ mod tests {
             "and where it was not"
         );
 
-        for (missing, refusal) in [
-            (Intercepts1::INTR, Refusal::InterruptsUnintercepted),
-            (Intercepts1::NMI, Refusal::NmisUnintercepted),
-        ] {
-            let mut unintercepted = vmcb;
-            unintercepted.control.intercept_1.remove(missing);
-            assert_eq!(supported(&unintercepted.control, told), Err(refusal));
-        }
+        let mut unintercepted = vmcb;
+        unintercepted.control.intercept_1.remove(Intercepts1::NMI);
+        assert_eq!(
+            supported(&unintercepted.control, told),
+            Err(Refusal::NmisUnintercepted)
+        );
+        unintercepted.control.intercept_1 = vmcb.control.intercept_1 - Intercepts1::INTR;
+        assert_eq!(
+            supported(&unintercepted.control, told),
+            Ok(()),
+            "interrupts are delivered into the guest's guest"
+        );
     }
 
     #[test]

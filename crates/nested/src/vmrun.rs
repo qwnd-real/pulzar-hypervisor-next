@@ -9,9 +9,9 @@
 //!
 //! A block that breaks one gets `VMEXIT_INVALID`, which no guest's guest is
 //! entered for — and so does one that asks for what is not carried out for a
-//! guest's guest: the guest's own interrupts and non-maskable interrupts
-//! delivered into its guest rather than ending its run, or nested paging of
-//! the guest's where the guest was not told of it.
+//! guest's guest: the guest's own non-maskable interrupts delivered into its
+//! guest rather than ending its run, or nested paging of the guest's where the
+//! guest was not told of it.
 //!
 //! Nested paging of the guest's for its guest runs the guest's guest on the
 //! tables composed for it ([`crate::tree`]), and its nested page faults are
@@ -44,7 +44,7 @@ use x86_64::{
 
 use crate::{
     Host, Level, Nested, NestedError,
-    events::Gate,
+    events::{Gate, Intercepted},
     merge::{self, Context},
     reflect::BREAKPOINTS_DISABLED,
     slot::Vmcb12,
@@ -229,7 +229,11 @@ impl Nested {
         );
         let held = self.slots.slot_mut(slot);
         held.set_route(merged.route);
-        held.begin(accepted.control.event_injection, gate);
+        held.begin(
+            accepted.control.event_injection,
+            gate,
+            Intercepted::of(accepted.control.intercept_1),
+        );
         // Spent: the guest has run since its guest last exited to it.
         let own = vcpu.primary_control_mut();
         own.erap_control = own.erap_control.difference(ErapControl::CLEAR_RAP);
