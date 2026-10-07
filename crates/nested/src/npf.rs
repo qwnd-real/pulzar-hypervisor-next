@@ -32,10 +32,11 @@
 //! emptied at the guest's flush points instead, the page's writes are given
 //! back, and the guest's guest's write goes through once it tries again.
 
+use log::warn;
 use memory::{Access, NestedLeaf, Walked, walk_nested};
 use npt::{
     Leaf, Level, Outcome,
-    nested::{Chain, ComposedLeaf, Installed},
+    nested::{Chain, ComposedLeaf, Installed, NptFormat},
 };
 use partition::Partition;
 use svm::{ExitCode, exit::NestedPageFault};
@@ -93,6 +94,9 @@ impl Nested {
         // Stopping on it instead, as on an address the guest itself cannot
         // have, would let a guest's guest stop the processor.
         if l2.as_u64() >= paging.tables.format.limit() {
+            if paging.tables.format == NptFormat::Long5 {
+                self.beyond_reach(l2);
+            }
             self.reflect_fault(vcpu, partition, slot, cause, l2, false, false)?;
             return Ok(Faulted::Reflected);
         }
@@ -163,6 +167,23 @@ impl Nested {
         // Overtaken every time: the guest's guest makes the access again, and
         // whatever kept changing under the descriptions is asked again then.
         Ok(Faulted::Resolved)
+    }
+
+    /// Counts the guest's guest reaching `l2`, which the guest's five-level
+    /// tables may well translate and no composed table can hold, and says so
+    /// the first time on this processor: the fault the guest is handed for it
+    /// is this hypervisor's limit rather than anything in the guest's tables,
+    /// and a guest that finds its own tables permitting the access may go on
+    /// retrying it.
+    fn beyond_reach(&mut self, l2: PhysAddr) {
+        if self.census.beyond_reach() {
+            warn!(
+                "nested: the guest's guest reached {:#x}, past the four levels composed tables \
+                 hold for the guest's five-level ones; handed to the guest as a fault, and \
+                 not reported again on this processor",
+                l2.as_u64()
+            );
+        }
     }
 
     /// Hands the guest the nested page fault its tables owe its guest in
