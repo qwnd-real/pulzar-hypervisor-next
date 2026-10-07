@@ -759,6 +759,13 @@ impl Composer {
         npt: &Npt,
         mut judge: impl FnMut(Shadowed) -> bool,
     ) -> Result<(), NptError> {
+        // Asked first without a lock, because this is asked at every flush
+        // point and nearly always finds nothing: a page that becomes pending
+        // after this load is one whose watching began after the point, which
+        // the next one settles.
+        if self.pending() == 0 {
+            return Ok(());
+        }
         let _one = self.settling.lock();
         if self.pending() == 0 || self.tracker.lock().settle() == 0 {
             return Ok(());
