@@ -45,7 +45,7 @@ use x86_64::registers::{model_specific::EferFlags, rflags::RFlags};
 
 use crate::{
     Nested, NestedError,
-    events::{Decision, Request},
+    events::{Decision, Request, Virtualized},
     permissions::intercepts,
     route::Routed,
     svm_insn::read,
@@ -186,26 +186,43 @@ impl Nested {
         Ok(byte[0] & bit.mask() != 0)
     }
 
-    /// Whether a guest's guest that halted has a reason to run again, or the
-    /// guest one to be told of: something the guest is owed itself, which
-    /// would end its guest's run; an event of the guest's guest's own to be
-    /// delivered; or the interrupt the guest requested for its guest, where
-    /// its guest would take it now.
+    /// Whether a guest's guest that halted, where the guest does not
+    /// intercept the halt, has a reason to run again or the guest one to be
+    /// told of — every reason either level has, because the guest's processor
+    /// is running that guest as far as the guest can tell, and parks for both:
+    ///
+    /// - something the guest is owed itself that would end its guest's run or
+    ///   be delivered into it, as its next entry decides;
+    /// - an `INIT` the guest's processor was sent, which that entry answers
+    ///   too, or a shutdown of the guest's processor;
+    /// - an event of the guest's guest's own to be delivered;
+    /// - the interrupt the guest requested for its guest, where its guest would
+    ///   take it now;
+    /// - the non-maskable interrupt the guest posted for its guest, where the
+    ///   processor keeps that guest's masking and it is not masked.
     #[must_use]
     pub fn inner_wakeable(&self, vcpu: &Vcpu, pending: &Pending, slot: AuxiliarySlot) -> bool {
         let held = self.slots.slot(slot);
         let control = vcpu.control();
         let interrupts = control.interrupt_control;
+        let gif = self.inner_gif(vcpu, slot);
         let request = held.request().unwrap_or_else(|| Request::of(interrupts));
-        let requested = self.inner_gif(vcpu, slot)
+        let requested = gif
             && RFlags::from_bits_retain(vcpu.save().rflags).contains(RFlags::INTERRUPT_FLAG)
             && request.admitted(interrupts.virtual_tpr());
+        let posted = gif
+            && held.virtualized().contains(Virtualized::NMI)
+            && interrupts.virtual_nmi_pending()
+            && !interrupts.virtual_nmi_masked();
         matches!(
             self.decide(vcpu, pending, slot, true),
             Decision::Exit(_) | Decision::Inject(_)
-        ) || control.event_injection.valid()
+        ) || !vlapic::running().unwrap_or(true)
+            || pending.shutdown()
+            || control.event_injection.valid()
             || held.has_interrupted()
             || requested
+            || posted
     }
 
     /// The extended feature register the guest's guest reads, given the one

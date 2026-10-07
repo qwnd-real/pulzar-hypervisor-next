@@ -126,11 +126,7 @@ fn answer(
     if flow == Flow::Resume && answer == Answer::Halt && nested.inner() == Some(slot) {
         let pending = &*guest.pending;
         let vcpu = &*vcpu;
-        park(|| {
-            nested.inner_wakeable(vcpu, pending, slot)
-                || pending.shutdown()
-                || !vlapic::running().unwrap_or(true)
-        });
+        park(|| nested.inner_wakeable(vcpu, pending, slot));
     }
     Ok(flow)
 }
