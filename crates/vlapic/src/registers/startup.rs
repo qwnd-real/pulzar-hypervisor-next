@@ -382,6 +382,22 @@ impl Startup {
             });
     }
 
+    /// Drops the INIT this processor has been sent and not yet applied,
+    /// without the reset it asks for, answering whether there was one.
+    ///
+    /// For a processor whose guest turns an INIT into an exception instead: it
+    /// goes on running, so a start-up page the INIT carried is dropped with it,
+    /// as a processor that was never reset refuses one. One step, so an INIT
+    /// that lands after this is one the next exit boundary applies.
+    pub(crate) fn redirected(&self) -> bool {
+        self.0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |bits| {
+                matches!(Phase::from_bits(bits), Phase::InitRequested(_))
+                    .then_some(Phase::Running.bits())
+            })
+            .is_ok()
+    }
+
     /// Takes the page this processor has been given, if it is waiting and has
     /// one, and starts running.
     ///
@@ -694,5 +710,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_redirected_init_leaves_the_processor_running_and_nothing_else_redirects() {
+        for phase in PHASES {
+            let startup = Startup::new(phase);
+            let redirected = startup.redirected();
+            assert_eq!(
+                redirected,
+                matches!(phase, Phase::InitRequested(_)),
+                "{phase:?}"
+            );
+            let expected = if redirected { Phase::Running } else { phase };
+            assert_eq!(startup.phase(), expected, "{phase:?}");
+        }
+        let startup = Startup::new(Phase::InitRequested(Some(PAGE)));
+        assert!(startup.redirected());
+        assert!(
+            !startup.offered(LATER),
+            "a running processor refuses a page"
+        );
+        startup.requested_init();
+        assert!(
+            !startup.running(),
+            "an INIT landing afterwards is applied as ever"
+        );
     }
 }

@@ -54,6 +54,21 @@ pub fn hold() -> Result<(), VlapicError> {
     Ok(())
 }
 
+/// Drops the INIT this processor's guest has been sent and this processor has
+/// not applied yet, without resetting anything — answering whether there was
+/// one.
+///
+/// For a guest that turns an INIT into an exception rather than a reset, which
+/// a hypervisor may ask its processor to do: the guest takes the exception and
+/// goes on running, so nothing the reset would have discarded is discarded.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`].
+pub fn redirect_init() -> Result<bool, VlapicError> {
+    current().map(|vlapic| vlapic.startup().redirected())
+}
+
 /// Whether this processor's guest is running, rather than reset and waiting to
 /// be started again.
 ///

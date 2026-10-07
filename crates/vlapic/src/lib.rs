@@ -117,7 +117,7 @@ pub use crate::{
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
     hardware::timer::adjust_deadline,
-    lifecycle::{arrival::arrived, hold, running, settle, settle::Resumption},
+    lifecycle::{arrival::arrived, hold, redirect_init, running, settle, settle::Resumption},
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
