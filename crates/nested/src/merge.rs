@@ -33,10 +33,11 @@
 //! a guest entering the same guest with an unchanged block costs the processor
 //! nothing it has cached.
 
+use processor::SvmFeatures;
 use svm::{
     CleanBits, ControlArea, InterruptState, SaveArea, Segment, Vmcb,
     control::{InterruptControl, NestedPagingControl},
-    intercept::{ErapControl, TlbControl},
+    intercept::{ErapControl, Intercepts1, TlbControl},
 };
 use x86_64::{
     PhysAddr,
@@ -75,6 +76,9 @@ pub struct Context {
     pub invlpgb: bool,
     /// Whether the guest is told it may control them.
     pub tlbsync: bool,
+    /// What of the spin filter the guest is told of: the filter, its cycle
+    /// threshold, both or neither.
+    pub pause_filter: SvmFeatures,
     /// Whether the return-address predictor is emptied on the way in, so that
     /// nothing the guest left in it steers its guest's returns.
     pub clear_rap: bool,
@@ -133,8 +137,14 @@ pub fn merge(
 }
 
 /// The intercepts the guest's guest runs with and how its exits are routed,
-/// both composed from what the guest asked for, and the timestamp offset,
-/// which shares their group.
+/// both composed from what the guest asked for, and the timestamp offset and
+/// the spin filter, which share their group.
+///
+/// The filter is the guest's own, run by the processor on its guest's block as
+/// it would run it on the guest's: its count and threshold where the guest
+/// intercepts `PAUSE` and was told of each, and neither otherwise — without
+/// the intercept the processor reads neither, and without the feature the
+/// guest's machine would have ignored the field.
 fn intercepts(
     vmcb02: &mut ControlArea,
     control: &ControlArea,
@@ -160,6 +170,27 @@ fn intercepts(
         CleanBits::INTERCEPTS,
         &mut vmcb02.tsc_offset,
         context.tsc_offset.wrapping_add(control.tsc_offset),
+    );
+    let pausing = control.intercept_1.contains(Intercepts1::PAUSE);
+    let filter = |feature, value| {
+        if pausing && context.pause_filter.contains(feature) {
+            value
+        } else {
+            0
+        }
+    };
+    changed.put(
+        CleanBits::INTERCEPTS,
+        &mut vmcb02.pause_filter_count,
+        filter(SvmFeatures::PAUSE_FILTER, control.pause_filter_count),
+    );
+    changed.put(
+        CleanBits::INTERCEPTS,
+        &mut vmcb02.pause_filter_threshold,
+        filter(
+            SvmFeatures::PAUSE_FILTER_THRESHOLD,
+            control.pause_filter_threshold,
+        ),
     );
     composed.route
 }
@@ -338,6 +369,7 @@ mod tests {
     //! The block built from a guest's block, against what each source decides.
 
     use descriptors::Vector;
+    use processor::SvmFeatures;
     use svm::{
         CleanBits, Event, ExitCode, SaveArea, Vmcb,
         intercept::{ErapControl, Intercepts1, Intercepts2, Intercepts2Flags, TlbControl},
@@ -363,6 +395,7 @@ mod tests {
         },
         invlpgb: true,
         tlbsync: false,
+        pause_filter: SvmFeatures::PAUSE_FILTER.union(SvmFeatures::PAUSE_FILTER_THRESHOLD),
         clear_rap: true,
         virtualized: Virtualized::empty(),
     };
@@ -512,6 +545,62 @@ mod tests {
         from.control.event_injection = Event::software(Vector::new(0x80));
         merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
         assert_eq!(vmcb02.control.next_rip, 0x1002);
+    }
+
+    #[test]
+    fn the_spin_filter_is_carried_where_it_is_asked_for_and_was_told_of() {
+        let mut from = guest();
+        from.control.pause_filter_count = 100;
+        from.control.pause_filter_threshold = 40;
+        let mut vmcb02 = Vmcb::zeroed();
+        merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert_eq!(
+            (
+                vmcb02.control.pause_filter_count,
+                vmcb02.control.pause_filter_threshold
+            ),
+            (0, 0),
+            "nothing is filtered where PAUSE is not intercepted"
+        );
+
+        from.control.intercept_1 |= Intercepts1::PAUSE;
+        let merged = merge(&mut vmcb02, &from.control, &from.save, &CONTEXT);
+        assert!(vmcb02.control.intercept_1.contains(Intercepts1::PAUSE));
+        assert_eq!(
+            (
+                vmcb02.control.pause_filter_count,
+                vmcb02.control.pause_filter_threshold
+            ),
+            (100, 40)
+        );
+        assert!(merged.soiled.contains(CleanBits::INTERCEPTS));
+
+        let context = Context {
+            pause_filter: SvmFeatures::PAUSE_FILTER,
+            ..CONTEXT
+        };
+        merge(&mut vmcb02, &from.control, &from.save, &context);
+        assert_eq!(
+            (
+                vmcb02.control.pause_filter_count,
+                vmcb02.control.pause_filter_threshold
+            ),
+            (100, 0),
+            "a threshold the guest was not told of is ignored"
+        );
+        let context = Context {
+            pause_filter: SvmFeatures::empty(),
+            ..CONTEXT
+        };
+        merge(&mut vmcb02, &from.control, &from.save, &context);
+        assert_eq!(
+            (
+                vmcb02.control.pause_filter_count,
+                vmcb02.control.pause_filter_threshold
+            ),
+            (0, 0),
+            "and so is a filter"
+        );
     }
 
     #[test]

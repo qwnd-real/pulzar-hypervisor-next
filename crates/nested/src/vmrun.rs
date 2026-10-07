@@ -198,6 +198,10 @@ impl Nested {
             maps,
             invlpgb: self.invlpgb,
             tlbsync: self.view.features().contains(SvmFeatures::INVLPGB_TLBSYNC),
+            pause_filter: self
+                .view
+                .features()
+                .intersection(SvmFeatures::PAUSE_FILTER | SvmFeatures::PAUSE_FILTER_THRESHOLD),
             clear_rap: self.clear_rap,
             virtualized,
         };
