@@ -763,7 +763,7 @@ impl Composer {
         if self.pending() == 0 || self.tracker.lock().settle() == 0 {
             return Ok(());
         }
-        if let Err(cause) = npt.settle() {
+        if let Err(cause) = npt.settle_watching() {
             self.tracker.lock().unsettled();
             return Err(cause);
         }
@@ -2208,7 +2208,8 @@ mod tests {
     fn pending_pages_are_settled_by_one_barrier_and_compared_against() {
         let (_frames, machine, root) = Machine::held();
         machine.describe(root);
-        let barriers = machine.npt.epoch();
+        let barriers = machine.npt.coherence.own_epoch();
+        let epoch = machine.npt.epoch();
         // A write that slipped past before watching was in force everywhere:
         // made, and never reported.
         machine.put(TABLES[3], 5, TARGETS[1]);
@@ -2223,9 +2224,14 @@ mod tests {
             .expect("a barrier with nobody inside the guest");
 
         assert_eq!(
-            machine.npt.epoch(),
+            machine.npt.coherence.own_epoch(),
             barriers + 1,
             "one barrier for all four"
+        );
+        assert_eq!(
+            machine.npt.epoch(),
+            epoch,
+            "owed only by the processors on the guest's own tables"
         );
         assert_eq!(machine.composer.pending(), 0);
         assert_eq!(
@@ -2247,7 +2253,7 @@ mod tests {
             .settle_pending(&machine.npt, |_| true)
             .expect("nothing to settle");
         assert_eq!(
-            machine.npt.epoch(),
+            machine.npt.coherence.own_epoch(),
             barriers + 1,
             "with nothing pending, settling passes no barrier"
         );

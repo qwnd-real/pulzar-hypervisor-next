@@ -239,7 +239,7 @@ use vcpu::Vcpu;
 use x86_64::PhysAddr;
 
 use crate::{
-    coherence::Coherence,
+    coherence::{Coherence, Tables},
     frames::FrameCache,
     map::Map,
     tree::{Tree, Written},
@@ -588,8 +588,17 @@ impl Npt {
     /// One relaxed store, one fence, one relaxed load and a comparison, on the
     /// world switch. That is the whole price of being able to change a guest's
     /// memory while it runs, and it is noise against the switch itself.
+    ///
+    /// Which tables the entry runs on is read out of the selected block: these,
+    /// or a tree composed for a guest's guest, which a barrier for these tables
+    /// alone does not make leave.
     pub fn before_entry(&self, vcpu: &mut Vcpu, who: CpuIndex) {
-        if self.coherence.entering(who) {
+        let tables = if vcpu.control().nested_cr3 == self.root().as_u64() {
+            Tables::Own
+        } else {
+            Tables::Composed
+        };
+        if self.coherence.entering(who, tables) {
             vcpu.flush();
         }
     }
@@ -603,9 +612,11 @@ impl Npt {
     /// How many times these tables have been made stricter.
     ///
     /// Every change that takes a translation away is followed by a barrier,
-    /// and every barrier advances this — so something remembered about a
-    /// translation, together with the value this had when it was looked up,
-    /// is still true for as long as this has not moved.
+    /// and every barrier but [`Npt::settle_watching`]'s advances this — so
+    /// something remembered about a translation, together with the value this
+    /// had when it was looked up, is still true for as long as this has not
+    /// moved. Watching a page's writes takes away nothing a translation says:
+    /// [`Npt::translate`] answers a watched page as writable.
     #[must_use]
     pub fn epoch(&self) -> u64 {
         self.coherence.epoch()
@@ -625,13 +636,13 @@ impl Npt {
         self.tightened.load(Ordering::Acquire)
     }
 
-    /// Passes a barrier for write permission watching pages has taken away,
-    /// after which every processor writing one of them faults.
+    /// Passes a barrier every processor inside the guest owes for something
+    /// other than what these tables say: what a frame something composed out
+    /// of these tables gave up waits for before it is reused.
     ///
     /// A barrier like any other, but for one thing: nothing these tables say
     /// has changed, so it is not counted in [`Npt::tightened`], and nothing
-    /// built out of them is rebuilt for it. Also what a frame something
-    /// composed out of these tables gave up waits for before it is reused.
+    /// built out of them is rebuilt for it.
     ///
     /// # Errors
     ///
@@ -641,6 +652,25 @@ impl Npt {
         self.coherence.barrier(PhysAddr::zero(), 0)?;
         self.frames.restore();
         Ok(())
+    }
+
+    /// Passes a barrier for write permission watching pages has taken away,
+    /// after which every processor writing one of them faults.
+    ///
+    /// Owed only by the processors running on these tables: a tree composed
+    /// for a guest's guest is not derived from the permission watching takes
+    /// away, so a processor running on one is neither made to leave nor made
+    /// to discard anything at its next entry on one. Nothing these tables say
+    /// has changed, so it is not counted in [`Npt::tightened`] or in
+    /// [`Npt::epoch`] either, and nothing remembered against them is
+    /// forgotten for it.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::BarrierIncomplete`] if a processor that had to leave the
+    /// guest did not answer.
+    pub fn settle_watching(&self) -> Result<(), NptError> {
+        self.coherence.barrier_own()
     }
 
     /// Watches the writes of one page of the guest's own memory: they fault and
