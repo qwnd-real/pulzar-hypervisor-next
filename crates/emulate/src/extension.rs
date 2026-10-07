@@ -7,9 +7,17 @@
 //! set by the code segment and changed by an address-size prefix — and nothing
 //! in an exit says which it was. So the instruction is decoded, and the decoder
 //! names a separate encoding for each of the three sizes.
+//!
+//! Unless the exit settles it after all ([`reported`]). Each of the four is
+//! three bytes of opcode and nothing else, and the processor saves the address
+//! after the instruction it intercepted: one it found three bytes long carried
+//! no prefix, so its address size is the code segment's own. Only a longer one
+//! is read out of the guest and decoded — which reads it a byte at a time,
+//! each through the guest's page tables, on the path every `VMRUN` takes.
 
 use iced_x86::Code;
-use memory::{GuestPhysical, Linear};
+use memory::{Addressing, GuestPhysical, Linear};
+use svm::{Reason, SaveArea};
 use vcpu::Vcpu;
 
 use crate::{
@@ -82,6 +90,48 @@ pub fn extension<P: GuestPhysical>(
     decoded(vcpu, &guest)
 }
 
+/// The extension instruction the guest stopped on, out of the exit alone and
+/// without reading the guest's memory — or `None` where the exit does not
+/// settle it: it is not one of the four, the processor saved no address after
+/// it, or the instruction was longer than its opcode, and so may carry an
+/// address-size prefix.
+#[must_use]
+pub fn reported(vcpu: &Vcpu) -> Option<Extension> {
+    let operation = match vcpu.reason()? {
+        Reason::Vmrun => Operation::Vmrun,
+        Reason::Vmload => Operation::Vmload,
+        Reason::Vmsave => Operation::Vmsave,
+        Reason::Invlpga => Operation::Invlpga,
+        _ => return None,
+    };
+    unprefixed(vcpu.save(), operation, crate::supplied(vcpu)?)
+}
+
+/// The instruction `operation` the processor found to end at `next_rip` in a
+/// guest with `save`, where that is just past its opcode.
+fn unprefixed(save: &SaveArea, operation: Operation, next_rip: u64) -> Option<Extension> {
+    (plan::after(save, OPCODE_BYTES)? == next_rip).then(|| Extension {
+        operation,
+        address_size: natural(&Addressing::from_save(save)),
+        next_rip,
+    })
+}
+
+/// The address size an instruction without a prefix forms in a guest
+/// translating as `addressing` says: the code segment's own.
+const fn natural(addressing: &Addressing) -> AddressSize {
+    if addressing.long_mode() {
+        AddressSize::Qword
+    } else if addressing.default_size() {
+        AddressSize::Dword
+    } else {
+        AddressSize::Word
+    }
+}
+
+/// Bytes in the opcode of each of the four: `0F 01` and one more.
+const OPCODE_BYTES: usize = 3;
+
 /// The same, against any processor and guest memory.
 fn decoded(cpu: &impl Cpu, guest: &impl Guest) -> Result<Option<Extension>, EmulateError> {
     let instruction = mmio::decode::instruction(cpu, guest)?;
@@ -117,8 +167,11 @@ mod tests {
     //! Every instruction at every address size, in each mode that has it, and
     //! the instructions that are not one of them.
 
-    use super::{AddressSize, Extension, Operation, decoded};
-    use crate::machine::tests::{Machine, Memory};
+    use super::{AddressSize, Extension, Operation, decoded, unprefixed};
+    use crate::machine::{
+        Cpu,
+        tests::{Machine, Memory},
+    };
 
     /// What decoding `bytes` at 0x1000 on `machine` finds.
     fn decode(machine: &Machine, bytes: &[u8]) -> Option<Extension> {
@@ -159,6 +212,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_instruction_no_longer_than_its_opcode_is_settled_by_the_exit() {
+        for (machine, natural) in [
+            (Machine::long_mode(), AddressSize::Qword),
+            (Machine::protected(), AddressSize::Dword),
+            (Machine::real(), AddressSize::Word),
+        ] {
+            let cpu = machine.at(0x1000);
+            assert_eq!(
+                unprefixed(cpu.save(), Operation::Vmrun, 0x1003),
+                Some(Extension {
+                    operation: Operation::Vmrun,
+                    address_size: natural,
+                    next_rip: 0x1003,
+                }),
+                "what decoding the same bytes finds"
+            );
+            assert_eq!(
+                unprefixed(cpu.save(), Operation::Vmrun, 0x1004),
+                None,
+                "a prefix, which may change the address size, is decoded"
+            );
+        }
+        let wrapping = Machine::real().at(0xFFFE);
+        assert_eq!(
+            unprefixed(wrapping.save(), Operation::Invlpga, 0x0001)
+                .map(|extension| extension.next_rip),
+            Some(0x0001),
+            "the instruction pointer wraps at the mode's width"
+        );
     }
 
     #[test]

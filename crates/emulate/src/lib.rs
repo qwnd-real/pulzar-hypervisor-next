@@ -94,7 +94,7 @@ use x86_64::PhysAddr;
 
 pub use crate::{
     control::control_register_operand,
-    extension::{AddressSize, Extension, Operation, extension},
+    extension::{AddressSize, Extension, Operation, extension, reported},
     mmio::{
         Capability, Commit, Device, Hardware, Mmio, MmioError, Read, Region, Retired, Trap, Write,
     },
