@@ -1,12 +1,20 @@
-//! Compiles the Intel cryptography primitives out of the pinned submodule into
-//! the one static library this crate links.
+//! Compiles the TPM 2.0 reference implementation and the Intel cryptography
+//! primitives it computes with, out of their pinned submodules, into the one
+//! static library this crate links.
 //!
-//! The library is built the way its own `MERGED_BLD` configuration builds it —
-//! every source compiled once per processor generation, each generation's
-//! symbols carrying that generation's prefix — except that two generations
-//! are built rather than all of them, and nothing is dispatched between them
-//! by the library. Which generation runs is the caller's decision, made once
-//! from what the processor reports; see [`VARIANTS`].
+//! Three things are built:
+//!
+//! - The cryptography primitives, the way their own `MERGED_BLD` configuration
+//!   builds them — every source compiled once per processor generation, each
+//!   generation's symbols carrying that generation's prefix — except that two
+//!   generations are built rather than all of them, and nothing is dispatched
+//!   between them by the library. Which generation runs is the caller's
+//!   decision, made once from what the processor reports; see [`VARIANTS`].
+//! - The reference implementation of the TPM, with the configuration of this
+//!   TPM in place of the one the reference ships and this crate's backend in
+//!   place of the cryptography libraries it can be built with.
+//! - The backend, which is the C in this crate's `c` directory: what makes the
+//!   cryptography primitives the reference implementation's cryptography.
 //!
 //! # Why the target is spelled out
 //!
@@ -46,6 +54,9 @@ struct Variant {
     /// What every symbol of this generation is prefixed with, and what the
     /// library calls the generation.
     prefix: &'static str,
+    /// What the backend calls the generation, which is the name of its table of
+    /// functions.
+    table: &'static str,
     /// The macro the library's sources and assembly select the generation by.
     define: &'static str,
     /// What the library's own build passes the compiler for the generation.
@@ -71,6 +82,7 @@ struct Variant {
 const VARIANTS: [Variant; 2] = [
     Variant {
         prefix: "l9",
+        table: "ipp_ops_avx2",
         define: "_L9",
         flags: &[
             "-march=haswell",
@@ -87,6 +99,7 @@ const VARIANTS: [Variant; 2] = [
     },
     Variant {
         prefix: "k1",
+        table: "ipp_ops_avx512",
         define: "_K1",
         flags: &[
             "-march=icelake-server",
@@ -115,9 +128,13 @@ const VARIANTS: [Variant; 2] = [
 /// What both the compiler and the assembler are told, for every generation.
 ///
 /// The first two select the Windows x64 conventions in the library's headers
-/// and assembly. The last keeps the library from warning about its own
-/// deprecated functions, which it still defines.
-const COMMON_DEFINES: [&str; 3] = ["WIN32E", "_ARCH_EM64T", "_NO_IPP_DEPRECATED"];
+/// and assembly. The last is [`DEPRECATED`].
+const COMMON_DEFINES: [&str; 3] = ["WIN32E", "_ARCH_EM64T", DEPRECATED];
+
+/// Keeps the library's headers from marking as deprecated what the TPM is
+/// made of: SHA-1, which the TPM's algorithms include, and the block cipher in
+/// its one-block form, which is what the TPM builds its own modes from.
+const DEPRECATED: &str = "_NO_IPP_DEPRECATED";
 
 /// The directories under the library's `sources/ippcp` whose sources are
 /// built, besides the ones directly in it.
@@ -128,19 +145,53 @@ const COMMON_DEFINES: [&str; 3] = ["WIN32E", "_ARCH_EM64T", "_NO_IPP_DEPRECATED"
 /// with, and the link of a consumer would say so if it were not.
 const SOURCE_DIRECTORIES: [&str; 2] = ["hash", "gfpec"];
 
+/// The reference implementation of the TPM, relative to the workspace root.
+const TPM_SUBMODULE: &str = "third_party/ms-tpm-20-ref/TPMCmd";
+
+/// A file that only exists if the submodule has actually been checked out.
+const TPM_WITNESS: &str = "tpm/src/main/ExecCommand.c";
+
+/// The sources of the backend and of the platform, relative to this crate's `c`
+/// directory.
+const OWN_SOURCES: [&str; 12] = [
+    "backend/BnToIppEcc.c",
+    "backend/BnToIppMath.c",
+    "backend/IppDispatch.c",
+    "backend/TpmToIppHash.c",
+    "backend/TpmToIppSupport.c",
+    "backend/TpmToIppSym.c",
+    "platform/Platform.c",
+    "platform/PlatformClock.c",
+    "platform/PlatformEntropy.c",
+    "platform/PlatformNv.c",
+    "platform/PlatformPcr.c",
+    "platform/PlatformVendor.c",
+];
+
+/// How the reference implementation is told which cryptography to be built on:
+/// the name, under which the backend's headers are, that it includes for each
+/// part. The big number arithmetic is the reference's own library over the
+/// backend's integer and curve functions.
+const LIBRARY_SELECTION: [(&str, &str); 4] = [
+    ("HASH_LIB", "Ipp"),
+    ("SYM_LIB", "Ipp"),
+    ("MATH_LIB", "TpmBigNum"),
+    ("BN_MATH_LIB", "Ipp"),
+];
+
 fn main() {
     let root = workspace_root();
-    let ipp = root.join(IPP_SUBMODULE);
-    assert!(
-        ipp.join(IPP_WITNESS).is_file(),
-        "{} is empty; run `git submodule update --init --recursive`",
-        ipp.display()
-    );
+    let ipp = checked_out(&root, IPP_SUBMODULE, IPP_WITNESS);
+    let tpm = checked_out(&root, TPM_SUBMODULE, TPM_WITNESS);
+    let own = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"))
+        .join("c");
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR for a build script"));
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", own.display());
     println!("cargo:rerun-if-changed={}", ipp.join("sources").display());
     println!("cargo:rerun-if-changed={}", ipp.join("include").display());
+    println!("cargo:rerun-if-changed={}", tpm.display());
     println!("cargo:rerun-if-env-changed=NASM");
 
     let headers = out.join("ipp-headers");
@@ -156,7 +207,33 @@ fn main() {
         objects.extend(compile(variant, &ipp, &headers, &sources, &objects_dir));
         objects.extend(assemble(&nasm, variant, &ipp, &assembly, &objects_dir));
     }
+    objects.extend(compile_reference(&tpm, &own, &out.join("tpm")));
+    objects.extend(compile_own(&tpm, &own, &ipp, &out.join("backend")));
+    for variant in &VARIANTS {
+        objects.extend(compile_table(
+            variant,
+            &own,
+            &ipp,
+            &headers,
+            &out.join("backend"),
+        ));
+    }
     archive(&objects, &out);
+}
+
+/// A submodule's directory, or a refusal naming what to do about it.
+///
+/// A missing submodule is by far the most common way this build fails, and it
+/// fails in the compiler otherwise — on a source list that came back empty,
+/// which says nothing about the cause.
+fn checked_out(root: &Path, submodule: &str, witness: &str) -> PathBuf {
+    let directory = root.join(submodule);
+    assert!(
+        directory.join(witness).is_file(),
+        "{} is empty; run `git submodule update --init --recursive`",
+        directory.display()
+    );
+    directory
 }
 
 /// The workspace this crate is a member of.
@@ -352,6 +429,120 @@ fn c_build(out: &Path) -> cc::Build {
         // The packing the library's own build gives its structures.
         .flag("-fpack-struct=16");
     build
+}
+
+/// The directories the reference implementation and the backend are compiled
+/// with, in the order they are searched: the configuration of this TPM, then
+/// the reference's, then what the C library would have provided.
+fn tpm_includes(tpm: &Path, own: &Path) -> Vec<PathBuf> {
+    let reference = tpm.join("tpm");
+    vec![
+        own.join("config"),
+        tpm.join("TpmConfiguration"),
+        own.join("libc"),
+        reference.join("include"),
+        reference.join("include/public"),
+        reference.join("include/private"),
+        reference.join("include/private/prototypes"),
+        reference.join("cryptolibs/common/include"),
+        reference.join("cryptolibs/TpmBigNum/include"),
+        own.join("backend/include"),
+    ]
+}
+
+/// A compiler invocation with what the reference implementation and the
+/// backend share: the choice of cryptography, and no assertions, which is the
+/// only kind of build there is of the TPM.
+fn tpm_build(out: &Path) -> cc::Build {
+    let mut build = c_build(out);
+    // The reference implementation tells compilers apart by what they define,
+    // and has a way of building for the one the compiler defines both of when
+    // it is not asked to behave like Microsoft's.
+    build
+        .std("c11")
+        .flag("-fno-ms-compatibility")
+        .define("NDEBUG", None)
+        .define(DEPRECATED, None);
+    for (name, value) in LIBRARY_SELECTION {
+        build.define(name, value);
+    }
+    build
+}
+
+/// Compiles the reference implementation and returns the objects.
+///
+/// Its sources are the ones the reference builds a TPM out of, and its big
+/// number library. It is not this crate's code to fix, so it is built without
+/// warnings.
+fn compile_reference(tpm: &Path, own: &Path, out: &Path) -> Vec<PathBuf> {
+    let reference = tpm.join("tpm");
+    let mut sources = Vec::new();
+    walk(&reference.join("src"), &mut sources);
+    sources.extend(c_files_in(&reference.join("cryptolibs/TpmBigNum")));
+    assert!(
+        !sources.is_empty(),
+        "{} holds no C sources",
+        reference.display()
+    );
+    sources.sort();
+
+    let mut build = tpm_build(out);
+    build
+        .files(&sources)
+        .includes(tpm_includes(tpm, own))
+        .warnings(false);
+    build.compile_intermediates()
+}
+
+/// Compiles the backend and the platform and returns the objects.
+///
+/// This is this crate's own code, so it is built with warnings, as errors. The
+/// headers of the reference implementation and of the library are included as
+/// system headers, because they are neither this crate's to fix.
+fn compile_own(tpm: &Path, own: &Path, ipp: &Path, out: &Path) -> Vec<PathBuf> {
+    let mut build = tpm_build(out);
+    for source in OWN_SOURCES {
+        build.file(own.join(source));
+    }
+    for include in tpm_includes(tpm, own) {
+        build.flag("-isystem").flag(include);
+    }
+    build
+        .flag("-isystem")
+        .flag(ipp.join("include"))
+        .warnings(true)
+        .warnings_into_errors(true);
+    build.compile_intermediates()
+}
+
+/// Compiles the table of functions of one generation and returns the object.
+///
+/// The compiler is made to include the header that renames every function of
+/// the library to that generation's, ahead of the source, which is what makes
+/// the same lines reach different code for each generation.
+fn compile_table(
+    variant: &Variant,
+    own: &Path,
+    ipp: &Path,
+    headers: &Path,
+    out: &Path,
+) -> Vec<PathBuf> {
+    let mut build = c_build(&out.join(variant.prefix));
+    build
+        .std("c11")
+        .flag("-fno-ms-compatibility")
+        .file(own.join("backend/IppVariant.c"))
+        .include(own.join("backend/include"))
+        .include(headers.join("single_cpu"))
+        .flag("-isystem")
+        .flag(ipp.join("include"))
+        .flag("-include")
+        .flag(format!("ippcp_{}.h", variant.prefix))
+        .define(DEPRECATED, None)
+        .define("IPP_TABLE", variant.table)
+        .warnings(true)
+        .warnings_into_errors(true);
+    build.compile_intermediates()
 }
 
 /// Assembles the NASM sources for one generation and returns the objects.
