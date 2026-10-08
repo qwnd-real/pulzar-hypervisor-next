@@ -1,0 +1,9 @@
+[package]
+name = "vtpm"
+description = "The TPM 2.0 the guest is given: running the TPM's own guest, and the interface the guest drives it through"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
