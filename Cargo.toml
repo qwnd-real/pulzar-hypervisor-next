@@ -182,13 +182,15 @@ iced-x86 = { version = "1.21", default-features = false, features = [
 # the one place utilization is reported.
 talc = "5.0.4"
 
-# Build-time dependencies of `uacpi-sys`, and of nothing else. `cc` drives the
-# C compiler over uACPI's sources, and `bindgen` reads the same checked-out
-# headers to produce the declarations for them — which is what keeps the
-# declarations and the compiled code describing one version of uACPI. Both run
-# on the build host, so neither reaches the firmware image.
+# Build-time dependencies of `uacpi-sys` and `tpm-guest`, and of nothing else.
+# `cc` drives the C compiler over their sources, and `bindgen` reads uACPI's
+# checked-out headers to produce the declarations for them — which is what
+# keeps the declarations and the compiled code describing one version of
+# uACPI. Both run on the build host, so neither reaches the firmware image.
+# `cc` compiles in parallel because `tpm-guest` is over a thousand translation
+# units, the Intel cryptography being built twice.
 bindgen = "0.72"
-cc = "1.4"
+cc = { version = "1.4", features = ["parallel"] }
 
 # Host-side dependencies, used only by the `xtask` runner.
 anyhow = "1.0"
