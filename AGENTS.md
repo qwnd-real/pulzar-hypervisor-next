@@ -119,6 +119,14 @@ Nothing in them is part of the project; never cite them from the repository.
 | `drivers/ethernet` | Network interfaces' factory addresses |
 | `spoof` | The keyed, format-preserving transform both drivers use |
 
+**Virtual TPM** — a TPM 2.0 of pulzar's own, behind the `vtpm` feature:
+
+| Crate | Role |
+|---|---|
+| `tpm-guest` | The TPM 2.0 itself, as the freestanding image of a guest of its own |
+| `vtpm` | Running that guest, and the interface the OS drives it through |
+| `drivers/tpm` | The machine's own TPM, read once for the firmware's measurements |
+
 **Host and guest tools:**
 
 | Crate | Role |
@@ -156,9 +164,13 @@ explicit approval:
 cargo build -p hv-loader -p hv-core                     # target/x86_64-unknown-uefi/debug/*.efi
 cargo build -p hv-loader -p hv-core \
     --features hv-core/nested,hv-loader/nested          # the nested-capable images
+cargo build -p hv-loader -p hv-core \
+    --features hv-core/vtpm                             # the image with the virtual TPM
 cargo clippy --all-targets                              # whole workspace, zero warnings
 cargo clippy -p hv-loader -p hv-core \
     --features hv-core/nested,hv-loader/nested          # the nested images, zero warnings
+cargo clippy -p hv-loader -p hv-core \
+    --features hv-core/vtpm                             # the virtual TPM image, zero warnings
 cargo fmt --all -- --check                              # must report no diff
 cargo test --release -p <crate>                         # host unit tests
 cargo xtask --help                                      # build | disk | run
@@ -166,7 +178,7 @@ cargo xtask --help                                      # build | disk | run
 
 ### Image features
 
-Both images take the same three features, set on each image:
+`hv-core` and `hv-loader` take the same three features, set on each image:
 
 | Feature | Effect |
 |---|---|
@@ -174,11 +186,20 @@ Both images take the same three features, set on each image:
 | `quiet` | Compiles every log record out (for real hardware; `xtask --silent`). |
 | `efifb` | Adds the UEFI frame-buffer log backend. |
 
+`hv-core` alone takes a fourth:
+
+| Feature | Effect |
+|---|---|
+| `vtpm` | Gives the guest a TPM 2.0 of pulzar's own in place of the machine's. Building it compiles C and assembly (see the NASM quirk below). |
+
 ### Host quirks (Windows)
 
 - `uacpi-sys` compiles C for every target it builds for. MSVC's `cl` cannot
   compile it, so put LLVM's `bin` directory on `PATH` and set
   `CC_x86_64_pc_windows_msvc=clang-cl` for host builds — clippy and tests.
+- `tpm-guest` assembles Intel's cryptography kernels with NASM, which is not
+  part of the toolchain. Install it (the build expects `C:\NASM`), and either
+  put that directory on `PATH` or set `NASM` to the executable.
 - A debug host build of `descriptors` fails in LLVM ("offset is not a multiple
   of 16"), which is why plain `cargo build` fails and host tests run with
   `--release`. Build the images with `-p hv-loader -p hv-core`.
@@ -318,9 +339,10 @@ it within these rules, report the failure with its output.
 
 A change is finished only when all of these hold:
 
-1. Both images build — with and without `nested` — with **zero** warnings.
-2. `cargo clippy --all-targets`, and clippy on the `nested` images, report
-   **zero** warnings.
+1. Both images build — with and without `nested`, and with and without
+   `vtpm` — with **zero** warnings.
+2. `cargo clippy --all-targets`, and clippy on the `nested` and `vtpm` images,
+   report **zero** warnings.
 3. `cargo fmt --all -- --check` reports no diff.
 4. Host tests of every touched crate pass (`cargo test --release -p <crate>`).
 5. No `unsafe` block lacks a `SAFETY:` comment and no public item or module
