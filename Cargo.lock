@@ -1349,6 +1349,9 @@ version = "0.1.0"
 [[package]]
 name = "tpm-guest"
 version = "0.1.0"
+dependencies = [
+ "cc",
+]
 
 [[package]]
 name = "typenum"
