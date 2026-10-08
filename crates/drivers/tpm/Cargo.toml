@@ -1,0 +1,9 @@
+[package]
+name = "tpm"
+description = "The driver for the machine's own TPM, used to read what the firmware measured into it"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
