@@ -5,6 +5,8 @@
 //! cryptography the processor running the tests can run, since each is
 //! different code.
 
+mod abi;
+
 mod bignum;
 mod ecc;
 mod hashing;

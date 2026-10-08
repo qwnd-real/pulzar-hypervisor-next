@@ -198,7 +198,7 @@ fn main() {
     generate_headers(&ipp, &headers);
 
     let sources = c_sources(&ipp);
-    let assembly = assembly_sources(&ipp);
+    let assembly = corrected(&assembly_sources(&ipp), &out.join("ipp-asm"));
     let nasm = nasm();
 
     let mut objects = Vec::new();
@@ -337,6 +337,47 @@ fn assembly_sources(ipp: &Path) -> Vec<PathBuf> {
     );
     sources.sort();
     sources
+}
+
+/// The assembly sources, with the declarations of the registers they preserve
+/// made to say what they mean.
+///
+/// A kernel says which of the registers it uses with `USES_XMM_AVX`, and the
+/// macro saves the ones among them that the Windows convention says a function
+/// must leave as it found them: `xmm6` to `xmm15`, or their `ymm` names. The
+/// elliptic curve kernel for the processors with AVX-512 lists its registers as
+/// `zmm`, which the macro does not know to be those, so it saves none, and
+/// every call of it leaves the registers of its caller overwritten. The
+/// register is the same one under its `ymm` name, which is what is saved here.
+/// The sources of the library are not changed: a corrected copy of the ones
+/// that are wrong is what is assembled.
+fn corrected(sources: &[PathBuf], directory: &Path) -> Vec<PathBuf> {
+    fs::create_dir_all(directory).expect("the output directory is writable");
+    sources
+        .iter()
+        .map(|source| {
+            let text = fs::read_to_string(source)
+                .unwrap_or_else(|error| panic!("{} is unreadable: {error}", source.display()));
+            let wrong =
+                |line: &str| line.trim_start().starts_with("USES_XMM_AVX") && line.contains("zmm");
+            if !text.lines().any(wrong) {
+                return source.clone();
+            }
+            let mut fixed = String::with_capacity(text.len());
+            for line in text.lines() {
+                fixed.push_str(&if wrong(line) {
+                    line.replace("zmm", "ymm")
+                } else {
+                    line.to_owned()
+                });
+                fixed.push('\n');
+            }
+            let path = directory.join(source.file_name().expect("a file name"));
+            fs::write(&path, fixed)
+                .unwrap_or_else(|error| panic!("{} is unwritable: {error}", path.display()));
+            path
+        })
+        .collect()
 }
 
 /// The C files directly in a directory.
