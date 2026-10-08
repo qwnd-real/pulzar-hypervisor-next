@@ -28,6 +28,7 @@ members = [
     "crates/snapshot",
     "crates/spoof",
     "crates/svm",
+    "crates/tpm-guest",
     "crates/uacpi-sys",
     "crates/vcpu",
     "crates/vlapic",
@@ -112,6 +113,10 @@ processor = { path = "crates/processor" }
 snapshot = { path = "crates/snapshot" }
 spoof = { path = "crates/spoof" }
 svm = { path = "crates/svm" }
+# The TPM 2.0 as a freestanding image of its own: the reference implementation
+# and the Intel cryptography compiled from their pinned submodules, linked to
+# be loaded and run as a guest rather than into the hypervisor.
+tpm-guest = { path = "crates/tpm-guest" }
 # The ACPI implementation itself, as C compiled out of a pinned submodule.
 # `uacpi-sys` is the boundary and nothing else: `acpi` reads the machine's
 # tables through it, and `hv-core` defines the callbacks it needs from a host,

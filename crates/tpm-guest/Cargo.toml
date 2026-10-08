@@ -1,0 +1,9 @@
+[package]
+name = "tpm-guest"
+description = "The TPM 2.0 itself, as the freestanding image of a guest of its own"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
