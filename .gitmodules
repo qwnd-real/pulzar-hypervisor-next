@@ -4,3 +4,6 @@
 [submodule "third_party/ms-tpm-20-ref"]
 	path = third_party/ms-tpm-20-ref
 	url = https://github.com/microsoft/ms-tpm-20-ref
+[submodule "third_party/cryptography-primitives"]
+	path = third_party/cryptography-primitives
+	url = https://github.com/intel/cryptography-primitives
