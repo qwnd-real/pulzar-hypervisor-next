@@ -1,3 +1,6 @@
 [submodule "third_party/uacpi"]
 	path = third_party/uacpi
 	url = https://github.com/uACPI/uACPI
+[submodule "third_party/ms-tpm-20-ref"]
+	path = third_party/ms-tpm-20-ref
+	url = https://github.com/microsoft/ms-tpm-20-ref
