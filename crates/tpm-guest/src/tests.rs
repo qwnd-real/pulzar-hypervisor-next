@@ -6,7 +6,7 @@
 //! different code.
 
 mod abi;
-
+mod bench;
 mod bignum;
 mod ecc;
 mod hashing;
