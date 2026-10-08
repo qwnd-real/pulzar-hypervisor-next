@@ -15,5 +15,8 @@ spoof = { workspace = true }
 # against every guest it has to support.
 nested = []
 
+# Gives the guest a TPM 2.0 of the hypervisor's own, in place of the machine's.
+vtpm = []
+
 [lints]
 workspace = true

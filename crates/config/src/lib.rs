@@ -52,3 +52,10 @@ pub fn serial_seed() -> Seed {
 /// shown a machine whose firmware disabled the extension, exactly as without
 /// this constant.
 pub const NESTED: bool = cfg!(feature = "nested");
+
+/// Whether the guest is given a TPM 2.0 of this hypervisor's own, taking over
+/// the interface the machine's firmware described.
+///
+/// Off unless the image is built with the `vtpm` feature. Off, the machine's
+/// TPM, if it has one, stays exactly as the firmware left it.
+pub const VTPM: bool = cfg!(feature = "vtpm");
