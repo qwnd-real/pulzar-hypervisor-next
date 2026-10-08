@@ -1,0 +1,17 @@
+//! Tests of the TPM, which is the reference implementation on the Intel
+//! cryptography primitives, run natively on the host.
+//!
+//! Every test that runs commands does so on each generation of the
+//! cryptography the processor running the tests can run, since each is
+//! different code.
+
+mod bignum;
+mod ecc;
+mod hashing;
+mod lifecycle;
+mod pcr;
+mod platform;
+mod rsa;
+mod support;
+mod symmetric;
+mod vectors;

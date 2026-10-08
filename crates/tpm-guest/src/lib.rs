@@ -13,4 +13,10 @@
 extern crate std;
 
 #[cfg(test)]
+mod host;
+
+#[cfg(test)]
 mod ipp;
+
+#[cfg(test)]
+mod tests;
