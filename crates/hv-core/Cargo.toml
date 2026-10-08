@@ -77,5 +77,8 @@ efifb = ["serial/efifb"]
 # identifiers and memory its guests need are set aside at bring-up.
 nested = ["config/nested", "paging/nested"]
 
+# Gives the guest a TPM 2.0 of the hypervisor's own, in place of the machine's.
+vtpm = ["config/vtpm"]
+
 [lints]
 workspace = true
