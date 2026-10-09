@@ -6,6 +6,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The rate of the time-stamp counter, which the TPM keeps its time by.
+clock = { workspace = true }
 log = { workspace = true }
 # The tables that are the whole of what the TPM's guest can reach.
 npt = { workspace = true }

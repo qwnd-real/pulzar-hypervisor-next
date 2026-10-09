@@ -156,6 +156,39 @@ impl Enclave {
         self.failed.load(Ordering::Acquire)
     }
 
+    /// Powers the guest's TPM on, as a TPM just manufactured that keeps its
+    /// time by a counter of `ticks_per_second`, running the guest on the
+    /// processor `on` runs on until it has answered.
+    ///
+    /// For a guest that has not run yet, which nothing else can be running.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::Failed`] if the guest failed, [`VtpmError::Unanswered`]
+    /// if it stopped without answering, or [`VtpmError::PowerOn`] with the
+    /// TPM's response code if its TPM did not power on, why being in the
+    /// guest's log.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Enclave::run_slice`].
+    pub(crate) unsafe fn power_on(
+        &self,
+        on: &Vcpu,
+        ticks_per_second: u64,
+    ) -> Result<(), VtpmError> {
+        let sequence = self.mailbox.init(ticks_per_second);
+        // SAFETY: the caller guarantees what a slice requires.
+        if unsafe { self.run_slice(on, || true) } == Ended::Failed {
+            return Err(VtpmError::Failed);
+        }
+        match self.mailbox.answer(sequence) {
+            None => Err(VtpmError::Unanswered),
+            Some(TPM_RC_SUCCESS) => Ok(()),
+            Some(code) => Err(VtpmError::PowerOn { code }),
+        }
+    }
+
     /// Runs the TPM's guest on the processor `on` runs on, for as long as
     /// `go_on` says to and the guest has something to do.
     ///
@@ -257,6 +290,9 @@ impl Enclave {
         }
     }
 }
+
+/// The response code of a request that was done.
+const TPM_RC_SUCCESS: u32 = 0;
 
 /// Bytes of `HLT`, as the image's code has it.
 const HLT_BYTES: u64 = 1;

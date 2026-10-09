@@ -9,18 +9,18 @@
 
 use core::{
     slice,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use log::info;
 use paging::{DirectMap, as_usize};
-use tpm_guest::layout::{self, mailbox};
+use tpm_guest::layout::{self, mailbox, request};
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::VtpmError;
 
 /// The mailbox, where the window reaches it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct Mailbox {
     /// Where its first byte is in the window.
     base: VirtAddr,
@@ -43,9 +43,49 @@ impl Mailbox {
         })
     }
 
+    /// Asks the guest to power its TPM on, as a TPM just manufactured that
+    /// keeps its time by a counter of `ticks_per_second`, and answers the
+    /// request's sequence.
+    ///
+    /// Made only while the guest is not running, as every request is.
+    pub(crate) fn init(&self, ticks_per_second: u64) -> u32 {
+        self.field::<AtomicU32, { mailbox::REQUEST }>()
+            .store(request::INIT, Ordering::Relaxed);
+        self.field::<AtomicU64, { mailbox::TICKS_PER_SECOND }>()
+            .store(ticks_per_second, Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::INPUT_SIZE }>()
+            .store(0, Ordering::Relaxed);
+        self.post()
+    }
+
+    /// What came of the request of `sequence`, the TPM's response code for it,
+    /// or `None` if the guest has not answered it.
+    pub(crate) fn answer(&self, sequence: u32) -> Option<u32> {
+        (self
+            .field::<AtomicU32, { mailbox::STATUS_SEQUENCE }>()
+            .load(Ordering::Acquire)
+            == sequence)
+            .then(|| {
+                self.field::<AtomicU32, { mailbox::STATUS }>()
+                    .load(Ordering::Relaxed)
+            })
+    }
+
+    /// Publishes the request written, and answers its sequence.
+    ///
+    /// Releasing, so the guest that sees the new sequence sees the rest of the
+    /// request too.
+    fn post(&self) -> u32 {
+        self.field::<AtomicU32, { mailbox::REQUEST_SEQUENCE }>()
+            .fetch_add(1, Ordering::Release)
+            .wrapping_add(1)
+    }
+
     /// Logs the line the guest handed over with its `LOG` call.
     pub(crate) fn log(&self) {
-        let size = self.word::<{ mailbox::LOG_SIZE }>().load(Ordering::Relaxed);
+        let size = self
+            .field::<AtomicU32, { mailbox::LOG_SIZE }>()
+            .load(Ordering::Relaxed);
         let size = as_usize(size.into()).min(mailbox::LOG_CAPACITY);
         // SAFETY: `at` checked that the window reaches the whole mailbox, which
         // the log lies inside with room for its capacity, and the guest that
@@ -56,21 +96,30 @@ impl Mailbox {
         info!("vtpm: {}", line.escape_ascii());
     }
 
-    /// The field of four bytes at `OFFSET`.
-    fn word<const OFFSET: usize>(&self) -> &AtomicU32 {
+    /// The field at `OFFSET`, as a `T`.
+    fn field<T: Field, const OFFSET: usize>(&self) -> &T {
         const {
             assert!(
-                OFFSET.is_multiple_of(size_of::<u32>()) && OFFSET + size_of::<u32>() <= SIZE,
-                "a field of four bytes, aligned, inside the mailbox"
+                OFFSET.is_multiple_of(align_of::<T>()) && OFFSET + size_of::<T>() <= SIZE,
+                "a field aligned for its size, inside the mailbox"
             );
         }
         // SAFETY: `at` checked that the window reaches the whole mailbox, and
-        // the field is inside it and aligned for its size, as asserted above.
-        // The guest writes the same memory, which is why the field is reached
-        // as an atomic rather than as a plain integer.
-        unsafe { &*self.base.as_ptr::<AtomicU32>().byte_add(OFFSET) }
+        // the field is inside it and aligned for its type, as asserted above.
+        // A `Field` is valid at every bit pattern and may be shared with the
+        // guest that writes the same memory.
+        unsafe { &*self.base.as_ptr::<T>().byte_add(OFFSET) }
     }
 }
+
+/// What a field of the mailbox is reached as: an atomic, which every bit
+/// pattern is a value of and which the guest writing the same memory cannot
+/// tear out from under a read.
+trait Field {}
+
+impl Field for AtomicU32 {}
+
+impl Field for AtomicU64 {}
 
 /// Bytes in the mailbox.
 const SIZE: usize = as_usize(layout::MAILBOX.size);
