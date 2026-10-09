@@ -125,6 +125,10 @@ pub(crate) struct Diagnostics {
     /// Host interrupts it sent to make a target look at a request the software
     /// path accepted into that target's model.
     nudges: AtomicU32,
+    /// Deadlines of the host's own put on this processor's timer.
+    host_armed: AtomicU32,
+    /// How many of those passed, as opposed to being taken off first.
+    host_passed: AtomicU32,
     /// Which of the one-shot diagnostics this controller has already said, one
     /// bit per [`Report`].
     said: AtomicU32,
@@ -144,6 +148,8 @@ impl Diagnostics {
             clamped: AtomicU32::new(0),
             kicks: AtomicU32::new(0),
             nudges: AtomicU32::new(0),
+            host_armed: AtomicU32::new(0),
+            host_passed: AtomicU32::new(0),
             said: AtomicU32::new(0),
             refusals: AtomicU32::new(0),
         }
@@ -199,6 +205,16 @@ impl Diagnostics {
         saturate(&self.nudges);
     }
 
+    /// Counts a deadline of the host's put on this processor's timer.
+    pub(crate) fn host_armed(&self) {
+        saturate(&self.host_armed);
+    }
+
+    /// Counts a deadline of the host's that passed.
+    pub(crate) fn host_passed(&self) {
+        saturate(&self.host_passed);
+    }
+
     /// Whether this is the first time this controller has had `report` to make,
     /// and records that it has now.
     pub(crate) fn say(&self, report: Report) -> bool {
@@ -228,6 +244,8 @@ impl Diagnostics {
             dropped: self.dropped.load(Ordering::Relaxed),
             clamped: self.clamped.load(Ordering::Relaxed),
             wakes: self.wakes(),
+            host_armed: self.host_armed.load(Ordering::Relaxed),
+            host_passed: self.host_passed.load(Ordering::Relaxed),
         }
     }
 
@@ -298,6 +316,10 @@ pub(crate) struct Counts {
     pub(crate) clamped: u32,
     /// Wakes this processor sent, by what each was for.
     pub(crate) wakes: Wakes,
+    /// Deadlines of the host's put on this processor's timer.
+    pub(crate) host_armed: u32,
+    /// How many of them passed.
+    pub(crate) host_passed: u32,
 }
 
 impl Display for Counts {
@@ -313,6 +335,8 @@ impl Display for Counts {
             (self.clamped, "periods raised"),
             (self.wakes.kicks, "kicks sent"),
             (self.wakes.nudges, "nudges sent"),
+            (self.host_armed, "host deadlines armed"),
+            (self.host_passed, "host deadlines passed"),
         ] {
             if count != 0 {
                 write!(formatter, ", {count} {what}")?;
@@ -520,10 +544,13 @@ mod tests {
         diagnostics.clamped();
         diagnostics.kicked();
         diagnostics.nudged();
+        diagnostics.host_armed();
+        diagnostics.host_armed();
+        diagnostics.host_passed();
         assert_eq!(
             format!("{}", diagnostics.counts()),
             "2 arrivals, 1 level triggered, 1 declined, 1 lost, 1 periods raised, 1 kicks sent, 1 \
-             nudges sent"
+             nudges sent, 2 host deadlines armed, 1 host deadlines passed"
         );
     }
 

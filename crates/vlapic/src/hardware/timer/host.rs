@@ -98,6 +98,9 @@ pub fn set_host_deadline(deadline: Option<u64>) -> Result<(), VlapicError> {
             held.deadline = deadline;
             held.waiting = false;
         }
+        if deadline.is_some() {
+            vlapic.diagnostics().host_armed();
+        }
         settle(vlapic, local, &mut kept, now, Moved::Changed);
         Ok(())
     })
@@ -389,6 +392,7 @@ fn settle(vlapic: &Vlapic, local: LocalApic, kept: &mut Option<Held>, now: u64, 
     if held.deadline.is_some_and(|deadline| deadline <= now) {
         held.deadline = None;
         vlapic.host_timer().due.store(true, Ordering::Release);
+        vlapic.diagnostics().host_passed();
     }
     match plan(
         held.deadline,
