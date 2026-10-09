@@ -25,6 +25,10 @@
 //! and answering that anywhere else would be a second place computing family,
 //! model and stepping.
 //!
+//! [`xsave()`] is read whole for the same reason [`svm()`] is: the sizes it
+//! reports are the layout of memory the processor writes, not features to
+//! adapt to.
+//!
 //! # Why one answer serves every processor
 //!
 //! The answer is read on the first call and kept, which is sound because none
@@ -42,6 +46,7 @@
 
 pub mod registers;
 pub mod svm;
+pub mod xsave;
 
 use bitflags::bitflags;
 use log::info;
@@ -54,6 +59,7 @@ use spin::Once;
 pub use crate::{
     registers::{Implemented, implemented},
     svm::{MemoryEncryption, Svm, SvmFeatures, svm},
+    xsave::{Xsave, xsave},
 };
 
 bitflags! {
