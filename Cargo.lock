@@ -943,6 +943,7 @@ dependencies = [
 name = "partition"
 version = "0.1.0"
 dependencies = [
+ "config",
  "cpu",
  "emulate",
  "log",

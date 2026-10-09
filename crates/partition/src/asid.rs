@@ -32,6 +32,13 @@
 //! processor's. That mapping is an addition rather than a table, which needs
 //! the processor's side to be one contiguous run: [`Asids::take_block`] sets
 //! one aside in one piece.
+//!
+//! # The hypervisor's own guests are left theirs
+//!
+//! An image built with a TPM of its own runs that TPM as a guest of its own,
+//! which needs an identifier outside both the guest's and its guests' block.
+//! The block is sized to leave it one, so it is there to [`Asids::take`]
+//! whether the block was set aside before it or after.
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -152,12 +159,13 @@ impl Asids {
 /// How many identifiers a guest's own guests are given on a processor that
 /// reports `count` of them.
 ///
-/// Every identifier left once the host has its own and the guest has been
-/// given one — up to [`MOST_NESTED`]. The guest is told this same number as the
-/// count its processor reports, its own zero among them.
+/// Every identifier left once the host has its own, the guest has been given
+/// one and the hypervisor's own guests theirs — up to [`MOST_NESTED`]. The
+/// guest is told this same number as the count its processor reports, its own
+/// zero among them.
 #[must_use]
 pub(crate) const fn nested_count(count: u32) -> u32 {
-    let left = count.saturating_sub(CLAIMED_FIRST);
+    let left = count.saturating_sub(CLAIMED_FIRST + SERVICE);
     if left < MOST_NESTED {
         left
     } else {
@@ -179,6 +187,10 @@ const MOST_NESTED: u32 = 32_767;
 /// host's own, and the one the guest itself is tagged with.
 const CLAIMED_FIRST: u32 = 2;
 
+/// The identifiers the hypervisor's own guests are given: one for the TPM's,
+/// in an image that has one.
+const SERVICE: u32 = if config::VTPM { 1 } else { 0 };
+
 /// The lowest identifier a guest may be given, zero being the host's.
 const FIRST_GUEST: u32 = 1;
 
@@ -190,10 +202,19 @@ const _: () = assert!(
 #[cfg(test)]
 mod tests {
     //! The supply's arithmetic: the guest's own identifier first, its guests'
-    //! block right behind it, and a block that does not fit taking nothing.
+    //! block right behind it, the hypervisor's own guests' left over, and a
+    //! block that does not fit taking nothing.
 
-    use super::{AsidBlock, Asids, MOST_NESTED, nested_count};
+    use super::{AsidBlock, Asids, MOST_NESTED, SERVICE, nested_count};
     use crate::PartitionError;
+
+    /// Takes an identifier for each of the hypervisor's own guests.
+    fn take_service(asids: &Asids) {
+        let count = usize::try_from(SERVICE).expect("a count of identifiers fits");
+        for taken in core::iter::repeat_with(|| asids.take()).take(count) {
+            taken.expect("an identifier for each of the hypervisor's own guests");
+        }
+    }
 
     #[test]
     fn the_block_follows_the_guests_own_identifier() {
@@ -207,15 +228,26 @@ mod tests {
             block,
             AsidBlock {
                 base: 2,
-                count: 0x7FFE
+                count: 0x7FFE - SERVICE
             }
         );
         assert_eq!(block.base(), own.number() + 1);
+        take_service(&asids);
         assert_eq!(
             asids.take(),
             Err(PartitionError::OutOfAsids { count: 0x8000 }),
-            "the block used up every identifier"
+            "the block and the hypervisor's own guests used up every identifier"
         );
+    }
+
+    #[test]
+    fn the_hypervisors_own_guests_may_come_before_the_block() {
+        let asids = Asids::new(0x8000);
+        take_service(&asids);
+        asids.take().expect("an identifier for the guest");
+        asids
+            .take_block(nested_count(asids.count()))
+            .expect("the block still fits behind them");
     }
 
     #[test]
@@ -238,10 +270,10 @@ mod tests {
 
     #[test]
     fn the_guests_guests_get_what_is_left_up_to_the_cap() {
-        assert_eq!(nested_count(0x8000), 0x7FFE);
+        assert_eq!(nested_count(0x8000), 0x7FFE - SERVICE);
         assert_eq!(nested_count(0x1_0000), MOST_NESTED);
-        assert_eq!(nested_count(MOST_NESTED + 2), MOST_NESTED);
-        assert_eq!(nested_count(4), 2);
+        assert_eq!(nested_count(MOST_NESTED + 2 + SERVICE), MOST_NESTED);
+        assert_eq!(nested_count(4), 2 - SERVICE);
         assert_eq!(nested_count(1), 0);
     }
 }
