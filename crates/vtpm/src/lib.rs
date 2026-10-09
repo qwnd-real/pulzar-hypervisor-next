@@ -15,10 +15,12 @@
 
 #![no_std]
 
+pub mod block;
 mod memory;
 
 use npt::NptError;
 use thiserror::Error;
+use vcpu::VcpuError;
 
 pub use crate::memory::Memory;
 
@@ -41,4 +43,7 @@ pub enum VtpmError {
     /// The nested tables describing the guest's memory could not be built.
     #[error(transparent)]
     Npt(#[from] NptError),
+    /// The guest's control block could not be made.
+    #[error(transparent)]
+    Vcpu(#[from] VcpuError),
 }

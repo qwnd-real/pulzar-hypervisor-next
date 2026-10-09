@@ -1531,9 +1531,12 @@ version = "0.1.0"
 dependencies = [
  "npt",
  "paging",
+ "partition",
  "processor",
+ "svm",
  "thiserror",
  "tpm-guest",
+ "vcpu",
  "x86_64",
 ]
 

@@ -9,10 +9,15 @@ publish.workspace = true
 # The tables that are the whole of what the TPM's guest can reach.
 npt = { workspace = true }
 paging = { workspace = true }
+# The identifier the TPM's guest's translations are tagged with, which comes
+# from the machine's one supply.
+partition = { workspace = true }
 processor = { workspace = true }
+svm = { workspace = true }
 thiserror = { workspace = true }
 # The image the TPM's guest runs, and where everything of it is.
 tpm-guest = { workspace = true }
+vcpu = { workspace = true }
 x86_64 = { workspace = true }
 
 [lints]
