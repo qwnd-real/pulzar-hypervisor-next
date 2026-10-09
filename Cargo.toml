@@ -192,6 +192,11 @@ talc = "5.0.4"
 bindgen = "0.72"
 cc = { version = "1.4", features = ["parallel"] }
 
+# Reads the image `tpm-guest` links for the enclave, so that its build script
+# can hand the hypervisor the image's sections. Only the reader of the one
+# format the image is in.
+object = { version = "0.40", default-features = false, features = ["read_core", "pe"] }
+
 # Host-side dependencies, used only by the `xtask` runner.
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }

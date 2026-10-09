@@ -25,6 +25,8 @@
 //! targeting the host's MSVC environment would add default-library directives
 //! to every object, and a freestanding image has no libraries to find.
 
+#[path = "build/image.rs"]
+mod image;
 #[path = "build/layout.rs"]
 mod layout;
 
@@ -227,7 +229,13 @@ fn main() {
             &out.join("backend"),
         ));
     }
-    archive(&objects, &out);
+    let library = archive(&objects, &out);
+    image::link(
+        enclave_build(&own, &layout, &out.join("enclave")),
+        &own,
+        &library,
+        &out,
+    );
 }
 
 /// A submodule's directory, or a refusal naming what to do about it.
@@ -698,10 +706,32 @@ fn nasm() -> PathBuf {
     default
 }
 
-/// Collects every object into the static library the crate links.
-fn archive(objects: &[PathBuf], out: &Path) {
+/// A compiler invocation for the C only the image has: its entry point, and
+/// what the image has in place of a C library. `layout` is where the header of
+/// the enclave's layout was generated.
+fn enclave_build(own: &Path, layout: &Path, out: &Path) -> cc::Build {
     let mut build = c_build(out);
-    // The one place the link directives are wanted.
-    build.cargo_metadata(true).objects(objects);
+    // The image defines functions a compiler for Windows takes to be its own.
+    build
+        .std("c11")
+        .flag("-fno-ms-compatibility")
+        .include(own.join("enclave"))
+        .include(layout)
+        .warnings(true)
+        .warnings_into_errors(true);
+    build
+}
+
+/// Collects every object into a static library, and returns where it is.
+///
+/// The library is what the host's tests link, and what the enclave's image is
+/// linked out of. The hypervisor, which is built for UEFI, takes the image and
+/// never the library, so the library is linked into nothing built for it.
+fn archive(objects: &[PathBuf], out: &Path) -> PathBuf {
+    let mut build = c_build(out);
+    let uefi = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "uefi");
+    build.cargo_metadata(!uefi).objects(objects);
     build.compile("tpm_guest");
+    // The name the compiler crate gives a library, whatever the target.
+    out.join("libtpm_guest.a")
 }

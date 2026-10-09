@@ -24,6 +24,43 @@ pub mod layout {
     include!(concat!(env!("OUT_DIR"), "/layout.rs"));
 }
 
+/// The image: where the enclave starts, and the sections the hypervisor loads
+/// into the enclave's memory before it does.
+///
+/// The image is linked to run at [`layout::IMAGE_BASE`], and holds no
+/// relocations and no imports: each section is copied to its address, the
+/// rest of its size zeroed, and the image is ready to run.
+pub mod image {
+    use super::{Access, Section};
+
+    include!(concat!(env!("OUT_DIR"), "/image.rs"));
+}
+
+/// A section of the image.
+#[derive(Clone, Copy, Debug)]
+pub struct Section {
+    /// Where it goes, which is a page boundary.
+    pub address: u64,
+    /// How many bytes it is in memory.
+    pub size: u64,
+    /// What the enclave may do with it.
+    pub access: Access,
+    /// What it starts with: its first bytes, no more of them than its size,
+    /// and zeros after them.
+    pub bytes: &'static [u8],
+}
+
+/// What the enclave may do with a section, besides reading it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Run it: it is code.
+    Execute,
+    /// Nothing more: it is constants.
+    Read,
+    /// Write it: it is data.
+    Write,
+}
+
 /// A range of the enclave's addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {

@@ -11,6 +11,7 @@ links = "tpm_guest"
 
 [build-dependencies]
 cc = { workspace = true }
+object = { workspace = true }
 
 [lints]
 workspace = true

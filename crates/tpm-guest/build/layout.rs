@@ -513,7 +513,7 @@ fn camel(name: &str) -> String {
 }
 
 /// A number as a Rust literal in hexadecimal, with its digits grouped in fours.
-fn hex(value: u64) -> String {
+pub fn hex(value: u64) -> String {
     let digits = format!("{value:x}");
     let mut grouped = String::new();
     for (at, digit) in digits.chars().enumerate() {

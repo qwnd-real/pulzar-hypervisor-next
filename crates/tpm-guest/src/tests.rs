@@ -10,6 +10,7 @@ mod bench;
 mod bignum;
 mod ecc;
 mod hashing;
+mod image;
 mod lifecycle;
 mod mailbox;
 mod pcr;
