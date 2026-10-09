@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+log = { workspace = true }
 # The tables that are the whole of what the TPM's guest can reach.
 npt = { workspace = true }
 paging = { workspace = true }
@@ -13,6 +14,7 @@ paging = { workspace = true }
 # from the machine's one supply.
 partition = { workspace = true }
 processor = { workspace = true }
+spin = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
 # The image the TPM's guest runs, and where everything of it is.

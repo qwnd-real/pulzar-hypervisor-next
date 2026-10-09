@@ -16,13 +16,19 @@
 #![no_std]
 
 pub mod block;
+mod enclave;
+mod mailbox;
 mod memory;
 
 use npt::NptError;
+use partition::PartitionError;
 use thiserror::Error;
 use vcpu::VcpuError;
 
-pub use crate::memory::Memory;
+pub use crate::{
+    enclave::{Enclave, Ended, Fault},
+    memory::Memory,
+};
 
 /// Why the TPM's guest could not be set up.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -43,7 +49,14 @@ pub enum VtpmError {
     /// The nested tables describing the guest's memory could not be built.
     #[error(transparent)]
     Npt(#[from] NptError),
-    /// The guest's control block could not be made.
+    /// The guest's control block could not be made or was refused, or the
+    /// processor cannot set extended state aside for it.
     #[error(transparent)]
     Vcpu(#[from] VcpuError),
+    /// No address space identifier is left for the guest.
+    #[error(transparent)]
+    Partition(#[from] PartitionError),
+    /// The guest made an exit it was never meant to make.
+    #[error("the TPM's guest faulted: {0}")]
+    Faulted(Fault),
 }
