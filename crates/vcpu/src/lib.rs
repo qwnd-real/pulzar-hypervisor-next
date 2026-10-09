@@ -127,6 +127,13 @@ pub enum VcpuError {
     /// The control block breaks one of the architecture's entry rules.
     #[error("the control block would not be entered: {0}")]
     Invalid(#[from] Invalid),
+    /// The processor cannot save the extended state components named in the
+    /// compacted form: it has no `XSAVE` or no `XSAVEC`, or lacks one of them.
+    #[error("this processor cannot save the {mask:?} extended state compacted")]
+    NoExtendedState {
+        /// The components that were to be saved.
+        mask: xstate::Mask,
+    },
     /// The chunk's allocator would not take a page back.
     #[error(transparent)]
     Paging(#[from] paging::PagingError),
