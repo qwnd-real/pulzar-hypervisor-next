@@ -5,14 +5,15 @@
 //! that wants the TPM to run on both generations of the cryptography the
 //! processor can run does so through [`each_generation`].
 
-use core::ffi::c_int;
+use core::{ffi::c_int, ptr, sync::atomic::AtomicU32};
 use std::{
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
     vec::Vec,
 };
 
-/// Where the TPM's time and entropy come from, as the platform takes them.
+/// Where the TPM's time and entropy come from, and its cancel flag, as the
+/// platform takes them.
 #[repr(C)]
 pub struct Sources {
     /// A counter that never goes backwards, or null for the processor's.
@@ -21,6 +22,9 @@ pub struct Sources {
     pub ticks_per_second: u64,
     /// A source of entropy, or null for the processor's.
     pub entropy: Option<extern "C" fn(*mut u8, u32) -> i32>,
+    /// A flag that is nonzero while the command running is to stop, or null
+    /// for none. It is read for as long as the TPM runs.
+    pub cancel: *const AtomicU32,
 }
 
 unsafe extern "C" {
@@ -94,6 +98,7 @@ impl Tpm {
                 ticks: None,
                 ticks_per_second: counter_rate(),
                 entropy: None,
+                cancel: ptr::null(),
             },
         )
     }
@@ -113,7 +118,8 @@ impl Tpm {
     pub fn try_power_on_from(generation: Generation, sources: &Sources) -> (Self, c_int) {
         let exclusive = TPM.lock().unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the TPM is held by this thread alone, and `sources` is read
-        // before the call returns.
+        // before the call returns. The cancel flag it names, if any, is the
+        // caller's to keep alive for as long as the TPM runs.
         let status = unsafe {
             assert_eq!(IppSelectGeneration(generation as c_int), 1);
             TpmPlatformConfigure(sources);

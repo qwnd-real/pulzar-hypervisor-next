@@ -168,15 +168,20 @@ pub fn load_external(tpm: &mut Tpm, sensitive: Option<&[u8]>, public: &[u8]) -> 
 /// sized, and returns its handle.
 #[track_caller]
 pub fn create_primary(tpm: &mut Tpm, public: &[u8]) -> u32 {
-    let mut command = Command::new(SESSIONS, code::CREATE_PRIMARY);
-    command
+    tpm.run(&create_primary_command(public)).handle()
+}
+
+/// The command that makes a key under the owner hierarchy from `public`, a
+/// template that is sized.
+pub fn create_primary_command(public: &[u8]) -> Vec<u8> {
+    Command::new(SESSIONS, code::CREATE_PRIMARY)
         .u32(handle::OWNER)
         .password_session()
         .sized(&[0, 0, 0, 0])
         .bytes(public)
         .sized(&[])
-        .u32(0);
-    tpm.run(&command.build()).handle()
+        .u32(0)
+        .build()
 }
 
 /// Signs `digest` with `key`, which is authorized with an empty password, in

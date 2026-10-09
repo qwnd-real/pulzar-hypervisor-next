@@ -42,6 +42,7 @@ fn power_on(generation: Generation) -> Tpm {
             ticks: None,
             ticks_per_second: 1_000_000_000,
             entropy: None,
+            cancel: core::ptr::null(),
         },
     )
 }

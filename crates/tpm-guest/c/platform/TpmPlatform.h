@@ -16,21 +16,29 @@
 
 #include <stdint.h>
 
-// Where the TPM's time and entropy come from, if not from the processor.
+// Where the TPM's time and entropy come from, if not from the processor, and
+// where it learns that the command it is running is to stop.
 //
-// The processor's own are its time-stamp counter, counting at a rate the caller
-// knows and gives, and its hardware random number generators. A member that is
-// null selects the processor's. The counter given must never go backwards.
+// The processor's own time and entropy are its time-stamp counter, counting at
+// a rate the caller knows and gives, and its hardware random number generators.
+// A member that is null selects the processor's. The counter given must never go
+// backwards.
+//
+// The flag that cancels a command is the caller's: it is set by whatever wants
+// the command running stopped, and cleared by it before the next command starts.
+// A command that sees it set at one of the points where the TPM looks fails with
+// TPM_RC_CANCELED. Without a flag, no command is ever canceled.
 typedef struct
 {
     uint64_t (*ticks)(void);   // a counter that never goes backwards
     uint64_t ticksPerSecond;   // how fast it counts, and the rate of the processor's
     int32_t (*entropy)(unsigned char* buffer, uint32_t amount);  // as _plat__GetEntropy()
+    const volatile uint32_t* cancel;  // nonzero while the command is to stop
 } TpmPlatformSources;
 
-// Chooses where the TPM's time and entropy come from. The processor's time
-// needs the rate its counter runs at, so this is called before the TPM is
-// powered on, and is the only call that may be made before it.
+// Chooses where the TPM's time and entropy come from, and its cancel flag. The
+// processor's time needs the rate its counter runs at, so this is called before
+// the TPM is powered on, and is the only call that may be made before it.
 void TpmPlatformConfigure(const TpmPlatformSources* sources);
 
 // What came of powering the TPM on: whether it is running, or the step that it
@@ -62,10 +70,5 @@ void TpmPlatformExecute(uint32_t        requestSize,   // IN: command buffer siz
 
 // Whether the TPM is in failure mode.
 int TpmPlatformFailed(void);
-
-// Set while a command is running, by whatever wants it stopped, and cleared
-// when the next command starts. A command that sees it set at one of the points
-// where the TPM looks fails with TPM_RC_CANCELED.
-extern volatile int TpmPlatformCancel;
 
 #endif  // TPM_PLATFORM_H

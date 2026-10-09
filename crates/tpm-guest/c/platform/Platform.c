@@ -17,8 +17,7 @@
 TpmPlatformSources PlatformSources;
 
 // The state of the platform that is only a flag.
-volatile int TpmPlatformCancel;
-static int   s_powerLost;
+static int s_powerLost;
 
 // Where a failure of the TPM returns to.
 static PlatformJump s_jump;
@@ -28,7 +27,7 @@ static unsigned char s_startupClear[] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0C,
                                          0x00, 0x00, 0x01, 0x44, 0x00, 0x00};
 
 //*** TpmPlatformConfigure()
-// Chooses where the TPM's time and entropy come from.
+// Chooses where the TPM's time and entropy come from, and its cancel flag.
 void TpmPlatformConfigure(const TpmPlatformSources* sources)
 {
     PlatformSources = *sources;
@@ -51,8 +50,7 @@ TpmPlatformStatus TpmPlatformPowerOn(void)
     _plat__NVEnable(NULL, 0);
     PlatformClockReset();
     PlatformEntropyReset();
-    s_powerLost       = TRUE;
-    TpmPlatformCancel = FALSE;
+    s_powerLost = TRUE;
     // A TPM that fails while it is manufactured or initialized is one that
     // cannot be run.
     if(PlatformSetJump(&s_jump) != 0)
@@ -79,7 +77,6 @@ void TpmPlatformExecute(uint32_t        requestSize,
                         uint32_t*       responseSize,
                         unsigned char** response)
 {
-    TpmPlatformCancel = FALSE;
     PlatformSetJump(&s_jump);
     ExecuteCommand(requestSize, request, responseSize, response);
 }
@@ -105,7 +102,7 @@ LIB_EXPORT NORETURN void _plat__Fail(void)
 //      FALSE(0)        if cancel flag is not set
 LIB_EXPORT int _plat__IsCanceled(void)
 {
-    return TpmPlatformCancel;
+    return PlatformSources.cancel != NULL && *PlatformSources.cancel != 0;
 }
 
 //*** _plat__LocalityGet()

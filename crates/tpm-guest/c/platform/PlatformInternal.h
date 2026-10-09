@@ -8,7 +8,8 @@
 
 #include "TpmPlatform.h"
 
-// Where the platform gets its time and entropy from, as chosen by the caller.
+// Where the platform gets its time and entropy from, and the flag that cancels a
+// command, as chosen by the caller.
 extern TpmPlatformSources PlatformSources;
 
 // Erases the memory the TPM keeps its state in, as a power cycle does.

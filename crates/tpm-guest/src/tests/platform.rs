@@ -1,7 +1,7 @@
 //! What the TPM takes from the platform it runs on: time, entropy, and the
 //! way out when it fails.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use super::support;
 use crate::host::{Command, Generation, NO_SESSIONS, Reader, Sources, Tpm, algorithm};
@@ -15,6 +15,8 @@ const SELF_TEST: u32 = 0x143;
 
 /// `TPM_RC_FAILURE`, which is what a TPM that has failed answers with.
 const FAILURE: u32 = 0x101;
+/// `TPM_RC_CANCELED`, which is what a command that was stopped answers with.
+const CANCELED: u32 = 0x909;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -40,6 +42,7 @@ fn counts_time_in_the_ticks_it_is_given() {
                 ticks: Some(ticks),
                 ticks_per_second: 1000,
                 entropy: None,
+                cancel: core::ptr::null(),
             },
         );
         let start = time(&mut tpm);
@@ -85,6 +88,7 @@ fn makes_the_same_keys_from_the_same_entropy_on_either_generation() {
                 ticks: None,
                 ticks_per_second: 1_000_000_000,
                 entropy: Some(counted_entropy),
+                cancel: core::ptr::null(),
             },
         );
         let mut publics = std::vec::Vec::new();
@@ -117,6 +121,7 @@ fn fails_if_the_entropy_source_does() {
                 ticks: None,
                 ticks_per_second: 1_000_000_000,
                 entropy: Some(no_entropy),
+                cancel: core::ptr::null(),
             },
         );
         // A TPM that cannot get entropy cannot be manufactured.
@@ -145,6 +150,7 @@ fn runs_again_once_it_is_powered_on_again() {
                 ticks: None,
                 ticks_per_second: 1_000_000_000,
                 entropy: Some(no_entropy),
+                cancel: core::ptr::null(),
             },
         );
         assert_eq!(status, 2);
@@ -152,5 +158,30 @@ fn runs_again_once_it_is_powered_on_again() {
         let mut tpm = Tpm::power_on(generation);
         assert!(!tpm.failed());
         assert_eq!(support::digest(&mut tpm, algorithm::SHA1, b"abc").len(), 20);
+    }
+}
+
+/// The flag the tests stop commands with.
+static CANCEL: AtomicU32 = AtomicU32::new(0);
+
+#[test]
+fn stops_a_command_while_its_flag_is_set() {
+    for generation in Generation::supported() {
+        let mut tpm = Tpm::power_on_from(
+            generation,
+            &Sources {
+                ticks: None,
+                ticks_per_second: 1_000_000_000,
+                entropy: None,
+                cancel: &raw const CANCEL,
+            },
+        );
+        // Making an RSA key looks at the flag as it searches for each prime.
+        let command = support::create_primary_command(&support::rsa_template(2048));
+        CANCEL.store(1, Ordering::SeqCst);
+        assert_eq!(tpm.run(&command).code(), CANCELED, "{generation:?}");
+        CANCEL.store(0, Ordering::SeqCst);
+        let key = tpm.run(&command).handle();
+        support::flush(&mut tpm, key);
     }
 }

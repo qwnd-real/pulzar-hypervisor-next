@@ -207,6 +207,7 @@ fn leaves_the_non_volatile_vector_registers_as_they_were_when_it_fails() {
                     ticks: None,
                     ticks_per_second: 1_000_000_000,
                     entropy: Some(platform::no_entropy),
+                    cancel: core::ptr::null(),
                 },
             )
             .1;
