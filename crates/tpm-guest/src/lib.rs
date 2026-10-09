@@ -12,6 +12,27 @@
 #[cfg(test)]
 extern crate std;
 
+/// Where everything of the enclave is, at addresses that are the same
+/// physical and virtual, and what the mailbox the hypervisor and the TPM talk
+/// through holds.
+///
+/// Every region but the image's is at a fixed place below the image, apart
+/// from the others, so that nothing is mapped between them.
+pub mod layout {
+    use super::Region;
+
+    include!(concat!(env!("OUT_DIR"), "/layout.rs"));
+}
+
+/// A range of the enclave's addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Region {
+    /// The first address.
+    pub base: u64,
+    /// How many bytes the region is.
+    pub size: u64,
+}
+
 #[cfg(test)]
 mod host;
 

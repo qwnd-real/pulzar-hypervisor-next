@@ -89,6 +89,15 @@ IppGeneration IppNewestGeneration(void)
     return IPP_GENERATION_AVX2;
 }
 
+IppGeneration IppSelectedGeneration(void)
+{
+    if(ippOps == &ipp_ops_avx512)
+        return IPP_GENERATION_AVX512;
+    if(ippOps == &ipp_ops_avx2)
+        return IPP_GENERATION_AVX2;
+    return IPP_GENERATION_NONE;
+}
+
 int IppSelectGeneration(IppGeneration generation)
 {
     switch(generation)

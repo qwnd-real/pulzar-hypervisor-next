@@ -61,10 +61,23 @@ impl Generation {
             .filter(|generation| *generation as c_int <= newest)
             .collect()
     }
+
+    /// Makes this the generation the TPM computes with the next time it is
+    /// powered on, which the holder of the TPM does.
+    pub fn select(self, _held: &MutexGuard<'static, ()>) {
+        // SAFETY: the TPM is held by this thread alone.
+        assert_eq!(unsafe { IppSelectGeneration(self as c_int) }, 1);
+    }
 }
 
 /// The only TPM there is: the lock that keeps tests from sharing it.
 static TPM: Mutex<()> = Mutex::new(());
+
+/// Holds the TPM without powering it on, for a test that powers it on its own
+/// way.
+pub fn exclusive() -> MutexGuard<'static, ()> {
+    TPM.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The rate of the processor's time-stamp counter, measured once.
 fn counter_rate() -> u64 {
@@ -116,12 +129,12 @@ impl Tpm {
     /// Powers the TPM on with time and entropy from `sources`, and returns it
     /// along with what came of that, which is zero if the TPM is running.
     pub fn try_power_on_from(generation: Generation, sources: &Sources) -> (Self, c_int) {
-        let exclusive = TPM.lock().unwrap_or_else(PoisonError::into_inner);
+        let exclusive = exclusive();
+        generation.select(&exclusive);
         // SAFETY: the TPM is held by this thread alone, and `sources` is read
         // before the call returns. The cancel flag it names, if any, is the
         // caller's to keep alive for as long as the TPM runs.
         let status = unsafe {
-            assert_eq!(IppSelectGeneration(generation as c_int), 1);
             TpmPlatformConfigure(sources);
             TpmPlatformPowerOn()
         };

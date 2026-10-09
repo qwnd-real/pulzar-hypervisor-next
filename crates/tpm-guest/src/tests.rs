@@ -11,6 +11,7 @@ mod bignum;
 mod ecc;
 mod hashing;
 mod lifecycle;
+mod mailbox;
 mod pcr;
 mod platform;
 mod rsa;

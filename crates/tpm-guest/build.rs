@@ -25,6 +25,9 @@
 //! targeting the host's MSVC environment would add default-library directives
 //! to every object, and a freestanding image has no libraries to find.
 
+#[path = "build/layout.rs"]
+mod layout;
+
 use std::{
     env,
     fmt::Write,
@@ -151,15 +154,16 @@ const TPM_SUBMODULE: &str = "third_party/ms-tpm-20-ref/TPMCmd";
 /// A file that only exists if the submodule has actually been checked out.
 const TPM_WITNESS: &str = "tpm/src/main/ExecCommand.c";
 
-/// The sources of the backend and of the platform, relative to this crate's `c`
-/// directory.
-const OWN_SOURCES: [&str; 14] = [
+/// The sources of the backend, of the platform and of what answers the
+/// enclave's mailbox, relative to this crate's `c` directory.
+const OWN_SOURCES: [&str; 15] = [
     "backend/BnToIppEcc.c",
     "backend/BnToIppMath.c",
     "backend/IppDispatch.c",
     "backend/TpmToIppHash.c",
     "backend/TpmToIppSupport.c",
     "backend/TpmToIppSym.c",
+    "enclave/EnclaveServe.c",
     "platform/Platform.c",
     "platform/PlatformClock.c",
     "platform/PlatformEntropy.c",
@@ -190,6 +194,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").expect("cargo sets OUT_DIR for a build script"));
 
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build");
     println!("cargo:rerun-if-changed={}", own.display());
     println!("cargo:rerun-if-changed={}", ipp.join("sources").display());
     println!("cargo:rerun-if-changed={}", ipp.join("include").display());
@@ -198,6 +203,8 @@ fn main() {
 
     let headers = out.join("ipp-headers");
     generate_headers(&ipp, &headers);
+    let layout = out.join("enclave-layout");
+    layout::generate(&layout, &out);
 
     let sources = c_sources(&ipp);
     let assembly = corrected(&assembly_sources(&ipp), &out.join("ipp-asm"));
@@ -210,7 +217,7 @@ fn main() {
         objects.extend(assemble(&nasm, variant, &ipp, &assembly, &objects_dir));
     }
     objects.extend(compile_reference(&tpm, &own, &out.join("tpm")));
-    objects.extend(compile_own(&tpm, &own, &ipp, &out.join("backend")));
+    objects.extend(compile_own(&tpm, &own, &ipp, &layout, &out.join("backend")));
     for variant in &VARIANTS {
         objects.extend(compile_table(
             variant,
@@ -540,16 +547,22 @@ fn compile_reference(tpm: &Path, own: &Path, out: &Path) -> Vec<PathBuf> {
     build.compile_intermediates()
 }
 
-/// Compiles the backend and the platform and returns the objects.
+/// Compiles the backend, the platform and what answers the mailbox, and
+/// returns the objects.
 ///
 /// This is this crate's own code, so it is built with warnings, as errors. The
 /// headers of the reference implementation and of the library are included as
-/// system headers, because they are neither this crate's to fix.
-fn compile_own(tpm: &Path, own: &Path, ipp: &Path, out: &Path) -> Vec<PathBuf> {
+/// system headers, because they are neither this crate's to fix. `layout` is
+/// where the header of the enclave's layout was generated.
+fn compile_own(tpm: &Path, own: &Path, ipp: &Path, layout: &Path, out: &Path) -> Vec<PathBuf> {
     let mut build = tpm_build(out);
     for source in OWN_SOURCES {
         build.file(own.join(source));
     }
+    build
+        .include(own.join("platform"))
+        .include(own.join("enclave"))
+        .include(layout);
     for include in tpm_includes(tpm, own) {
         build.flag("-isystem").flag(include);
     }

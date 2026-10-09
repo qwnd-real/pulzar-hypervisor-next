@@ -32,6 +32,10 @@ extern const IppOps* ippOps;
 // can run, from what the processor reports.
 IppGeneration IppNewestGeneration(void);
 
+// The generation the library runs, or IPP_GENERATION_NONE before one is
+// selected.
+IppGeneration IppSelectedGeneration(void);
+
 // Makes 'generation' the one the library runs, if the processor can run it.
 // Selecting IPP_GENERATION_NONE forgets the selection, so the newest is chosen
 // the next time the TPM starts. Returns 1 if the selection was made.
