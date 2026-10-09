@@ -12,6 +12,11 @@
 //! - [`Memory`] is the TPM's guest in memory: its image, its stack, its mailbox
 //!   and its paging in frames of the chunk, and the nested tables that are the
 //!   whole of what it can reach.
+//! - [`block::create`] builds its control block: the state it starts in, and
+//!   everything it is not allowed to do.
+//! - [`Enclave`] is the guest ready to run, and [`Enclave::run_slice`] runs it
+//!   on the calling processor in the place of the guest that processor was
+//!   running, for as long as the caller lets it and it has something to do.
 
 #![no_std]
 
