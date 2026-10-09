@@ -5,13 +5,8 @@
 //
 // The TPM leaves through _plat__Fail() when it fails and expects never to be
 // returned to from there. Wherever it is, the failure must end up back at
-// whatever called into the TPM, which is what the jump buffer is for: every
-// entry point sets it before it calls in.
-//
-// The jump is not setjmp(), whose implementation in a C library saves what that
-// library's unwinder wants and needs the library. It is the compiler's own,
-// which saves the stack and frame pointers and the address to resume at, and
-// treats every register as lost across it.
+// whatever called into the TPM, which is what the jump is for: every entry point
+// sets it before it calls in.
 
 #include "Tpm.h"
 
@@ -24,7 +19,9 @@ TpmPlatformSources PlatformSources;
 // The state of the platform that is only a flag.
 volatile int TpmPlatformCancel;
 static int   s_powerLost;
-static void* s_jumpBuffer[5];
+
+// Where a failure of the TPM returns to.
+static PlatformJump s_jump;
 
 // The TPM2_Startup(TPM_SU_CLEAR) command, as bytes.
 static unsigned char s_startupClear[] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0C,
@@ -58,7 +55,7 @@ TpmPlatformStatus TpmPlatformPowerOn(void)
     TpmPlatformCancel = FALSE;
     // A TPM that fails while it is manufactured or initialized is one that
     // cannot be run.
-    if(__builtin_setjmp(s_jumpBuffer) != 0)
+    if(PlatformSetJump(&s_jump) != 0)
         return TPM_PLATFORM_NOT_MANUFACTURED;
     if(TPM_Manufacture(MANUF_FIRST_TIME) != MANUF_OK)
         return TPM_PLATFORM_NOT_MANUFACTURED;
@@ -83,7 +80,7 @@ void TpmPlatformExecute(uint32_t        requestSize,
                         unsigned char** response)
 {
     TpmPlatformCancel = FALSE;
-    __builtin_setjmp(s_jumpBuffer);
+    PlatformSetJump(&s_jump);
     ExecuteCommand(requestSize, request, responseSize, response);
 }
 
@@ -98,7 +95,7 @@ int TpmPlatformFailed(void)
 // This is the platform depended failure exit for the TPM.
 LIB_EXPORT NORETURN void _plat__Fail(void)
 {
-    __builtin_longjmp(s_jumpBuffer, 1);
+    PlatformLongJump(&s_jump);
 }
 
 //*** _plat__IsCanceled()

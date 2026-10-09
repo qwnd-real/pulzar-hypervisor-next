@@ -103,7 +103,8 @@ fn makes_the_same_keys_from_the_same_entropy_on_either_generation() {
     }
 }
 
-extern "C" fn no_entropy(_buffer: *mut u8, _amount: u32) -> i32 {
+/// An entropy source that has failed.
+pub extern "C" fn no_entropy(_buffer: *mut u8, _amount: u32) -> i32 {
     -1
 }
 

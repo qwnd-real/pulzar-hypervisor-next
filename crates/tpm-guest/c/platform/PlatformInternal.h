@@ -21,4 +21,24 @@ void PlatformClockReset(void);
 // Forgets what the entropy source last produced.
 void PlatformEntropyReset(void);
 
+// Where a jump returns to: what PlatformSetJump() saved.
+typedef struct
+{
+    uint64_t rbx, rbp, rdi, rsi, r12, r13, r14, r15;
+    uint64_t rsp;  // the stack pointer of the caller of PlatformSetJump()
+    uint64_t rip;  // the address PlatformSetJump() returns to
+    uint32_t mxcsr;
+    uint16_t fpcw;
+    uint8_t  xmm[10][16] __attribute__((aligned(16)));  // xmm6 to xmm15
+} PlatformJump;
+
+// Saves where the caller is in 'jump' and returns zero; returns one again when
+// PlatformLongJump() jumps to 'jump'. Like setjmp(), what the caller changes in
+// its own variables after the call is lost when it returns the second time.
+int PlatformSetJump(PlatformJump* jump) __attribute__((returns_twice));
+
+// Returns from the PlatformSetJump() that saved 'jump', whose caller must still
+// be running.
+__attribute__((noreturn)) void PlatformLongJump(const PlatformJump* jump);
+
 #endif  // PLATFORM_INTERNAL_H

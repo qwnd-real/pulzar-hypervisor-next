@@ -153,7 +153,7 @@ const TPM_WITNESS: &str = "tpm/src/main/ExecCommand.c";
 
 /// The sources of the backend and of the platform, relative to this crate's `c`
 /// directory.
-const OWN_SOURCES: [&str; 12] = [
+const OWN_SOURCES: [&str; 13] = [
     "backend/BnToIppEcc.c",
     "backend/BnToIppMath.c",
     "backend/IppDispatch.c",
@@ -163,6 +163,7 @@ const OWN_SOURCES: [&str; 12] = [
     "platform/Platform.c",
     "platform/PlatformClock.c",
     "platform/PlatformEntropy.c",
+    "platform/PlatformJump.c",
     "platform/PlatformNv.c",
     "platform/PlatformPcr.c",
     "platform/PlatformVendor.c",

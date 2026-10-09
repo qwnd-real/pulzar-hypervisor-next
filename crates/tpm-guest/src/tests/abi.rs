@@ -7,10 +7,11 @@
 use core::cell::Cell;
 
 use super::{
+    platform,
     support::{self, curve},
     vectors,
 };
-use crate::host::{Generation, Tpm, algorithm, unhex};
+use crate::host::{Generation, Sources, Tpm, algorithm, unhex};
 
 /// What `xmm6` to `xmm15` are set to before the call, a pattern in each.
 #[repr(C, align(16))]
@@ -190,5 +191,30 @@ fn leaves_the_non_volatile_vector_registers_as_they_were() {
             });
             support::flush(tpm, key);
         }
+    }
+}
+
+#[test]
+fn leaves_the_non_volatile_vector_registers_as_they_were_when_it_fails() {
+    // A TPM that cannot get entropy fails as it is manufactured, and the
+    // failure leaves the TPM by jumping back to where it was entered.
+    for generation in Generation::supported() {
+        let mut status = 0;
+        let mask = clobbered(|| {
+            status = Tpm::try_power_on_from(
+                generation,
+                &Sources {
+                    ticks: None,
+                    ticks_per_second: 1_000_000_000,
+                    entropy: Some(platform::no_entropy),
+                },
+            )
+            .1;
+        });
+        assert_eq!(status, 2, "the TPM was to fail, on {generation:?}");
+        assert_eq!(
+            mask, 0,
+            "a failure clobbers xmm6 to xmm15, mask {mask:#b}, on {generation:?}"
+        );
     }
 }
