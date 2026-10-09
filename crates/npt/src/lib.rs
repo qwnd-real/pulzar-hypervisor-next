@@ -215,12 +215,19 @@
 //! tables said — the tables composed for a guest's guest — is rebuilt whenever
 //! that number has moved since it was built, and counting first is what makes
 //! a processor entering after the barrier see that it has.
+//!
+//! # Tables that never change
+//!
+//! [`Fixed`] is the other kind of nested tables: built once, a page at a time,
+//! for a guest of the hypervisor's own whose memory is known in full before it
+//! first runs, and never changed afterwards — so it needs none of the above.
 
 #![no_std]
 
 extern crate alloc;
 
 pub mod coherence;
+mod fixed;
 mod frames;
 mod map;
 pub mod nested;
@@ -245,6 +252,7 @@ use crate::{
     tree::{Tree, Written},
 };
 pub use crate::{
+    fixed::Fixed,
     map::{Access, Answered, Kind, MapError, Range, RegionTag, Trap, Verdict},
     tree::walk::Level,
 };
@@ -1590,6 +1598,12 @@ pub enum NptError {
         gpa: u64,
         /// How many tables it would have taken.
         tables: usize,
+    },
+    /// A page of tables built once was to be described a second time.
+    #[error("guest physical {gpa:#x} is described already")]
+    Taken {
+        /// The page in question.
+        gpa: u64,
     },
     /// What a composed table was to describe was not a walk of the guest's
     /// tables to a leaf of their format, at an address that format reaches.
