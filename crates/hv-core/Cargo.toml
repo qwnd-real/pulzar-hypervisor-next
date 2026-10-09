@@ -53,6 +53,9 @@ uacpi-sys = { workspace = true }
 uefi-raw = { workspace = true }
 vcpu = { workspace = true }
 vlapic = { workspace = true }
+# The TPM of the hypervisor's own, compiled only into the image that has one:
+# building it compiles the TPM and its cryptography.
+vtpm = { workspace = true, optional = true }
 x86_64 = { workspace = true }
 
 [features]
@@ -78,7 +81,7 @@ efifb = ["serial/efifb"]
 nested = ["config/nested", "paging/nested"]
 
 # Gives the guest a TPM 2.0 of the hypervisor's own, in place of the machine's.
-vtpm = ["config/vtpm"]
+vtpm = ["config/vtpm", "dep:vtpm"]
 
 [lints]
 workspace = true

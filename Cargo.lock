@@ -613,6 +613,7 @@ dependencies = [
  "uefi-raw",
  "vcpu",
  "vlapic",
+ "vtpm",
  "x86_64",
 ]
 

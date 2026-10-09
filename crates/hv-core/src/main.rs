@@ -331,6 +331,10 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     let (mut vcpu, nested) = virtualize(&mut space)?;
     seed(&mut vcpu, inherited(handoff)?, portal.entry());
     vcpu.describe("core");
+    // On the processor the guest is entered on, before it first runs: the TPM
+    // runs in the guest's place, which is free for as long as it likes now.
+    #[cfg(feature = "vtpm")]
+    start_tpm(&mut space, &vcpu);
 
     // Last of the subsystems that take the address space by value, and
     // deliberately so. It maps and releases a range per bus, which costs nothing
@@ -379,6 +383,23 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     }
     info!("core: host bring-up complete, entering the firmware guest");
     run_guest(&mut vcpu, nested, partition, portal, handoff)
+}
+
+/// Starts the TPM of the hypervisor's own, its guest loaded and its TPM
+/// powered on.
+///
+/// Not fatal. The machine's guest runs without the TPM if it does not start,
+/// keeping the machine's own, and why is worth a record rather than a refusal
+/// to boot.
+#[cfg(feature = "vtpm")]
+fn start_tpm(space: &mut AddressSpace, vcpu: &Vcpu) {
+    let window = space.direct_map();
+    // SAFETY: `virtualize` enabled extended state on this processor, which it
+    // does in every image built with the TPM.
+    match unsafe { vtpm::start(space.frames(), window, vcpu) } {
+        Ok(_) => info!("core: the TPM is powered on"),
+        Err(error) => warn!("core: the TPM did not start, the machine keeps its own: {error}"),
+    }
 }
 
 /// Maps the handoff's frame buffer and offers it to the logging backend.
