@@ -486,6 +486,13 @@ impl Vcpu {
         self.entries.selected
     }
 
+    /// The host's side of a world switch on the processor this virtual
+    /// processor runs on, which is the one calling this: a virtual processor
+    /// never leaves the processor that created it.
+    pub(crate) const fn host(&self) -> &'static Host {
+        self.host
+    }
+
     /// Runs the guest until `exits` says to stop.
     ///
     /// `exits` is called twice per exit. At [`RunPhase::Exit`] the host's own

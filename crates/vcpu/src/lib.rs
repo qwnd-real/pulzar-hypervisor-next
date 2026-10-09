@@ -27,6 +27,9 @@
 //! - [`Vcpu`] is one virtual processor: its control block — and any it enters
 //!   instead, for a guest that runs guests of its own — its registers, and the
 //!   loop.
+//! - [`Service`] is a guest of the hypervisor's own: one control block no
+//!   virtual processor owns, entered on whichever processor runs it in the
+//!   guest's place.
 //! - [`Registers`] is the fourteen general-purpose registers the architecture
 //!   leaves to the hypervisor, and the complete list of what a world switch has
 //!   to move by hand.
@@ -67,6 +70,7 @@ mod host;
 mod invalid;
 mod protection;
 mod registers;
+mod service;
 mod switch;
 mod vcpu;
 pub mod xstate;
@@ -77,6 +81,7 @@ pub use crate::{
     host::Host,
     invalid::{AvicLimits, Invalid, Limits, check, controls, pdpes, user_shadow_stack},
     registers::{RAX, RSP, Registers},
+    service::Service,
     vcpu::{
         AUXILIARY_BLOCKS, AuxiliarySlot, AvicProvision, AvicTables, BlockId, Flow, Guest,
         MsrPassthrough, RunPhase, Vcpu, VmloadSet, guest_permissions,

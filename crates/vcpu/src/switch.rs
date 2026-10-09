@@ -152,6 +152,12 @@ impl Block {
         }
     }
 
+    /// Makes `snapshot` the control block the processor's own state comes back
+    /// from on the way out of every guest entered through this block.
+    pub(crate) const fn set_snapshot(&mut self, snapshot: PhysAddr) {
+        self.snapshot = snapshot.as_u64();
+    }
+
     /// Makes `target` the control block the next entry runs.
     pub(crate) const fn set_vmrun_target(&mut self, target: PhysAddr) {
         self.vmrun_target = target.as_u64();
@@ -183,8 +189,11 @@ impl Block {
 /// its clean field: the processor identifies its cached copy by the block's
 /// physical address alone.
 ///
-/// The global interrupt flag must already be clear and the ordinary one set:
-/// this clears neither and sets neither, for the reasons given in this module.
+/// The global interrupt flag must already be clear: this does not clear it, for
+/// the reasons given in this module. Nor does it touch the ordinary one, which
+/// with interrupt masking virtualized decides whether a physical interrupt
+/// stops the guest: [`Vcpu::run`](crate::Vcpu::run) keeps it set, so that one
+/// always does.
 ///
 /// `RAX` is the pivot of the whole sequence. It is the operand `VMLOAD`,
 /// `VMRUN` and `VMSAVE` all take, and it is the one general-purpose register
