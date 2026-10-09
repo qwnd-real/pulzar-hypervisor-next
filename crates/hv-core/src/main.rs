@@ -645,6 +645,12 @@ fn establish_processor_state() -> Result<(), CoreError> {
 fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreError> {
     let partition = PARTITION.get().ok_or(CoreError::NoPartition)?;
     let window = space.direct_map();
+    // Before this processor first enters a guest. The TPM's own guest runs on
+    // a processor in the guest's place, and the guest's vector state is set
+    // aside around it with instructions that fault until this is done.
+    if config::VTPM {
+        vcpu::xstate::enable();
+    }
     // SAFETY: this processor has installed its descriptor tables and attached,
     // so the task register and the `GS` base hold what it will keep using;
     // nothing in this image changes either afterwards, nor any fast-system-call
