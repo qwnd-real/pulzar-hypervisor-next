@@ -14,7 +14,7 @@ use cpu::{ApicId, CpuIndex};
 use x86_64::instructions::interrupts;
 
 use crate::{
-    hardware::model::Model,
+    hardware::{model::Model, timer::HostTimer},
     lifecycle::ledger::Ledger,
     machine::diagnostics::Diagnostics,
     registers::{
@@ -73,6 +73,7 @@ impl Vlapic {
             timer_divide: AtomicU32::new(0),
             timer_initial: AtomicU32::new(0),
             timer_frequency: AtomicU64::new(0),
+            host_timer: HostTimer::new(),
             command: AtomicU64::new(0),
             errors: ErrorStatus::new(),
             ledger: Ledger::new(extended),

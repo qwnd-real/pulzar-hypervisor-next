@@ -23,7 +23,9 @@
 //! counting the same numbers twice — and the same will hold for the rest of the
 //! local vector table. What is never passed through is a vector: the real entry
 //! carries a vector this crate claimed, so that an arrival is unambiguous, and
-//! the guest's own vector is what gets injected.
+//! the guest's own vector is what gets injected. The one time the timer is not
+//! the guest's is while the host has a deadline of its own on it; the guest's
+//! timer is then counted in software, answering exactly as the real one would.
 //!
 //! # One page, every processor
 //!
@@ -77,7 +79,7 @@
 //! instruction a test process may not execute. So the modules that only pair a
 //! controller with the machine behind it — `machine/{install, ownership,
 //! registry, exits}`, `face/dispatch`, `delivery/{mod, doorbell, error}`,
-//! `hardware/mirror`, `hardware/timer/{mod, inherit}`, `lifecycle/{mod,
+//! `hardware/mirror`, `hardware/timer/{mod, host, inherit}`, `lifecycle/{mod,
 //! settle}` and the `registers` files that are accessors over its fields — are
 //! covered through the pure decisions they call and by inspection of the
 //! sequencing, and the module roots hold documentation rather than code. Making
@@ -116,7 +118,7 @@ pub use crate::{
         mmio::region,
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
-    hardware::timer::adjust_deadline,
+    hardware::timer::{adjust_deadline, host_deadline_due, set_host_deadline},
     lifecycle::{arrival::arrived, hold, redirect_init, running, settle, settle::Resumption},
     machine::{
         diagnostics::{Wakes, describe, wakes},
@@ -159,6 +161,11 @@ pub enum VlapicError {
     /// The roster does not describe the processor asking.
     #[error("this processor has no emulated controller")]
     NoLapic,
+    /// This processor's timer cannot keep a deadline of the host's: the image
+    /// claimed no vector for one, or the rate of the timer or of the
+    /// timestamp counter is not known.
+    #[error("this processor's timer cannot keep a deadline of the host's")]
+    NoHostDeadline,
     /// The guest should take a general protection fault for what it asked.
     #[error("the guest's access to its controller is not one the architecture allows")]
     Fault,

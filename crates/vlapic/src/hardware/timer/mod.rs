@@ -11,6 +11,16 @@
 //! handing it over wholesale possible — and what makes the hardware registers
 //! the honest place to read the guest's timer state back from.
 //!
+//! # Unless the host has an appointment of its own
+//!
+//! The one exception is a deadline the host sets with
+//! [`crate::set_host_deadline`]. For as long as it has one, the real timer is
+//! the host's and the guest's timer is counted in software, answering every
+//! read and write exactly as the real one would — see `host` and `software`.
+//! Everything here reaches the guest's timer through `host::keeping`, which is
+//! the real timer whenever the host has no deadline, and is asked of with one
+//! flag.
+//!
 //! Every function here is about the timer of the processor that calls it: each
 //! pairs the [`Vlapic`] it is handed with [`apic::local`], which answers for
 //! the processor doing the reaching and not for the one whose row it was given.
@@ -77,21 +87,30 @@
 
 mod clamp;
 mod deadline;
+mod host;
 mod inherit;
+mod software;
 
-use apic::{ApicError, Divisor, LocalApic, Source, TimerMode as HardwareMode};
+use apic::{ApicError, Divisor, Source, TimerMode as HardwareMode};
 use descriptors::Vector;
 use log::{Level, log_enabled, trace, warn};
 
-pub use crate::hardware::timer::deadline::adjust_deadline;
+pub use crate::hardware::timer::{
+    deadline::adjust_deadline,
+    host::{host_deadline_due, set_host_deadline},
+};
 pub(crate) use crate::hardware::timer::{
     deadline::arm_deadline,
+    host::{HostTimer, claim as claim_host_vector},
     inherit::{calibrate, inherit},
 };
 use crate::{
     hardware::{
         sources::{self, Refusal},
-        timer::clamp::{Reconfigured, floor, reconfigure},
+        timer::{
+            clamp::{Physical, Reconfigured, floor, reconfigure},
+            host::keeping,
+        },
     },
     machine::diagnostics::Report,
     registers::{
@@ -117,7 +136,7 @@ pub(crate) fn remaining(vlapic: &Vlapic) -> u32 {
     ) {
         return 0;
     }
-    apic::local().map_or(0, |local| local.timer().remaining())
+    keeping(vlapic, |timer| timer.remaining()).unwrap_or(0)
 }
 
 /// The deadline the guest's timer is counting towards.
@@ -130,9 +149,7 @@ pub(crate) fn deadline(vlapic: &Vlapic) -> u64 {
     if vlapic.timer_mode() != Some(TimerMode::Deadline) {
         return 0;
     }
-    apic::local()
-        .and_then(|local| local.timer().deadline())
-        .unwrap_or(0)
+    keeping(vlapic, |timer| timer.deadline().unwrap_or(0)).unwrap_or(0)
 }
 
 /// Brings the real timer's configuration into agreement with the guest's,
@@ -148,13 +165,6 @@ pub(crate) fn deadline(vlapic: &Vlapic) -> u64 {
 /// Answers whether the hardware agrees with the guest's entry afterwards.
 #[must_use]
 pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
-    let Ok(timer) = apic::local().map(LocalApic::timer) else {
-        warn!(
-            "vlapic: {} could not reach its controller to program its timer",
-            vlapic.index()
-        );
-        return false;
-    };
     let Some(mode) = hardware_mode(vlapic) else {
         // The encoding the architecture reserves. A controller given it does
         // nothing defined, so the timer is stopped and left delivering nothing.
@@ -162,13 +172,25 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
     };
     let divisor = divisor(vlapic);
     let delivery = armed(vlapic);
-    match reconfigure(
-        &timer,
-        delivery,
-        mode,
-        divisor,
-        floor(vlapic.timer_frequency(), divisor),
-    ) {
+    let floor = floor(vlapic.timer_frequency(), divisor);
+    let Ok(reconfigured) = keeping(vlapic, |timer| {
+        let reconfigured = reconfigure(timer, delivery, mode, divisor, floor);
+        if reconfigured.is_err() {
+            // A configuration hardware refused is one it never took, so the
+            // entry still holds whatever it held before — quite possibly a
+            // vector the guest has stopped asking for, unmasked. Stopping the
+            // timer is what keeps a refusal from leaving a source delivering.
+            timer.disarm();
+        }
+        reconfigured
+    }) else {
+        warn!(
+            "vlapic: {} could not reach its controller to program its timer",
+            vlapic.index()
+        );
+        return false;
+    };
+    match reconfigured {
         Ok(Reconfigured::Applied) => {
             report(vlapic, "configured");
             true
@@ -190,16 +212,10 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
             report(vlapic, "stopped");
             false
         }
+        // Stopped already, and the answer is that hardware does not hold what
+        // the guest asked for.
         Err(error) => {
             sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
-            // A configuration hardware refused is one it never took, so the
-            // entry still holds whatever it held before — quite possibly a
-            // vector the guest has stopped asking for, unmasked. Stopping the
-            // timer is what keeps a refusal from leaving a source delivering,
-            // and whether the stop itself succeeded is [`disarm`]'s to say: the
-            // answer here is that hardware does not hold what the guest asked
-            // for.
-            let _stopped = disarm(vlapic);
             false
         }
     }
@@ -224,7 +240,6 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
 /// which case the timer is stopped rather than started; otherwise whatever the
 /// controller refused.
 pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
-    let timer = apic::local()?.timer();
     if hardware_mode(vlapic).is_none() {
         // The encoding the architecture reserves defines nothing for a count
         // either, so nothing is started and nothing has gone wrong. `reprogram`
@@ -245,7 +260,7 @@ pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
         );
         return Err(ApicError::Calibration);
     };
-    if let Err(error) = timer.reload(count) {
+    if let Err(error) = keeping(vlapic, |timer| timer.reload(count)).and_then(|reloaded| reloaded) {
         sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
         return Err(error);
     }
@@ -273,21 +288,21 @@ pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
 ///
 /// Answers whether it really was masked.
 pub(crate) fn mask(vlapic: &Vlapic) -> bool {
-    let Ok(timer) = apic::local().map(LocalApic::timer) else {
-        warn!(
-            "vlapic: {} could not reach its controller to mask its timer",
-            vlapic.index()
-        );
-        return false;
-    };
     let Some(mode) = hardware_mode(vlapic) else {
         // The reserved encoding, for which `reprogram` has already stopped the
         // timer: there is nothing to mask and nothing that can deliver.
         return true;
     };
-    match timer.configure(None, mode, divisor(vlapic)) {
-        Ok(()) => true,
-        Err(error) => {
+    match keeping(vlapic, |timer| timer.configure(None, mode, divisor(vlapic))) {
+        Ok(Ok(())) => true,
+        Err(_) => {
+            warn!(
+                "vlapic: {} could not reach its controller to mask its timer",
+                vlapic.index()
+            );
+            false
+        }
+        Ok(Err(error)) => {
             sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
             false
         }
@@ -301,16 +316,17 @@ pub(crate) fn mask(vlapic: &Vlapic) -> bool {
 /// switched off.
 #[must_use]
 pub(crate) fn disarm(vlapic: &Vlapic) -> bool {
-    let Ok(timer) = apic::local().map(LocalApic::timer) else {
+    let disarmed = keeping(vlapic, |timer| {
+        timer.disarm();
+        trace!("vlapic: {} disarmed its timer", vlapic.index());
+    });
+    if disarmed.is_err() {
         warn!(
             "vlapic: {} could not reach its controller to disarm its timer",
             vlapic.index()
         );
-        return false;
-    };
-    timer.disarm();
-    trace!("vlapic: {} disarmed its timer", vlapic.index());
-    true
+    }
+    disarmed.is_ok()
 }
 
 /// What the timer is to deliver, or `None` for an entry that delivers nothing.

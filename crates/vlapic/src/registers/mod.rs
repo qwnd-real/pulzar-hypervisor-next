@@ -88,7 +88,7 @@ pub(crate) use crate::registers::{
 };
 pub use crate::registers::{interrupts::Nomination, startup::StartupPage};
 use crate::{
-    hardware::model::Model,
+    hardware::{model::Model, timer::HostTimer},
     lifecycle::ledger::Ledger,
     machine::diagnostics::Diagnostics,
     registers::{bitmap::Bitmap, error::ErrorStatus, lvt::Entry},
@@ -130,6 +130,9 @@ pub(crate) struct Vlapic {
     timer_divide: AtomicU32,
     timer_initial: AtomicU32,
     timer_frequency: AtomicU64,
+    /// The host's deadlines on this processor's timer, and the guest's timer
+    /// while one of them holds the real one.
+    host_timer: HostTimer,
     command: AtomicU64,
     errors: ErrorStatus,
     ledger: Ledger,

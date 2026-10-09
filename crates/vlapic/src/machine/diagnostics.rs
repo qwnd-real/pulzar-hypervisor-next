@@ -401,12 +401,14 @@ pub(crate) enum Report {
     /// The guest's error entry does not name an interrupt this controller can
     /// deliver, so its error interrupt is recorded and not raised.
     ErrorEntry,
+    /// The timer could not be armed for a deadline of the host's.
+    HostDeadline,
 }
 
 impl Report {
     /// Every one of them, so that the word they are latched in can be shown to
     /// be wide enough and each of them shown to have a bit of its own.
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::RefusedRead,
         Self::RefusedWrite,
         Self::IllegalRegister,
@@ -437,6 +439,7 @@ impl Report {
         Self::LogicalDestination,
         Self::TimerFloor,
         Self::ErrorEntry,
+        Self::HostDeadline,
     ];
 
     /// Which bit of the latch this one takes.

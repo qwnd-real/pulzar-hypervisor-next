@@ -68,9 +68,9 @@ use crate::{
 /// [`VlapicError::MisplacedPage`] on a machine whose firmware put the register
 /// page anywhere but where this hypervisor traps one, [`VlapicError::Cpu`] if
 /// the roster has not been taken, [`VlapicError::Descriptors`] if no vector is
-/// free for the sources this crate programs onto real hardware, or
-/// [`VlapicError::Apic`] if this processor's own controller cannot be reached
-/// to be asked which one it is.
+/// free for the sources this crate programs onto real hardware or for the
+/// host's own timer deadlines, or [`VlapicError::Apic`] if this processor's own
+/// controller cannot be reached to be asked which one it is.
 pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), VlapicError> {
     // Asked before anything is acquired so that a second call is cheap and
     // leaves nothing behind. It is also the whole of the check: `install` runs on
@@ -143,6 +143,11 @@ pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), V
     // because both cells are written once and never cleared, a failure between
     // them would be permanent and a retry would find the page already there.
     let doorbell = doorbell::acquire()?;
+    // Only in the image that has something to keep a deadline of its own for:
+    // a vector claimed is one a guest's source may no longer be armed with.
+    if config::VTPM {
+        timer::claim_host_vector()?;
+    }
 
     let page = registry::publish(lapics);
     doorbell::publish(doorbell);

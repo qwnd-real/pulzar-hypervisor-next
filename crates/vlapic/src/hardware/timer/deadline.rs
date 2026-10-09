@@ -4,7 +4,9 @@
 //! when the deadline fires, and nothing about that expiry is visible anywhere
 //! else, so a software copy would go stale exactly once per expiry and would
 //! then be re-armed by the next reconfiguration — firing immediately, from a
-//! moment already in the past.
+//! moment already in the past. While a deadline of the host's holds the real
+//! timer, the guest's deadline is kept by the software timer instead, which
+//! clears it as it fires just as hardware would.
 //!
 //! The guest's timestamp counter is offset from the host's by its control
 //! block, so a deadline is translated on the way in and out by the face that
@@ -33,7 +35,10 @@ use x86_64::instructions::interrupts;
 
 use crate::{
     VlapicError,
-    hardware::sources::{self, Refusal},
+    hardware::{
+        sources::{self, Refusal},
+        timer::host::keeping,
+    },
     machine::current,
     registers::{
         Vlapic,
@@ -79,7 +84,7 @@ pub fn adjust_deadline(adjustment: u64) -> Result<(), VlapicError> {
 /// ignores the write, so an appointment reported as made would be one nobody is
 /// keeping.
 pub(crate) fn arm_deadline(vlapic: &Vlapic, deadline: u64) -> Result<(), apic::ApicError> {
-    let armed = apic::local().and_then(|local| local.timer().set_deadline(deadline));
+    let armed = keeping(vlapic, |timer| timer.set_deadline(deadline)).and_then(|armed| armed);
     if let Err(error) = armed {
         sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
     }
@@ -102,12 +107,14 @@ fn rebase(vlapic: &Vlapic, adjustment: u64) -> Result<(), apic::ApicError> {
         return Ok(());
     }
     interrupts::without_interrupts(|| {
-        let timer = apic::local()?.timer();
-        let deadline = timer.deadline()?;
-        if !rebasable(deadline, processor::timestamp()) {
-            return Ok(());
-        }
-        timer.set_deadline(rebased_deadline(deadline, adjustment))
+        keeping(vlapic, |timer| {
+            let deadline = timer.deadline()?;
+            if !rebasable(deadline, processor::timestamp()) {
+                return Ok(());
+            }
+            timer.set_deadline(rebased_deadline(deadline, adjustment))
+        })
+        .and_then(|rebased| rebased)
     })
 }
 

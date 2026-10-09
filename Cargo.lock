@@ -1504,6 +1504,7 @@ dependencies = [
  "bitfield-struct",
  "bitflags",
  "clock",
+ "config",
  "cpu",
  "descriptors",
  "emulate",

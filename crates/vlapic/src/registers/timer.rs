@@ -15,9 +15,12 @@
 
 use core::sync::atomic::Ordering;
 
-use crate::registers::{
-    Vlapic,
-    lvt::{Entry, TimerMode},
+use crate::{
+    hardware::timer::HostTimer,
+    registers::{
+        Vlapic,
+        lvt::{Entry, TimerMode},
+    },
 };
 
 impl Vlapic {
@@ -61,6 +64,11 @@ impl Vlapic {
     /// Records the timer's undivided calibrated rate.
     pub(crate) fn set_timer_frequency(&self, frequency: u64) {
         self.timer_frequency.store(frequency, Ordering::Release);
+    }
+
+    /// The host's deadlines on this processor's timer.
+    pub(crate) const fn host_timer(&self) -> &HostTimer {
+        &self.host_timer
     }
 
     /// Which mode the timer's entry selects, or `None` for the encoding the
