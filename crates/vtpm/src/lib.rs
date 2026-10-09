@@ -16,12 +16,15 @@
 //!   everything it is not allowed to do.
 //! - [`Enclave`] is the guest ready to run, and [`Enclave::run_slice`] runs it
 //!   on the calling processor in the place of the guest that processor was
-//!   running, for as long as the caller lets it and it has something to do.
+//!   running, for as long as the caller lets it and it has something to do. A
+//!   guest that faults is never run again, and [`FAILURE_RESPONSE`] is what the
+//!   machine's guest is answered in its place.
 
 #![no_std]
 
 pub mod block;
 mod enclave;
+mod failure;
 mod mailbox;
 mod memory;
 
@@ -31,7 +34,8 @@ use thiserror::Error;
 use vcpu::VcpuError;
 
 pub use crate::{
-    enclave::{Enclave, Ended, Fault},
+    enclave::{Enclave, Ended},
+    failure::FAILURE_RESPONSE,
     memory::Memory,
 };
 
@@ -54,14 +58,11 @@ pub enum VtpmError {
     /// The nested tables describing the guest's memory could not be built.
     #[error(transparent)]
     Npt(#[from] NptError),
-    /// The guest's control block could not be made or was refused, or the
-    /// processor cannot set extended state aside for it.
+    /// The guest's control block could not be made, or the processor cannot
+    /// set extended state aside for it.
     #[error(transparent)]
     Vcpu(#[from] VcpuError),
     /// No address space identifier is left for the guest.
     #[error(transparent)]
     Partition(#[from] PartitionError),
-    /// The guest made an exit it was never meant to make.
-    #[error("the TPM's guest faulted: {0}")]
-    Faulted(Fault),
 }

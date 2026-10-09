@@ -23,9 +23,25 @@
 //! guest failing. A physical interrupt stops the guest too, and its handler
 //! has run by the time the slice asks the caller whether to go on — which is
 //! how the caller learns that the processor is wanted back.
+//!
+//! # A guest that fails is never run again
+//!
+//! An exit the guest was never meant to make, or a control block the
+//! processor refuses, leaves a guest no one can say anything about: it may be
+//! anywhere in a command, its state half written. So it is not run again, not
+//! even to try. What the machine's guest is answered instead is the TPM's own
+//! verdict on a TPM in that state,
+//! [`FAILURE_RESPONSE`](crate::FAILURE_RESPONSE) — a TPM in failure mode rather
+//! than one that never answers. A failure the TPM itself detects is another
+//! matter: the reference implementation's own failure mode handles it inside
+//! the guest, which goes on answering as the specification requires.
 
-use core::fmt;
+use core::{
+    fmt,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
+use log::error;
 use paging::{DirectMap, Frames};
 use spin::Mutex;
 use svm::ExitCode;
@@ -44,6 +60,12 @@ pub struct Enclave {
     running: Mutex<Running>,
     /// The mailbox the guest is talked to through.
     mailbox: Mailbox,
+    /// Whether the guest has failed, which is for good.
+    ///
+    /// Written only by the processor running the guest, so the lock orders
+    /// every write before the next slice reads it; released and acquired all
+    /// the same for anyone asking without the lock.
+    failed: AtomicBool,
 }
 
 /// What a processor running the TPM's guest holds.
@@ -68,17 +90,19 @@ pub enum Ended {
     Stopped,
     /// Another processor is running the guest.
     Busy,
+    /// The guest has failed and is not run again.
+    Failed,
 }
 
 /// An exit the TPM's guest was never meant to make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fault {
+struct Fault {
     /// Why it exited.
-    pub code: ExitCode,
+    code: ExitCode,
     /// What the processor reported with it.
-    pub info: [u64; 2],
+    info: [u64; 2],
     /// Where the guest was.
-    pub rip: u64,
+    rip: u64,
 }
 
 impl fmt::Display for Fault {
@@ -122,7 +146,14 @@ impl Enclave {
                 own,
             }),
             mailbox: Mailbox::at(window, memory.mailbox())?,
+            failed: AtomicBool::new(false),
         })
+    }
+
+    /// Whether the guest has failed and is not run again.
+    #[must_use]
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// Runs the TPM's guest on the processor `on` runs on, for as long as
@@ -134,23 +165,20 @@ impl Enclave {
     /// wait for one. Whether a physical interrupt stops the guest at all is
     /// the ordinary interrupt flag's to say, as the caller has it.
     ///
-    /// # Errors
-    ///
-    /// [`VtpmError::Faulted`] if the guest made an exit it was never meant to
-    /// make, or [`VtpmError::Vcpu`] if the processor refused its control
-    /// block.
+    /// A guest that makes an exit it was never meant to make, or whose control
+    /// block the processor refuses, fails: why is logged, and this and every
+    /// later slice end [`Ended::Failed`] without running it.
     ///
     /// # Safety
     ///
     /// [`xstate::enable`] has run on the calling processor.
-    pub unsafe fn run_slice(
-        &self,
-        on: &Vcpu,
-        mut go_on: impl FnMut() -> bool,
-    ) -> Result<Ended, VtpmError> {
+    pub unsafe fn run_slice(&self, on: &Vcpu, mut go_on: impl FnMut() -> bool) -> Ended {
         let Some(mut running) = self.running.try_lock() else {
-            return Ok(Ended::Busy);
+            return Ended::Busy;
         };
+        if self.failed.load(Ordering::Relaxed) {
+            return Ended::Failed;
+        }
         let Running {
             service,
             guest,
@@ -168,7 +196,7 @@ impl Enclave {
                     Flow::Leave
                 }
                 Err(fault) => {
-                    ended = Err(VtpmError::Faulted(fault));
+                    ended = Err(fault);
                     Flow::Leave
                 }
             },
@@ -185,8 +213,23 @@ impl Enclave {
         // guest depends on the vector registers, because this image is built
         // for a target without them, the interrupt handlers that run between
         // the guest's exits included.
-        unsafe { xstate::exchange(guest, own, run) }??;
-        ended
+        let ran = unsafe { xstate::exchange(guest, own, run) }.and_then(|ran| ran);
+        match (ran, ended) {
+            (Err(refused), _) => {
+                self.fail(format_args!("its control block was refused: {refused}"))
+            }
+            (Ok(()), Err(fault)) => {
+                self.fail(format_args!("it made an exit it never should: {fault}"))
+            }
+            (Ok(()), Ok(ended)) => ended,
+        }
+    }
+
+    /// Records that the guest has failed, for the reason given.
+    fn fail(&self, why: fmt::Arguments<'_>) -> Ended {
+        error!("vtpm: the TPM's guest failed, and is not run again: {why}");
+        self.failed.store(true, Ordering::Release);
+        Ended::Failed
     }
 
     /// Answers an exit of the guest: `None` to enter it again, the way the
