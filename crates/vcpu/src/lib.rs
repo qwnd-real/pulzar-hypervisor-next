@@ -51,7 +51,9 @@
 //! while the hypervisor runs — and nothing the hypervisor runs can touch it,
 //! because this image is built for a target whose feature string disables MMX
 //! and SSE and uses software floating point. Should that ever change, the world
-//! switch is where the swap would have to go.
+//! switch is where the swap would have to go. Code that does touch it — another
+//! guest, run on a processor in this one's place — sets the guest's aside with
+//! [`xstate::exchange`] for exactly as long as it runs.
 //!
 //! One rule of the architecture's is also absent from [`Invalid`]: a guest
 //! cannot enable long mode on a processor without it, and no processor without
@@ -133,6 +135,15 @@ pub enum VcpuError {
     NoExtendedState {
         /// The components that were to be saved.
         mask: xstate::Mask,
+    },
+    /// Extended state was to be exchanged between areas that hold different
+    /// components.
+    #[error("extended state of {guest:?} cannot be exchanged for {own:?}")]
+    MismatchedAreas {
+        /// The components the guest's area holds.
+        guest: xstate::Mask,
+        /// The components the other area holds.
+        own: xstate::Mask,
     },
     /// The chunk's allocator would not take a page back.
     #[error(transparent)]
