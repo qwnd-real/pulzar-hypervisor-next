@@ -200,6 +200,9 @@ cargo xtask --help                                      # build | disk | run
 - `tpm-guest` assembles Intel's cryptography kernels with NASM, which is not
   part of the toolchain. Install it (the build expects `C:\NASM`), and either
   put that directory on `PATH` or set `NASM` to the executable.
+- `tpm-guest` links the enclave's image with `lld-link`, from LLVM's `bin`
+  directory, for every target it builds for — so that directory is on `PATH`
+  for UEFI builds of it as well as host ones.
 - A debug host build of `descriptors` fails in LLVM ("offset is not a multiple
   of 16"), which is why plain `cargo build` fails and host tests run with
   `--release`. Build the images with `-p hv-loader -p hv-core`.
