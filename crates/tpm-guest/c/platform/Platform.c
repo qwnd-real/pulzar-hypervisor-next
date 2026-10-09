@@ -19,8 +19,7 @@ TpmPlatformSources PlatformSources;
 // The state of the platform that is only a flag.
 static int s_powerLost;
 
-// Where a failure of the TPM returns to.
-static PlatformJump s_jump;
+PlatformJump PlatformFailure;
 
 // The TPM2_Startup(TPM_SU_CLEAR) command, as bytes.
 static unsigned char s_startupClear[] = {0x80, 0x01, 0x00, 0x00, 0x00, 0x0C,
@@ -53,7 +52,7 @@ TpmPlatformStatus TpmPlatformPowerOn(void)
     s_powerLost = TRUE;
     // A TPM that fails while it is manufactured or initialized is one that
     // cannot be run.
-    if(PlatformSetJump(&s_jump) != 0)
+    if(PlatformSetJump(&PlatformFailure) != 0)
         return TPM_PLATFORM_NOT_MANUFACTURED;
     if(TPM_Manufacture(MANUF_FIRST_TIME) != MANUF_OK)
         return TPM_PLATFORM_NOT_MANUFACTURED;
@@ -77,7 +76,7 @@ void TpmPlatformExecute(uint32_t        requestSize,
                         uint32_t*       responseSize,
                         unsigned char** response)
 {
-    PlatformSetJump(&s_jump);
+    PlatformSetJump(&PlatformFailure);
     ExecuteCommand(requestSize, request, responseSize, response);
 }
 
@@ -92,7 +91,7 @@ int TpmPlatformFailed(void)
 // This is the platform depended failure exit for the TPM.
 LIB_EXPORT NORETURN void _plat__Fail(void)
 {
-    PlatformLongJump(&s_jump);
+    PlatformLongJump(&PlatformFailure);
 }
 
 //*** _plat__IsCanceled()

@@ -16,4 +16,5 @@ mod platform;
 mod rsa;
 mod support;
 mod symmetric;
+mod takeover;
 mod vectors;

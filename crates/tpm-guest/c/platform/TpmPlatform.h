@@ -71,4 +71,23 @@ void TpmPlatformExecute(uint32_t        requestSize,   // IN: command buffer siz
 // Whether the TPM is in failure mode.
 int TpmPlatformFailed(void);
 
+// What the functions below return: a response code of the TPM, which is zero for
+// success.
+typedef uint32_t TpmPlatformResult;
+
+// Makes the banks of registers the ones in 'selection', a TPML_PCR_SELECTION as
+// the TPM marshals it, and every other bank empty, and restarts the TPM, which is
+// when an allocation takes effect. A bank that is selected with no registers
+// need not be one this TPM implements.
+TpmPlatformResult TpmPlatformAllocatePcrs(const unsigned char* selection, uint32_t size);
+
+// Sets registers to the values in 'values', the parameters of a response to
+// TPM2_PCR_Read, which no command can set them to. Nothing is written unless
+// every value can be.
+TpmPlatformResult TpmPlatformImportPcrs(const unsigned char* values, uint32_t size);
+
+// Gives the platform hierarchy an authorization no one knows, and enables the
+// hierarchies 'enables' says are, a TPMA_STARTUP_CLEAR as the TPM marshals it.
+TpmPlatformResult TpmPlatformLockdown(const unsigned char* enables, uint32_t size);
+
 #endif  // TPM_PLATFORM_H

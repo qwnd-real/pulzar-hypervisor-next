@@ -42,4 +42,8 @@ int PlatformSetJump(PlatformJump* jump) __attribute__((returns_twice));
 // be running.
 __attribute__((noreturn)) void PlatformLongJump(const PlatformJump* jump);
 
+// Where a failure of the TPM returns to. Whatever calls into the TPM sets it
+// first.
+extern PlatformJump PlatformFailure;
+
 #endif  // PLATFORM_INTERNAL_H
