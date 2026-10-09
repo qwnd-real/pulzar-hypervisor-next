@@ -32,6 +32,8 @@
 //!   to move by hand.
 //! - [`Invalid`] is the architecture's entry rules, checked in software so that
 //!   a refused control block reports the rule rather than the refusal.
+//! - [`xstate`] is the guest's extended state, which stays in the processor
+//!   while the hypervisor runs, and setting it aside for code that uses it.
 //!
 //! # Order
 //!
@@ -65,6 +67,7 @@ mod protection;
 mod registers;
 mod switch;
 mod vcpu;
+pub mod xstate;
 
 use thiserror::Error;
 
