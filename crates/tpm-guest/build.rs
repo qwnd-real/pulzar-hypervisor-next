@@ -436,6 +436,9 @@ fn compile(
         .include(base.join("crypto_mb/include"))
         .define("_MERGED_BLD", None)
         .define(variant.define, None)
+        // The library's release build. Its assertions are the C library's,
+        // which a freestanding image does not have.
+        .define("NDEBUG", None)
         .warnings(false);
     for define in COMMON_DEFINES {
         build.define(define, None);
