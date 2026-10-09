@@ -607,6 +607,22 @@ impl LocalApic {
         self.access().read(register) & bit != 0
     }
 
+    /// Whether an interrupt on `vector` is waiting for this processor to
+    /// accept it.
+    ///
+    /// The request bank is where a source's interrupt lands the moment the
+    /// source raises it, and the processor moves it out only when it takes the
+    /// interrupt — which, with its interrupts masked, it does not. So a caller
+    /// that has just stopped one of the controller's own sources, interrupts
+    /// masked, learns here whether the source raised an interrupt before it
+    /// stopped: stopping a source does not withdraw what it has already
+    /// raised, and that interrupt will still arrive.
+    #[must_use]
+    pub fn requested(self, vector: Vector) -> bool {
+        let (register, bit) = register::word(Register::INTERRUPT_REQUEST, vector.number());
+        self.access().read(register) & bit != 0
+    }
+
     /// The highest-priority vector this processor is holding in service, if
     /// any.
     ///
