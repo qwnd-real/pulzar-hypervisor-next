@@ -69,7 +69,7 @@ fn operand(
         // is there now, as it would have had it got there first.
         return Flow::Resume;
     };
-    let address = decoded.address_size.truncate(vcpu.primary_save().rax);
+    let address = decoded.address_size.truncate(vcpu.save().rax);
     let instruction = match (code, decoded.operation) {
         (ExitCode::VMRUN, Operation::Vmrun) => Instruction::Vmrun {
             address,
