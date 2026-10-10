@@ -176,6 +176,22 @@ impl Crb {
         self.response.read(&mut response);
         Ok(response)
     }
+
+    /// Leaves `command` in the command buffer, without starting it.
+    ///
+    /// For the last thing done to a TPM before it is given up. The start
+    /// method of a TPM started through ACPI is the device's, and whoever
+    /// drives the device next can run it again; what that starts is whatever
+    /// the command buffer holds.
+    ///
+    /// # Errors
+    ///
+    /// [`TpmError::TooLarge`] for a command the buffer cannot hold.
+    pub fn park(&mut self, command: &[u8]) -> Result<(), TpmError> {
+        self.command.check(command.len())?;
+        self.command.write(command);
+        Ok(())
+    }
 }
 
 /// The size of a response, out of its header, if it is one the buffer it is

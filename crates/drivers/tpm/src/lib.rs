@@ -13,7 +13,8 @@
 //! - [`read`] is the whole of what the driver is for: it opens the TPM, reads
 //!   its banks, its hierarchies' enables and every register of every bank, and
 //!   returns them as [`Measurements`] in the form the TPM replacing it takes
-//!   them in.
+//!   them in, leaving the TPM idle with a command that changes nothing in its
+//!   buffer.
 //! - [`Crb`] is the protocol: the TPM the TPM2 table describes, opened, and one
 //!   command at a time run on it and answered.
 //!
@@ -39,6 +40,7 @@ use log::info;
 use paging::PagingError;
 use thiserror::Error;
 
+use crate::command::{Capability, STARTUP_CLEAR};
 pub use crate::{
     crb::Crb,
     measurements::{Measurements, StartupClear},
@@ -58,6 +60,16 @@ pub use crate::{
 pub fn read(tpm2: &Tpm2) -> Result<Measurements, TpmError> {
     let mut crb = Crb::open(tpm2)?;
     let measurements = measurements::measure(&mut crb)?;
+    // Once this TPM is replaced, the guest's driver for it still runs the
+    // device's start method for each command, if the TPM is started through
+    // ACPI, and so starts this TPM on whatever its buffer holds. A command
+    // that changes nothing is what is left there; its response, where the
+    // buffers are one, is no command, and is refused as one.
+    crb.park(&command::get_capability(
+        Capability::Properties,
+        STARTUP_CLEAR,
+        1,
+    ))?;
     info!(
         "tpm: every register read in {} reads, hierarchies enabled {:?}",
         measurements.reads().len(),
