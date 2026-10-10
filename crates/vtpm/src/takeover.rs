@@ -173,7 +173,8 @@ fn restart(method: StartMethod) {
             StartMethod::Crb
         ),
         Err(error) => warn!(
-            "vtpm: firmware's TPM2 table still says {method}, so commands started through              acpi alone are not seen: {error}"
+            "vtpm: firmware's TPM2 table still says {method}, so commands started through \
+             acpi alone are not seen: {error}"
         ),
     }
 }
