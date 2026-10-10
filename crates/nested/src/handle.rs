@@ -18,6 +18,9 @@
 //!   own, where a `VMRUN` swaps the register per guest;
 //! - `HLT` halts the guest's processor until something could wake the guest's
 //!   guest or would end its run;
+//! - `MWAIT` and `MWAITX`, which this hypervisor intercepts only while it has a
+//!   use for the time, are spent on that use and then completed as a wake
+//!   nothing caused — which the architecture allows of every wait;
 //! - the extension's instructions the guest left to its guest are carried out
 //!   against the guest's guest, never against the machine;
 //! - `CR8`, where the guest does not virtualize interrupt masking for its
@@ -79,6 +82,9 @@ pub enum Answer {
     Hypercall,
     /// `HLT`.
     Halt,
+    /// `MWAIT` or `MWAITX`, intercepted for a use this hypervisor has for the
+    /// time and not one the guest asked to be told of.
+    Wait,
     /// One of the extension's instructions, carried out against the guest's
     /// guest.
     Instruction,
@@ -123,6 +129,7 @@ impl Nested {
             Routed::Handle(ExitCode::INTR | ExitCode::NMI) => Answer::Nothing,
             Routed::Handle(ExitCode::CPUID) => Answer::Cpuid,
             Routed::Handle(ExitCode::SHUTDOWN) => Answer::Shutdown,
+            Routed::Handle(ExitCode::MWAIT | ExitCode::MWAIT_ARMED) => Answer::Wait,
             Routed::Decide(ExitCode::NPF) => Answer::PageFault,
             Routed::Decide(ExitCode::MSR) if self.msr_reflects(vcpu, partition, slot)? => {
                 return Ok(Owed::Guest);

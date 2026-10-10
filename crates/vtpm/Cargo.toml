@@ -8,6 +8,14 @@ publish.workspace = true
 [dependencies]
 # The rate of the time-stamp counter, which the TPM keeps its time by.
 clock = { workspace = true }
+# Which processor is running, and which processors there are to give the TPM
+# their time.
+cpu = { workspace = true }
+# The halt a processor waits in while neither its guest nor the TPM has
+# anything to run.
+descriptors = { workspace = true }
+# What asks another processor for its time.
+ipi = { workspace = true }
 log = { workspace = true }
 # The tables that are the whole of what the TPM's guest can reach.
 npt = { workspace = true }
@@ -22,6 +30,9 @@ thiserror = { workspace = true }
 # The image the TPM's guest runs, and where everything of it is.
 tpm-guest = { workspace = true }
 vcpu = { workspace = true }
+# The deadlines that bound a slice of the guest's time, and the guest's
+# arrivals that end one early.
+vlapic = { workspace = true }
 x86_64 = { workspace = true }
 
 [lints]

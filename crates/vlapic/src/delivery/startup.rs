@@ -57,6 +57,7 @@ pub(super) fn initialize(from: &Vlapic, target: &Vlapic) {
         );
     }
     target.startup().requested_init();
+    target.summoned();
     nudge(from, target);
 }
 
@@ -99,6 +100,7 @@ pub(super) fn start(from: &Vlapic, target: &Vlapic, page: StartupPage) {
         );
     }
     if taken {
+        target.summoned();
         nudge(from, target);
     }
 }

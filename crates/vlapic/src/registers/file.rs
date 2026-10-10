@@ -82,6 +82,7 @@ impl Vlapic {
             away: AtomicBool::new(false),
             news: AtomicU32::new(0),
             nmi: AtomicU8::new(0),
+            summons: AtomicU32::new(0),
             owned: AtomicBool::new(false),
             avic_inhibited: AtomicBool::new(false),
             diagnostics: Diagnostics::new(),

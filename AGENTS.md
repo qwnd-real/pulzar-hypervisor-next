@@ -209,6 +209,16 @@ cargo xtask --help                                      # build | disk | run
 - No QEMU or WSL may be available. Then no guest boot can be checked: say so,
   rather than implying that one passed.
 
+### Host quirks (Linux)
+
+- `tpm-guest` needs `clang`, `llvm-ar`, `lld-link` (LLVM's `lld`) and NASM
+  2.16.03 or later on `PATH`: 2.16.01, which Ubuntu 24.04 ships, cannot
+  assemble the SHA-512 and SM3 kernels.
+- `tpm-guest`'s own host tests link only on Windows. They run the objects the
+  enclave's image is made of, which are COFF for the Microsoft calling
+  convention whatever the host. Every build, clippy run and other crate's
+  host tests work on Linux.
+
 ## 5. Coding rules
 
 Hard rules, not preferences.

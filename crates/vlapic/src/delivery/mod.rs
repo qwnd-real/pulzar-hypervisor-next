@@ -223,6 +223,12 @@ fn accept(from: &Vlapic, target: &Vlapic, delivery: Delivery, command: Command) 
         // the hardware does not read, and the exit this forces is what carries it
         // into the page the hardware does.
         Accepted::Requested | Accepted::Coalesced => {
+            // Another processor's message asks for this one back; one this
+            // processor sent itself was sent from inside its guest, which it
+            // is answering already.
+            if from.index() != target.index() {
+                target.summoned();
+            }
             nudge(from, target);
             true
         }

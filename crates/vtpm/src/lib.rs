@@ -20,17 +20,25 @@
 //!   guest that faults is never run again, and [`FAILURE_RESPONSE`] is what the
 //!   machine's guest is answered in its place.
 //! - [`start`] makes the one TPM the machine has, its TPM powered on, before
-//!   the machine's guest first runs.
+//!   the machine's guest first runs, and starts scheduling it.
+//! - [`schedule`] decides when it runs: in the guest's halts and waits first,
+//!   and in forced slices of the guest's time only for work that has waited too
+//!   long.
 
 #![no_std]
+
+extern crate alloc;
 
 pub mod block;
 mod enclave;
 mod failure;
 mod mailbox;
 mod memory;
+pub mod schedule;
 
 use clock::Kind;
+use cpu::CpuError;
+use ipi::IpiError;
 use npt::NptError;
 use paging::{DirectMap, Frames};
 use partition::PartitionError;
@@ -70,6 +78,14 @@ pub enum VtpmError {
     /// No address space identifier is left for the guest.
     #[error(transparent)]
     Partition(#[from] PartitionError),
+    /// The processors are not known yet, so there is nobody to schedule the
+    /// guest on.
+    #[error(transparent)]
+    Cpu(#[from] CpuError),
+    /// No interprocessor interrupt is left to ask a processor for its time
+    /// with.
+    #[error(transparent)]
+    Ipi(#[from] IpiError),
     /// The clock does not keep time with the time-stamp counter, so there is
     /// no rate the guest can keep its own time by.
     #[error("the clock keeps no time-stamp counter rate for the TPM to keep its time by")]
@@ -92,22 +108,24 @@ pub enum VtpmError {
 static ENCLAVE: Once<Enclave> = Once::new();
 
 /// Loads the TPM's guest and powers its TPM on, as a TPM just manufactured,
-/// on the processor `on` runs on, and answers it — once: every later call
-/// answers the same TPM.
+/// on the processor `on` runs on, starts scheduling it, and answers it — once:
+/// every later call answers the same TPM.
 ///
 /// For bring-up, before the machine's guest first runs. Nothing else is
 /// running then, so the TPM is powered on in one slice that runs until it has
 /// answered, however long that takes. The TPM keeps its time by the
-/// time-stamp counter, at the rate the clock measured.
+/// time-stamp counter, at the rate the clock measured, and so does the
+/// scheduler.
 ///
 /// # Errors
 ///
 /// [`VtpmError::NoTimestampRate`] if the clock keeps time by another counter;
-/// as [`Enclave::create`] if the guest cannot be set up; or
+/// as [`Enclave::create`] if the guest cannot be set up;
 /// [`VtpmError::Failed`], [`VtpmError::Unanswered`] or
-/// [`VtpmError::PowerOn`] if its TPM did not power on. A call that fails
-/// leaves nothing started, and the frames and identifier it took are not
-/// given back.
+/// [`VtpmError::PowerOn`] if its TPM did not power on; or
+/// [`VtpmError::Ipi`] if it cannot be scheduled. A call that fails leaves
+/// nothing scheduled, and the frames and identifier it took are not given
+/// back.
 ///
 /// # Safety
 ///
@@ -117,15 +135,17 @@ pub unsafe fn start(
     window: DirectMap,
     on: &Vcpu,
 ) -> Result<&'static Enclave, VtpmError> {
-    ENCLAVE.try_call_once(|| {
-        let rate = clock::source()
-            .filter(|source| source.kind() == Kind::Tsc)
-            .ok_or(VtpmError::NoTimestampRate)?
-            .frequency()
-            .hz();
+    let rate = clock::source()
+        .filter(|source| source.kind() == Kind::Tsc)
+        .ok_or(VtpmError::NoTimestampRate)?
+        .frequency()
+        .hz();
+    let enclave = ENCLAVE.try_call_once(|| {
         let enclave = Enclave::create(frames, window)?;
         // SAFETY: the caller guarantees what a slice requires.
         unsafe { enclave.power_on(on, rate) }?;
-        Ok(enclave)
-    })
+        Ok::<_, VtpmError>(enclave)
+    })?;
+    schedule::install(enclave, rate)?;
+    Ok(enclave)
 }

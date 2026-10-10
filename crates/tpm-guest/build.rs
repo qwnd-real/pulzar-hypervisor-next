@@ -215,7 +215,14 @@ fn main() {
     let mut objects = Vec::new();
     for variant in &VARIANTS {
         let objects_dir = out.join("ipp").join(variant.prefix);
-        objects.extend(compile(variant, &ipp, &headers, &sources, &objects_dir));
+        objects.extend(compile(
+            variant,
+            &ipp,
+            &own,
+            &headers,
+            &sources,
+            &objects_dir,
+        ));
         objects.extend(assemble(&nasm, variant, &ipp, &assembly, &objects_dir));
     }
     objects.extend(compile_reference(&tpm, &own, &out.join("tpm")));
@@ -433,10 +440,13 @@ fn extension_is(path: &Path, extension: &str) -> bool {
 ///
 /// The sources are compiled with the library's own definitions and include
 /// paths, and, where the library's build has them, its flags. Warnings are off
-/// because the library is not this crate's code to fix.
+/// because the library is not this crate's code to fix. What the library
+/// includes of the C library is this crate's `libc`, searched last, so that
+/// no host's headers are reached for whichever host builds it.
 fn compile(
     variant: &Variant,
     ipp: &Path,
+    own: &Path,
     headers: &Path,
     sources: &[PathBuf],
     out: &Path,
@@ -451,6 +461,7 @@ fn compile(
         .include(headers)
         // The multi-buffer headers the library's RSA code includes.
         .include(base.join("crypto_mb/include"))
+        .include(own.join("libc"))
         .define("_MERGED_BLD", None)
         .define(variant.define, None)
         // The library's release build. Its assertions are the C library's,
@@ -475,6 +486,10 @@ fn c_build(out: &Path) -> cc::Build {
         .archiver("llvm-ar")
         .out_dir(out)
         .cargo_metadata(false)
+        // Position independence is what the compiler crate asks for on a host
+        // whose own objects are ELF, and has no meaning for these: they are
+        // COFF, linked at a fixed base or into a Windows host's tests.
+        .pic(false)
         .flag(format!("--target={CLANG_TARGET}"))
         .std("c99")
         // The library reaches for nothing outside the headers the compiler
@@ -726,11 +741,13 @@ fn enclave_build(own: &Path, layout: &Path, out: &Path) -> cc::Build {
 ///
 /// The library is what the host's tests link, and what the enclave's image is
 /// linked out of. The hypervisor, which is built for UEFI, takes the image and
-/// never the library, so the library is linked into nothing built for it.
+/// never the library, so the library is linked into nothing built for it. Its
+/// objects are COFF, which only a Windows host's linker takes, so a build for
+/// any other host links it into nothing either.
 fn archive(objects: &[PathBuf], out: &Path) -> PathBuf {
     let mut build = c_build(out);
-    let uefi = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "uefi");
-    build.cargo_metadata(!uefi).objects(objects);
+    let windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
+    build.cargo_metadata(windows).objects(objects);
     build.compile("tpm_guest");
     // The name the compiler crate gives a library, whatever the target.
     out.join("libtpm_guest.a")

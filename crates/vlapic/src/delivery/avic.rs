@@ -519,6 +519,7 @@ fn kick(from: &Vlapic, target: &Vlapic) {
     // The hardware put the request in the target's page, where nothing counted
     // it.
     target.heard();
+    target.summoned();
     doorbell::interrupt(from, target);
     // Counted against the sender, in the sender's own controller, because this
     // is the sender's path: the target is parked and is not executing anything

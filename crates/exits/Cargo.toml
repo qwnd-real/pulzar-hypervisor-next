@@ -43,7 +43,16 @@ svm = { workspace = true }
 thiserror = { workspace = true }
 vcpu = { workspace = true }
 vlapic = { workspace = true }
+# The TPM of the hypervisor's own, which runs in the guest's place where the
+# exit loop gives it time. Only in the image that has one: building it compiles
+# the TPM and its cryptography.
+vtpm = { workspace = true, optional = true }
 x86_64 = { workspace = true }
+
+[features]
+# Gives the TPM of the hypervisor's own the guest's halts and waits, and the
+# slices of its time the TPM's scheduler asks for at the end of an exit.
+vtpm = ["dep:vtpm"]
 
 [lints]
 workspace = true

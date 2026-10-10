@@ -88,6 +88,7 @@ use crate::{
     advertise::Advertised,
     asid::AsidMap,
     census::{Counts, NestedCensus},
+    merge::Waits,
     permissions::MsrMap,
     route::Routed,
     slot::{Maps, Slot, Slots},
@@ -128,6 +129,9 @@ pub struct Nested {
     /// Whether an `INIT` is held for the guest's global interrupt flag, which
     /// keeps its `STGI` intercepted to say when the flag is set.
     init_held: bool,
+    /// Whose the guest's guests' waits on this processor are, which every
+    /// block they run with is built for.
+    waits: Waits,
     /// The counts of the guest's guests' exits on this processor.
     census: NestedCensus,
     /// What this processor found to be ordinary memory of the guest's while
@@ -240,6 +244,7 @@ impl Nested {
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
             init_held: false,
+            waits: Waits::Native,
             census: NestedCensus::new(),
             remembered: Remembered::new(),
             quiet: Cell::new(None),
@@ -302,6 +307,36 @@ impl Nested {
         match self.level {
             Level::Guest => None,
             Level::Inner(slot) => Some(slot),
+        }
+    }
+
+    /// Says whose the waits of the guest's guests on this processor are —
+    /// `MWAIT` and `MWAITX` — for every block built from here on, and for the
+    /// block of the guest's guest running now, if one is, from its next entry.
+    ///
+    /// Intercepted, a wait the guest asked to be told of still goes to the
+    /// guest; one it did not is this hypervisor's to answer, as
+    /// [`Answer::Wait`](handle::Answer::Wait).
+    pub fn intercept_waits(&mut self, vcpu: &mut Vcpu, waits: Waits) {
+        self.waits = waits;
+        let Level::Inner(slot) = self.level else {
+            return;
+        };
+        let held = self.slots.slot(slot);
+        if vcpu.selected() != held.block() {
+            return;
+        }
+        let before = vcpu.control().intercept_bitmap();
+        let after = if waits == Waits::Intercepted {
+            before.union(route::WAITS)
+        } else {
+            before
+                .difference(route::WAITS)
+                .union(route::WAITS.intersection(held.route().reflected()))
+        };
+        if after != before {
+            vcpu.control_mut().set_intercept_bitmap(after);
+            vcpu.soil(CleanBits::INTERCEPTS);
         }
     }
 

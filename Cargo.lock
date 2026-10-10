@@ -487,6 +487,7 @@ dependencies = [
  "thiserror",
  "vcpu",
  "vlapic",
+ "vtpm",
  "x86_64",
 ]
 
@@ -1532,6 +1533,9 @@ name = "vtpm"
 version = "0.1.0"
 dependencies = [
  "clock",
+ "cpu",
+ "descriptors",
+ "ipi",
  "log",
  "npt",
  "paging",
@@ -1542,6 +1546,7 @@ dependencies = [
  "thiserror",
  "tpm-guest",
  "vcpu",
+ "vlapic",
  "x86_64",
 ]
 

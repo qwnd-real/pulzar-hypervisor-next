@@ -35,6 +35,9 @@
 //!   at all, and how a write to hypervisor memory is stepped over.
 //! - The two notifications the [`portal`] makes, which are the only two things
 //!   the guest ever deliberately tells the host.
+//! - `MWAIT` and `MWAITX`, intercepted only in the image with a TPM of the
+//!   hypervisor's own and only while it has work, which spend a short quantum
+//!   running the TPM and complete as a wake nothing caused.
 //!
 //! Anything else stops the guest. A hypervisor that resumed an exit it did not
 //! understand would be resuming a guest whose state it did not fix, and the
@@ -82,6 +85,7 @@ mod msr;
 pub mod mtrr;
 mod npf;
 mod task_priority;
+mod tpm;
 
 use core::convert::Infallible;
 
@@ -219,8 +223,10 @@ impl Exits {
             // happen, and spinning on that would burn a core for the life of the
             // machine.
             while !self.startable(vcpu)? {
+                tpm::present(false);
                 vlapic::hold()?;
             }
+            tpm::present(true);
             // Deciding what the guest takes can also discover that there is no
             // longer a guest to give it to, because a startup message can arrive
             // at any point up to the entry itself.
@@ -233,7 +239,7 @@ impl Exits {
                     // the guest's guest owes nothing to anything that path does
                     // first, and not even its frame is worth setting up for it.
                     RunPhase::Exit => {
-                        if let Some(nested) = self.nested.as_mut()
+                        let flow = if let Some(nested) = self.nested.as_mut()
                             && let Some(slot) = nested.inner()
                         {
                             let guest = inner::Guest {
@@ -250,7 +256,15 @@ impl Exits {
                             flow
                         } else {
                             self.exit(vcpu)
+                        };
+                        // The safe point: the exit is answered, the guest at
+                        // either level is saved whole and parked, and nothing is
+                        // held — so the TPM may run here in its place. Never on
+                        // the way out of the guest for good.
+                        if flow == Flow::Resume {
+                            tpm::safe_point(vcpu, self.nested.as_mut());
                         }
+                        flow
                     }
                 })
             };
@@ -395,6 +409,8 @@ impl Exits {
             | ExitCode::MSR
             | ExitCode::VMMCALL
             | ExitCode::HLT
+            | ExitCode::MWAIT
+            | ExitCode::MWAIT_ARMED
             | task_priority::WRITE => self.instruction(vcpu, code),
             ExitCode::NPF => npf::exit(
                 vcpu,
@@ -511,6 +527,14 @@ impl Exits {
                 }
             }
             ExitCode::HLT => self.halted(vcpu, completed),
+            // Intercepted only while the TPM has work: its quantum, and then
+            // the wait completes as a wake nothing caused, which the
+            // architecture allows of every wait.
+            ExitCode::MWAIT | ExitCode::MWAIT_ARMED => {
+                tpm::wait(vcpu);
+                completed.apply(vcpu, &mut self.interrupts);
+                Flow::Resume
+            }
             task_priority::WRITE => task_priority::exit(
                 vcpu,
                 self.partition,
@@ -805,7 +829,7 @@ impl Exits {
     fn halted(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
         completed.apply(vcpu, &mut self.interrupts);
         let vcpu = &*vcpu;
-        park(|| self.wakeable(vcpu));
+        park(vcpu, || self.wakeable(vcpu));
         Flow::Resume
     }
 
@@ -896,22 +920,21 @@ impl Exits {
 }
 
 /// Waits, halted, until `wakeable` says there is something to re-enter the
-/// guest for.
+/// guest `vcpu` runs for — giving the TPM of the hypervisor's own the time in
+/// between, in the image that has one.
 ///
 /// Said to be away for the whole of the wait, and that is not decoration: a
 /// processor delivering into this processor's controller only rings the
 /// doorbell for one that has stopped watching, and without the flag it would
-/// leave a request bit in a controller whose processor is asleep and set
-/// nothing to wake it.
-fn park(wakeable: impl Fn() -> bool) {
+/// leave a request bit in a controller whose processor is asleep, or running
+/// the TPM, and set nothing to wake it.
+fn park(vcpu: &Vcpu, wakeable: impl Fn() -> bool) {
     if wakeable() {
         return;
     }
     let _ = vlapic::set_away(true);
     trace!("exits: the guest halted with nothing to take; waiting for something to give it");
-    while !wakeable() {
-        descriptors::wait_until(&wakeable);
-    }
+    tpm::halt(vcpu, &wakeable);
     let _ = vlapic::set_away(false);
 }
 

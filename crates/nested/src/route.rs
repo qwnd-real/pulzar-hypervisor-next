@@ -127,6 +127,15 @@ pub const L0_REQUIRED: InterceptBitmap = codes([
     ExitCode::SKINIT,
 ]);
 
+/// The waits, `MWAIT` and `MWAITX` — whose exits share the two codes, the
+/// second taken only where a monitor is armed — which the processor runs the
+/// guest's guest with while this hypervisor has a use for the time its guests
+/// spend waiting.
+///
+/// Routed as any other code is: to the guest where it asked for them, and to
+/// this hypervisor otherwise.
+pub const WAITS: InterceptBitmap = codes([ExitCode::MWAIT, ExitCode::MWAIT_ARMED]);
+
 /// The two required intercepts the processor's own `VMLOAD` and `VMSAVE`
 /// virtualization makes unnecessary, by confining both instructions to the
 /// guest's guest's memory.
@@ -202,6 +211,9 @@ bitflags! {
         /// The processor's virtual global interrupt flag is on for the
         /// guest's guest.
         const VGIF_VIRTUALIZED = 1 << 3;
+        /// This hypervisor has a use for the time the guest's guest spends
+        /// waiting, so the [`WAITS`] are intercepted.
+        const WAITS = 1 << 4;
     }
 }
 
@@ -234,6 +246,9 @@ pub const fn compose(requested: InterceptBitmap, inputs: Inputs) -> Composed {
     }
     if inputs.contains(Inputs::VGIF_VIRTUALIZED) {
         required = required.difference(VGIF_VIRTUALIZED);
+    }
+    if inputs.contains(Inputs::WAITS) {
+        required = required.union(WAITS);
     }
     let wanted = requested.intersection(accepted);
     Composed {
@@ -322,6 +337,11 @@ const _: () = assert!(
     "an intercept the processor never runs with is one this hypervisor keeps",
 );
 const _: () = assert!(
+    WAITS.difference(ACCEPTED.union(CONDITIONAL)).is_empty()
+        && WAITS.intersection(CONDITIONAL.union(L0_OWNED)).is_empty(),
+    "a wait goes to the guest where it asked for it and is this hypervisor's otherwise",
+);
+const _: () = assert!(
     VMSAVE_VIRTUALIZED.difference(L0_REQUIRED).is_empty()
         && VGIF_VIRTUALIZED.difference(L0_REQUIRED).is_empty(),
     "only a required intercept can be made unnecessary",
@@ -349,7 +369,7 @@ mod tests {
 
     use super::{
         ACCEPTED, CONDITIONAL, CR8_ACCESS, Inputs, L0_OWNED, L0_REQUIRED, Routed, STRIPPED,
-        TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, compose, route,
+        TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, WAITS, compose, route,
     };
 
     /// Every combination of the inputs.
@@ -377,6 +397,7 @@ mod tests {
             (L0_REQUIRED, [0, 0x9504_0003_0000_0000, 0x7F]),
             (VMSAVE_VIRTUALIZED, [0, 0, 0xC]),
             (VGIF_VIRTUALIZED, [0, 0, 0x30]),
+            (WAITS, [0, 0, 0x1800]),
         ];
         for (mask, words) in table {
             assert_eq!(mask.words(), words);
@@ -455,7 +476,8 @@ mod tests {
                         && !(inputs.contains(Inputs::VMSAVE_VIRTUALIZED)
                             && VMSAVE_VIRTUALIZED.intercepts(code))
                         && !(inputs.contains(Inputs::VGIF_VIRTUALIZED)
-                            && VGIF_VIRTUALIZED.intercepts(code));
+                            && VGIF_VIRTUALIZED.intercepts(code))
+                        || (inputs.contains(Inputs::WAITS) && WAITS.intercepts(code));
                     let expected =
                         (requested.intercepts(code) && accepted && !STRIPPED.intercepts(code))
                             || required
@@ -468,6 +490,19 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_wait_is_the_guests_where_it_asked_and_this_hypervisors_otherwise() {
+        for code in [ExitCode::MWAIT, ExitCode::MWAIT_ARMED] {
+            let unasked = compose(InterceptBitmap::EMPTY, Inputs::WAITS);
+            assert!(unasked.intercepts.intercepts(code), "{code:?}");
+            assert_eq!(route(&unasked.route, code), Routed::Handle(code));
+            let asked = compose(InterceptBitmap::EMPTY.with(code), Inputs::WAITS);
+            assert_eq!(route(&asked.route, code), Routed::Reflect);
+            let unwanted = compose(InterceptBitmap::EMPTY, Inputs::empty());
+            assert!(!unwanted.intercepts.intercepts(code), "{code:?}");
         }
     }
 

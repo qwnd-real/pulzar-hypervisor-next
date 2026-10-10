@@ -107,6 +107,24 @@ pub fn take_nmi() -> Result<bool, VlapicError> {
     current().map(Vlapic::take_nmi)
 }
 
+/// How many messages have arrived for this processor that ask for it back:
+/// fixed interrupts other processors of the guest sent it, non-maskable
+/// interrupts, INITs and start-up messages it took. Wraps.
+///
+/// What the host compares before and after running something of its own in
+/// the guest's place, to hand the processor back early for exactly these:
+/// another processor of the guest is often waiting on the answer to one, where
+/// a device's or the timer's interrupt is simply taken when the guest next
+/// runs. Read after the count of a message is visible to it, which the sender
+/// makes it before the doorbell that interrupts this processor.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`].
+pub fn summons() -> Result<u32, VlapicError> {
+    current().map(Vlapic::summons)
+}
+
 /// Records that this processor's guest is owed a non-maskable interrupt.
 ///
 /// Called from the host's own handler for one that arrived while the host was
