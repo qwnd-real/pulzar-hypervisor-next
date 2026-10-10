@@ -10,6 +10,10 @@
 //!
 //! # Shape
 //!
+//! - [`read`] is the whole of what the driver is for: it opens the TPM, reads
+//!   its banks, its hierarchies' enables and every register of every bank, and
+//!   returns them as [`Measurements`] in the form the TPM replacing it takes
+//!   them in.
 //! - [`Crb`] is the protocol: the TPM the TPM2 table describes, opened, and one
 //!   command at a time run on it and answered.
 //!
@@ -24,14 +28,43 @@
 
 extern crate alloc;
 
+mod command;
 mod crb;
+mod measurements;
 mod regs;
+mod selection;
 
-use acpi::{AcpiError, StartMethod};
+use acpi::{AcpiError, StartMethod, Tpm2};
+use log::info;
 use paging::PagingError;
 use thiserror::Error;
 
-pub use crate::crb::Crb;
+pub use crate::{
+    crb::Crb,
+    measurements::{Measurements, StartupClear},
+};
+
+/// Reads what the machine's TPM, as the TPM2 table describes it, holds that a
+/// TPM replacing it has to start from.
+///
+/// For the moment firmware's boot services end, with every other processor
+/// stopped: a TPM's commands are run one at a time, and nothing else may be
+/// talking to it. Not under the address-space lock, which starting a command
+/// through ACPI takes.
+///
+/// # Errors
+///
+/// Whatever opening the TPM or reading it reported.
+pub fn read(tpm2: &Tpm2) -> Result<Measurements, TpmError> {
+    let mut crb = Crb::open(tpm2)?;
+    let measurements = measurements::measure(&mut crb)?;
+    info!(
+        "tpm: every register read in {} reads, hierarchies enabled {:?}",
+        measurements.reads().len(),
+        measurements.startup(),
+    );
+    Ok(measurements)
+}
 
 /// Why the machine's TPM could not be read.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -87,6 +120,26 @@ pub enum TpmError {
         size: u32,
         /// Bytes of the response buffer.
         limit: u32,
+    },
+    /// The TPM refused a command.
+    #[error("the tpm refused a command with response code {code:#x}")]
+    Refused {
+        /// The response code it refused it with.
+        code: u32,
+    },
+    /// A response does not have its command's shape.
+    #[error("the tpm answered a command with a response that is not one of it")]
+    Malformed,
+    /// A read of the registers answered none of those asked for.
+    #[error("the tpm read none of the registers it was asked for")]
+    Stalled,
+    /// A bank has registers whose digests this driver cannot size.
+    #[error(
+        "the tpm has registers of hash algorithm {algorithm:#06x}, whose digests are of no known size"
+    )]
+    UnknownAlgorithm {
+        /// The bank's algorithm.
+        algorithm: u16,
     },
     /// There is no clock to time the TPM by.
     #[error("there is no clock to time the tpm by")]
