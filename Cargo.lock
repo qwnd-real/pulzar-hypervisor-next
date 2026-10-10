@@ -1556,6 +1556,7 @@ dependencies = [
  "spin 0.12.2",
  "svm",
  "thiserror",
+ "tpm",
  "tpm-guest",
  "vcpu",
  "vlapic",

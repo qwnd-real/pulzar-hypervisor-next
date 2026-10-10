@@ -30,6 +30,7 @@
 extern crate alloc;
 
 pub mod block;
+pub mod crb;
 mod enclave;
 mod failure;
 mod mailbox;

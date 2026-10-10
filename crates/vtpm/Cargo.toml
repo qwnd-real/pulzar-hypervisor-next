@@ -27,6 +27,9 @@ processor = { workspace = true }
 spin = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
+# Where the machine's TPM is, which is where this one is presented, and the
+# registers of the interface it is presented through.
+tpm = { workspace = true }
 # The image the TPM's guest runs, and where everything of it is.
 tpm-guest = { workspace = true }
 vcpu = { workspace = true }
