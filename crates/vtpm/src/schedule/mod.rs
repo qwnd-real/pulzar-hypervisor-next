@@ -46,6 +46,13 @@
 //! INIT or a start-up message. A device's or the timer's interrupt waits for
 //! the slice, as it would for any other exit the host takes time over.
 //!
+//! # The interface's poll
+//!
+//! Once the TPM's interface is presented, the processor it was presented on
+//! carries the tick for good, polling the interface on it whether or not
+//! there is work: the guest's commands are found by the poll, and nothing
+//! else. A processor whose guest halts serves the tick from its halt.
+//!
 //! # Deadlines
 //!
 //! A processor has one deadline of the host's. A forced slice and a wait's
@@ -57,6 +64,7 @@ mod policy;
 
 use alloc::boxed::Box;
 use core::{
+    cell::Cell,
     num::NonZeroU64,
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
@@ -69,7 +77,7 @@ use vcpu::Vcpu;
 use vlapic::VlapicError;
 
 use self::policy::{Kind, Pick, Signals, Standing, Tick, Times, Work};
-use crate::{Enclave, Ended, VtpmError};
+use crate::{Enclave, Ended, VtpmError, crb::Device};
 
 /// Says that a request has been put in the TPM's guest's mailbox, which is
 /// work for the scheduler until the guest halts having answered it.
@@ -140,19 +148,39 @@ pub fn safe_point(on: &Vcpu) -> Option<bool> {
 /// The TPM runs until the guest is wakeable, however long that is: the guest
 /// asked to sleep. The caller has said it is away from its controller, which
 /// is what makes anything that would wake the guest interrupt the TPM too.
+///
+/// A processor carrying the tick serves it here as well, as it falls due, so
+/// a halted guest does not stop the tick.
 pub fn halt(on: &Vcpu, wakeable: &impl Fn() -> bool) {
     let scheduler = SCHEDULER.get();
     let here = here();
     if let Some(scheduler) = scheduler {
         scheduler.stand(here, PARKED);
     }
-    while !wakeable() {
+    // Whether the tick fell due, as the last look at it found: a look takes
+    // it, so what it found is kept until it is served.
+    let due = Cell::new(false);
+    let ticked = || {
+        due.set(due.get() || scheduler.is_some_and(|scheduler| scheduler.due(here)));
+        due.get()
+    };
+    loop {
+        if let Some(scheduler) = scheduler
+            && due.take()
+        {
+            scheduler.tick(on, here);
+        }
+        if wakeable() {
+            break;
+        }
         if let Some(scheduler) = scheduler
             && scheduler.available()
         {
             scheduler.seats[here]
                 .flags
                 .fetch_and(!CALLED, Ordering::Relaxed);
+            // The tick ends a halt's slice too, a halt being the one slice that
+            // leaves it on the timer.
             let ended = scheduler.slice(on, here, Kind::Halt, || {
                 policy::go_on(
                     Kind::Halt,
@@ -161,14 +189,17 @@ pub fn halt(on: &Vcpu, wakeable: &impl Fn() -> bool) {
                         wakeable: wakeable(),
                         ..Signals::default()
                     },
-                )
+                ) && !ticked()
             });
-            if ended == Some(Ended::Stopped) {
+            // A slice the tick stopped goes on once the tick is served.
+            if ended == Some(Ended::Stopped) && !due.get() {
                 scheduler.offer(here, Some(here), false);
             }
             continue;
         }
-        descriptors::wait_until(|| wakeable() || scheduler.is_some_and(Scheduler::available));
+        descriptors::wait_until(|| {
+            ticked() || wakeable() || scheduler.is_some_and(Scheduler::available)
+        });
     }
     if let Some(scheduler) = scheduler {
         scheduler.stand(here, GUEST);
@@ -205,7 +236,7 @@ pub fn wait(on: &Vcpu) {
                 Signals {
                     summoned: changed(summons, vlapic::summons()),
                     arrived: changed(news, vlapic::news()),
-                    wakeable: false,
+                    ..Signals::default()
                 },
             )
         })
@@ -233,6 +264,39 @@ pub fn present(running: bool) {
     }
 }
 
+/// Makes the calling processor the one carrying the tick, and puts the tick
+/// on its timer.
+///
+/// For the interface's poll, which runs on the tick from [`watch`] on: the
+/// tick is armed first, so that an interface is presented only where its poll
+/// will run. Until something is served, the tick lapses as it would without
+/// work.
+///
+/// # Errors
+///
+/// [`VtpmError::NotStarted`] before the TPM was started, or
+/// [`VtpmError::Deadline`] if the timer would not keep the tick's deadline.
+pub fn duty() -> Result<(), VtpmError> {
+    let scheduler = SCHEDULER.get().ok_or(VtpmError::NotStarted)?;
+    let here = here();
+    let next = processor::timestamp().saturating_add(scheduler.times.poll);
+    vlapic::set_host_deadline(Some(next)).map_err(VtpmError::Deadline)?;
+    scheduler.tick.store(next, Ordering::Relaxed);
+    scheduler.duty.store(here + 1, Ordering::Release);
+    scheduler.seats[here]
+        .flags
+        .fetch_or(TICKING, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Polls `device` on every tick of the processor carrying it, from now on and
+/// for good. Once: a later call leaves the first device watched.
+pub fn watch(device: &'static Device) {
+    if let Some(scheduler) = SCHEDULER.get() {
+        scheduler.device.call_once(|| device);
+    }
+}
+
 /// Starts scheduling `enclave`, whose time is kept by a counter of `hz`.
 ///
 /// Once: a later call leaves the scheduler as the first made it.
@@ -257,6 +321,7 @@ pub(crate) fn install(enclave: &'static Enclave, hz: u64) -> Result<(), VtpmErro
             cursor: AtomicUsize::new(0),
             seats: (0..roster.count()).map(|_| Seat::new()).collect(),
             unbounded: AtomicBool::new(false),
+            device: Once::new(),
         })
     })?;
     Ok(())
@@ -295,6 +360,9 @@ struct Scheduler {
     /// Whether it has been said that the timer would not keep a deadline, so
     /// that nothing is forced.
     unbounded: AtomicBool,
+    /// The interface the processor carrying the tick polls on it, once one
+    /// is presented.
+    device: Once<&'static Device>,
 }
 
 /// What the scheduler keeps of one processor.
@@ -350,17 +418,19 @@ impl Scheduler {
         (flags & RECONSIDER != 0).then(|| self.work.load(Ordering::Acquire) != IDLE)
     }
 
-    /// The tick, on the processor at `here`: armed again while there is work,
+    /// The tick, on the processor at `here`: the interface polled where this
+    /// processor carries it, armed again while there is work or an interface,
     /// and a processor found for work that has waited too long.
     fn tick(&self, on: &Vcpu, here: usize) {
-        let now = processor::timestamp();
         // A processor that carried the tick for earlier work lets it lapse.
-        let work = if self.duty.load(Ordering::Acquire) == here + 1 {
-            self.work()
-        } else {
-            Work::Idle
-        };
-        match policy::tick(work, now, self.times.starve) {
+        let duty = self.duty.load(Ordering::Acquire) == here + 1;
+        let device = self.device.get().filter(|_| duty);
+        if let Some(device) = device {
+            device.poll();
+        }
+        let now = processor::timestamp();
+        let work = if duty { self.work() } else { Work::Idle };
+        match policy::tick(work, now, self.times.starve, device.is_some()) {
             Tick::Lapse => {
                 self.seats[here]
                     .flags
@@ -551,6 +621,13 @@ impl Scheduler {
                  guest's idle time: {error}"
             );
         }
+    }
+
+    /// Whether the tick the processor at `here` carries fell due since this
+    /// was last asked, forgetting that it did. Only ever asked on that
+    /// processor.
+    fn due(&self, here: usize) -> bool {
+        self.seats[here].flags.load(Ordering::Relaxed) & TICKING != 0 && vlapic::host_deadline_due()
     }
 
     /// Records where the processor at `position` stands.

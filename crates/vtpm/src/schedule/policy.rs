@@ -142,9 +142,14 @@ pub(super) enum Tick {
 }
 
 /// What the duty tick does at `now` with `work`, which starves once it has
-/// waited `starve` ticks.
-pub(super) const fn tick(work: Work, now: u64, starve: u64) -> Tick {
+/// waited `starve` ticks, on a processor `polling` the TPM's interface or
+/// not.
+///
+/// A tick that polls never lapses: the interface is answered for as long as
+/// the machine runs.
+pub(super) const fn tick(work: Work, now: u64, starve: u64, polling: bool) -> Tick {
     match work {
+        Work::Idle if polling => Tick::Again { starving: false },
         Work::Idle => Tick::Lapse,
         Work::Running => Tick::Again { starving: false },
         Work::Pending { since } => Tick::Again {
@@ -278,23 +283,30 @@ mod tests {
 
     #[test]
     fn the_tick_lapses_without_work_and_finds_starving_work() {
-        assert_eq!(tick(Work::Idle, 100, 10), Tick::Lapse);
+        for polling in [false, true] {
+            assert_eq!(
+                tick(Work::Running, 100, 10, polling),
+                Tick::Again { starving: false }
+            );
+            assert_eq!(
+                tick(Work::Pending { since: 91 }, 100, 10, polling),
+                Tick::Again { starving: false }
+            );
+            assert_eq!(
+                tick(Work::Pending { since: 90 }, 100, 10, polling),
+                Tick::Again { starving: true }
+            );
+            assert_eq!(
+                tick(Work::Pending { since: 200 }, 100, 10, polling),
+                Tick::Again { starving: false },
+                "a moment read on another processor slightly ahead is no starvation"
+            );
+        }
+        assert_eq!(tick(Work::Idle, 100, 10, false), Tick::Lapse);
         assert_eq!(
-            tick(Work::Running, 100, 10),
-            Tick::Again { starving: false }
-        );
-        assert_eq!(
-            tick(Work::Pending { since: 91 }, 100, 10),
-            Tick::Again { starving: false }
-        );
-        assert_eq!(
-            tick(Work::Pending { since: 90 }, 100, 10),
-            Tick::Again { starving: true }
-        );
-        assert_eq!(
-            tick(Work::Pending { since: 200 }, 100, 10),
+            tick(Work::Idle, 100, 10, true),
             Tick::Again { starving: false },
-            "a moment read on another processor slightly ahead is no starvation"
+            "a tick polling the interface goes on without work"
         );
     }
 

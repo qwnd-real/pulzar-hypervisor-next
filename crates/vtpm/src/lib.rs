@@ -46,6 +46,7 @@ use partition::PartitionError;
 use spin::Once;
 use thiserror::Error;
 use vcpu::{Vcpu, VcpuError};
+use vlapic::VlapicError;
 
 pub use crate::{
     enclave::{Enclave, Ended},
@@ -118,6 +119,12 @@ pub enum VtpmError {
         /// How many pages there are.
         pages: usize,
     },
+    /// The TPM was never started, so there is none to present.
+    #[error("the TPM was not started")]
+    NotStarted,
+    /// The timer would not keep the deadline the interface's poll runs on.
+    #[error("the timer keeps no deadline for the TPM's interface to be polled on: {0}")]
+    Deadline(VlapicError),
     /// A request's input does not fit the mailbox.
     #[error("a request's input of {bytes} bytes does not fit the mailbox")]
     TooLarge {
