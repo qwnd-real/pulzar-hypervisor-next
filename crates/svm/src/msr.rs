@@ -37,8 +37,8 @@
 //! lives in the extended feature register, which is architectural rather than
 //! particular to this extension — but a hypervisor hiding the extension has to
 //! intercept that register too, and saying which permission bit to set takes an
-//! address. So [`EFER`] and [`EFER_RESERVED`] are here, beside the block whose
-//! meaning they are needed for, while the bit itself stays
+//! address. So [`EFER`] is here, beside the block whose meaning it is needed
+//! for, while the bit itself stays
 //! [`EferFlags`](x86_64::registers::model_specific::EferFlags)`::SECURE_VIRTUAL_MACHINE_ENABLE`
 //! as the `x86_64` crate spells it: one name for one bit.
 //! [`VmCr::svm_disabled`] is the reason writing that bit can quietly fail to
@@ -58,7 +58,7 @@
 use core::fmt::{self, Debug, Formatter};
 
 use bitfield_struct::bitfield;
-use x86_64::{PhysAddr, registers::model_specific::EferFlags};
+use x86_64::PhysAddr;
 
 /// `IA32_TSC`, the architectural timestamp counter.
 ///
@@ -195,54 +195,11 @@ const _: () = assert!(
 ///
 /// Numbered outside this block and defined by the architecture rather than by
 /// this extension, which is why the bits are `x86_64`'s
-/// [`EferFlags`] and not a type of this crate's. The address is here because a
+/// [`EferFlags`](x86_64::registers::model_specific::EferFlags) and not a type
+/// of this crate's. The address is here because a
 /// hypervisor hiding the extension has to intercept the register, and naming a
 /// register to intercept takes its address.
 pub const EFER: u32 = 0xC000_0080;
-
-/// The bits of [`EFER`] that are reserved on every processor.
-///
-/// Reserved here means must-be-zero: a `WRMSR` that sets one raises `#GP`
-/// rather than dropping it quietly, so this is the mask a write is judged
-/// against rather than masked with.
-///
-/// The four flags a recent processor has above the ones [`EferFlags`] names are
-/// deliberately treated as writable even though they are reserved on a
-/// processor that lacks them. Which processor that is takes a feature query per
-/// flag, and faulting a write that the machine underneath would have accepted
-/// is the worse mistake of the two.
-pub const EFER_RESERVED: u64 = !(EferFlags::all().bits()
-    | EFER_MCOMMIT
-    | EFER_INTERRUPTIBLE_WBINVD
-    | EFER_UPPER_ADDRESS_IGNORE
-    | EFER_AUTOMATIC_IBRS);
-
-/// `MCOMMIT`: enables the instruction that waits for stores to become
-/// non-cancellable.
-const EFER_MCOMMIT: u64 = 1 << 17;
-
-/// `INTWB`: makes cache writeback interruptible, so a long one does not hold a
-/// processor past every interrupt it should have taken.
-const EFER_INTERRUPTIBLE_WBINVD: u64 = 1 << 18;
-
-/// `UAIE`: ignores the upper address bits rather than requiring them to be a
-/// sign extension of the address.
-const EFER_UPPER_ADDRESS_IGNORE: u64 = 1 << 20;
-
-/// `AIBRSE`: keeps indirect branch prediction restricted whenever the processor
-/// is in supervisor mode, without software having to ask each time.
-const EFER_AUTOMATIC_IBRS: u64 = 1 << 21;
-
-const _: () = assert!(
-    EFER_RESERVED & EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits() == 0
-        && EFER_RESERVED & EferFlags::LONG_MODE_ENABLE.bits() == 0
-        && EFER_RESERVED & EferFlags::LONG_MODE_ACTIVE.bits() == 0,
-    "the bits a hypervisor forces, tests and preserves must not be reserved",
-);
-const _: () = assert!(
-    EFER_RESERVED == 0xFFFF_FFFF_FFC9_02FE,
-    "the reserved bits of the extended feature register are 63:22, 19, 16, 9 and 7:1",
-);
 
 /// `IGNNE`, which drives the processor-internal signal of the same name.
 pub const IGNNE: u32 = 0xC001_0115;

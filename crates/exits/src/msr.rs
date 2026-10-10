@@ -78,8 +78,8 @@ use svm::{
     CleanBits, Event,
     avic::AVIC_DOORBELL,
     msr::{
-        EFER, EFER_RESERVED, HostSaveAddress, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY,
-        TSC_RATIO, VM_CR, VM_HSAVE_PA, VmCr,
+        EFER, HostSaveAddress, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY, TSC_RATIO, VM_CR,
+        VM_HSAVE_PA, VmCr,
     },
     permissions::{MsrAccess, msrpm_position},
 };
@@ -299,17 +299,12 @@ impl Virtualization {
         value: u64,
         nested: Option<&mut Nested>,
     ) -> Result<(), Fault> {
-        if value & EFER_RESERVED != 0 {
-            return Err(Fault);
-        }
         let current = vcpu.save().efer;
         let paging = Cr0Flags::from_bits_retain(vcpu.save().cr0).contains(Cr0Flags::PAGING);
-        if paging && (value ^ current) & LME != 0 {
-            return Err(Fault);
-        }
-        if (value ^ current) & LMA != 0 {
-            return Err(Fault);
-        }
+        let implemented = nested
+            .as_deref()
+            .map_or_else(|| processor::implemented().efer, Nested::efer_mask);
+        check_efer(value, current, paging, implemented)?;
         // Last, because the guest's copy of the enable bit is the one thing
         // here that is stored as well as judged. A guest's guest writing it
         // changes only what it reads back.
@@ -572,6 +567,18 @@ const LMA: u64 = EferFlags::LONG_MODE_ACTIVE.bits();
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fault;
 
+/// Checks feature availability and long-mode transitions before a write can
+/// change the guest's enable bit or any intercept that follows it.
+fn check_efer(value: u64, current: u64, paging: bool, implemented: u64) -> Result<(), Fault> {
+    if value & !implemented != 0
+        || (paging && (value ^ current) & LME != 0)
+        || (value ^ current) & LMA != 0
+    {
+        return Err(Fault);
+    }
+    Ok(())
+}
+
 impl From<virtual_svm::Fault> for Fault {
     fn from(_: virtual_svm::Fault) -> Self {
         Self
@@ -738,14 +745,66 @@ const _: () = assert!(
     DISABLED.into_bits() & VmCr::LOCKED == VmCr::LOCKED,
     "the answer given for the register must have both bits the lock protects set",
 );
-const _: () = assert!(
-    EFER_RESERVED & (SVME | LME | LMA) == 0,
-    "none of the three bits handled by name may be one a write is refused for",
-);
-
 #[cfg(test)]
 mod tests {
-    use super::{offset_adjustment, offset_for_timestamp};
+    use processor::registers::{
+        AUTOMATIC_IBRS, ENHANCED_TLBI, INTERRUPTIBLE_WBINVD, MCOMMIT, UPPER_ADDRESS_IGNORE,
+    };
+
+    use super::{EferFlags, LMA, LME, SVME, check_efer, offset_adjustment, offset_for_timestamp};
+
+    #[test]
+    fn efer_feature_bits_follow_the_supplied_processor_profile() {
+        let conditional = [
+            EferFlags::SYSTEM_CALL_EXTENSIONS.bits(),
+            EferFlags::NO_EXECUTE_ENABLE.bits(),
+            EferFlags::LONG_MODE_SEGMENT_LIMIT_ENABLE.bits(),
+            EferFlags::FAST_FXSAVE_FXRSTOR.bits(),
+            EferFlags::TRANSLATION_CACHE_EXTENSION.bits(),
+            MCOMMIT,
+            INTERRUPTIBLE_WBINVD,
+            UPPER_ADDRESS_IGNORE,
+            AUTOMATIC_IBRS,
+            ENHANCED_TLBI,
+        ];
+        for feature in conditional {
+            assert!(check_efer(feature, SVME, false, SVME).is_err());
+            assert!(check_efer(feature, SVME, false, SVME | feature).is_ok());
+            assert!(check_efer(0, SVME, false, SVME | feature).is_ok());
+        }
+        // The nested profile withdraws EnhancedTlbi even on a supporting host.
+        let host = SVME | ENHANCED_TLBI;
+        assert!(check_efer(ENHANCED_TLBI, SVME, false, host).is_ok());
+        assert!(check_efer(ENHANCED_TLBI, SVME, false, host & !ENHANCED_TLBI).is_err());
+    }
+
+    #[test]
+    fn efer_rejects_unimplemented_bits_even_with_long_mode_enabled() {
+        let implemented = SVME | LME | LMA;
+        for bit in 0..u64::BITS {
+            let value = 1_u64 << bit;
+            if value & implemented == 0 {
+                assert!(check_efer(implemented | value, implemented, true, implemented).is_err());
+            }
+        }
+        assert!(check_efer(implemented, implemented, true, implemented).is_ok());
+        assert!(check_efer(SVME, 0, false, 0).is_err());
+        assert!(check_efer(SVME, 0, false, SVME).is_ok());
+    }
+
+    #[test]
+    fn efer_preserves_long_mode_transition_rules() {
+        let implemented = SVME | LME | LMA;
+        for (value, current) in [(LME, 0), (0, LME)] {
+            assert!(check_efer(value, current, true, implemented).is_err());
+            assert!(check_efer(value, current, false, implemented).is_ok());
+        }
+        for paging in [false, true] {
+            assert!(check_efer(LMA, 0, paging, implemented).is_err());
+            assert!(check_efer(0, LMA, paging, implemented).is_err());
+            assert!(check_efer(LME | LMA, LME | LMA, paging, implemented).is_ok());
+        }
+    }
 
     #[test]
     fn timestamp_offsets_use_architectural_wrapping_arithmetic() {

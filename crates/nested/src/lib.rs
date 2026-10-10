@@ -351,6 +351,12 @@ impl Nested {
         &mut self.svm
     }
 
+    /// The extended feature register bits the guest's processor implements.
+    #[must_use]
+    pub const fn efer_mask(&self) -> u64 {
+        self.limits.efer
+    }
+
     /// Records the enable bit of a write of the extended feature register, and
     /// moves the intercepts that follow it.
     ///
