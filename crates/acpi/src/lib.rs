@@ -23,6 +23,14 @@
 //! apertures, a description of a counter — which is a different job from
 //! finding the bytes and answers to different requirements.
 //!
+//! # The namespace
+//!
+//! Tables are not the whole of firmware's description. Some devices are only
+//! fully described by bytecode in the namespace — a TPM whose start is a method
+//! firmware wrote is the one pulzar needs — and [`Device`] is how one is found
+//! and asked to run a method, through uACPI's interpreter. Nothing about it is
+//! read at bring-up, and nothing is kept: a device is found when it is needed.
+//!
 //! # What is kept
 //!
 //! A directory of every table uACPI is holding, so a table can be named later
@@ -31,6 +39,12 @@
 //! PCI Express configuration space, and the [`Hpet`] and the timer of the
 //! [`Fadt`], for the counters the hypervisor keeps time with. Parsing the rest
 //! when the rest is needed costs nothing that has been given up here.
+//!
+//! The [`Tpm2`] table is the one read on demand instead, by [`tpm2`]: the
+//! machine's TPM is reached once, when firmware's boot services end, long after
+//! bring-up, and nothing else needs the table. uACPI holds on to the tables for
+//! as long as the hypervisor runs, so reading it then is no harder than reading
+//! it now.
 //!
 //! Only the [`Madt`] is required. A machine may legitimately have no PCI
 //! Express and no event timer, so those two are parsed if present and reported
@@ -70,6 +84,7 @@
 
 extern crate alloc;
 
+mod device;
 mod fadt;
 mod gas;
 mod hpet;
@@ -78,6 +93,7 @@ mod mcfg;
 mod raw;
 mod sdt;
 mod tables;
+mod tpm2;
 
 use alloc::vec::Vec;
 
@@ -87,6 +103,7 @@ use uacpi_sys::Status;
 use x86_64::PhysAddr;
 
 pub use crate::{
+    device::Device,
     fadt::{Fadt, PmTimer},
     gas::{GenericAddress, Space},
     hpet::Hpet,
@@ -96,6 +113,7 @@ pub use crate::{
     },
     mcfg::{ConfigSpace, Mcfg},
     sdt::{Signature, Table},
+    tpm2::{StartMethod, Tpm2},
 };
 use crate::{raw::Fields, tables::Held};
 
@@ -216,6 +234,16 @@ impl Acpi {
             None => info!("{who}: acpi has no fadt, so no fixed hardware description"),
         }
     }
+}
+
+/// The machine's TPM 2.0 table, read now, or `None` if it has none.
+///
+/// # Errors
+///
+/// [`AcpiError::Uacpi`] if uACPI refused the lookup, and otherwise whichever
+/// check the table's contents failed.
+pub fn tpm2() -> Result<Option<Tpm2>, AcpiError> {
+    optional(Signature::TPM2, Tpm2::parse)
 }
 
 /// Why the firmware tables could not be read.

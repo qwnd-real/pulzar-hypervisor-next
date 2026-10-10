@@ -9,6 +9,7 @@ dependencies = [
  "log",
  "thiserror",
  "uacpi-sys",
+ "uefi-raw",
  "x86_64",
 ]
 
@@ -1357,6 +1358,17 @@ dependencies = [
 [[package]]
 name = "tpm"
 version = "0.1.0"
+dependencies = [
+ "acpi",
+ "bitfield-struct",
+ "bitflags",
+ "clock",
+ "log",
+ "paging",
+ "thiserror",
+ "uefi-raw",
+ "x86_64",
+]
 
 [[package]]
 name = "tpm-guest"
