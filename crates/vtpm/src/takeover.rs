@@ -12,6 +12,17 @@
 //! frame of the hypervisor's, which the TPM's guest is given in its window and
 //! the duty tick polls.
 //!
+//! # How the presented TPM is started
+//!
+//! The interface is polled, so a command is seen by its start register and by
+//! nothing else. A machine's TPM started through ACPI has the operating system
+//! run firmware's start method for every command too — bytecode written for
+//! the machine's TPM, which drives the machine's TPM and reaches the
+//! interface's registers through the guest's view of them. So once the
+//! interface is presented, firmware's TPM2 table is rewritten to say the TPM
+//! is started by its start register alone, and the operating system never runs
+//! that method. A table that already says so is left as it is.
+//!
 //! # Failing open
 //!
 //! Every step before the pages are backed can fail without the guest
@@ -22,7 +33,8 @@
 
 use alloc::vec::Vec;
 
-use log::{error, info};
+use acpi::StartMethod;
+use log::{error, info, warn};
 use npt::Change;
 use paging::{AddressSpace, CacheType, Protection, as_usize, chunk::FRAME_SIZE};
 use partition::Partition;
@@ -136,7 +148,34 @@ pub fn take_over(partition: &'static Partition, on: &Vcpu) -> Result<(), VtpmErr
         geometry.response().size,
         geometry.response().at.as_u64(),
     );
+    restart(tpm2.start_method());
     Ok(())
+}
+
+/// Rewrites firmware's TPM2 table, which says the machine's TPM is started by
+/// `method`, to say the TPM is started by its start register alone, where it
+/// says it is started through ACPI.
+///
+/// Not fatal: the interface is presented either way, and a table left as it
+/// was is said loudly, since commands its start method alone starts are never
+/// seen.
+fn restart(method: StartMethod) {
+    if !matches!(method, StartMethod::Acpi | StartMethod::CrbAcpi) {
+        return;
+    }
+    // SAFETY: the host maps every table it hands uACPI writable — through the
+    // direct map, or through a mapping of its own that permits writes — and
+    // this runs on the one processor running, with the guest stopped where it
+    // made the call, so nothing else reads or writes the table meanwhile.
+    match unsafe { acpi::set_start_method(StartMethod::Crb) } {
+        Ok(_) => info!(
+            "vtpm: firmware's TPM2 table said {method}, and now says {}",
+            StartMethod::Crb
+        ),
+        Err(error) => warn!(
+            "vtpm: firmware's TPM2 table still says {method}, so commands started through              acpi alone are not seen: {error}"
+        ),
+    }
 }
 
 /// What the machine's page at `page` holds, read a word at a time through a
