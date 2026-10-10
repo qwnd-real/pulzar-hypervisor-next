@@ -21,6 +21,9 @@
 //!   machine's guest is answered in its place.
 //! - [`start`] makes the one TPM the machine has, its TPM powered on, before
 //!   the machine's guest first runs, and starts scheduling it.
+//! - [`take_over`] makes it the machine's TPM at the end of firmware's boot
+//!   services, and presents it where the machine's was, as a [`crb::Device`]
+//!   the duty tick polls.
 //! - [`schedule`] decides when it runs: in the guest's halts and waits first,
 //!   and in forced slices of the guest's time only for work that has waited too
 //!   long.
@@ -36,22 +39,27 @@ mod failure;
 mod mailbox;
 mod memory;
 pub mod schedule;
+mod takeover;
 
+use acpi::AcpiError;
 use clock::Kind;
 use cpu::CpuError;
 use ipi::IpiError;
 use npt::NptError;
-use paging::{DirectMap, Frames};
+use paging::{DirectMap, Frames, PagingError};
 use partition::PartitionError;
 use spin::Once;
 use thiserror::Error;
+use tpm::TpmError;
 use vcpu::{Vcpu, VcpuError};
 use vlapic::VlapicError;
 
+use crate::crb::geometry::GeometryError;
 pub use crate::{
     enclave::{Enclave, Ended},
     failure::FAILURE_RESPONSE,
     memory::Memory,
+    takeover::take_over,
 };
 
 /// Why the TPM's guest could not be set up.
@@ -119,6 +127,22 @@ pub enum VtpmError {
         /// How many pages there are.
         pages: usize,
     },
+    /// Firmware describes no TPM.
+    #[error("firmware describes no TPM 2.0")]
+    NoTpm,
+    /// Firmware's tables could not be read, or the TPM's device not found.
+    #[error(transparent)]
+    Acpi(#[from] AcpiError),
+    /// The machine's TPM could not be read.
+    #[error(transparent)]
+    Tpm(#[from] TpmError),
+    /// The machine's TPM is where its interface cannot be presented.
+    #[error(transparent)]
+    Geometry(#[from] GeometryError),
+    /// The machine's TPM's pages could not be mapped, or the address space
+    /// is not the machine's yet.
+    #[error(transparent)]
+    Paging(#[from] PagingError),
     /// The TPM was never started, so there is none to present.
     #[error("the TPM was not started")]
     NotStarted,
