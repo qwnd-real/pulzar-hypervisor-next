@@ -5,6 +5,11 @@
 //!   offers.
 //! - [`registers`] is what its registers say, and how the guest's writes to
 //!   them are answered.
+//! - [`Device`] is the interface presented, in frames of its own, and served by
+//!   a poll.
 
+mod device;
 pub mod geometry;
 pub mod registers;
+
+pub use self::device::Device;

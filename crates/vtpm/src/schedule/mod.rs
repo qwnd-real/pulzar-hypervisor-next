@@ -101,6 +101,17 @@ pub fn pend() {
     scheduler.offer(here, Some(here), false);
 }
 
+/// Whether there is no work: no request in the mailbox that the TPM's guest
+/// has not halted after answering. True before the TPM was started.
+///
+/// What says the mailbox is the hypervisor's to write again: a guest that has
+/// answered a request may still be on its way from the answer to its halt.
+pub(crate) fn idle() -> bool {
+    SCHEDULER
+        .get()
+        .is_none_or(|scheduler| scheduler.work.load(Ordering::Acquire) == IDLE)
+}
+
 /// Acts on whatever there is for the TPM on the calling processor, at the end
 /// of answering an exit of its guest that resumes it: the tick it carries, and
 /// a forced slice it was asked for.

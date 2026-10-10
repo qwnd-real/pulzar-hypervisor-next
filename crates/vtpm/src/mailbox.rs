@@ -81,6 +81,33 @@ impl Mailbox {
         Ok(self.post())
     }
 
+    /// Asks the guest to run a command, which `command` writes into the room
+    /// it is given and answers the length of, and to answer it into the
+    /// window at `target`. Answers the request's sequence.
+    ///
+    /// Made only while the guest is not running, as every request is.
+    pub(crate) fn execute(&self, command: impl FnOnce(&mut [u8]) -> usize, target: Target) -> u32 {
+        let size = self.fill(|room| Some(command(room).min(room.len())));
+        self.field::<AtomicU32, { mailbox::REQUEST }>()
+            .store(request::EXECUTE, Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::INPUT_SIZE }>()
+            .store(size.unwrap_or_default(), Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::RESPONSE_OFFSET }>()
+            .store(target.response, Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::RESPONSE_CAPACITY }>()
+            .store(target.capacity, Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::START_OFFSET }>()
+            .store(target.start, Ordering::Relaxed);
+        self.post()
+    }
+
+    /// Asks the guest to stop the command it is running, or, with `false`,
+    /// takes the request back before the next command.
+    pub(crate) fn cancel(&self, cancel: bool) {
+        self.field::<AtomicU32, { mailbox::CANCEL }>()
+            .store(u32::from(cancel), Ordering::Release);
+    }
+
     /// What came of the request of `sequence`, the TPM's response code for it,
     /// or `None` if the guest has not answered it.
     pub(crate) fn answer(&self, sequence: u32) -> Option<u32> {
@@ -150,6 +177,18 @@ impl Mailbox {
         // guest that writes the same memory.
         unsafe { &*self.base.as_ptr::<T>().byte_add(OFFSET) }
     }
+}
+
+/// Where in the window a command's response goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// Where the response buffer begins.
+    pub(crate) response: u32,
+    /// How many bytes it holds.
+    pub(crate) capacity: u32,
+    /// Where the register is that the guest clears once the response is
+    /// there.
+    pub(crate) start: u32,
 }
 
 /// What a field of the mailbox is reached as: an atomic, which every bit

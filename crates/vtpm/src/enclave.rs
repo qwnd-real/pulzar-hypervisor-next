@@ -168,6 +168,11 @@ impl Enclave {
         self.memory.lock().window(frames, pages)
     }
 
+    /// The mailbox the guest is talked to through.
+    pub(crate) const fn mailbox(&self) -> &Mailbox {
+        &self.mailbox
+    }
+
     /// Whether the guest has failed and is not run again.
     #[must_use]
     pub fn failed(&self) -> bool {
