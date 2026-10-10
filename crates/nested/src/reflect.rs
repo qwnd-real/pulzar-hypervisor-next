@@ -114,9 +114,10 @@ impl Nested {
         }
         let paged = self.slots.slot(slot).paging().is_some();
         self.slots.slot_mut(slot).left();
+        // Shared registers still belong to the guest that just exited.
+        self.resume_guest(vcpu, paged);
         vcpu.select(BlockId::Primary)?;
         self.level = Level::Guest;
-        self.resume_guest(vcpu, paged);
         Ok(())
     }
 
@@ -222,7 +223,8 @@ impl Nested {
     /// Gives the guest back the processor as its `VMRUN` completing leaves
     /// it, out of the block its guest ran with — which, where `paged` says
     /// the guest gave its guest nested paging, had a page-attribute table of
-    /// its guest's own rather than the guest's.
+    /// its guest's own rather than the guest's. That block must remain selected
+    /// while its shared registers are copied into the primary block.
     fn resume_guest(&mut self, vcpu: &mut Vcpu, paged: bool) {
         let ran = *vcpu.save();
         let to = vcpu.primary_save_mut();
