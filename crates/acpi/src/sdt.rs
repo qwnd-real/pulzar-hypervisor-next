@@ -22,7 +22,7 @@ const SIGNATURE: usize = 0;
 pub const LENGTH: usize = 4;
 
 /// Offset of the table's revision.
-const REVISION: usize = 8;
+pub const REVISION: usize = 8;
 
 /// The four characters that name an ACPI table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +45,10 @@ impl Signature {
     /// Memory Mapped Configuration Space: where PCI Express configuration
     /// space is mapped, per segment group.
     pub const MCFG: Self = Self(*b"MCFG");
+
+    /// Trusted Platform Module 2.0 table: how commands reach the machine's
+    /// TPM.
+    pub const TPM2: Self = Self(*b"TPM2");
 
     /// Root System Description Table: the table directory of ACPI 1.0, whose
     /// entries are 32-bit addresses.

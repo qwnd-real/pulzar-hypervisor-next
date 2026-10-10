@@ -32,6 +32,12 @@
 //! [`Fadt`], for the counters the hypervisor keeps time with. Parsing the rest
 //! when the rest is needed costs nothing that has been given up here.
 //!
+//! The [`Tpm2`] table is the one read on demand instead, by [`tpm2`]: the
+//! machine's TPM is reached once, when firmware's boot services end, long after
+//! bring-up, and nothing else needs the table. uACPI holds on to the tables for
+//! as long as the hypervisor runs, so reading it then is no harder than reading
+//! it now.
+//!
 //! Only the [`Madt`] is required. A machine may legitimately have no PCI
 //! Express and no event timer, so those two are parsed if present and reported
 //! as absent if not — what to do without them belongs to whoever needed them.
@@ -78,6 +84,7 @@ mod mcfg;
 mod raw;
 mod sdt;
 mod tables;
+mod tpm2;
 
 use alloc::vec::Vec;
 
@@ -96,6 +103,7 @@ pub use crate::{
     },
     mcfg::{ConfigSpace, Mcfg},
     sdt::{Signature, Table},
+    tpm2::{StartMethod, Tpm2},
 };
 use crate::{raw::Fields, tables::Held};
 
@@ -216,6 +224,16 @@ impl Acpi {
             None => info!("{who}: acpi has no fadt, so no fixed hardware description"),
         }
     }
+}
+
+/// The machine's TPM 2.0 table, read now, or `None` if it has none.
+///
+/// # Errors
+///
+/// [`AcpiError::Uacpi`] if uACPI refused the lookup, and otherwise whichever
+/// check the table's contents failed.
+pub fn tpm2() -> Result<Option<Tpm2>, AcpiError> {
+    optional(Signature::TPM2, Tpm2::parse)
 }
 
 /// Why the firmware tables could not be read.
