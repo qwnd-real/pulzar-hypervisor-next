@@ -154,6 +154,17 @@ pub(crate) struct Vlapic {
     /// register itself takes part in.
     news: AtomicU32,
     nmi: AtomicU8,
+    /// How many messages have arrived for this processor that ask for it
+    /// back: a fixed interrupt another processor sent, whether the software
+    /// accepted it or the hardware left it in the backing page, a non-maskable
+    /// interrupt, an INIT, and a start-up message it took.
+    ///
+    /// Device and timer arrivals are not among them. What reads it is code of
+    /// the host's own that runs on this processor in its guest's place and
+    /// gives the processor back for these sooner than it otherwise would,
+    /// because another processor of the guest is often waiting on the answer
+    /// to one of them and nothing waits on a device's interrupt that way.
+    summons: AtomicU32,
     owned: AtomicBool,
     /// Whether this controller has been demoted back to software delivery by
     /// something the hardware-driven path reported.

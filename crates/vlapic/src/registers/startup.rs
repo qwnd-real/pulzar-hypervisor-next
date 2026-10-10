@@ -85,6 +85,25 @@ impl Vlapic {
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 (count < 2).then(|| count + 1)
             });
+        self.summoned();
+    }
+
+    /// Counts a message that asks for this processor back — see
+    /// [`Vlapic::summons`].
+    ///
+    /// Sequentially consistent, which on this architecture is a locked
+    /// instruction: the count is visible before anything the sender does
+    /// next, the doorbell that interrupts this processor included, so a
+    /// processor interrupted by the doorbell reads the count it brought.
+    pub(crate) fn summoned(&self) {
+        self.summons.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// How many messages have arrived for this processor that ask for it
+    /// back: fixed interrupts other processors sent, non-maskable interrupts,
+    /// INITs and start-up messages it took. Wraps.
+    pub(crate) fn summons(&self) -> u32 {
+        self.summons.load(Ordering::Acquire)
     }
 
     /// Takes the outstanding non-maskable interrupt, if there is one.
