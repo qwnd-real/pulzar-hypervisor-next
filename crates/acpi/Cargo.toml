@@ -8,10 +8,13 @@ publish.workspace = true
 [dependencies]
 log = { workspace = true }
 thiserror = { workspace = true }
-# The ACPI implementation the machine's table directory is read through. Only
-# the table subsystem is used from here: finding, checking and mapping a table
-# is uACPI's, and reading what is inside one is this crate's.
+# The ACPI implementation the machine's table directory is read through, and
+# whose interpreter runs a device's methods. Finding, checking and mapping a
+# table is uACPI's, and reading what is inside one is this crate's.
 uacpi-sys = { workspace = true }
+# The GUID type, whose layout is the one ACPI's `ToUUID` gives the UUID naming
+# a device-specific method's interface.
+uefi-raw = { workspace = true }
 x86_64 = { workspace = true }
 
 [lints]

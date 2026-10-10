@@ -9,6 +9,7 @@ dependencies = [
  "log",
  "thiserror",
  "uacpi-sys",
+ "uefi-raw",
  "x86_64",
 ]
 

@@ -23,6 +23,14 @@
 //! apertures, a description of a counter — which is a different job from
 //! finding the bytes and answers to different requirements.
 //!
+//! # The namespace
+//!
+//! Tables are not the whole of firmware's description. Some devices are only
+//! fully described by bytecode in the namespace — a TPM whose start is a method
+//! firmware wrote is the one pulzar needs — and [`Device`] is how one is found
+//! and asked to run a method, through uACPI's interpreter. Nothing about it is
+//! read at bring-up, and nothing is kept: a device is found when it is needed.
+//!
 //! # What is kept
 //!
 //! A directory of every table uACPI is holding, so a table can be named later
@@ -76,6 +84,7 @@
 
 extern crate alloc;
 
+mod device;
 mod fadt;
 mod gas;
 mod hpet;
@@ -94,6 +103,7 @@ use uacpi_sys::Status;
 use x86_64::PhysAddr;
 
 pub use crate::{
+    device::Device,
     fadt::{Fadt, PmTimer},
     gas::{GenericAddress, Space},
     hpet::Hpet,
