@@ -42,7 +42,7 @@ use crate::{
     instruction::{self, Completion},
     msr::Virtualization,
     mtrr::Mtrrs,
-    npf, park, task_priority,
+    npf, park, task_priority, tpm,
 };
 
 /// What of the guest's own an exit of its guest may need answering.
@@ -127,7 +127,7 @@ fn answer(
     if flow == Flow::Resume && answer == Answer::Halt && nested.inner() == Some(slot) {
         let pending = &*guest.pending;
         let vcpu = &*vcpu;
-        park(|| nested.inner_wakeable(vcpu, pending, slot));
+        park(vcpu, || nested.inner_wakeable(vcpu, pending, slot));
     }
     Ok(flow)
 }
@@ -162,14 +162,16 @@ fn perform(
                 Flow::Resume
             },
         ),
-        // Completed as a wake nothing caused, which the architecture allows of
-        // every wait and every waiting loop is written for.
+        // The TPM's quantum, and then the wait completes as a wake nothing
+        // caused, which the architecture allows of every wait and every waiting
+        // loop is written for.
         Answer::Wait => completed(
             vcpu,
             partition,
             running,
             raised,
             |vcpu, raised, completed| {
+                tpm::wait(vcpu);
                 completed.apply(vcpu, raised);
                 Flow::Resume
             },

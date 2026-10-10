@@ -487,6 +487,7 @@ dependencies = [
  "thiserror",
  "vcpu",
  "vlapic",
+ "vtpm",
  "x86_64",
 ]
 

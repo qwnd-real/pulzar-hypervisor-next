@@ -1,0 +1,99 @@
+//! The time the exit loop gives the TPM of the hypervisor's own, in the image
+//! that has one.
+//!
+//! The TPM runs on a processor in its guest's place, and only where the
+//! guest has exited and is parked whole: at the end of answering an exit that
+//! resumes the guest, at either level; in the guest's halts; and in its waits,
+//! which are intercepted for exactly as long as the TPM has work. When to run
+//! it is the TPM's scheduler's to decide ([`vtpm::schedule`]); this is where
+//! the loop asks it.
+//!
+//! In an image without the TPM, a halt waits as it always has and nothing
+//! else here does anything.
+
+use nested::Nested;
+#[cfg(feature = "vtpm")]
+use nested::merge::Waits;
+#[cfg(feature = "vtpm")]
+use svm::{CleanBits, intercept::Intercepts2Flags};
+#[cfg(feature = "vtpm")]
+use vcpu::BlockId;
+use vcpu::Vcpu;
+
+/// Acts on whatever the TPM's scheduler has for this processor, at the end of
+/// answering an exit that resumes its guest — the guest's own or its guest's
+/// guest — and intercepts the guest's waits, at both levels, for as long as
+/// the TPM has work.
+///
+/// One load and one branch when there is nothing, which is nearly always.
+#[cfg(feature = "vtpm")]
+pub(crate) fn safe_point(vcpu: &mut Vcpu, nested: Option<&mut Nested>) {
+    let Some(intercepted) = vtpm::schedule::safe_point(vcpu) else {
+        return;
+    };
+    let waits = Intercepts2Flags::MWAIT | Intercepts2Flags::MWAIT_ARMED;
+    let control = vcpu.primary_control();
+    let intercepts = if intercepted {
+        control.intercept_2.with_flags(waits)
+    } else {
+        control.intercept_2.without_flags(waits)
+    };
+    if intercepts != control.intercept_2 {
+        vcpu.primary_control_mut().intercept_2 = intercepts;
+        vcpu.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+    }
+    if let Some(nested) = nested {
+        nested.intercept_waits(
+            vcpu,
+            if intercepted {
+                Waits::Intercepted
+            } else {
+                Waits::Native
+            },
+        );
+    }
+}
+
+/// Nothing: no TPM asks for time.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) const fn safe_point(_: &mut Vcpu, _: Option<&mut Nested>) {}
+
+/// Waits, halted, until `wakeable` says the guest that halted on this
+/// processor has something to be woken for — giving the TPM the time in
+/// between, whenever it has work.
+#[cfg(feature = "vtpm")]
+pub(crate) fn halt(vcpu: &Vcpu, wakeable: &impl Fn() -> bool) {
+    vtpm::schedule::halt(vcpu, wakeable);
+}
+
+/// Waits, halted, until `wakeable` says the guest that halted on this
+/// processor has something to be woken for.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) fn halt(_: &Vcpu, wakeable: &impl Fn() -> bool) {
+    while !wakeable() {
+        descriptors::wait_until(wakeable);
+    }
+}
+
+/// Gives the TPM a wait of the guest's on this processor, if it has work: a
+/// short quantum, ended by anything arriving for the guest. The caller then
+/// completes the wait.
+#[cfg(feature = "vtpm")]
+pub(crate) fn wait(vcpu: &Vcpu) {
+    vtpm::schedule::wait(vcpu);
+}
+
+/// Nothing: no wait is intercepted for a TPM.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) const fn wait(_: &Vcpu) {}
+
+/// Says whether this processor is running its guest, which is what makes it
+/// one the TPM may ask for a slice of its time — or is held, and may not.
+#[cfg(feature = "vtpm")]
+pub(crate) fn present(running: bool) {
+    vtpm::schedule::present(running);
+}
+
+/// Nothing: no TPM asks for time.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) const fn present(_: bool) {}
