@@ -41,9 +41,10 @@ use core::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use hypercall::{EnclaveFlags, Generation, VtpmEnclave};
 use log::error;
 use paging::{DirectMap, Frames};
-use spin::Mutex;
+use spin::{Mutex, Once};
 use svm::ExitCode;
 use tpm_guest::layout::call;
 use vcpu::{
@@ -64,6 +65,11 @@ pub struct Enclave {
     /// The guest's memory, whose window is described once the interface it
     /// shows is presented.
     memory: Mutex<Memory>,
+    /// Which generation of the vector extensions the guest's extended state
+    /// is set aside for.
+    generation: Generation,
+    /// The exit the guest failed with, where it failed by one.
+    fault: Once<Fault>,
     /// Whether the guest has failed, which is for good.
     ///
     /// Written only by the processor running the guest, so the lock orders
@@ -143,6 +149,10 @@ impl Enclave {
         let service = block::create(frames, window, &memory, asid)?;
         let own = Area::new(Mask::Avx512).or_else(|_| Area::new(Mask::Avx2))?;
         let guest = Area::new(own.mask())?;
+        let generation = match own.mask() {
+            Mask::Avx2 => Generation::Avx2,
+            Mask::Avx512 => Generation::Avx512,
+        };
         Ok(Self {
             running: Mutex::new(Running {
                 service,
@@ -151,6 +161,8 @@ impl Enclave {
             }),
             mailbox: Mailbox::at(window, memory.mailbox())?,
             memory: Mutex::new(memory),
+            generation,
+            fault: Once::new(),
             failed: AtomicBool::new(false),
         })
     }
@@ -166,6 +178,27 @@ impl Enclave {
     /// As [`Memory::window`].
     pub fn reveal(&self, frames: &mut Frames, pages: &[PhysAddr]) -> Result<(), VtpmError> {
         self.memory.lock().window(frames, pages)
+    }
+
+    /// What a dump reports of the guest: that its TPM is powered on, which
+    /// is what a started guest is, whether it failed and by what exit, and
+    /// where the conversation in its mailbox stands.
+    pub(crate) fn report(&self) -> VtpmEnclave {
+        let mut flags = EnclaveFlags::STARTED;
+        flags.set(EnclaveFlags::FAILED, self.failed());
+        let fault = self.fault.get();
+        flags.set(EnclaveFlags::FAULTED, fault.is_some());
+        let [request_sequence, status_sequence, status] = self.mailbox.sequences();
+        VtpmEnclave {
+            flags,
+            generation: self.generation.word(),
+            request_sequence,
+            status_sequence,
+            status,
+            fault_code: fault.map_or(0, |fault| fault.code.bits()),
+            fault_info: fault.map_or([0; 2], |fault| fault.info),
+            fault_rip: fault.map_or(0, |fault| fault.rip),
+        }
     }
 
     /// The mailbox the guest is talked to through.
@@ -317,6 +350,7 @@ impl Enclave {
                 self.fail(format_args!("its control block was refused: {refused}"))
             }
             (Ok(()), Err(fault)) => {
+                self.fault.call_once(|| fault);
                 self.fail(format_args!("it made an exit it never should: {fault}"))
             }
             (Ok(()), Ok(ended)) => ended,

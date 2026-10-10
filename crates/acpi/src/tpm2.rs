@@ -15,13 +15,17 @@
 //! Every start method is kept, including those nothing in pulzar drives: which
 //! ones a driver supports is that driver's decision, and a method it refuses
 //! should be refused by name.
+//!
+//! The start method is also the one field written back ([`set_start_method`]):
+//! a TPM presented in the machine's TPM's place may be started differently
+//! from it, and what boots afterwards reads how from here.
 
 use core::fmt::{self, Display, Formatter};
 
 use log::info;
 use x86_64::PhysAddr;
 
-use crate::{AcpiError, raw::Fields};
+use crate::{AcpiError, Signature, raw::Fields, tables::Held};
 
 /// Offset of the physical address of the command response buffer's control
 /// area.
@@ -120,6 +124,42 @@ pub enum StartMethod {
     Other(u32),
 }
 
+impl StartMethod {
+    /// The number the table carries this method as.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::Acpi => ACPI,
+            Self::Crb => CRB,
+            Self::CrbAcpi => CRB_ACPI,
+            Self::Other(method) => method,
+        }
+    }
+}
+
+/// Rewrites the machine's TPM2 table to say its TPM is started by `method`,
+/// keeping the table's checksum whole, and answers the method it said before —
+/// or `None` if the machine has no TPM2 table, which leaves nothing changed.
+///
+/// # Errors
+///
+/// [`AcpiError::Uacpi`] if uACPI refused the lookup, or
+/// [`AcpiError::Truncated`] if the table ends before its start method.
+///
+/// # Safety
+///
+/// The mapping uACPI hands tables out through is writable, and nothing else
+/// reads or writes the table while this runs.
+pub unsafe fn set_start_method(method: StartMethod) -> Result<Option<StartMethod>, AcpiError> {
+    let Some(held) = Held::find(Signature::TPM2)? else {
+        return Ok(None);
+    };
+    let was = StartMethod::from(held.fields()?.u32(START_METHOD)?);
+    // SAFETY: the caller guarantees what a rewrite asks.
+    unsafe { held.rewrite(START_METHOD, &method.number().to_le_bytes()) }?;
+    Ok(Some(was))
+}
+
 impl From<u32> for StartMethod {
     fn from(method: u32) -> Self {
         match method {
@@ -200,6 +240,13 @@ mod tests {
             let bytes = table(64, 4, 0x1000, method);
             let tpm2 = Tpm2::parse(&Fields::new(0, &bytes)).expect("parses");
             assert_eq!(tpm2.start_method(), expected);
+        }
+    }
+
+    #[test]
+    fn every_start_method_is_the_number_it_was_read_from() {
+        for method in [2, 6, 7, 8, 11] {
+            assert_eq!(StartMethod::from(method).number(), method);
         }
     }
 

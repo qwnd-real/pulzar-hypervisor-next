@@ -55,7 +55,7 @@ use hypercall::{
     NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent, NestedSlot,
     PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SPARSE_CODES,
     STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags, TimerMode,
-    UNKNOWN, Wire,
+    UNKNOWN, VtpmDump, VtpmPresent, Wire,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -70,6 +70,7 @@ use crate::{
     census::{Census, DENSE, SPARSE},
     deliver::Deliver,
     instruction::Completion,
+    tpm,
 };
 
 /// Answers an intercepted `VMMCALL` that is one of this hypervisor's own
@@ -151,6 +152,7 @@ fn serve(
         Command::APIC_DUMP => apic_dump(vcpu, partition, tables, request),
         Command::NESTED_DUMP => nested_dump(vcpu, partition, tables, sources.nested, request),
         Command::MACHINE_DUMP => machine_dump(vcpu, partition, tables, sources, request),
+        Command::VTPM_DUMP => vtpm_dump(vcpu, partition, tables, request),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than
@@ -865,6 +867,63 @@ fn machine_dump(
                 }
             }
             buffer.section(offset_of!(MachineDump, header), header.wire())
+        },
+    )
+}
+
+/// Writes what the TPM of the hypervisor's own is doing into the buffer the
+/// caller named.
+///
+/// Read before the guest's memory is reached, as for every dump. An image
+/// without the TPM writes the header alone, naming no section.
+fn vtpm_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let mut dump = VtpmDump::zeroed();
+    let present = tpm::report(&mut dump);
+    let header = dump_header::<VtpmDump>(vcpu, present);
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<VtpmDump>(),
+        |buffer| {
+            for (flag, offset, bytes) in [
+                (
+                    VtpmPresent::TAKEOVER,
+                    offset_of!(VtpmDump, takeover),
+                    dump.takeover.wire(),
+                ),
+                (
+                    VtpmPresent::ENCLAVE,
+                    offset_of!(VtpmDump, enclave),
+                    dump.enclave.wire(),
+                ),
+                (
+                    VtpmPresent::INTERFACE,
+                    offset_of!(VtpmDump, interface),
+                    dump.interface.wire(),
+                ),
+                (
+                    VtpmPresent::COMMANDS,
+                    offset_of!(VtpmDump, commands),
+                    dump.commands.wire(),
+                ),
+                (
+                    VtpmPresent::SCHEDULE,
+                    offset_of!(VtpmDump, schedule),
+                    dump.schedule.wire(),
+                ),
+            ] {
+                if present.contains(flag) {
+                    buffer.section(offset, bytes)?;
+                }
+            }
+            buffer.section(offset_of!(VtpmDump, header), header.wire())
         },
     )
 }

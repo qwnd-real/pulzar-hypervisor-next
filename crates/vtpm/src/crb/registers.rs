@@ -228,6 +228,28 @@ pub struct Tick {
     pub start: bool,
     /// The guest asks for the command running to be cancelled.
     pub cancel: bool,
+    /// A start was dropped, set by a locality not holding the TPM.
+    pub dropped: bool,
+}
+
+/// The live registers, as they read at one moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Live {
+    /// Locality 0's interface identifier, low half, where the TPM has
+    /// localities.
+    pub interface: Option<u32>,
+    /// Locality 0's state register, where the TPM has localities.
+    pub locality_state: Option<u32>,
+    /// Locality 0's status register, where the TPM has localities.
+    pub locality_status: Option<u32>,
+    /// The control area's request register.
+    pub request: u32,
+    /// Its status register.
+    pub status: u32,
+    /// Its cancel register.
+    pub cancel: u32,
+    /// Its start register.
+    pub start: u32,
 }
 
 /// One word of the interface's pages, which the guest reads and writes too,
@@ -423,12 +445,29 @@ impl<W: Word> Registers<W> {
             match model.start(busy) {
                 Start::Hold => {}
                 Start::Run => tick.start = true,
-                Start::Drop => self.live.start.store(0),
+                Start::Drop => {
+                    self.live.start.store(0);
+                    tick.dropped = true;
+                }
             }
         }
         tick.cancel = busy && started(self.live.cancel);
         self.canonicalize(*model, busy || tick.start);
         tick
+    }
+
+    /// The live registers, as they read now.
+    pub fn read(&self) -> Live {
+        let zero = self.localities.as_ref().map(|pages| &pages[0]);
+        Live {
+            interface: zero.map(|page| page.interface[0].load()),
+            locality_state: zero.map(|page| page.state.load()),
+            locality_status: zero.map(|page| page.status.load()),
+            request: self.live.request.load(),
+            status: self.live.status.load(),
+            cancel: self.live.cancel.load(),
+            start: self.live.start.load(),
+        }
     }
 
     /// Ends the command running with the response already written: clears
@@ -793,7 +832,7 @@ mod tests {
             registers.tick(&mut model, false),
             Tick {
                 start: true,
-                cancel: false
+                ..Tick::default()
             }
         );
         assert_eq!(frames.read(ZERO + 0x4C), 1, "left set while it runs");
@@ -802,8 +841,8 @@ mod tests {
         assert_eq!(
             registers.tick(&mut model, true),
             Tick {
-                start: false,
-                cancel: true
+                cancel: true,
+                ..Tick::default()
             }
         );
         assert_eq!(frames.read(ZERO + 0x40), Request::IDLE.bits(), "waits");
@@ -866,8 +905,16 @@ mod tests {
         let registers = frames.registers();
         let mut model = Model::new(true, LocalityState::new());
         frames.write(ZERO + 0x4C, 1);
-        assert_eq!(registers.tick(&mut model, false), Tick::default());
+        assert_eq!(
+            registers.tick(&mut model, false),
+            Tick {
+                dropped: true,
+                ..Tick::default()
+            }
+        );
         assert_eq!(frames.read(ZERO + 0x4C), 0);
+        assert_eq!(registers.read().start, 0);
+        assert_eq!(registers.read().locality_state, Some(0x80));
     }
 
     #[test]

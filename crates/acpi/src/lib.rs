@@ -113,7 +113,7 @@ pub use crate::{
     },
     mcfg::{ConfigSpace, Mcfg},
     sdt::{Signature, Table},
-    tpm2::{StartMethod, Tpm2},
+    tpm2::{StartMethod, Tpm2, set_start_method},
 };
 use crate::{raw::Fields, tables::Held};
 

@@ -12,6 +12,17 @@
 //! frame of the hypervisor's, which the TPM's guest is given in its window and
 //! the duty tick polls.
 //!
+//! # How the presented TPM is started
+//!
+//! The interface is polled, so a command is seen by its start register and by
+//! nothing else. A machine's TPM started through ACPI has the operating system
+//! run firmware's start method for every command too — bytecode written for
+//! the machine's TPM, which drives the machine's TPM and reaches the
+//! interface's registers through the guest's view of them. So once the
+//! interface is presented, firmware's TPM2 table is rewritten to say the TPM
+//! is started by its start register alone, and the operating system never runs
+//! that method. A table that already says so is left as it is.
+//!
 //! # Failing open
 //!
 //! Every step before the pages are backed can fail without the guest
@@ -21,12 +32,15 @@
 //! the same in the pages that are.
 
 use alloc::vec::Vec;
+use core::fmt::{self, Write};
 
-use log::{error, info};
+use acpi::StartMethod;
+use hypercall::{ERROR_BYTES, Outcome, Stage, UNKNOWN, VtpmTakeover};
+use log::{error, info, warn};
 use npt::Change;
 use paging::{AddressSpace, CacheType, Protection, as_usize, chunk::FRAME_SIZE};
 use partition::Partition;
-use spin::Once;
+use spin::{Mutex, Once};
 use tpm_guest::layout::request;
 use vcpu::Vcpu;
 use x86_64::PhysAddr;
@@ -60,25 +74,141 @@ static DEVICE: Once<Device> = Once::new();
 /// the guest the machine's TPM, but for [`VtpmError::Partition`] once a page
 /// is backed, which leaves the interface served in the pages that are.
 pub fn take_over(partition: &'static Partition, on: &Vcpu) -> Result<(), VtpmError> {
+    let mut progress = Progress {
+        stage: Stage::Started,
+        firmware: None,
+        presented: None,
+        backed: false,
+    };
+    let result = present(partition, on, &mut progress);
+    let outcome = match result {
+        Ok(()) => Outcome::Presented,
+        Err(_) if progress.backed => Outcome::Partial,
+        Err(_) => Outcome::Kept,
+    };
+    *RECORD.lock() = progress.record(outcome, result.err());
+    result
+}
+
+/// What became of taking the machine's TPM over, as a dump reports it.
+pub(crate) fn record() -> VtpmTakeover {
+    *RECORD.lock()
+}
+
+/// The interface, once made: presented, or in part where backing its pages
+/// stopped short.
+pub(crate) fn device() -> Option<&'static Device> {
+    DEVICE.get()
+}
+
+/// What became of taking the machine's TPM over: not tried, until it is.
+static RECORD: Mutex<VtpmTakeover> = Mutex::new(VtpmTakeover {
+    outcome: Outcome::Pending.word(),
+    stage: Stage::None.word(),
+    firmware_method: UNKNOWN,
+    presented_method: UNKNOWN,
+    error: [0; ERROR_BYTES],
+});
+
+/// How far taking the machine's TPM over got.
+#[derive(Clone, Copy, Debug)]
+struct Progress {
+    /// The step it is at.
+    stage: Stage,
+    /// The start method firmware's TPM2 table gave, once it was read.
+    firmware: Option<StartMethod>,
+    /// The start method the table gives now, once it was read.
+    presented: Option<StartMethod>,
+    /// Whether any page of the guest's is backed.
+    backed: bool,
+}
+
+impl Progress {
+    /// The record of having got this far and ended in `outcome`, stopped by
+    /// `error` where it stopped.
+    fn record(&self, outcome: Outcome, error: Option<VtpmError>) -> VtpmTakeover {
+        let mut text = Text {
+            bytes: [0; ERROR_BYTES],
+            length: 0,
+        };
+        if let Some(error) = error {
+            // Text that does not fit is cut short, which is all a write to it
+            // can come to.
+            let _ = write!(text, "{error}");
+        }
+        let method = |method: Option<StartMethod>| method.map_or(UNKNOWN, StartMethod::number);
+        VtpmTakeover {
+            outcome: outcome.word(),
+            stage: if error.is_some() {
+                self.stage
+            } else {
+                Stage::None
+            }
+            .word(),
+            firmware_method: method(self.firmware),
+            presented_method: method(self.presented),
+            error: text.bytes,
+        }
+    }
+}
+
+/// Text written into a fixed run of bytes, cut short where it does not fit.
+struct Text {
+    /// The bytes, zero past the text.
+    bytes: [u8; ERROR_BYTES],
+    /// How many of them the text is.
+    length: usize,
+}
+
+impl Write for Text {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let room = &mut self.bytes[self.length..];
+        let part = text.len().min(room.len());
+        room[..part].copy_from_slice(&text.as_bytes()[..part]);
+        self.length += part;
+        Ok(())
+    }
+}
+
+/// Takes the machine's TPM over, recording in `progress` how far it got.
+///
+/// # Errors
+///
+/// As [`take_over`].
+fn present(
+    partition: &'static Partition,
+    on: &Vcpu,
+    progress: &mut Progress,
+) -> Result<(), VtpmError> {
     let enclave = ENCLAVE.get().ok_or(VtpmError::NotStarted)?;
+    progress.stage = Stage::Table;
     let tpm2 = acpi::tpm2()?.ok_or(VtpmError::NoTpm)?;
+    progress.firmware = Some(tpm2.start_method());
+    progress.presented = progress.firmware;
+    progress.stage = Stage::Read;
     let (layout, measurements) = tpm::read(&tpm2)?;
+    progress.stage = Stage::Geometry;
     let geometry = Geometry::of(&layout)?;
     // SAFETY: every processor of the image built with the TPM enabled extended
     // state before it first entered its guest, and the TPM exists only in that
     // image — so this one did, as the one that started the TPM.
     unsafe {
+        progress.stage = Stage::Allocate;
         enclave.ask(on, request::ALLOCATE_PCRS, measurements.allocation())?;
+        progress.stage = Stage::Import;
         for read in measurements.reads() {
             enclave.ask(on, request::IMPORT_PCRS, read)?;
         }
+        progress.stage = Stage::Lockdown;
         enclave.ask(
             on,
             request::LOCKDOWN,
             &measurements.startup().bits().to_be_bytes(),
         )?;
     }
+    progress.stage = Stage::Tick;
     schedule::duty()?;
+    progress.stage = Stage::Memory;
     let (device, owed, refused) = paging::with(|space| {
         let contents = geometry
             .pages()
@@ -99,11 +229,15 @@ pub fn take_over(partition: &'static Partition, on: &Vcpu) -> Result<(), VtpmErr
         })?;
         enclave.reveal(space.frames(), device.frames())?;
         let device = DEVICE.call_once(|| device);
+        progress.stage = Stage::Back;
         let mut owed = Change::None;
         let mut refused = None;
         for (page, frame) in device.geometry().pages().iter().zip(device.frames()) {
             match partition.back(space, *page, *frame) {
-                Ok(change) => owed = owed.and(change),
+                Ok(change) => {
+                    owed = owed.and(change);
+                    progress.backed = true;
+                }
                 Err(error) => {
                     error!(
                         "vtpm: the TPM's page at {:#x} could not be backed: {error}",
@@ -136,7 +270,41 @@ pub fn take_over(partition: &'static Partition, on: &Vcpu) -> Result<(), VtpmErr
         geometry.response().size,
         geometry.response().at.as_u64(),
     );
+    progress.presented = Some(restart(tpm2.start_method()));
     Ok(())
+}
+
+/// Rewrites firmware's TPM2 table, which says the machine's TPM is started by
+/// `method`, to say the TPM is started by its start register alone, where it
+/// says it is started through ACPI, and answers what the table says now.
+///
+/// Not fatal: the interface is presented either way, and a table left as it
+/// was is said loudly, since commands its start method alone starts are never
+/// seen.
+fn restart(method: StartMethod) -> StartMethod {
+    if !matches!(method, StartMethod::Acpi | StartMethod::CrbAcpi) {
+        return method;
+    }
+    // SAFETY: the host maps every table it hands uACPI writable — through the
+    // direct map, or through a mapping of its own that permits writes — and
+    // this runs on the one processor running, with the guest stopped where it
+    // made the call, so nothing else reads or writes the table meanwhile.
+    match unsafe { acpi::set_start_method(StartMethod::Crb) } {
+        Ok(_) => {
+            info!(
+                "vtpm: firmware's TPM2 table said {method}, and now says {}",
+                StartMethod::Crb
+            );
+            StartMethod::Crb
+        }
+        Err(error) => {
+            warn!(
+                "vtpm: firmware's TPM2 table still says {method}, so commands started through \
+                 acpi alone are not seen: {error}"
+            );
+            method
+        }
+    }
 }
 
 /// What the machine's page at `page` holds, read a word at a time through a
@@ -164,4 +332,51 @@ fn physical(space: &mut AddressSpace, page: PhysAddr) -> Result<Vec<u8>, VtpmErr
     // outlives the reads above.
     unsafe { space.unmap(mapping) }?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    //! What a takeover's record says for how far it got.
+
+    use super::*;
+
+    /// A takeover that got to `stage`, with the table read.
+    fn progress(stage: Stage) -> Progress {
+        Progress {
+            stage,
+            firmware: Some(StartMethod::Acpi),
+            presented: Some(StartMethod::Crb),
+            backed: false,
+        }
+    }
+
+    #[test]
+    fn a_takeover_that_stopped_says_where_and_why() {
+        let record = progress(Stage::Table).record(Outcome::Kept, Some(VtpmError::NoTpm));
+        assert_eq!(record.outcome, Outcome::Kept.word());
+        assert_eq!(record.stage, Stage::Table.word());
+        assert_eq!((record.firmware_method, record.presented_method), (2, 7));
+        let text = b"firmware describes no TPM 2.0";
+        assert_eq!(&record.error[..text.len()], text);
+        assert!(record.error[text.len()..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn a_takeover_that_finished_stopped_nowhere() {
+        let record = progress(Stage::Back).record(Outcome::Presented, None);
+        assert_eq!(record.stage, Stage::None.word());
+        assert!(record.error.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn text_too_long_is_cut_short() {
+        let mut text = Text {
+            bytes: [0; ERROR_BYTES],
+            length: 0,
+        };
+        write!(text, "{}", "x".repeat(ERROR_BYTES + 5)).expect("writing never fails");
+        write!(text, "more").expect("writing never fails");
+        assert!(text.bytes.iter().all(|byte| *byte == b'x'));
+        assert_eq!(text.length, ERROR_BYTES);
+    }
 }

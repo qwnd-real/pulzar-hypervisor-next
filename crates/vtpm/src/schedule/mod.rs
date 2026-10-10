@@ -70,6 +70,7 @@ use core::{
 };
 
 use cpu::Roster;
+use hypercall::{SLICE_ENDINGS, SLICE_KINDS, VtpmSchedule};
 use ipi::{Ipi, Request};
 use log::{trace, warn};
 use spin::Once;
@@ -313,6 +314,7 @@ pub(crate) fn install(enclave: &'static Enclave, hz: u64) -> Result<(), VtpmErro
             enclave,
             roster,
             ipi: ipi::register(called, keep)?,
+            hz,
             times: Times::at(hz),
             work: AtomicU64::new(IDLE),
             slice: AtomicUsize::new(0),
@@ -321,6 +323,7 @@ pub(crate) fn install(enclave: &'static Enclave, hz: u64) -> Result<(), VtpmErro
             cursor: AtomicUsize::new(0),
             seats: (0..roster.count()).map(|_| Seat::new()).collect(),
             unbounded: AtomicBool::new(false),
+            counts: Counts::default(),
             device: Once::new(),
         })
     })?;
@@ -363,6 +366,75 @@ struct Scheduler {
     /// The interface the processor carrying the tick polls on it, once one
     /// is presented.
     device: Once<&'static Device>,
+    /// Ticks of the counter its times are kept by in a second.
+    hz: u64,
+    /// What it did, for a dump.
+    counts: Counts,
+}
+
+/// What the scheduler did.
+///
+/// Relaxed counts, each its own: a dump reads them one at a time on any
+/// processor, and none is read against another.
+#[derive(Debug, Default)]
+struct Counts {
+    /// Ticks run.
+    ticks: AtomicU64,
+    /// Ticks that found work waiting too long.
+    starving: AtomicU64,
+    /// Processors asked for their time.
+    calls: AtomicU64,
+    /// Slices run, by kind, in the order of [`kind_index`].
+    slices: [AtomicU64; SLICE_KINDS],
+    /// Slices ended, by how, in the order of [`ending_index`].
+    endings: [AtomicU64; SLICE_ENDINGS],
+    /// Ticks spent running the TPM's guest.
+    running: AtomicU64,
+}
+
+/// What a dump reports of the scheduler, or `None` before the TPM was
+/// started.
+pub(crate) fn report() -> Option<VtpmSchedule> {
+    let scheduler = SCHEDULER.get()?;
+    let counts = &scheduler.counts;
+    let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+    let position = |at: &AtomicUsize| as_u64(at.load(Ordering::Relaxed));
+    Some(VtpmSchedule {
+        hz: scheduler.hz,
+        ticks: read(&counts.ticks),
+        starving: read(&counts.starving),
+        calls: read(&counts.calls),
+        slices: counts.slices.each_ref().map(read),
+        endings: counts.endings.each_ref().map(read),
+        running: read(&counts.running),
+        work: read(&scheduler.work),
+        slice: position(&scheduler.slice),
+        duty: position(&scheduler.duty),
+    })
+}
+
+/// Where a slice of `kind` is counted.
+const fn kind_index(kind: Kind) -> usize {
+    match kind {
+        Kind::Halt => 0,
+        Kind::Wait => 1,
+        Kind::Forced => 2,
+    }
+}
+
+/// Where a slice that ended as `ended` is counted.
+const fn ending_index(ended: Ended) -> usize {
+    match ended {
+        Ended::Idle => 0,
+        Ended::Stopped => 1,
+        Ended::Busy => 2,
+        Ended::Failed => 3,
+    }
+}
+
+/// A position or a count as a report carries it.
+const fn as_u64(value: usize) -> u64 {
+    value as u64
 }
 
 /// What the scheduler keeps of one processor.
@@ -422,6 +494,7 @@ impl Scheduler {
     /// processor carries it, armed again while there is work or an interface,
     /// and a processor found for work that has waited too long.
     fn tick(&self, on: &Vcpu, here: usize) {
+        self.counts.ticks.fetch_add(1, Ordering::Relaxed);
         // A processor that carried the tick for earlier work lets it lapse.
         let duty = self.duty.load(Ordering::Acquire) == here + 1;
         let device = self.device.get().filter(|_| duty);
@@ -438,6 +511,9 @@ impl Scheduler {
             }
             Tick::Again { starving } => {
                 self.arm_tick(here, now);
+                if starving {
+                    self.counts.starving.fetch_add(1, Ordering::Relaxed);
+                }
                 if starving && self.offer(here, None, true) {
                     self.forced(on, here);
                 }
@@ -524,10 +600,18 @@ impl Scheduler {
             return None;
         }
         trace!("vtpm: a {kind:?} slice on cpu {here}");
+        let began = processor::timestamp();
         // SAFETY: every processor of the image built with the TPM enabled
         // extended state before it first entered its guest, and only such a
         // processor reaches the scheduler, which exists only in that image.
         let ended = unsafe { self.enclave.run_slice(on, go_on) };
+        let counts = &self.counts;
+        counts.slices[kind_index(kind)].fetch_add(1, Ordering::Relaxed);
+        counts.endings[ending_index(ended)].fetch_add(1, Ordering::Relaxed);
+        counts.running.fetch_add(
+            processor::timestamp().saturating_sub(began),
+            Ordering::Relaxed,
+        );
         match ended {
             Ended::Idle | Ended::Failed => {
                 self.work.store(IDLE, Ordering::Release);
@@ -577,6 +661,7 @@ impl Scheduler {
     /// Asks the processor at `position` for its time: its flag first, so that
     /// whatever the interrupt takes it out of finds it.
     fn call(&self, position: usize) {
+        self.counts.calls.fetch_add(1, Ordering::Relaxed);
         self.seats[position]
             .flags
             .fetch_or(CALLED, Ordering::Release);
