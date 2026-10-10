@@ -3,5 +3,8 @@
 //!
 //! - [`geometry`] is where it is: the pages it occupies and the buffers it
 //!   offers.
+//! - [`registers`] is what its registers say, and how the guest's writes to
+//!   them are answered.
 
 pub mod geometry;
+pub mod registers;
