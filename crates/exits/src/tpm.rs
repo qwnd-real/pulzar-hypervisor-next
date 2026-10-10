@@ -1,5 +1,5 @@
 //! The time the exit loop gives the TPM of the hypervisor's own, in the image
-//! that has one.
+//! that has one, and the moment it takes the machine's TPM's place.
 //!
 //! The TPM runs on a processor in its guest's place, and only where the
 //! guest has exited and is parked whole: at the end of answering an exit that
@@ -11,9 +11,12 @@
 //! In an image without the TPM, a halt waits as it always has and nothing
 //! else here does anything.
 
+#[cfg(feature = "vtpm")]
+use log::warn;
 use nested::Nested;
 #[cfg(feature = "vtpm")]
 use nested::merge::Waits;
+use partition::Partition;
 #[cfg(feature = "vtpm")]
 use svm::{CleanBits, intercept::Intercepts2Flags};
 #[cfg(feature = "vtpm")]
@@ -86,6 +89,23 @@ pub(crate) fn wait(vcpu: &Vcpu) {
 /// Nothing: no wait is intercepted for a TPM.
 #[cfg(not(feature = "vtpm"))]
 pub(crate) const fn wait(_: &Vcpu) {}
+
+/// Takes the machine's TPM over and presents the TPM of the hypervisor's own
+/// in its place, at the end of firmware's boot services.
+///
+/// Not fatal to the guest, which keeps the machine's TPM where this fails:
+/// a guest that boots measured by the machine's TPM beats one that does not
+/// boot.
+#[cfg(feature = "vtpm")]
+pub(crate) fn take_over(vcpu: &Vcpu, partition: &'static Partition) {
+    if let Err(error) = vtpm::take_over(partition, vcpu) {
+        warn!("exits: the machine keeps its own TPM: {error}");
+    }
+}
+
+/// Nothing: there is no TPM of the hypervisor's own to present.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) const fn take_over(_: &Vcpu, _: &'static Partition) {}
 
 /// Says whether this processor is running its guest, which is what makes it
 /// one the TPM may ask for a slice of its time — or is held, and may not.

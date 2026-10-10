@@ -13,7 +13,7 @@ use portal::{Notification, Portal};
 use vcpu::{Flow, Vcpu};
 use x86_64::PhysAddr;
 
-use crate::instruction::Completion;
+use crate::{instruction::Completion, tpm};
 
 /// What the host does once firmware's services are gone.
 ///
@@ -312,6 +312,11 @@ impl Firmware {
             if let Err(error) = ethernet::adopt(partition) {
                 warn!("exits: the ethernet controllers could not be taken over: {error}");
             }
+            // The machine's TPM is taken over in the same moment: firmware has
+            // measured everything it will into it and nothing of the guest's
+            // has driven it yet, and its pages are backed while barriers cost
+            // nothing and before any other processor could be driving it.
+            tpm::take_over(vcpu, partition);
             info!("exits: About to boot APICs");
             let started = apic::start(self.boot.trampoline, self.boot.attach);
             // Whatever came of it, and before the guest is let go: every
