@@ -344,6 +344,31 @@ impl Partition {
         Ok(self.npt.unsink(gpa)?)
     }
 
+    /// Backs one page of the guest's memory with `frame`, a frame of the
+    /// hypervisor's that the guest reads and writes as memory at the same
+    /// guest physical address and the hypervisor reads and writes too, and
+    /// answers with what that made stricter.
+    ///
+    /// The address the guest reaches the page at does not move; only what is
+    /// behind it does. That is what lets a device firmware described at an
+    /// address be presented by the hypervisor at that same address. The frame
+    /// is the caller's, filled first, and the page is backed for as long as
+    /// the guest runs.
+    ///
+    /// # Errors
+    ///
+    /// [`PartitionError::Npt`] if the page cannot be backed: it is described
+    /// another way already, it is the hypervisor's own memory, or the tables
+    /// describing it cannot be built.
+    pub fn back(
+        &self,
+        space: &mut AddressSpace,
+        gpa: PhysAddr,
+        frame: PhysAddr,
+    ) -> Result<Change, PartitionError> {
+        Ok(self.npt.back(space.frames(), gpa, frame)?)
+    }
+
     /// Describes the region containing a guest physical address the guest could
     /// not reach.
     ///
