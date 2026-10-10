@@ -121,6 +121,19 @@ impl Mailbox {
             })
     }
 
+    /// The sequence of the last request made, the sequence of the last one
+    /// answered, and what came of that one, as they stand.
+    pub(crate) fn sequences(&self) -> [u32; 3] {
+        [
+            self.field::<AtomicU32, { mailbox::REQUEST_SEQUENCE }>()
+                .load(Ordering::Relaxed),
+            self.field::<AtomicU32, { mailbox::STATUS_SEQUENCE }>()
+                .load(Ordering::Acquire),
+            self.field::<AtomicU32, { mailbox::STATUS }>()
+                .load(Ordering::Relaxed),
+        ]
+    }
+
     /// Publishes the request written, and answers its sequence.
     ///
     /// Releasing, so the guest that sees the new sequence sees the rest of the

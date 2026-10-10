@@ -36,7 +36,9 @@
 //! memory, never through a reference.
 
 use alloc::{vec, vec::Vec};
+use core::sync::atomic::{AtomicU64, Ordering};
 
+use hypercall::{InterfaceFlags, UNKNOWN, VtpmCommands, VtpmInterface};
 use paging::{DirectMap, Frames, as_usize, chunk::FRAME_SIZE};
 use spin::Mutex;
 use tpm::regs::{Control, Locality, LocalityState};
@@ -69,6 +71,8 @@ pub struct Device {
     target: Target,
     /// What the poll keeps between ticks.
     state: Mutex<State>,
+    /// What the guest's commands came to, for a dump.
+    counts: Counts,
 }
 
 /// What the poll keeps between ticks.
@@ -78,6 +82,82 @@ struct State {
     model: Model,
     /// The sequence of the command posted and not yet finished, if one is.
     flight: Option<u32>,
+    /// When that command was found started.
+    since: u64,
+    /// Whether a cancel of it was passed on.
+    cancelled: bool,
+}
+
+/// What the guest's commands came to.
+///
+/// Written by the poll alone, under its state's lock, and read by a dump on
+/// any processor: each count is its own, and none is read against another.
+#[derive(Debug, Default)]
+struct Counts {
+    /// Polls.
+    polls: AtomicU64,
+    /// Commands found started.
+    started: AtomicU64,
+    /// Commands finished.
+    completed: AtomicU64,
+    /// Commands answered with a failure mode's response.
+    refused: AtomicU64,
+    /// Starts dropped.
+    dropped: AtomicU64,
+    /// Cancels passed on.
+    cancels: AtomicU64,
+    /// The command code of the last command started.
+    last_command: AtomicU64,
+    /// The response code of the last command finished.
+    last_response: AtomicU64,
+    /// When the last command was found started.
+    last_started: AtomicU64,
+    /// When the last command was found finished.
+    last_completed: AtomicU64,
+    /// Ticks every command took, together.
+    latency_total: AtomicU64,
+    /// The most ticks one command took.
+    latency_max: AtomicU64,
+}
+
+impl Counts {
+    /// Records a command found started at `now`, of `code`.
+    fn started(&self, now: u64, code: u32) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        self.last_command.store(code.into(), Ordering::Relaxed);
+        self.last_started.store(now, Ordering::Relaxed);
+    }
+
+    /// Records a command found started at `since` finished now, with
+    /// `response`.
+    fn finished(&self, since: u64, response: u32) {
+        let now = processor::timestamp();
+        let took = now.saturating_sub(since);
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        self.last_response.store(response.into(), Ordering::Relaxed);
+        self.last_completed.store(now, Ordering::Relaxed);
+        self.latency_total.fetch_add(took, Ordering::Relaxed);
+        self.latency_max.fetch_max(took, Ordering::Relaxed);
+    }
+
+    /// The counts, as a dump reports them.
+    fn report(&self) -> VtpmCommands {
+        let read = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        VtpmCommands {
+            polls: read(&self.polls),
+            started: read(&self.started),
+            completed: read(&self.completed),
+            refused: read(&self.refused),
+            dropped: read(&self.dropped),
+            cancels: read(&self.cancels),
+            last_command: read(&self.last_command),
+            last_response: read(&self.last_response),
+            last_started: read(&self.last_started),
+            last_completed: read(&self.last_completed),
+            latency_total: read(&self.latency_total),
+            latency_max: read(&self.latency_max),
+        }
+    }
 }
 
 /// A word of a frame of the interface, reached through the window.
@@ -169,7 +249,10 @@ impl Device {
             state: Mutex::new(State {
                 model,
                 flight: None,
+                since: 0,
+                cancelled: false,
             }),
+            counts: Counts::default(),
         })
     }
 
@@ -194,6 +277,7 @@ impl Device {
         let Some(mut state) = self.state.try_lock() else {
             return;
         };
+        self.counts.polls.fetch_add(1, Ordering::Relaxed);
         let mailbox = self.enclave.mailbox();
         let failed = self.enclave.failed();
         if let Some(sequence) = state.flight {
@@ -202,9 +286,12 @@ impl Device {
             // and the mailbox is not the hypervisor's to write.
             let answer = schedule::idle().then(|| mailbox.answer(sequence)).flatten();
             if failed || answer.is_some() {
-                if answer != Some(TPM_RC_SUCCESS) {
-                    self.refuse();
-                }
+                let response = if answer == Some(TPM_RC_SUCCESS) {
+                    self.response_code()
+                } else {
+                    self.refuse()
+                };
+                self.counts.finished(state.since, response);
                 mailbox.cancel(false);
                 state.flight = None;
                 state.model.finished();
@@ -212,17 +299,78 @@ impl Device {
         }
         let busy = state.flight.is_some() || !schedule::idle();
         let tick = self.registers.tick(&mut state.model, busy);
+        if tick.dropped {
+            self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+        }
         if tick.cancel {
+            if !state.cancelled {
+                state.cancelled = true;
+                self.counts.cancels.fetch_add(1, Ordering::Relaxed);
+            }
             mailbox.cancel(true);
         }
         if tick.start {
+            let now = processor::timestamp();
+            let mut code = 0;
             if failed {
-                self.refuse();
+                let mut header = [0; HEADER];
+                self.copy_out(self.geometry.command().at, &mut header);
+                self.counts.started(now, code_of(&header));
+                let response = self.refuse();
+                self.counts.finished(now, response);
             } else {
-                state.flight = Some(mailbox.execute(|room| self.command(room), self.target));
+                let sequence = mailbox.execute(
+                    |room| {
+                        let length = self.command(room);
+                        code = code_of(room);
+                        length
+                    },
+                    self.target,
+                );
+                self.counts.started(now, code);
+                state.flight = Some(sequence);
+                state.since = now;
+                state.cancelled = false;
                 schedule::pend();
             }
         }
+    }
+
+    /// What a dump reports of the interface: where it is, its registers as
+    /// they read now, and what the guest's commands came to.
+    pub(crate) fn report(&self) -> (VtpmInterface, VtpmCommands) {
+        let flight = self.state.lock().flight;
+        let live = self.registers.read();
+        let geometry = &self.geometry;
+        let mut flags = InterfaceFlags::empty();
+        flags.set(InterfaceFlags::LOCALITIES, geometry.localities().is_some());
+        flags.set(InterfaceFlags::RUNNING, flight.is_some());
+        let interface = VtpmInterface {
+            control: geometry.control().as_u64(),
+            first_page: geometry.pages().first().map_or(0, |page| page.as_u64()),
+            command_at: geometry.command().at.as_u64(),
+            response_at: geometry.response().at.as_u64(),
+            command_size: geometry.command().size,
+            response_size: geometry.response().size,
+            pages: u32::try_from(geometry.pages().len()).unwrap_or(UNKNOWN),
+            flags,
+            interface: live.interface.unwrap_or(UNKNOWN),
+            locality_state: live.locality_state.unwrap_or(UNKNOWN),
+            locality_status: live.locality_status.unwrap_or(UNKNOWN),
+            request: live.request,
+            status: live.status,
+            cancel: live.cancel,
+            start: live.start,
+            sequence: flight.unwrap_or(0),
+        };
+        (interface, self.counts.report())
+    }
+
+    /// The response code of the response in the response buffer.
+    fn response_code(&self) -> u32 {
+        let mut header = [0; HEADER];
+        self.copy_out(self.geometry.response().at, &mut header);
+        code_of(&header)
     }
 
     /// Copies the command in the command buffer into `room`, as much of it
@@ -244,12 +392,14 @@ impl Device {
     }
 
     /// Answers the command started with the response of a TPM in failure
-    /// mode, and ends it.
-    fn refuse(&self) {
+    /// mode, and ends it, answering that response's code.
+    fn refuse(&self) -> u32 {
         let mut response = [0; FAILURE_WORDS];
         response[..FAILURE_RESPONSE.len()].copy_from_slice(&FAILURE_RESPONSE);
         self.copy_in(self.geometry.response().at, &response);
         self.registers.end();
+        self.counts.refused.fetch_add(1, Ordering::Relaxed);
+        code_of(&FAILURE_RESPONSE)
     }
 
     /// Copies the interface's bytes from `at` into `into`, a page's worth at
@@ -320,6 +470,15 @@ impl Word for Shared {
         // done, so a caller retrying until it is gives up rather than spins.
         unsafe { self.window.replace32(self.at, old, new) }.unwrap_or(true)
     }
+}
+
+/// The code a command's or response's header carries, after its tag and its
+/// size, or zero for bytes too short to be a header.
+fn code_of(header: &[u8]) -> u32 {
+    header
+        .get(6..HEADER)
+        .and_then(|code| code.try_into().ok())
+        .map_or(0, u32::from_be_bytes)
 }
 
 /// The response code of a command the TPM ran.

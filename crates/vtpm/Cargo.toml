@@ -18,6 +18,9 @@ cpu = { workspace = true }
 descriptors = { workspace = true }
 # What asks another processor for its time.
 ipi = { workspace = true }
+# The layout what the TPM is doing is reported to a guest's debugging tool
+# in.
+hypercall = { workspace = true }
 log = { workspace = true }
 # The tables that are the whole of what the TPM's guest can reach.
 npt = { workspace = true }

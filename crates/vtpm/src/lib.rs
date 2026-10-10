@@ -27,6 +27,8 @@
 //! - [`schedule`] decides when it runs: in the guest's halts and waits first,
 //!   and in forced slices of the guest's time only for work that has waited too
 //!   long.
+//! - [`report`] writes what all of it is doing into a dump a guest's debugging
+//!   tool reads.
 
 #![no_std]
 
@@ -44,6 +46,7 @@ mod takeover;
 use acpi::AcpiError;
 use clock::Kind;
 use cpu::CpuError;
+use hypercall::{VtpmDump, VtpmPresent};
 use ipi::IpiError;
 use npt::NptError;
 use paging::{DirectMap, Frames, PagingError};
@@ -155,6 +158,30 @@ pub enum VtpmError {
         /// How many bytes it is.
         bytes: usize,
     },
+}
+
+/// Writes what the TPM is doing into the sections of `dump`, and answers
+/// which of them it wrote.
+///
+/// The takeover's record always, the TPM's guest and the scheduler once the
+/// TPM was started, and the interface once it is presented. The header is
+/// the caller's.
+pub fn report(dump: &mut VtpmDump) -> VtpmPresent {
+    let mut present = VtpmPresent::TAKEOVER;
+    dump.takeover = takeover::record();
+    if let Some(enclave) = ENCLAVE.get() {
+        dump.enclave = enclave.report();
+        present |= VtpmPresent::ENCLAVE;
+    }
+    if let Some(schedule) = schedule::report() {
+        dump.schedule = schedule;
+        present |= VtpmPresent::SCHEDULE;
+    }
+    if let Some(device) = takeover::device() {
+        (dump.interface, dump.commands) = device.report();
+        present |= VtpmPresent::INTERFACE | VtpmPresent::COMMANDS;
+    }
+    present
 }
 
 /// The machine's one TPM, once it has been started.
