@@ -11,6 +11,7 @@
 //! In an image without the TPM, a halt waits as it always has and nothing
 //! else here does anything.
 
+use hypercall::{VtpmDump, VtpmPresent};
 #[cfg(feature = "vtpm")]
 use log::warn;
 use nested::Nested;
@@ -106,6 +107,19 @@ pub(crate) fn take_over(vcpu: &Vcpu, partition: &'static Partition) {
 /// Nothing: there is no TPM of the hypervisor's own to present.
 #[cfg(not(feature = "vtpm"))]
 pub(crate) const fn take_over(_: &Vcpu, _: &'static Partition) {}
+
+/// Writes what the TPM of the hypervisor's own is doing into `dump`, and
+/// answers which of its sections it wrote.
+#[cfg(feature = "vtpm")]
+pub(crate) fn report(dump: &mut VtpmDump) -> VtpmPresent {
+    vtpm::report(dump)
+}
+
+/// Nothing: there is no TPM of the hypervisor's own to report.
+#[cfg(not(feature = "vtpm"))]
+pub(crate) const fn report(_: &mut VtpmDump) -> VtpmPresent {
+    VtpmPresent::empty()
+}
 
 /// Says whether this processor is running its guest, which is what makes it
 /// one the TPM may ask for a slice of its time — or is held, and may not.
