@@ -103,6 +103,20 @@ pub enum VtpmError {
         /// The TPM's response code for it.
         code: u32,
     },
+    /// The guest's TPM did not do what it was asked.
+    #[error("the TPM refused request {request}, response code {code:#x}")]
+    Refused {
+        /// The request, one of [`tpm_guest::layout::request`]'s.
+        request: u32,
+        /// The TPM's response code for it.
+        code: u32,
+    },
+    /// A request's input does not fit the mailbox.
+    #[error("a request's input of {bytes} bytes does not fit the mailbox")]
+    TooLarge {
+        /// How many bytes it is.
+        bytes: usize,
+    },
 }
 
 /// The machine's one TPM, once it has been started.

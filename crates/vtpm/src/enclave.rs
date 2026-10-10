@@ -179,14 +179,56 @@ impl Enclave {
     ) -> Result<(), VtpmError> {
         let sequence = self.mailbox.init(ticks_per_second);
         // SAFETY: the caller guarantees what a slice requires.
+        match unsafe { self.answer(on, sequence) }? {
+            TPM_RC_SUCCESS => Ok(()),
+            code => Err(VtpmError::PowerOn { code }),
+        }
+    }
+
+    /// Asks the guest for `request`, one of
+    /// [`request`](tpm_guest::layout::request)'s other than `INIT` and
+    /// `EXECUTE`, on `input`, running it on the processor `on` runs on
+    /// until it has answered.
+    ///
+    /// For a guest that has no work, while nothing else can run it: the
+    /// requests that make the TPM the machine's, before it is presented.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::TooLarge`] if `input` does not fit the mailbox,
+    /// [`VtpmError::Failed`] if the guest failed, [`VtpmError::Unanswered`]
+    /// if it stopped without answering, or [`VtpmError::Refused`] with the
+    /// TPM's response code if it did not do what it was asked.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Enclave::run_slice`].
+    pub unsafe fn ask(&self, on: &Vcpu, request: u32, input: &[u8]) -> Result<(), VtpmError> {
+        let sequence = self.mailbox.request(request, input)?;
+        // SAFETY: the caller guarantees what a slice requires.
+        match unsafe { self.answer(on, sequence) }? {
+            TPM_RC_SUCCESS => Ok(()),
+            code => Err(VtpmError::Refused { request, code }),
+        }
+    }
+
+    /// Runs the guest on the processor `on` runs on until it has nothing left
+    /// to do, and answers its response code for the request of `sequence`.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::Failed`] if the guest failed, or [`VtpmError::Unanswered`]
+    /// if it stopped without answering.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Enclave::run_slice`].
+    unsafe fn answer(&self, on: &Vcpu, sequence: u32) -> Result<u32, VtpmError> {
+        // SAFETY: the caller guarantees what a slice requires.
         if unsafe { self.run_slice(on, || true) } == Ended::Failed {
             return Err(VtpmError::Failed);
         }
-        match self.mailbox.answer(sequence) {
-            None => Err(VtpmError::Unanswered),
-            Some(TPM_RC_SUCCESS) => Ok(()),
-            Some(code) => Err(VtpmError::PowerOn { code }),
-        }
+        self.mailbox.answer(sequence).ok_or(VtpmError::Unanswered)
     }
 
     /// Runs the TPM's guest on the processor `on` runs on, for as long as

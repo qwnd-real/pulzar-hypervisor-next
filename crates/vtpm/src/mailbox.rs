@@ -58,6 +58,29 @@ impl Mailbox {
         self.post()
     }
 
+    /// Asks the guest for `request`, one of [`request`]'s other than `INIT`
+    /// and `EXECUTE`, on `input`, and answers the request's sequence.
+    ///
+    /// Made only while the guest is not running, as every request is.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::TooLarge`] if `input` does not fit the mailbox, which
+    /// leaves the mailbox as it was.
+    pub(crate) fn request(&self, request: u32, input: &[u8]) -> Result<u32, VtpmError> {
+        let size = self.fill(|room| {
+            let into = room.get_mut(..input.len())?;
+            into.copy_from_slice(input);
+            Some(input.len())
+        });
+        let size = size.ok_or(VtpmError::TooLarge { bytes: input.len() })?;
+        self.field::<AtomicU32, { mailbox::REQUEST }>()
+            .store(request, Ordering::Relaxed);
+        self.field::<AtomicU32, { mailbox::INPUT_SIZE }>()
+            .store(size, Ordering::Relaxed);
+        Ok(self.post())
+    }
+
     /// What came of the request of `sequence`, the TPM's response code for it,
     /// or `None` if the guest has not answered it.
     pub(crate) fn answer(&self, sequence: u32) -> Option<u32> {
@@ -79,6 +102,23 @@ impl Mailbox {
         self.field::<AtomicU32, { mailbox::REQUEST_SEQUENCE }>()
             .fetch_add(1, Ordering::Release)
             .wrapping_add(1)
+    }
+
+    /// Writes a request's input with `write`, which is handed the whole room
+    /// for it and answers how much of it the input is, or `None` if it does
+    /// not fit. Answers that, as the mailbox holds it.
+    fn fill(&self, write: impl FnOnce(&mut [u8]) -> Option<usize>) -> Option<u32> {
+        // SAFETY: `at` checked that the window reaches the whole mailbox, which
+        // the input lies inside with room for its capacity, and requests are
+        // written only while the guest is not running, so nothing else reads
+        // or writes these bytes while this borrow lives.
+        let room = unsafe {
+            slice::from_raw_parts_mut(
+                self.base.as_mut_ptr::<u8>().add(mailbox::INPUT),
+                mailbox::INPUT_CAPACITY,
+            )
+        };
+        write(room).and_then(|size| u32::try_from(size).ok())
     }
 
     /// Logs the line the guest handed over with its `LOG` call.
