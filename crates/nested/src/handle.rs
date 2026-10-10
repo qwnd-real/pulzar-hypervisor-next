@@ -35,12 +35,11 @@
 //! this hypervisor's own selector is this hypervisor's whatever the guest
 //! intercepts.
 
-use descriptors::Vector;
 use inject::Pending;
 use partition::Partition;
 use processor::CpuidResult;
 use svm::{
-    CleanBits, Event, ExitCode,
+    ExitCode,
     permissions::{MsrAccess, msrpm_position},
 };
 use vcpu::{AuxiliarySlot, Vcpu};
@@ -266,48 +265,6 @@ impl Nested {
     }
 }
 
-/// Performs a move of the guest's guest to or from `CR8` through the
-/// general-purpose register numbered `register` — a write where `write` says
-/// so — where the guest does not virtualize interrupt masking for its guest,
-/// and so made the guest's own task priority that register.
-///
-/// A read answers the class of the guest's task priority. A write sets it, and
-/// sets the block's virtual task priority beside it, as the processor does for
-/// such a guest: that copy is what the interrupt the guest requests for its
-/// guest is judged against, and what the guest is told of at the exit.
-///
-/// # Errors
-///
-/// The general protection fault a write raises instead, for a value with any
-/// bit above the class set, as `Ok(Some(..))`; [`NestedError::Vlapic`] if the
-/// guest's controller could not be reached.
-pub fn task_priority(
-    vcpu: &mut Vcpu,
-    write: bool,
-    register: u8,
-) -> Result<Option<Event>, NestedError> {
-    let accelerated = vlapic::avic_accelerated(vcpu);
-    if !write {
-        let class = vlapic::held_task_priority(accelerated)?.class();
-        vcpu.set_gpr(register, u64::from(class));
-        return Ok(None);
-    }
-    let Some(class) = u8::try_from(vcpu.gpr(register))
-        .ok()
-        .filter(|&class| class <= CLASS)
-    else {
-        return Ok(Some(Event::exception_with_code(
-            Vector::GENERAL_PROTECTION,
-            0,
-        )));
-    };
-    vlapic::set_held_task_priority(accelerated, class)?;
-    let control = vcpu.control_mut();
-    control.interrupt_control = control.interrupt_control.with_virtual_tpr(class);
-    vcpu.soil(CleanBits::INTERRUPT);
-    Ok(None)
-}
-
 /// The low half of a register, which is the whole of a register index.
 fn low(value: u64) -> u32 {
     let [a, b, c, d, ..] = value.to_le_bytes();
@@ -325,6 +282,3 @@ const CR8_WRITE: ExitCode = ExitCode::write_control_register(TASK_PRIORITY);
 
 /// The task-priority control register's number.
 const TASK_PRIORITY: u8 = 8;
-
-/// The largest priority class, which is all the register holds.
-const CLASS: u8 = 0xF;

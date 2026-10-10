@@ -237,16 +237,6 @@ impl Device for Page {
             value,
             register.offset()
         );
-        // While the hardware drives the controller, the one register a guest
-        // writes without exiting lives in the backing page: a write that
-        // still reaches this face goes where the hardware reads it, and the
-        // model follows at whichever transition carries the state back.
-        if register == Register::TASK_PRIORITY
-            && crate::avic::activation::active_for(vlapic)
-            && crate::avic::activation::backing_write_task_priority(value).is_ok()
-        {
-            return Commit::Discard;
-        }
         dispatch::acted(vlapic, dispatch::write(vlapic, register, value));
         // Nothing the guest writes here reaches the hardware behind the page.
         // The page a guest sees is this hypervisor's answer, and the real
@@ -356,12 +346,15 @@ const VECTOR_BYTES: usize = Width::Vector.bytes();
 /// What a register answers with, taken from wherever the register lives.
 ///
 /// While the hardware drives the controller, the registers it serves itself
-/// are the backing page's — the task priority the guest set without exiting,
-/// the priority it computes, and the three banks it moves vectors between —
+/// are the backing page's — the processor priority it computes and the three
+/// banks it moves vectors between —
 /// and a read of one of them must not be answered out of a model the hardware
 /// has not been consulting. Everything else is the model's in both worlds: the
 /// hardware completes those writes into the page and exits, and the trap's
 /// bookkeeping carries the value across.
+/// The task priority is already current in the model at each exit, and every
+/// emulated write updates it there and in the backing page. Its read must not
+/// follow a desired acceleration state that the control block has not reached.
 ///
 /// The arbitration priority is deliberately not one of them, although it is a
 /// priority and the hardware would otherwise own it. It is the one register
@@ -374,10 +367,7 @@ const VECTOR_BYTES: usize = Width::Vector.bytes();
 /// rather than to a value invented here: a guest reading its controller is
 /// owed an answer, and the model's is the nearest true one.
 fn register_value(vlapic: &Vlapic, register: Register) -> u32 {
-    let hardware_owned = matches!(
-        register,
-        Register::TASK_PRIORITY | Register::PROCESSOR_PRIORITY
-    ) || register.bank().is_some();
+    let hardware_owned = register == Register::PROCESSOR_PRIORITY || register.bank().is_some();
     if hardware_owned
         && crate::avic::activation::active_for(vlapic)
         && let Ok(value) = crate::avic::activation::backing_read(register)

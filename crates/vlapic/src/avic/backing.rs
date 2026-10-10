@@ -1100,6 +1100,30 @@ mod tests {
     }
 
     #[test]
+    fn carrying_task_priority_preserves_the_subclass_and_a_cr8_write_clears_it() {
+        let page = filled(0);
+        let mut image = ResetImage::new(ID, VERSION);
+        let projection = Projection {
+            task_priority: 0x35,
+            ..Projection::default()
+        };
+        projection.overlay(&mut image);
+        image
+            .publish(Life::Ended, |offset| slot(&page, offset), |_| ())
+            .expect("the complete backing page is available");
+        let taken = Projection::take(|offset| slot(&page, offset)).expect("read the backing page");
+        assert_eq!(taken.task_priority, 0x35);
+        assert_eq!(holds(&page, Register::TASK_PRIORITY.offset()), 0x35);
+
+        // An accelerated CR8=3 writes the full byte as 0x30 in hardware.
+        slot(&page, Register::TASK_PRIORITY.offset())
+            .expect("task priority is in the page")
+            .store(0x30, Ordering::Relaxed);
+        let taken = Projection::take(|offset| slot(&page, offset)).expect("read the backing page");
+        assert_eq!(taken.task_priority, 0x30);
+    }
+
+    #[test]
     fn the_projection_leaves_the_slots_it_does_not_carry_alone() {
         // The version is the reset image's, because nothing in a controller's
         // life moves it. The two computed priorities and the timer's remaining

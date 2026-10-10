@@ -1186,6 +1186,9 @@ fn enable(
         }
         return Err(error);
     }
+    // Preparation succeeded: hardware now owns CR8 writes and forbids their
+    // interception. The enable bits are committed immediately afterward.
+    vcpu.intercept_task_priority(false);
     let control = vcpu.primary_control_mut();
     // The table's extent is published with the enable bits rather than at
     // provisioning: how far the hardware may walk it is the face's answer, and
@@ -2067,7 +2070,7 @@ pub(crate) fn msr_read(
             .load(Ordering::Acquire))
     };
     let value = match register {
-        Register::TASK_PRIORITY | Register::PROCESSOR_PRIORITY => u64::from(word(register)?),
+        Register::PROCESSOR_PRIORITY => u64::from(word(register)?),
         // The one register the wide face reads whole: the page holds it as
         // the older face does, in two halves, and a reader of it is owed the
         // halves as one.
@@ -2104,20 +2107,6 @@ pub(crate) fn msr_write(
 ) -> Result<Written, VlapicError> {
     let page = activation.page(vlapic.index().get())?;
     match register {
-        // The hardware reads the task priority out of the page while it
-        // drives; the model takes it back at whichever entry next consults
-        // it.
-        Register::TASK_PRIORITY => {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "the face refused every bit above the low half before this was asked"
-            )]
-            let narrow = value as u32;
-            activation
-                .word(page, register.offset())?
-                .store(narrow, Ordering::Release);
-            Ok(Written::Nothing)
-        }
         // The interception means the hardware never performed the write, so
         // what is owed is the acknowledgement whole: the in-service bit the
         // page holds and the release of whatever real hardware is holding.
@@ -2616,32 +2605,17 @@ fn sync_into_model(activation: &Activation, vlapic: &Vlapic) -> Result<(), Vlapi
     Ok(())
 }
 
-/// Which of the two copies of the guest's task priority an exit owes the model.
+/// Which authority holds the guest's complete task-priority byte.
 ///
-/// The register is one the guest reaches through two doors, and only one of
-/// them is open at a time. While the hardware drives the controller the guest
-/// writes the backing page with no exit at all, and the whole byte it wrote is
-/// there; otherwise the processor keeps the guest's writes to its task-priority
-/// control register in the control block, four bits of them, and that is the
-/// only place they are.
-///
-/// Never both. The model is consulted between the exit and the next entry — the
-/// park decision asks it whether this processor may sleep — so a task priority
-/// written from one authority and then overwritten from the other is right only
-/// until whichever of the two runs next. Too low, and the processor wakes for a
-/// vector the guest's real priority masks, re-enters, finds the truth restored
-/// and halts again, without bound. Too high, and it sleeps through one the
-/// guest would have taken.
-///
-/// Pure rather than a branch inside the caller, because which authority owns a
-/// register is exactly the kind of thing that has to be readable against the
-/// states it covers.
+/// The backing page owns it while hardware drives the controller. Otherwise
+/// the model owns it and every CR8 write is intercepted. The control block's
+/// four-bit class is only a projection for native reads and interrupt windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TaskPriority {
     /// The backing page's word, which the guest wrote without exiting.
     Backing,
-    /// The control block's class, which is what the processor kept for it.
-    Block,
+    /// The model's byte, which every emulated access updates.
+    Model,
 }
 
 impl TaskPriority {
@@ -2655,7 +2629,7 @@ impl TaskPriority {
         if accelerated {
             Self::Backing
         } else {
-            Self::Block
+            Self::Model
         }
     }
 }
@@ -2667,7 +2641,7 @@ impl TaskPriority {
 /// looking at until this has run.
 ///
 /// Called at the *exit* boundary — [`crate::observe_task_priority`] is where
-/// the choice between this and the control block's copy is made — so the model
+/// the choice to import the backing byte is made — so the model
 /// is right for the whole host-side window rather than only after the next
 /// entry's reconciliation. The park decision falls in that window, and an entry
 /// is precisely what it is deciding whether to make.
@@ -3845,7 +3819,7 @@ mod tests {
         // never written from that field and then overwritten from the backing page
         // at the following entry — with the park decision, which reads the model,
         // falling between the two.
-        assert_eq!(TaskPriority::owner(false), TaskPriority::Block);
+        assert_eq!(TaskPriority::owner(false), TaskPriority::Model);
         assert_eq!(TaskPriority::owner(true), TaskPriority::Backing);
         assert_ne!(TaskPriority::owner(true), TaskPriority::owner(false));
     }

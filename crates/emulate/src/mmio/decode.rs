@@ -75,7 +75,7 @@ pub(crate) fn warm() -> Result<usize, EmulateError> {
     /// decode tables on the way in.
     const SAMPLE: [u8; 5] = [0xF3, 0x0F, 0x7F, 0x1F, 0x90];
 
-    let mut decoder = Decoder::with_ip(64, &SAMPLE, 0, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(64, &SAMPLE, 0, DecoderOptions::AMD);
     let instruction = decoder.decode();
     if decoder.last_error() != DecoderError::None {
         return Err(EmulateError::Undecodable {
@@ -120,7 +120,7 @@ pub(crate) fn instruction(cpu: &impl Cpu, guest: &impl Guest) -> Result<Instruct
 
 /// Decodes only the bytes already supplied, retaining the decoder's complaint.
 fn decoded(bitness: u32, bytes: &[u8], rip: u64) -> Result<Instruction, EmulateError> {
-    let mut decoder = Decoder::with_ip(bitness, bytes, rip, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(bitness, bytes, rip, DecoderOptions::AMD);
     let instruction = decoder.decode();
     if decoder.last_error() != DecoderError::None {
         return Err(EmulateError::Undecodable {

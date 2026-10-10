@@ -80,7 +80,7 @@ use svm::{
     CleanBits, ControlArea, ExitCode, Reason, SaveArea, Segment, Vmcb,
     avic::{AVIC_DOORBELL, AvicPhysicalTable},
     control::NestedPagingControl,
-    intercept::{Intercepts1, Intercepts2, Intercepts2Flags, TlbControl},
+    intercept::{InterceptBitmap, Intercepts1, Intercepts2, Intercepts2Flags, TlbControl},
     msr::{EFER, IA32_PAT, IA32_TSC, IA32_TSC_ADJUST, SVM_KEY, TSC_RATIO, VM_CR, VM_HSAVE_PA},
     permissions::{MSRPM_BYTES, msrpm_position},
 };
@@ -610,15 +610,32 @@ impl Vcpu {
     /// guest instruction and cannot be resumed from: a block armed and then
     /// refused ends its guest, where one refused here is one whose interrupts
     /// the host goes on delivering in software.
+    ///
+    /// Successful arming removes the software-owned CR8-write intercept. Check
+    /// that planned state without weakening validation of the block actually
+    /// entered or removing the live intercept before preparation succeeds.
     #[must_use]
     pub fn avic_refusal(&self, x2avic: bool, max_index: u16) -> Option<Invalid> {
+        let mut planned = *self.primary_control();
+        intercept_task_priority(&mut planned, false);
         invalid::arming(
-            self.primary_control(),
+            &planned,
             x2avic,
             max_index,
             processor::physical_address_bits(),
             AvicLimits::of(self.host.svm().features),
         )
+    }
+
+    /// Selects interception of primary CR8 writes.
+    ///
+    /// Software delivery must observe every write, including one that keeps
+    /// the priority class but clears the subclass. Hardware delivery performs
+    /// that update in the backing page and forbids this intercept.
+    pub fn intercept_task_priority(&mut self, intercepted: bool) {
+        if intercept_task_priority(self.primary_control_mut(), intercepted) {
+            self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+        }
     }
 
     /// Marks the groups of the selected control block that have just been
@@ -1084,6 +1101,21 @@ impl Vcpu {
     }
 }
 
+/// Edits only the CR8-write intercept, returning whether it changed.
+fn intercept_task_priority(control: &mut ControlArea, intercepted: bool) -> bool {
+    let before = control.intercept_bitmap();
+    let after = if intercepted {
+        before.with(CR8_WRITE)
+    } else {
+        before.difference(InterceptBitmap::EMPTY.with(CR8_WRITE))
+    };
+    if before == after {
+        return false;
+    }
+    control.set_intercept_bitmap(after);
+    true
+}
+
 /// Which side of a guest transition [`Vcpu::run`] is invoking its callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPhase {
@@ -1404,6 +1436,9 @@ const fn flush_command(features: SvmFeatures) -> TlbControl {
 /// know about — it is bits that were never part of the number.
 const NUMBER: u8 = 0xF;
 
+/// The task-priority register, whose software writes must reach the model.
+const CR8_WRITE: ExitCode = ExitCode::write_control_register(8);
+
 /// The `CPUID` leaf whose accumulator result is the processor's signature,
 /// which is what reset leaves in the data register.
 const FEATURE_LEAF: u32 = 1;
@@ -1444,13 +1479,21 @@ mod tests {
     //! guest reaches without the hypervisor hearing — so both directions are
     //! asserted here rather than trusted.
 
+    use processor::SvmFeatures;
     use svm::{
-        CleanBits,
-        intercept::TlbControl,
+        CleanBits, ControlArea, ExitCode,
+        avic::AvicPhysicalTable,
+        control::NestedPagingControl,
+        intercept::{InterceptBitmap, TlbControl},
         permissions::{MSRPM_BYTES, msrpm_position},
     };
+    use x86_64::PhysAddr;
 
-    use super::{AuxiliarySlot, BlockId, Entries, Entry, MsrPassthrough, intercept, passthrough};
+    use super::{
+        AuxiliarySlot, BlockId, CR8_WRITE, Entries, Entry, MsrPassthrough, intercept,
+        intercept_task_priority, passthrough,
+    };
+    use crate::invalid::{self, AvicField, AvicLimits, Invalid};
 
     /// A register the map covers, and one every test here uses.
     const REGISTER: u32 = 0x808;
@@ -1462,6 +1505,51 @@ mod tests {
             map[permission.read.byte] & permission.read.mask() != 0,
             map[permission.write.byte] & permission.write.mask() != 0,
         )
+    }
+
+    #[test]
+    fn task_priority_interception_changes_only_its_write_bit() {
+        let other = InterceptBitmap::EMPTY
+            .with(ExitCode::read_control_register(8))
+            .with(ExitCode::write_control_register(3))
+            .with(ExitCode::write_debug_register(7))
+            .with(ExitCode::CPUID)
+            .with(ExitCode::VMRUN);
+        let mut control = ControlArea::zeroed();
+        control.set_intercept_bitmap(other);
+        assert!(intercept_task_priority(&mut control, true));
+        assert_eq!(control.intercept_bitmap(), other.with(CR8_WRITE));
+        assert!(!intercept_task_priority(&mut control, true));
+        assert!(intercept_task_priority(&mut control, false));
+        assert_eq!(control.intercept_bitmap(), other);
+        assert!(!intercept_task_priority(&mut control, false));
+    }
+
+    #[test]
+    fn planned_hardware_delivery_still_checks_every_other_arming_rule() {
+        let mut control = ControlArea::zeroed();
+        control.nested_paging = NestedPagingControl::new().with_enabled(true);
+        control.avic_apic_bar = 0xFEE0_0000;
+        control.avic_backing_page = 0x1000;
+        control.avic_logical_table = 0x2000;
+        control.avic_physical_table = AvicPhysicalTable::new().with_address(PhysAddr::new(0x3000));
+        let limits = AvicLimits::of(SvmFeatures::AVIC);
+        intercept_task_priority(&mut control, true);
+        assert_eq!(
+            invalid::arming(&control, false, 0, 48, limits),
+            Some(Invalid::AvicCr8Intercepted)
+        );
+        let mut planned = control;
+        intercept_task_priority(&mut planned, false);
+        assert_eq!(invalid::arming(&planned, false, 0, 48, limits), None);
+        assert!(control.intercept_bitmap().intercepts(CR8_WRITE));
+        planned.avic_backing_page = 0;
+        assert_eq!(
+            invalid::arming(&planned, false, 0, 48, limits),
+            Some(Invalid::AvicPointerZero {
+                field: AvicField::BackingPage,
+            })
+        );
     }
 
     #[test]

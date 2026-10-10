@@ -111,6 +111,12 @@ pub(crate) fn write(vlapic: &Vlapic, register: Register, value: u32) -> Written 
     match register {
         Register::TASK_PRIORITY => {
             vlapic.set_task_priority(value);
+            // An exit imported any native AVIC write before reaching here.
+            // Keep both copies current even while a requested transition has
+            // not reached the control block. An inactive or absent backing
+            // page is not authoritative and is rebuilt before activation.
+            let _ =
+                activation::backing_write_task_priority(u32::from(vlapic.task_priority().get()));
             Written::Nothing
         }
         Register::LOGICAL_DESTINATION => {

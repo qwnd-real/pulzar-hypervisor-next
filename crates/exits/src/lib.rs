@@ -23,6 +23,8 @@
 //!   the processor intercepts whatever that map says. Those reach the machine's
 //!   own register, and one the machine does not have is a fault the guest
 //!   takes.
+//! - Writes of CR8 while interrupt delivery is in software, which update the
+//!   controller's whole task-priority byte and the control block's class.
 //! - The two exits a hardware-driven interrupt controller raises: an
 //!   inter-processor delivery the hardware could not finish, completed by the
 //!   rule its failure names, and a register access it does not implement,
@@ -79,6 +81,7 @@ mod instruction;
 mod msr;
 pub mod mtrr;
 mod npf;
+mod task_priority;
 
 use core::convert::Infallible;
 
@@ -325,11 +328,9 @@ impl Exits {
     /// change to that memory made anywhere on the machine waits for this
     /// processor to leave. An event whose delivery this exit interrupted
     /// has to be taken back before anything can overwrite the injection
-    /// field; the guest's task priority has to be taken out of whichever
-    /// authority owned it before anything consults it, because the guest
-    /// moves that register without exiting either way — through the control
-    /// block where interrupt masking is virtualized, and through the
-    /// backing page while the hardware drives its controller; and both have
+    /// field; the guest's task priority has to be taken out of the backing
+    /// page before anything consults it while hardware drives the controller,
+    /// because the guest moves it there without exiting; and both have
     /// to happen before the exit is answered, because answering one can
     /// send this processor an interrupt.
     ///
@@ -352,10 +353,7 @@ impl Exits {
         // authority owned the guest's task priority for the run that has just
         // ended is whatever the processor was entered with, and the controller
         // answers what the next entry will try to arrange.
-        vlapic::observe_task_priority(
-            vlapic::avic_accelerated(vcpu),
-            vcpu.primary_control().interrupt_control.virtual_tpr(),
-        );
+        vlapic::observe_task_priority(vlapic::avic_accelerated(vcpu));
         // This processor is out of the guest and consults its controller below
         // before going back in, so nothing needs to interrupt it to make it
         // look.
@@ -393,9 +391,11 @@ impl Exits {
             firmware.retire(vcpu, self.partition);
         }
         let flow = match code {
-            ExitCode::CPUID | ExitCode::MSR | ExitCode::VMMCALL | ExitCode::HLT => {
-                self.instruction(vcpu, code)
-            }
+            ExitCode::CPUID
+            | ExitCode::MSR
+            | ExitCode::VMMCALL
+            | ExitCode::HLT
+            | task_priority::WRITE => self.instruction(vcpu, code),
             ExitCode::NPF => npf::exit(
                 vcpu,
                 self.partition,
@@ -511,6 +511,14 @@ impl Exits {
                 }
             }
             ExitCode::HLT => self.halted(vcpu, completed),
+            task_priority::WRITE => task_priority::exit(
+                vcpu,
+                self.partition,
+                None,
+                true,
+                &mut self.interrupts,
+                completed,
+            ),
             _ => Flow::Leave,
         }
     }
@@ -599,6 +607,7 @@ impl Exits {
         // left unarmed, and everything below has to serve the entry that is
         // actually going to happen.
         let driving = Driving::of(vlapic::avic_accelerated(vcpu));
+        vcpu.intercept_task_priority(driving.intercepts_task_priority());
         if driving.hands_over() {
             // Everything the model is still holding that the hardware can
             // deliver goes into the backing page, so that the hardware both
@@ -611,12 +620,9 @@ impl Exits {
                 );
             }
         }
-        if driving.mirrors_task_priority() {
-            // Before anything below reads the controller, because the interrupt
-            // window one of them arms is judged by the processor against exactly
-            // this field.
-            Self::mirror_task_priority(vcpu);
-        }
+        // CR8 reads use V_TPR with either delivery mode. A nested guest may
+        // have updated the shared controller while the primary block was idle.
+        Self::mirror_task_priority(vcpu);
         // A non-maskable interrupt another processor sent this one is held by
         // the controller, because the processor that sent it could not reach
         // what this exit loop owns.
@@ -857,25 +863,18 @@ impl Exits {
     /// control block's copy, which the processor answers a guest's `CR8` access
     /// from and compares an armed interrupt window against, and the emulated
     /// register the guest writes through the page or a model-specific register.
-    /// [`Exits::exit`] reads the first into the second on the way out, where
-    /// the block is the authority for it; this writes the second back into
-    /// the first on the way in, so that a guest which lowered its priority
-    /// through the register file finds its own `CR8` answering the same
-    /// number and its pending interrupts judged against it.
+    /// Every CR8 write is intercepted while software delivers, so the model
+    /// owns the complete byte. This mirrors its class before entry, giving
+    /// native CR8 reads and interrupt windows the same priority as the model.
     ///
-    /// Done on every entry the software delivers for, rather than only after an
-    /// exit, which is what covers the two entries that follow no exit at all:
-    /// the first one, where the copy still reads zero and the emulated
-    /// register holds what firmware left, and the one after a startup
-    /// message, where the emulated register has just been reset and the
-    /// copy has not.
+    /// Hardware delivery takes the class from its backing page, because AVIC
+    /// also returns CR8 reads from `V_TPR`. The primary block may be stale
+    /// after a shared-controller CR8 write by a nested guest updated only
+    /// its own selected block. The actual primary delivery mode chooses the
+    /// authority.
     ///
-    /// Not done at all where the hardware drives the controller. The guest
-    /// writes its task priority into the backing page there and the
-    /// processor judges nothing against this field — the interrupt window
-    /// it is compared with is one the acceleration ignores — so the model
-    /// is given the page's byte at the exit instead, and the block's copy
-    /// is left as the last software-driven entry wrote it.
+    /// Every primary entry mirrors it, including first entry, reset and return
+    /// from a nested guest. An unchanged class leaves the clean group alone.
     ///
     /// Only the class is held in the control block, which is the upper nibble
     /// of the emulated byte — and [`vlapic::Priority::class`] is where that
@@ -883,7 +882,7 @@ impl Exits {
     /// the class the interrupt window is armed with and the two have to be the
     /// same nibble of the same rule.
     fn mirror_task_priority(vcpu: &mut Vcpu) {
-        let Ok(priority) = vlapic::task_priority() else {
+        let Ok(priority) = vlapic::held_task_priority(vlapic::avic_accelerated(vcpu)) else {
             return;
         };
         let class = priority.class();
@@ -969,10 +968,8 @@ impl Driving {
         matches!(self, Self::Hardware)
     }
 
-    /// Whether the control block's own task-priority field is written from the
-    /// emulated register, it being what the processor answers a `CR8` access
-    /// from and compares an armed interrupt window against.
-    const fn mirrors_task_priority(self) -> bool {
+    /// Whether CR8 writes must exit to update the model's complete byte.
+    const fn intercepts_task_priority(self) -> bool {
         matches!(self, Self::Software)
     }
 
@@ -1036,14 +1033,14 @@ mod tests {
         let hardware = Driving::of(true);
         assert_eq!(hardware, Driving::Hardware);
         assert!(hardware.hands_over());
-        assert!(!hardware.mirrors_task_priority());
+        assert!(!hardware.intercepts_task_priority());
         assert!(!hardware.arms_a_window());
         assert!(hardware.publishes_running());
 
         let software = Driving::of(false);
         assert_eq!(software, Driving::Software);
         assert!(!software.hands_over());
-        assert!(software.mirrors_task_priority());
+        assert!(software.intercepts_task_priority());
         assert!(software.arms_a_window());
         assert!(!software.publishes_running());
     }
@@ -1058,8 +1055,8 @@ mod tests {
         let (hardware, software) = (Driving::Hardware, Driving::Software);
         assert_ne!(hardware.hands_over(), software.hands_over());
         assert_ne!(
-            hardware.mirrors_task_priority(),
-            software.mirrors_task_priority()
+            hardware.intercepts_task_priority(),
+            software.intercepts_task_priority()
         );
         assert_ne!(hardware.arms_a_window(), software.arms_a_window());
         assert_ne!(hardware.publishes_running(), software.publishes_running());

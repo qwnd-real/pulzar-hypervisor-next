@@ -356,6 +356,11 @@ pub(crate) fn write(
 /// resolved here, so the authority this access was authorised under and the
 /// page it lands in cannot be two answers.
 fn avic_value(vlapic: &Vlapic, register: Register) -> Option<u64> {
+    // The model has the exit's TPR byte even when the desired acceleration
+    // differs from the control block. Both faces read that same byte.
+    if register == Register::TASK_PRIORITY {
+        return None;
+    }
     let activation = crate::avic::activation::driving(vlapic)?;
     match crate::avic::activation::msr_read(activation, vlapic, register) {
         Ok(value) => value,
@@ -372,6 +377,11 @@ fn avic_value(vlapic: &Vlapic, register: Register) -> Option<u64> {
 /// `None` leaves the write to the model's path, for the same two reasons as
 /// [`avic_value`], and resolves the authority once for the same reason.
 fn avic_write(vlapic: &Vlapic, register: Register, value: u64) -> Option<Written> {
+    // The common write updates both TPR copies regardless of a pending
+    // acceleration transition. Reserved bits were checked before this call.
+    if register == Register::TASK_PRIORITY {
+        return None;
+    }
     let activation = crate::avic::activation::driving(vlapic)?;
     match crate::avic::activation::msr_write(activation, vlapic, register, value) {
         Ok(written) => Some(written),

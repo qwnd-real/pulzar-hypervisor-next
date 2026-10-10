@@ -145,17 +145,6 @@ pub(crate) const fn legal(vector: Vector) -> bool {
 /// branch here. Nothing delivered depends on the choice in any case:
 /// [`deliverable`] compares classes only, and the subclass exists so that a
 /// guest's read of the register returns a defined value.
-///
-/// # The subclass is arithmetically right and currently unobservable
-///
-/// The branch that keeps it cannot be reached through a guest. The exit path
-/// stores the control block's four-bit task-priority class over the emulated
-/// register as the first thing every exit does, and a guest's read of any of
-/// these three registers is itself an exit — so the byte this is asked about
-/// always has a zero subclass, and the byte it answers with always has one too.
-/// The arithmetic is kept faithful rather than simplified to match, because
-/// what makes the subclass unobservable is a decision one crate away
-/// ([`crate::observe_task_priority`]) and not anything the architecture says.
 pub(crate) fn processor_priority(task: Priority, in_service: Option<Vector>) -> Priority {
     let serviced = in_service.map_or(Priority::NONE, Priority::of);
     if task.class() >= serviced.class() {
@@ -178,8 +167,7 @@ pub(crate) fn processor_priority(task: Priority, in_service: Option<Vector>) -> 
 /// empty. The class is the greatest of the three priorities; the subclass is
 /// the task priority's when the task priority is what won — including when it
 /// merely ties, which is why the comparison is on classes and the result keeps
-/// the whole byte — and zero otherwise. As with [`processor_priority`], that
-/// subclass is arithmetically right and unobservable through a guest.
+/// the whole byte — and zero otherwise.
 ///
 /// Intel's P6 processors defined the same register differently, combining the
 /// task and in-service classes with a bitwise AND rather than taking a maximum;
