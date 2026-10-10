@@ -1,9 +1,10 @@
 //! A sorted, non-overlapping set of guest physical ranges.
 //!
-//! One structure serves all three sets the map keeps — the regions something
+//! One structure serves all four sets the map keeps — the regions something
 //! other than the hardware answers for, the pages the guest may write that
-//! nothing reads back, and the pages of the hypervisor's own memory it is shown
-//! — because the questions asked of all three are the same two: *which range
+//! nothing reads back, the pages backed by frames the hypervisor shares with
+//! the guest, and the pages of the hypervisor's own memory it is shown —
+//! because the questions asked of all four are the same two: *which range
 //! covers this address*, and *how far from this address is the nearest edge of
 //! any of them*.
 //!
