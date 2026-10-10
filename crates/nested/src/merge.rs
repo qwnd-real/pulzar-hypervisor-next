@@ -93,8 +93,21 @@ pub struct Context {
     /// Whether the return-address predictor is emptied on the way in, so that
     /// nothing the guest left in it steers its guest's returns.
     pub clear_rap: bool,
+    /// Whose the guest's guest's waits are.
+    pub waits: Waits,
     /// What the processor keeps for the guest's guest out of its block.
     pub virtualized: Virtualized,
+}
+
+/// Whose the waits of a guest's guest are — `MWAIT` and `MWAITX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waits {
+    /// The guest's guest's own: they run as the guest asked, intercepted only
+    /// where it asked to be told of them.
+    Native,
+    /// Intercepted whatever the guest asked, because this hypervisor has a
+    /// use for the time spent in them.
+    Intercepted,
 }
 
 /// What building a guest's guest's block produced besides the block.
@@ -242,6 +255,7 @@ fn intercepts(
         Inputs::VGIF_VIRTUALIZED,
         context.virtualized.contains(Virtualized::GIF),
     );
+    inputs.set(Inputs::WAITS, context.waits == Waits::Intercepted);
     let composed = route::compose(control.intercept_bitmap(), inputs);
     if vmcb02.intercept_bitmap() != composed.intercepts {
         vmcb02.set_intercept_bitmap(composed.intercepts);
@@ -441,7 +455,7 @@ mod tests {
         registers::{control::Cr0Flags, rflags::RFlags},
     };
 
-    use super::{Context, Merged, REGISTERS, merge, registers};
+    use super::{Context, Merged, REGISTERS, Waits, merge, registers};
     use crate::{
         events::Virtualized,
         route::{ACCEPTED, L0_REQUIRED},
@@ -463,6 +477,7 @@ mod tests {
         tlbsync: false,
         pause_filter: SvmFeatures::PAUSE_FILTER.union(SvmFeatures::PAUSE_FILTER_THRESHOLD),
         clear_rap: true,
+        waits: Waits::Native,
         virtualized: Virtualized::empty(),
     };
 
@@ -505,6 +520,26 @@ mod tests {
         vmcb.save.cpl = 3;
         vmcb.save.rip = 0x1000;
         vmcb
+    }
+
+    #[test]
+    fn waits_are_intercepted_while_this_hypervisor_wants_them_and_not_after() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        let intercepted = Context {
+            waits: Waits::Intercepted,
+            ..CONTEXT
+        };
+        let merged = build(&mut vmcb02, &mut from, &intercepted);
+        for code in [ExitCode::MWAIT, ExitCode::MWAIT_ARMED] {
+            assert!(vmcb02.control.intercept_bitmap().intercepts(code));
+            assert!(!merged.route.reflects(code), "the guest did not ask for it");
+        }
+        let merged = merge(&mut vmcb02, &from.control, &CONTEXT);
+        assert!(merged.soiled.contains(CleanBits::INTERCEPTS));
+        for code in [ExitCode::MWAIT, ExitCode::MWAIT_ARMED] {
+            assert!(!vmcb02.control.intercept_bitmap().intercepts(code));
+        }
     }
 
     #[test]
@@ -773,6 +808,7 @@ mod tests {
         let mut vmcb02 = Vmcb::zeroed();
         let context = Context {
             clear_rap: false,
+            waits: Waits::Native,
             ..CONTEXT
         };
         build(&mut vmcb02, &mut from, &context);

@@ -162,6 +162,18 @@ fn perform(
                 Flow::Resume
             },
         ),
+        // Completed as a wake nothing caused, which the architecture allows of
+        // every wait and every waiting loop is written for.
+        Answer::Wait => completed(
+            vcpu,
+            partition,
+            running,
+            raised,
+            |vcpu, raised, completed| {
+                completed.apply(vcpu, raised);
+                Flow::Resume
+            },
+        ),
         Answer::Shutdown => {
             trace!("exits: the guest's guest shut down, and with it the guest's processor");
             guest.pending.shut_down();
