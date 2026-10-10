@@ -1,10 +1,12 @@
 //! Reads what the pulzar hypervisor underneath holds for its guest's own
-//! guests, and the machine's own numbers, and prints both.
+//! guests, the machine's own numbers, and what its own TPM is doing, and
+//! prints all three.
 //!
 //! There is no driver and no privileged step: the hypervisor answers the
 //! hypercall at any privilege level and at either level of guest, so this is
-//! an ordinary process in the guest or in one of the guest's own guests. Both
-//! answers are of the processor the calls are made on.
+//! an ordinary process in the guest or in one of the guest's own guests. The
+//! first two answers are of the processor the calls are made on; the TPM's is
+//! the machine's.
 //!
 //! # What it needs to be run under
 //!
@@ -15,20 +17,22 @@
 //!
 //! # Exit status
 //!
-//! Both calls are made and whatever was answered is printed. The status is
+//! Every call is made and whatever was answered is printed. The status is
 //! that of the first call that produced nothing to print: refused, answered
 //! by something that is not this interface, served without a dump in the
 //! buffer, or answered with a dump from another version.
+
+mod vtpm;
 
 use std::process::ExitCode;
 
 use hypercall::{
     Answer, ClockSource, Dump, DumpHeader, GuestFlags, MachineDump, MachinePresent, Mismatch,
     NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest, NestedPresent, NestedSlot,
-    SlotFlags, Status, TimeFlags, UNKNOWN,
+    SlotFlags, Status, TimeFlags, UNKNOWN, VtpmDump,
 };
 
-/// Asks for both dumps, and prints them or says why there is none.
+/// Asks for every dump, and prints them or says why there is none.
 fn main() -> ExitCode {
     // Boxed rather than held on the stack, as every buffer the host is about
     // to write is: each is a few kilobytes.
@@ -42,7 +46,9 @@ fn main() -> ExitCode {
         &*machine,
     )
     .map(|()| report_machine(&machine));
-    match nested.and(machine) {
+    let mut tpm = Box::new(VtpmDump::zeroed());
+    let tpm = call("vtpm dump", hypercall::vtpm_dump(&mut tpm), &*tpm).map(|()| vtpm::report(&tpm));
+    match nested.and(machine).and(tpm) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => ExitCode::from(code),
     }
