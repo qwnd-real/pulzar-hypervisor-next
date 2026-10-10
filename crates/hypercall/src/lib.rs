@@ -50,6 +50,7 @@ mod dump;
 mod issue;
 mod machine;
 mod nested;
+mod vtpm;
 
 use core::{
     fmt::{self, Display, Formatter},
@@ -63,7 +64,7 @@ pub use crate::{
         RealFlags, SOURCES, SourceState, Startup, TimerMode,
     },
     dump::{Dump, DumpHeader, UNKNOWN},
-    issue::{Answer, apic_dump, issue, machine_dump, nested_dump},
+    issue::{Answer, apic_dump, issue, machine_dump, nested_dump, vtpm_dump},
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, NestedExits,
         SPARSE_CODES, SparseCount, Time, TimeFlags,
@@ -71,6 +72,11 @@ pub use crate::{
     nested::{
         GuestFlags, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest,
         NestedPresent, NestedSlot, SlotFlags,
+    },
+    vtpm::{
+        ERROR_BYTES, EnclaveFlags, Generation, InterfaceFlags, Outcome, SLICE_ENDINGS, SLICE_KINDS,
+        Stage, VtpmCommands, VtpmDump, VtpmEnclave, VtpmInterface, VtpmPresent, VtpmSchedule,
+        VtpmTakeover,
     },
 };
 
@@ -142,6 +148,13 @@ impl Command {
     /// processor.
     pub const MACHINE_DUMP: Self = Self(3);
 
+    /// The TPM of the hypervisor's own, written into the caller's buffer.
+    ///
+    /// What became of taking the machine's TPM over, the TPM's own guest, the
+    /// interface the guest drives it through, what the guest's commands came
+    /// to, and how the TPM was given time.
+    pub const VTPM_DUMP: Self = Self(4);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -150,6 +163,7 @@ impl Command {
             code if code == Self::APIC_DUMP.0 => Some(Self::APIC_DUMP),
             code if code == Self::NESTED_DUMP.0 => Some(Self::NESTED_DUMP),
             code if code == Self::MACHINE_DUMP.0 => Some(Self::MACHINE_DUMP),
+            code if code == Self::VTPM_DUMP.0 => Some(Self::VTPM_DUMP),
             _ => None,
         }
     }
@@ -173,6 +187,7 @@ impl Command {
             Self::APIC_DUMP => size_of::<ApicDump>() as u64,
             Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
             Self::MACHINE_DUMP => size_of::<MachineDump>() as u64,
+            Self::VTPM_DUMP => size_of::<VtpmDump>() as u64,
             // Every command this interface defines is answered above; a value
             // that reached here would be one `from_code` had accepted and this
             // had not, which is a mistake in this crate rather than in a caller.
@@ -421,7 +436,7 @@ mod tests {
     use super::{
         ALIGNMENT, Arguments, Command, Decoded, Request, SELECTOR, Status, VERSION, claims, decode,
     };
-    use crate::{ApicDump, MachineDump, NestedDump};
+    use crate::{ApicDump, MachineDump, NestedDump, VtpmDump};
 
     /// A command word with the parts of it this suite varies spelled out, so
     /// that a test naming a wrong version or a wrong code is not building one
@@ -436,6 +451,7 @@ mod tests {
             (Command::APIC_DUMP, size_of::<ApicDump>()),
             (Command::NESTED_DUMP, size_of::<NestedDump>()),
             (Command::MACHINE_DUMP, size_of::<MachineDump>()),
+            (Command::VTPM_DUMP, size_of::<VtpmDump>()),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -501,7 +517,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::MACHINE_DUMP.code() + 1, u16::MAX] {
+        for code in [0, Command::VTPM_DUMP.code() + 1, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), 0x1_0000, u64::MAX),
                 Decoded::Refused(Status::UnknownCommand),
