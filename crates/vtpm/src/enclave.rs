@@ -50,6 +50,7 @@ use vcpu::{
     Flow, RunPhase, Service, Vcpu,
     xstate::{self, Area, Mask},
 };
+use x86_64::PhysAddr;
 
 use crate::{Memory, VtpmError, block, mailbox::Mailbox};
 
@@ -60,6 +61,9 @@ pub struct Enclave {
     running: Mutex<Running>,
     /// The mailbox the guest is talked to through.
     mailbox: Mailbox,
+    /// The guest's memory, whose window is described once the interface it
+    /// shows is presented.
+    memory: Mutex<Memory>,
     /// Whether the guest has failed, which is for good.
     ///
     /// Written only by the processor running the guest, so the lock orders
@@ -146,8 +150,22 @@ impl Enclave {
                 own,
             }),
             mailbox: Mailbox::at(window, memory.mailbox())?,
+            memory: Mutex::new(memory),
             failed: AtomicBool::new(false),
         })
+    }
+
+    /// Gives the guest the pages of the interface it answers commands
+    /// through, `pages` in the order of its window.
+    ///
+    /// Once, while the guest has no work: nothing runs it then, and it reaches
+    /// nothing of the window before its first command.
+    ///
+    /// # Errors
+    ///
+    /// As [`Memory::window`].
+    pub fn reveal(&self, frames: &mut Frames, pages: &[PhysAddr]) -> Result<(), VtpmError> {
+        self.memory.lock().window(frames, pages)
     }
 
     /// Whether the guest has failed and is not run again.

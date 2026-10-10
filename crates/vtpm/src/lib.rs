@@ -111,6 +111,13 @@ pub enum VtpmError {
         /// The TPM's response code for it.
         code: u32,
     },
+    /// The interface spans more pages than the window the guest reaches it
+    /// through.
+    #[error("{pages} pages do not fit the TPM's window")]
+    WindowFull {
+        /// How many pages there are.
+        pages: usize,
+    },
     /// A request's input does not fit the mailbox.
     #[error("a request's input of {bytes} bytes does not fit the mailbox")]
     TooLarge {
