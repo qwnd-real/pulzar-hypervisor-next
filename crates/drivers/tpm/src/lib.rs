@@ -32,7 +32,7 @@ extern crate alloc;
 mod command;
 mod crb;
 mod measurements;
-mod regs;
+pub mod regs;
 mod selection;
 
 use acpi::{AcpiError, StartMethod, Tpm2};
