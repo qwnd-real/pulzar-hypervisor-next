@@ -20,6 +20,9 @@
 //! read firmware's memory directly, and it matters more now: the mapping is
 //! uACPI's, and uACPI is entitled to take it down the moment the last reference
 //! goes.
+//!
+//! A held table is written in one place only, [`Held::rewrite`], which changes
+//! what firmware said in a field and keeps the table's checksum whole.
 
 use core::{ffi::c_char, slice};
 
@@ -104,6 +107,47 @@ impl Held {
         Ok(self.view(length))
     }
 
+    /// Writes `bytes` over the table's own from `offset`, and changes its
+    /// checksum so that every byte of it still sums to zero.
+    ///
+    /// The table is firmware's memory, which whatever boots after the
+    /// hypervisor reads: what it reads from then on is what is written here.
+    ///
+    /// # Errors
+    ///
+    /// [`AcpiError::Truncated`] if the bytes do not lie inside the table, or
+    /// cover its checksum, which leaves the table as it was.
+    ///
+    /// # Safety
+    ///
+    /// The mapping uACPI holds the table through is writable, and nothing else
+    /// reads or writes the table while this runs.
+    pub unsafe fn rewrite(&self, offset: usize, bytes: &[u8]) -> Result<(), AcpiError> {
+        let fields = self.fields()?;
+        let old = fields.nested(offset, bytes.len())?;
+        if (offset..offset + bytes.len()).contains(&sdt::CHECKSUM) {
+            return Err(AcpiError::Truncated {
+                at: self.address(),
+                len: fields.size(),
+                offset: sdt::CHECKSUM,
+                wanted: 1,
+            });
+        }
+        // Read whole before anything is written, so that no borrow of the
+        // table is alive while it changes.
+        let checksum = checksummed(fields.u8(sdt::CHECKSUM)?, old.bytes(), bytes);
+        let base = self.pointer().cast_mut();
+        for (at, byte) in (offset..).zip(bytes) {
+            // SAFETY: `nested` checked the bytes lie inside the table's declared
+            // length, which uACPI maps whole; the caller guarantees the mapping
+            // is writable and that nothing else is reading or writing the table.
+            unsafe { base.add(at).write_volatile(*byte) };
+        }
+        // SAFETY: as above, for the checksum, which is inside the header.
+        unsafe { base.add(sdt::CHECKSUM).write_volatile(checksum) };
+        Ok(())
+    }
+
     /// Which position uACPI keeps the table at.
     pub const fn index(&self) -> usize {
         self.table.index
@@ -122,8 +166,10 @@ impl Held {
         // the returned borrow lives. `length` is either a header's worth, which
         // uACPI has already established is present, or the declared length read
         // out of that header. The bytes are ones firmware wrote, so each is a
-        // valid `u8` and `u8` needs no alignment, and nothing in this crate ever
-        // forms a mutable path to a table.
+        // valid `u8` and `u8` needs no alignment, and the one path in this crate
+        // that writes a table, `rewrite`, does so only once every borrow of it
+        // that it took has ended, under a caller that guarantees nothing else
+        // reads the table meanwhile.
         let bytes = unsafe { slice::from_raw_parts(self.pointer(), length) };
         Fields::new(self.address(), bytes)
     }
@@ -176,6 +222,13 @@ impl Drop for Held {
     }
 }
 
+/// The checksum of a table whose checksum was `checksum` once `old`, bytes of
+/// it, read `new`: every byte of the table still sums to zero.
+fn checksummed(checksum: u8, old: &[u8], new: &[u8]) -> u8 {
+    let sum = |bytes: &[u8]| bytes.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte));
+    checksum.wrapping_add(sum(old)).wrapping_sub(sum(new))
+}
+
 /// How many tables uACPI is keeping.
 ///
 /// The positions are `0..count`, and a position uACPI has nothing at is
@@ -185,4 +238,44 @@ pub fn count() -> usize {
     // SAFETY: a read of one field of uACPI's context, valid from the moment the
     // table subsystem is up and answering zero before that.
     unsafe { raw::uacpi_table_count() }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The checksum a rewrite leaves, against a table summed whole.
+
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::checksummed;
+
+    /// What every byte of `table` sums to.
+    fn sum(table: &[u8]) -> u8 {
+        table.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte))
+    }
+
+    #[test]
+    fn a_rewritten_table_still_sums_to_zero() {
+        let mut table: Vec<u8> = (0..76_u8).map(|byte| byte.wrapping_mul(37)).collect();
+        table[9] = 0;
+        table[9] = 0_u8.wrapping_sub(sum(&table));
+        assert_eq!(sum(&table), 0);
+
+        let new = 7_u32.to_le_bytes();
+        let checksum = checksummed(table[9], &table[48..52], &new);
+        table[48..52].copy_from_slice(&new);
+        table[9] = checksum;
+        assert_eq!(
+            sum(&table),
+            0,
+            "the start method changed and the table still sums to zero"
+        );
+    }
+
+    #[test]
+    fn writing_what_was_there_changes_nothing() {
+        assert_eq!(checksummed(0x5A, &[2, 0, 0, 0], &[2, 0, 0, 0]), 0x5A);
+        assert_eq!(checksummed(0x5A, &[2, 0, 0, 0], &[7, 0, 0, 0]), 0x55);
+    }
 }

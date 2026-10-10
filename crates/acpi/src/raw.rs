@@ -45,6 +45,11 @@ impl<'a> Fields<'a> {
         self.bytes.len()
     }
 
+    /// The bytes themselves.
+    pub const fn bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
     /// The byte at `at`.
     ///
     /// # Errors

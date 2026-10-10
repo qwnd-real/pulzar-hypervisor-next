@@ -24,6 +24,9 @@ pub const LENGTH: usize = 4;
 /// Offset of the table's revision.
 pub const REVISION: usize = 8;
 
+/// Offset of the byte that makes every byte of the table sum to zero.
+pub const CHECKSUM: usize = 9;
+
 /// The four characters that name an ACPI table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Signature([u8; 4]);
