@@ -271,6 +271,35 @@ mod tests {
     }
 
     #[test]
+    fn malformed_event_injection_is_refused_before_entry() {
+        let mut vmcb = valid();
+        let nmi = svm::Event::nmi();
+        let invalid_events = [
+            (
+                nmi.with_kind(svm::EventKind::Reserved),
+                Invalid::EventKindReserved,
+            ),
+            (
+                nmi.with_kind(svm::EventKind::Exception),
+                Invalid::EventNotAnException {
+                    vector: nmi.vector().number(),
+                },
+            ),
+        ];
+        for (event, invalid) in invalid_events {
+            vmcb.control.event_injection = event;
+            for registers in [false, true] {
+                assert_eq!(
+                    judged(&vmcb, true, SvmFeatures::empty(), registers),
+                    Err(Refusal::Invalid(invalid))
+                );
+            }
+        }
+        vmcb.control.event_injection = nmi;
+        assert_eq!(verdict(&vmcb), Ok(()));
+    }
+
+    #[test]
     fn encryption_is_refused_rather_than_ignored() {
         let mut vmcb = valid();
         vmcb.control.nested_paging = NestedPagingControl::new().with_encrypted_memory(true);

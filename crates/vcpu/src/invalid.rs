@@ -698,7 +698,9 @@ fn injection(control: &ControlArea, sixty_four: bool) -> Option<Invalid> {
     }
     match event.kind() {
         EventKind::Reserved => Some(Invalid::EventKindReserved),
-        EventKind::Exception if !event.vector().is_exception() => {
+        EventKind::Exception
+            if !event.vector().is_exception() || event.vector() == svm::Event::nmi().vector() =>
+        {
             Some(Invalid::EventNotAnException {
                 vector: event.vector().number(),
             })
@@ -1004,6 +1006,36 @@ mod tests {
 
     /// A valid exception event on the bound-range vector.
     const INJECTED_BOUND_RANGE: u64 = (1 << 31) | (3 << 8) | 5;
+
+    #[test]
+    fn all_reserved_injection_types_are_rejected_only_when_valid() {
+        // Valid events with the four reserved TYPE encodings: 1, 5, 6 and 7.
+        const RESERVED_EVENTS: [u64; 4] = [0x8000_0100, 0x8000_0500, 0x8000_0600, 0x8000_0700];
+        let mut vmcb = long_mode();
+        for bits in RESERVED_EVENTS {
+            vmcb.control.event_injection = svm::Event::from_bits(bits);
+            assert_eq!(verdict(&vmcb), Some(Invalid::EventKindReserved));
+            vmcb.control.event_injection = vmcb.control.event_injection.with_valid(false);
+            assert_eq!(verdict(&vmcb), None);
+        }
+    }
+
+    #[test]
+    fn exception_injection_rejects_the_nmi_vector() {
+        let mut vmcb = long_mode();
+        let nmi = svm::Event::nmi();
+        vmcb.control.event_injection = nmi.with_kind(EventKind::Exception);
+        assert_eq!(
+            verdict(&vmcb),
+            Some(Invalid::EventNotAnException {
+                vector: nmi.vector().number(),
+            })
+        );
+        vmcb.control.event_injection = nmi;
+        assert_eq!(verdict(&vmcb), None);
+        vmcb.control.event_injection = nmi.with_kind(EventKind::Exception).with_valid(false);
+        assert_eq!(verdict(&vmcb), None);
+    }
 
     #[test]
     fn a_bound_range_exception_cannot_be_injected_into_64_bit_code() {
