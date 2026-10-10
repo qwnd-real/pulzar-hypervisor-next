@@ -23,11 +23,14 @@
 static uint64_t s_lastBlock;
 static int      s_haveLastBlock;
 
+// The generators are reached through the compiler's builtins rather than the
+// intrinsics of <immintrin.h>, which some versions of clang declare for a
+// Windows target only where the whole file is compiled for the feature.
 __attribute__((target("rdseed"))) static int Seed(unsigned long long* block)
 {
     for(int attempt = 0; attempt < ATTEMPTS; attempt++)
     {
-        if(_rdseed64_step(block))
+        if(__builtin_ia32_rdseed64_step(block))
             return TRUE;
         _mm_pause();
     }
@@ -38,7 +41,7 @@ __attribute__((target("rdrnd"))) static int Random(unsigned long long* block)
 {
     for(int attempt = 0; attempt < ATTEMPTS; attempt++)
     {
-        if(_rdrand64_step(block))
+        if(__builtin_ia32_rdrand64_step(block))
             return TRUE;
         _mm_pause();
     }
