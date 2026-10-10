@@ -13,8 +13,8 @@
 //! - [`read`] is the whole of what the driver is for: it opens the TPM, reads
 //!   its banks, its hierarchies' enables and every register of every bank, and
 //!   returns them as [`Measurements`] in the form the TPM replacing it takes
-//!   them in, leaving the TPM idle with a command that changes nothing in its
-//!   buffer.
+//!   them in, together with the [`Layout`] that says where the TPM is, leaving
+//!   the TPM idle with a command that changes nothing in its buffer.
 //! - [`Crb`] is the protocol: the TPM the TPM2 table describes, opened, and one
 //!   command at a time run on it and answered.
 //!
@@ -42,12 +42,12 @@ use thiserror::Error;
 
 use crate::command::{Capability, STARTUP_CLEAR};
 pub use crate::{
-    crb::Crb,
+    crb::{Crb, Extent, Layout},
     measurements::{Measurements, StartupClear},
 };
 
 /// Reads what the machine's TPM, as the TPM2 table describes it, holds that a
-/// TPM replacing it has to start from.
+/// TPM replacing it has to start from, and where it is.
 ///
 /// For the moment firmware's boot services end, with every other processor
 /// stopped: a TPM's commands are run one at a time, and nothing else may be
@@ -57,7 +57,7 @@ pub use crate::{
 /// # Errors
 ///
 /// Whatever opening the TPM or reading it reported.
-pub fn read(tpm2: &Tpm2) -> Result<Measurements, TpmError> {
+pub fn read(tpm2: &Tpm2) -> Result<(Layout, Measurements), TpmError> {
     let mut crb = Crb::open(tpm2)?;
     let measurements = measurements::measure(&mut crb)?;
     // Once this TPM is replaced, the guest's driver for it still runs the
@@ -75,7 +75,7 @@ pub fn read(tpm2: &Tpm2) -> Result<Measurements, TpmError> {
         measurements.reads().len(),
         measurements.startup(),
     );
-    Ok(measurements)
+    Ok((crb.layout(), measurements))
 }
 
 /// Why the machine's TPM could not be read.
