@@ -98,6 +98,9 @@ impl Nested {
         slot: AuxiliarySlot,
         exit: ExitInfo,
     ) -> Result<(), NestedError> {
+        if exit.code == ExitCode::CPUID {
+            self.ask(vcpu, slot);
+        }
         let held = self.slots.slot(slot).vmcb12();
         // Written where the guest's own write would land: a block that is no
         // longer ordinary memory of the guest's takes nothing.

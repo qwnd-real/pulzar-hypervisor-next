@@ -297,6 +297,7 @@ impl Nested {
         }
         vcpu.soil(merged.soiled);
         vcpu.flush_block(block, merged.flush);
+        self.learn(vcpu, slot, control);
         let gate = Gate::of(
             control.interrupt_control.intercept_interrupt_masking(),
             interruptible,

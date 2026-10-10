@@ -60,6 +60,7 @@ use crate::{
     events::{Gate, Intercepted, Interrupted, Request, Virtualized},
     merge,
     permissions::{self, MsrMap},
+    recall::Answers,
     route::{self, Inputs, Route},
     svm_insn::{described, read},
     tree::Paging,
@@ -142,6 +143,8 @@ pub struct Slot {
     /// The pages of the guest's register permission map the slot holds for
     /// what they say.
     held: [Option<PhysAddr>; MSRPM_PAGES],
+    /// The guest's answers to its guest's `CPUID`.
+    answers: Answers,
 }
 
 /// The permission maps a slot built, and what decides whether building them
@@ -248,6 +251,7 @@ impl Slots {
             asid12: None,
             built: None,
             held: [None; MSRPM_PAGES],
+            answers: Answers::EMPTY,
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -322,8 +326,8 @@ impl Slots {
 }
 
 impl Slot {
-    /// Forgets the block of the guest's the slot was built from, and lets go
-    /// of the tree it held.
+    /// Forgets the block of the guest's the slot was built from and the
+    /// guest's answers to its guest, and lets go of the tree it held.
     ///
     /// A non-maskable interrupt's blocking goes with the block: it was the
     /// guest's guest's that ran in it, and outlives that guest's runs only for
@@ -332,6 +336,7 @@ impl Slot {
         self.vmcb12 = None;
         self.registers = CleanBits::empty();
         self.asid12 = None;
+        self.answers.forget();
         self.unblock_nmi();
         if let (Some(paging), Some(composing)) = (self.paging.take(), partition.composing()) {
             composing.release(paging.root);
@@ -365,6 +370,17 @@ impl Slot {
     /// Records the identifier the guest enters its guest with.
     pub const fn set_asid12(&mut self, asid: u32) {
         self.asid12 = Some(asid);
+    }
+
+    /// The guest's answers to its guest's `CPUID`.
+    #[must_use]
+    pub const fn answers(&self) -> &Answers {
+        &self.answers
+    }
+
+    /// The same, to change.
+    pub const fn answers_mut(&mut self) -> &mut Answers {
+        &mut self.answers
     }
 
     /// The block this processor runs the guest's guest with.

@@ -31,6 +31,8 @@
 //!   guest runs with nested paging of its own.
 //! - [`permissions`] is the register permission map those blocks run with.
 //! - [`reflect`] hands an exit of a guest's guest to the guest.
+//! - [`recall`] is the guest's answers to its guest's `CPUID`, remembered so
+//!   that a question the guest has answered is not asked of it again.
 //! - [`npf`] answers the nested page faults of a guest's guest the guest runs
 //!   with nested paging of its own.
 //! - [`events`] is what a guest's guest is owed, and what the guest is owed
@@ -45,8 +47,8 @@
 //! - [`validate`] is every rule a control block of the guest's has to keep for
 //!   its guest to be entered.
 //!
-//! Every module but [`svm_insn`] and [`slot`] is a pure function of its
-//! inputs: nothing there reads a register, touches a control block or
+//! Every module but [`svm_insn`], [`slot`] and [`recall`] is a pure function
+//! of its inputs: nothing there reads a register, touches a control block or
 //! allocates. Which is what lets every rule be tested on the host where the
 //! rest of the hypervisor cannot run.
 
@@ -61,6 +63,7 @@ pub mod handle;
 pub mod merge;
 pub mod npf;
 pub mod permissions;
+pub mod recall;
 pub mod reflect;
 pub mod route;
 pub mod slot;

@@ -71,6 +71,7 @@ pub(crate) fn exit(
     // processor inside the guest at any level, and this one has left.
     guest.partition.after_exit();
     nested.exiting(vcpu, slot);
+    nested.forget_written(vcpu, slot);
     let code = vcpu.control().exit_code;
     let routed = nested.route(slot, code);
     match answer(nested, slot, vcpu, &mut guest, code, routed) {
@@ -172,6 +173,13 @@ fn perform(
             running,
             raised,
             |vcpu, raised, completed| cpuid::exit(vcpu, Some(nested.view()), raised, completed),
+        ),
+        Answer::Recalled(recalled) => completed(
+            vcpu,
+            partition,
+            running,
+            raised,
+            |vcpu, raised, completed| cpuid::answer(vcpu, recalled, raised, completed),
         ),
         Answer::Msr => completed(
             vcpu,

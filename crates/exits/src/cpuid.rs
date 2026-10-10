@@ -2,6 +2,7 @@
 
 use log::error;
 use nested::advertise::Advertised;
+use processor::CpuidResult;
 use vcpu::{Flow, Vcpu};
 use x86_64::registers::control::Cr4Flags;
 
@@ -162,6 +163,16 @@ pub(crate) fn exit(
     if let Some(view) = nested {
         view.answer(leaf, &mut result);
     }
+    answer(vcpu, result, deliver, completed)
+}
+
+/// Completes the `CPUID` the guest is at with `result`.
+pub(crate) fn answer(
+    vcpu: &mut Vcpu,
+    result: CpuidResult,
+    deliver: &mut impl Deliver,
+    completed: Completion,
+) -> Flow {
     vcpu.save_mut().rax = u64::from(result.eax);
     let registers = vcpu.registers_mut();
     registers.rbx = u64::from(result.ebx);

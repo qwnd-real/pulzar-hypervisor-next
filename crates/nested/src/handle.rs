@@ -9,7 +9,9 @@
 //! - a physical interrupt or non-maskable interrupt has been taken by the host
 //!   already, and is answered by having happened;
 //! - `CPUID` is answered with what the guest is told, because its guest must
-//!   not learn more of the machine than the guest knows;
+//!   not learn more of the machine than the guest knows — and where the guest
+//!   asked for it, with what the guest answered the same question before
+//!   ([`crate::recall`]), if it has;
 //! - a model-specific register is the guest's own register, where the guest
 //!   left the access to its guest — the guest's interrupt controller, its
 //!   memory-type ranges, the extension's registers — or the guest's guest's
@@ -36,6 +38,7 @@
 use descriptors::Vector;
 use inject::Pending;
 use partition::Partition;
+use processor::CpuidResult;
 use svm::{
     CleanBits, Event, ExitCode,
     permissions::{MsrAccess, msrpm_position},
@@ -69,6 +72,8 @@ pub enum Answer {
     Nothing,
     /// `CPUID`, answered as the guest is answered.
     Cpuid,
+    /// `CPUID` the guest asked for, answered as the guest answered it before.
+    Recalled(CpuidResult),
     /// A model-specific register access, answered as described above.
     Msr,
     /// `VMMCALL`, which may be one of this hypervisor's own hypercalls.
@@ -109,6 +114,12 @@ impl Nested {
         let held = self.slots.slot(slot);
         let reflects = |code| held.route().reflects(code);
         let answer = match routed {
+            Routed::Reflect if vcpu.control().exit_code == ExitCode::CPUID => {
+                match self.recalled(vcpu, slot) {
+                    Some(recalled) => Answer::Recalled(recalled),
+                    None => return Ok(Owed::Guest),
+                }
+            }
             Routed::Reflect => return Ok(Owed::Guest),
             Routed::Handle(ExitCode::INTR | ExitCode::NMI) => Answer::Nothing,
             Routed::Handle(ExitCode::CPUID) => Answer::Cpuid,
