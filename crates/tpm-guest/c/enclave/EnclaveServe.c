@@ -18,6 +18,10 @@
 // The size of the header of a response: tag, size and code.
 #define HEADER_SIZE 10
 
+// The hypervisor sizes the buffers it presents by these.
+_Static_assert(ENCLAVE_LARGEST_COMMAND == MAX_COMMAND_SIZE, "largest command");
+_Static_assert(ENCLAVE_LARGEST_RESPONSE == MAX_RESPONSE_SIZE, "largest response");
+
 // The response to a command, as the TPM writes it. It is copied into the window
 // once complete, so the TPM never reads back what it wrote from memory the guest
 // can write to.

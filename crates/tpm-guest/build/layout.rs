@@ -66,6 +66,22 @@ pub const IMAGE_BASE: u64 = 0x20_0000;
 /// The first address the enclave's paging does not map.
 pub const MAPPED_END: u64 = 1 << 30;
 
+/// The largest command the TPM takes and the largest response it gives: its
+/// profile's `MAX_COMMAND_SIZE` and `MAX_RESPONSE_SIZE`, which the C asserts
+/// against these.
+const LARGEST: [(&str, u64, &str); 2] = [
+    (
+        "LARGEST_COMMAND",
+        0xF80,
+        "The largest command the TPM takes, in bytes: its MAX_COMMAND_SIZE.",
+    ),
+    (
+        "LARGEST_RESPONSE",
+        0xF80,
+        "The largest response the TPM gives, in bytes: its MAX_RESPONSE_SIZE.",
+    ),
+];
+
 /// What a field of the mailbox is.
 enum Kind {
     /// A number of four bytes.
@@ -296,6 +312,14 @@ fn check() {
         region("MAILBOX").size,
         "the mailbox's fields do not fill it"
     );
+    let input = MAILBOX
+        .iter()
+        .find(|field| field.name == "input")
+        .expect("the mailbox has an input");
+    assert!(
+        LARGEST[0].1 <= input.kind.size(),
+        "the largest command does not fit the mailbox's input"
+    );
 }
 
 /// The fixed region of the name given.
@@ -332,6 +356,13 @@ fn header() -> String {
         )?;
         writeln!(text, "// Where the image is linked to run.")?;
         writeln!(text, "#define ENCLAVE_IMAGE_BASE {IMAGE_BASE:#x}\n")?;
+        for (name, value, doc) in LARGEST {
+            writeln!(
+                text,
+                "{}\n#define ENCLAVE_{name} {value:#x}\n",
+                comment(doc)
+            )?;
+        }
         for (name, number, doc) in REQUESTS {
             writeln!(
                 text,
@@ -412,6 +443,15 @@ fn module() -> String {
         hex(MAPPED_END)
     )
     .expect("writing to a string cannot fail");
+    for (name, value, doc_text) in LARGEST {
+        writeln!(
+            text,
+            "{}\npub const {name}: usize = {};",
+            doc(doc_text),
+            hex(value)
+        )
+        .expect("writing to a string cannot fail");
+    }
 
     text.push_str(
         "/// Where each field of the mailbox is, as an offset from its start.\n\
