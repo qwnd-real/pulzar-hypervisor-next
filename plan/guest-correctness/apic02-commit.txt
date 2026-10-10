@@ -1,0 +1,10 @@
+vlapic: preserve task priority across software exits
+
+Keep the full TPR byte in the software model instead of replacing it
+with the four-bit V_TPR on every exit. Intercept software-mode CR8 writes
+so an explicit same-class write still clears the subpriority.
+
+Share CR8 handling with nested guests, including AMD alternate encodings
+and 32-bit source widths. Keep AVIC writes native and refresh primary
+V_TPR before entry. Keep emulated TPR writes coherent across the model
+and backing page while acceleration transitions are pending.

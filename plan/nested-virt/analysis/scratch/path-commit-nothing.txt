@@ -1,0 +1,44 @@
+0x000686a0 push r15                                         | inject::Pending::commit@inject/src/lib.rs:286
+0x000686a2 push r14                                         | inject::Pending::commit@inject/src/lib.rs:286
+0x000686a4 push rsi                                         | inject::Pending::commit@inject/src/lib.rs:286
+0x000686a5 push rdi                                         | inject::Pending::commit@inject/src/lib.rs:286
+0x000686a6 push rbx                                         | inject::Pending::commit@inject/src/lib.rs:286
+0x000686a7 sub rsp, 0xb0                                    | inject::Pending::commit@inject/src/lib.rs:286
+0x000686ae mov rsi, rdx                                     | inject::Pending::commit@inject/src/lib.rs:286
+0x000686b1 mov r14, qword ptr [rdx + 0x98]                  | core::ptr::non_null::NonNull::as_ref@core/src/ptr/non_null.rs:446 <- vcpu::vcpu::Vcpu::control@vcpu/src/vcpu.rs:632 <- inject::Pending::choose@inject/src/lib.rs
+0x000686b8 test byte ptr [r14 + 0xab], 0x80                 | inject::Pending::choose@inject/src/lib.rs:323 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686c0 jne 0x6872b                                      | inject::Pending::choose@inject/src/lib.rs:323 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686c2 mov rax, qword ptr [rcx + 0x10]                  | core::mem::replace@core/src/mem/mod.rs:969 <- core::option::Option::take@core/src/option.rs:1901 <- inject::Pending::choose@inject/src/lib.rs:329 <- inject::Pen
+0x000686c6 mov qword ptr [rcx + 0x10], 2                    | core::mem::replace@core/src/mem/mod.rs:970 <- core::option::Option::take@core/src/option.rs:1901 <- inject::Pending::choose@inject/src/lib.rs:329 <- inject::Pen
+0x000686ce cmp rax, 2                                       | inject::Pending::choose@inject/src/lib.rs:329 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686d2 jne 0x687f6                                      | inject::Pending::choose@inject/src/lib.rs:329 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686d8 mov ebx, r9d                                     | inject::Pending::choose@inject/src/lib.rs:334 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686db movzx eax, byte ptr [rcx + 0x2b]                 | inject::Pending::choose@inject/src/lib.rs:334 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686df test al, al                                      | inject::Pending::choose@inject/src/lib.rs:334 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000686e1 je 0x689c6                                       | inject::Pending::choose@inject/src/lib.rs:334 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000689c6 test r8b, r8b                                    | inject::Pending::choose@inject/src/lib.rs:341 <- inject::Pending::commit@inject/src/lib.rs:292
+0x000689c9 je 0x68a99                                       | inject::Pending::choose@inject/src/lib.rs:341 <- inject::Pending::commit@inject/src/lib.rs:292
+0x00068a99 xor edi, edi                                     | log::impl$50::clone@log-0.4.33/src/lib.rs:867 <- log::RecordBuilder::build@log-0.4.33/src/lib.rs:1135 <- log::__private_api::log_impl@log-0.4.33/src/__private_a
+0x00068a9b cmp byte ptr [rsp + 0x100], 0                    | core::option::Option::filter@core/src/option.rs:1579 <- inject::Pending::commit@inject/src/lib.rs:303
+0x00068aa3 je 0x68ba4                                       | core::option::Option::filter@core/src/option.rs:1579 <- inject::Pending::commit@inject/src/lib.rs:303
+0x00068ba4 mov r14, qword ptr [rsi + 0x98]                  | core::ptr::non_null::NonNull::as_ref@core/src/ptr/non_null.rs:446 <- vcpu::vcpu::Vcpu::control@vcpu/src/vcpu.rs:632 <- inject::armed_for@inject/src/lib.rs:611 <
+0x00068bab movzx eax, byte ptr [rcx + 0x28]                 | inject::Pending::arm_window@inject/src/lib.rs:437 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068baf and al, byte ptr [rcx + 0x2a]                    | inject::Pending::arm_window@inject/src/lib.rs:437 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068bb2 mov r15, qword ptr [rcx]                         | inject::Pending::arm_window@inject/src/lib.rs:437 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068bb5 xor r15b, 1                                      | inject::Pending::arm_window@inject/src/lib.rs:437 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068bb9 and r15b, al                                     | inject::Pending::arm_window@inject/src/lib.rs:437 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068bbc mov rax, qword ptr [r14 + 0x60]                  | inject::armed_for@inject/src/lib.rs:611 <- inject::Pending::arm_window@inject/src/lib.rs:438 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068bc0 test eax, 0x100                                  | core::bool::impl$0::then@core/src/bool.rs:66 <- inject::armed_for@inject/src/lib.rs:614 <- inject::Pending::arm_window@inject/src/lib.rs:438 <- inject::Pending:
+0x00068bc5 jne 0x68beb                                      | core::bool::impl$0::then@core/src/bool.rs:66 <- inject::armed_for@inject/src/lib.rs:614 <- inject::Pending::arm_window@inject/src/lib.rs:438 <- inject::Pending:
+0x00068bc7 test r15b, r15b                                  | inject::Pending::arm_window@inject/src/lib.rs:439 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068bca je 0x68ce1                                       | inject::Pending::arm_window@inject/src/lib.rs:439 <- inject::Pending::commit@inject/src/lib.rs:304
+0x00068ce1 mov eax, edi                                     | inject::Pending::commit@inject/src/lib.rs:315
+0x00068ce3 mov edx, ebx                                     | inject::Pending::commit@inject/src/lib.rs:315
+0x00068ce5 add rsp, 0xb0                                    | inject::Pending::commit@inject/src/lib.rs:315
+0x00068cec pop rbx                                          | inject::Pending::commit@inject/src/lib.rs:315
+0x00068ced pop rdi                                          | inject::Pending::commit@inject/src/lib.rs:315
+0x00068cee pop rsi                                          | inject::Pending::commit@inject/src/lib.rs:315
+0x00068cef pop r14                                          | inject::Pending::commit@inject/src/lib.rs:315
+0x00068cf1 pop r15                                          | inject::Pending::commit@inject/src/lib.rs:315
+0x00068cf3 ret                                              | inject::Pending::commit@inject/src/lib.rs:315
+SUMMARY {'instructions': 43, 'calls': 0, 'locked/xchg': 0, 'fences': 0, 'gs loads': 0, 'push/pop': 10, 'cond branches': 7} ended at 0x68cf3

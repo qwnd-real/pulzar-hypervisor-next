@@ -1,0 +1,58 @@
+{
+  "crates/vcpu/src/vcpu.rs": {
+    "added": 94,
+    "removed": 6
+  },
+  "crates/exits/src/lib.rs": {
+    "added": 42,
+    "removed": 46
+  },
+  "crates/exits/src/inner.rs": {
+    "added": 5,
+    "removed": 45
+  },
+  "crates/nested/src/handle.rs": {
+    "added": 1,
+    "removed": 47
+  },
+  "crates/vlapic/src/avic/activation.rs": {
+    "added": 13,
+    "removed": 25
+  },
+  "crates/vlapic/src/avic/backing.rs": {
+    "added": 24,
+    "removed": 0
+  },
+  "crates/vlapic/src/machine/exits.rs": {
+    "added": 15,
+    "removed": 51
+  },
+  "crates/vlapic/src/lib.rs": {
+    "added": 1,
+    "removed": 1
+  },
+  "crates/vlapic/src/registers/task_priority.rs": {
+    "added": 0,
+    "removed": 35
+  },
+  "crates/vlapic/src/priority.rs": {
+    "added": 1,
+    "removed": 13
+  },
+  "crates/emulate/src/control.rs": {
+    "added": 88,
+    "removed": 35
+  },
+  "crates/emulate/src/lib.rs": {
+    "added": 1,
+    "removed": 1
+  },
+  "crates/emulate/src/mmio/decode.rs": {
+    "added": 2,
+    "removed": 2
+  },
+  "crates/exits/src/task_priority.rs": {
+    "added": 124,
+    "removed": 0
+  }
+}

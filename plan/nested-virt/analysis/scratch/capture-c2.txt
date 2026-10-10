@@ -1,0 +1,130 @@
+0x0003f3a0 push r15                                   | Vcpu>@retire.rs:71
+0x0003f3a2 push r14                                   | Vcpu>@retire.rs:71
+0x0003f3a4 push r13                                   | Vcpu>@retire.rs:71
+0x0003f3a6 push r12                                   | Vcpu>@retire.rs:71
+0x0003f3a8 push rsi                                   | Vcpu>@retire.rs:71
+0x0003f3a9 push rdi                                   | Vcpu>@retire.rs:71
+0x0003f3aa push rbp                                   | Vcpu>@retire.rs:71
+0x0003f3ab push rbx                                   | Vcpu>@retire.rs:71
+0x0003f3ac sub rsp, 0x38                              | Vcpu>@retire.rs:71
+0x0003f3b0 mov rdi, rdx                               | Vcpu>@retire.rs:71
+0x0003f3b3 mov rsi, rcx                               | Vcpu>@retire.rs:71
+0x0003f3b6 movzx r8d, byte ptr [rdx + 0x560]          | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3be test r8, r8                                | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3c1 je 0x3f3ed                                 | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3c3 mov rax, dr0                               | read@debug.rs:42 < state@retire.rs:170 < debug_state@machine.rs:179
+0x0003f3c6 mov qword ptr [rsp + 0x30], rax            | read@debug.rs:42 < state@retire.rs:170 < debug_state@machine.rs:179
+0x0003f3cb mov rax, dr1                               | read@debug.rs:42 < state@retire.rs:170 < debug_state@machine.rs:179
+0x0003f3ce mov qword ptr [rsp + 0x28], rax            | read@debug.rs:42 < state@retire.rs:170 < debug_state@machine.rs:179
+0x0003f3d3 mov r12, dr2                               | read@debug.rs:42 < state@retire.rs:170 < debug_state@machine.rs:179
+0x0003f3d7 mov r13, dr3                               | read@debug.rs:42 < state@retire.rs:170 < debug_state@machine.rs:179
+0x0003f3db test byte ptr [rdi + 0x571], 1             | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3e2 jne 0x3f40e                                | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3e4 xor ebx, ebx                               | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3e6 test r8, r8                                | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3e9 jne 0x3f43d                                | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3eb jmp 0x3f458                                | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3ed mov qword ptr [rsp + 0x30], 0              | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3f6 mov qword ptr [rsp + 0x28], 0              | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f3ff xor r12d, r12d                             | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f402 xor r13d, r13d                             | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f405 test byte ptr [rdi + 0x571], 1             | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f40c je 0x3f3e4                                 | state@retire.rs:174 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f40e test byte ptr [rdi + 0xb8], 1              | state@retire.rs:176 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f415 jne 0x3f42c                                | state@retire.rs:176 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f417 mov ecx, 0x1d9                             | read@model_specific.rs:226 < state@retire.rs:182 < debug_state@machine.rs:179
+0x0003f41c rdmsr                                      | read@model_specific.rs:226 < state@retire.rs:182 < debug_state@machine.rs:179
+0x0003f41e mov ebx, eax                               | read@model_specific.rs:226 < state@retire.rs:182 < debug_state@machine.rs:179
+0x0003f420 shr bl, 1                                  | read@model_specific.rs:226 < state@retire.rs:182 < debug_state@machine.rs:179
+0x0003f422 and bl, 1                                  | read@model_specific.rs:226 < state@retire.rs:182 < debug_state@machine.rs:179
+0x0003f425 test r8, r8                                | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f428 jne 0x3f43d                                | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f42a jmp 0x3f458                                | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f42c movzx ebx, byte ptr [rdi + 0x670]          | state@retire.rs:177 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f433 shr bl, 1                                  | state@retire.rs:177 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f435 and bl, 1                                  | state@retire.rs:177 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f438 test r8, r8                                | state@retire.rs:169 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f43b je 0x3f458                                 | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f43d movzx eax, byte ptr [rip + 0xca64c]        | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0003f444 cmp al, 2                                  | get@once.rs:494 < try_call_once@once.rs:226 < call_once@once.rs:186
+0x0003f446 jne 0x3f464                                | try_call_once@once.rs:226 < call_once@once.rs:186 < features@lib.rs:215
+0x0003f448 mov r9d, dword ptr [rip + 0xca63d]         | features@lib.rs:215 < address_masks@retire.rs:198 < state@retire.rs:187
+0x0003f44f test r9d, 0x800                            | address_masks@retire.rs:199 < state@retire.rs:187 < debug_state@machine.rs:179
+0x0003f456 jne 0x3f479                                | address_masks@retire.rs:199 < state@retire.rs:187 < debug_state@machine.rs:179
+0x0003f458 xor ecx, ecx                               | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f45a xor r9d, r9d                               | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f45d xor r10d, r10d                             | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f460 xor eax, eax                               | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f462 jmp 0x3f4b6                                | state@retire.rs:186 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f464 call 0xd6310                               | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0003f469 mov r9d, dword ptr [rip + 0xca61c]         | features@lib.rs:215 < address_masks@retire.rs:198 < state@retire.rs:187
+0x0003f470 test r9d, 0x800                            | address_masks@retire.rs:199 < state@retire.rs:187 < debug_state@machine.rs:179
+0x0003f477 je 0x3f458                                 | address_masks@retire.rs:199 < state@retire.rs:187 < debug_state@machine.rs:179
+0x0003f479 mov ecx, 0xc0011027                        | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f47e rdmsr                                      | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f480 mov r8d, eax                               | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f483 test r9d, 0x1000                           | contains@lib.rs:52 < contains@lib.rs:52 < address_masks@retire.rs:202
+0x0003f48a jne 0x3f496                                | contains@lib.rs:52 < contains@lib.rs:52 < address_masks@retire.rs:202
+0x0003f48c xor r9d, r9d                               | contains@lib.rs:52 < contains@lib.rs:52 < address_masks@retire.rs:202
+0x0003f48f xor r10d, r10d                             | contains@lib.rs:52 < contains@lib.rs:52 < address_masks@retire.rs:202
+0x0003f492 xor eax, eax                               | contains@lib.rs:52 < contains@lib.rs:52 < address_masks@retire.rs:202
+0x0003f494 jmp 0x3f4b3                                | contains@lib.rs:52 < contains@lib.rs:52 < address_masks@retire.rs:202
+0x0003f496 mov ecx, 0xc0011019                        | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f49b rdmsr                                      | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f49d mov r9d, eax                               | read@model_specific.rs:233 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4a0 mov ecx, 0xc001101a                        | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4a5 rdmsr                                      | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4a7 mov r10d, eax                              | read@model_specific.rs:233 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4aa mov ecx, 0xc001101b                        | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4af rdmsr                                      | read@model_specific.rs:226 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4b1 mov eax, eax                               | read@model_specific.rs:233 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4b3 mov ecx, r8d                               | read@model_specific.rs:233 < address_masks@retire.rs:209 < state@retire.rs:187
+0x0003f4b6 mov edx, 0xffffffff                        | interrupt_shadow@event.rs:270 < state@retire.rs:192 < debug_state@machine.rs:179
+0x0003f4bb mov rbp, qword ptr [rdi + 0x68]            | interrupt_shadow@event.rs:270 < state@retire.rs:192 < debug_state@machine.rs:179
+0x0003f4bf mov r11, qword ptr [rdi + 0x560]           | Vcpu>@retire.rs:76
+0x0003f4c6 mov r14, qword ptr [rdi + 0x570]           | Vcpu>@retire.rs:77
+0x0003f4cd mov r8d, 0x400                             | Vcpu>@retire.rs:77
+0x0003f4d3 and r8, qword ptr [rdi + 0x4d0]            | Vcpu>@retire.rs:79
+0x0003f4da je 0x3f4f3                                 | Vcpu>@retire.rs:79
+0x0003f4dc movzx edi, byte ptr [rdi + 0x413]          | Vcpu>@retire.rs:80
+0x0003f4e3 and dil, 2                                 | Vcpu>@retire.rs:80
+0x0003f4e7 xor r15d, r15d                             | Vcpu>@retire.rs:80
+0x0003f4ea neg dil                                    | Vcpu>@retire.rs:80
+0x0003f4ed sbb r15, r15                               | Vcpu>@retire.rs:80
+0x0003f4f0 or rdx, r15                                | Vcpu>@retire.rs:80
+0x0003f4f3 mov edi, ebx                               | Vcpu>@retire.rs:77
+0x0003f4f5 xor dil, 1                                 | Vcpu>@retire.rs:77
+0x0003f4f9 xor r15d, r15d                             | Vcpu>@retire.rs:77
+0x0003f4fc test r14d, 0x100                           | Vcpu>@retire.rs:77
+0x0003f503 movzx edi, dil                             | Vcpu>@retire.rs:77
+0x0003f507 cmove edi, r15d                            | Vcpu>@retire.rs:77
+0x0003f50b mov r14, qword ptr [rsp + 0x30]            | Vcpu>@retire.rs:77
+0x0003f510 mov qword ptr [rsi + 0x18], r14            | Vcpu>@retire.rs:74
+0x0003f514 mov r14, qword ptr [rsp + 0x28]            | Vcpu>@retire.rs:74
+0x0003f519 mov qword ptr [rsi + 0x20], r14            | Vcpu>@retire.rs:74
+0x0003f51d mov qword ptr [rsi + 0x28], r12            | Vcpu>@retire.rs:74
+0x0003f521 mov qword ptr [rsi + 0x30], r13            | Vcpu>@retire.rs:74
+0x0003f525 mov qword ptr [rsi + 0x38], rcx            | Vcpu>@retire.rs:74
+0x0003f529 mov qword ptr [rsi + 0x40], r9             | Vcpu>@retire.rs:74
+0x0003f52d mov qword ptr [rsi + 0x48], r10            | Vcpu>@retire.rs:74
+0x0003f531 mov qword ptr [rsi + 0x50], rax            | Vcpu>@retire.rs:74
+0x0003f535 mov byte ptr [rsi + 0x58], bl              | Vcpu>@retire.rs:74
+0x0003f538 and bpl, 1                                 | state@retire.rs:184 < debug_state@machine.rs:179 < Vcpu>@retire.rs:72
+0x0003f53c mov byte ptr [rsi + 0x59], bpl             | Vcpu>@retire.rs:74
+0x0003f540 and r11d, 0xffff2bff                       | from_bits_truncate@debug.rs:355 < Vcpu>@retire.rs:76
+0x0003f547 mov qword ptr [rsi], r11                   | Vcpu>@retire.rs:74
+0x0003f54a mov byte ptr [rsi + 0x60], dil             | Vcpu>@retire.rs:74
+0x0003f54e shr r8d, 0xa                               | Vcpu>@retire.rs:74
+0x0003f552 mov byte ptr [rsi + 0x61], r8b             | Vcpu>@retire.rs:74
+0x0003f556 mov qword ptr [rsi + 8], rdx               | Vcpu>@retire.rs:74
+0x0003f55a mov qword ptr [rsi + 0x10], 0              | Vcpu>@retire.rs:74
+0x0003f562 add rsp, 0x38                              | Vcpu>@retire.rs:88
+0x0003f566 pop rbx                                    | Vcpu>@retire.rs:88
+0x0003f567 pop rbp                                    | Vcpu>@retire.rs:88
+0x0003f568 pop rdi                                    | Vcpu>@retire.rs:88
+0x0003f569 pop rsi                                    | Vcpu>@retire.rs:88
+0x0003f56a pop r12                                    | Vcpu>@retire.rs:88
+0x0003f56c pop r13                                    | Vcpu>@retire.rs:88
+0x0003f56e pop r14                                    | Vcpu>@retire.rs:88
+0x0003f570 pop r15                                    | Vcpu>@retire.rs:88
+0x0003f572 ret                                        | Vcpu>@retire.rs:88

@@ -1,0 +1,167 @@
+@@@ old
+        let mut tables = Fixed::create(frames, window)?;
+        let mut load = |piece: &Piece| load(frames, window, &mut tables, piece);
+        load(&PAGING)?;
+        let mailbox = load(&MAILBOX)?;
+        load(&STACK)?;
+        for section in image::SECTIONS.iter().map(section) {
+            load(&section)?;
+        }
+        Ok(Self {
+=== new
+        let mut tables = Fixed::create(frames, window)?;
+        run(frames, window, &mut tables, &PAGING)?;
+        let mailbox = run(frames, window, &mut tables, &MAILBOX)?;
+        run(frames, window, &mut tables, &STACK)?;
+        for section in image::SECTIONS.iter().map(section) {
+            pages(frames, window, &mut tables, &section)?;
+        }
+        Ok(Self {
+@@@ old
+    /// What it starts out holding.
+    contents: Contents,
+    /// Whether its frames are one run, for a piece the hypervisor reaches as a
+    /// whole as well as the guest. Such a piece is a power of two of pages,
+    /// which is what the chunk hands out in one run.
+    run: bool,
+}
+=== new
+    /// What it starts out holding.
+    contents: Contents,
+}
+@@@ old
+    contents: Contents::Paging,
+    run: true,
+};
+=== new
+    contents: Contents::Paging,
+};
+@@@ old
+/// The mailbox, which the hypervisor reads and writes too.
+const MAILBOX: Piece = Piece {
+    region: layout::MAILBOX,
+    access: Access::WRITE,
+    contents: Contents::Zeroed,
+    run: true,
+};
+
+/// The stack.
+const STACK: Piece = Piece {
+    region: layout::STACK,
+    access: Access::WRITE,
+    contents: Contents::Zeroed,
+    run: true,
+};
+=== new
+/// The mailbox, which the hypervisor reads and writes too.
+const MAILBOX: Piece = Piece {
+    region: layout::MAILBOX,
+    access: Access::WRITE,
+    contents: Contents::Zeroed,
+};
+
+/// The stack.
+const STACK: Piece = Piece {
+    region: layout::STACK,
+    access: Access::WRITE,
+    contents: Contents::Zeroed,
+};
+@@@ old
+        contents: Contents::Bytes(section.bytes),
+        run: false,
+    }
+}
+
+/// Loads one piece: takes its frames, fills them and describes them, and
+/// answers where its first frame is.
+fn load(
+    frames: &mut Frames,
+    window: DirectMap,
+    tables: &mut Fixed,
+    piece: &Piece,
+) -> Result<PhysAddr, VtpmError> {
+    let pages = piece.region.size.div_ceil(FRAME_SIZE);
+    let run = if piece.run {
+        Some(allocate(frames, pages.trailing_zeros())?)
+    } else {
+        None
+    };
+    let mut first = run;
+    for page in 0..pages {
+        let offset = page * FRAME_SIZE;
+        let frame = match run {
+            Some(run) => run + offset,
+            None => allocate(frames, 0)?,
+        };
+        first.get_or_insert(frame);
+        fill(window, frame, piece.contents, offset)?;
+        tables.map(
+            frames,
+            PhysAddr::new(piece.region.base + offset),
+            frame,
+            piece.access,
+        )?;
+    }
+    first.ok_or(VtpmError::Empty {
+        base: piece.region.base,
+    })
+}
+=== new
+        contents: Contents::Bytes(section.bytes),
+    }
+}
+
+/// Loads one of the pieces at a fixed place into frames that are one run, for
+/// the hypervisor to reach as a whole as well as the guest, and answers where
+/// the run begins.
+///
+/// Such a piece is a power of two of pages, which is what the chunk hands out
+/// in one run.
+fn run(
+    frames: &mut Frames,
+    window: DirectMap,
+    tables: &mut Fixed,
+    piece: &Piece,
+) -> Result<PhysAddr, VtpmError> {
+    let pages = piece.region.size / FRAME_SIZE;
+    let base = allocate(frames, pages.trailing_zeros())?;
+    for offset in (0..pages).map(|page| page * FRAME_SIZE) {
+        place(frames, window, tables, piece, offset, base + offset)?;
+    }
+    Ok(base)
+}
+
+/// Loads a piece into frames taken a page at a time.
+fn pages(
+    frames: &mut Frames,
+    window: DirectMap,
+    tables: &mut Fixed,
+    piece: &Piece,
+) -> Result<(), VtpmError> {
+    let pages = piece.region.size.div_ceil(FRAME_SIZE);
+    for offset in (0..pages).map(|page| page * FRAME_SIZE) {
+        let frame = allocate(frames, 0)?;
+        place(frames, window, tables, piece, offset, frame)?;
+    }
+    Ok(())
+}
+
+/// Fills `frame` with what the piece holds at `offset` into it, and describes
+/// it as the piece's page there.
+fn place(
+    frames: &mut Frames,
+    window: DirectMap,
+    tables: &mut Fixed,
+    piece: &Piece,
+    offset: u64,
+    frame: PhysAddr,
+) -> Result<(), VtpmError> {
+    fill(window, frame, piece.contents, offset)?;
+    tables.map(
+        frames,
+        PhysAddr::new(piece.region.base + offset),
+        frame,
+        piece.access,
+    )?;
+    Ok(())
+}

@@ -1,0 +1,41 @@
+{
+  "revision": "97faccae85a4481beb1d1ec7952d50cea177ef37",
+  "tracked_tree_clean": true,
+  "git_status": "",
+  "entries": 96,
+  "local_links_checked": 431,
+  "distinct_local_link_targets": 151,
+  "document_errors": [],
+  "host_tests_passed": 985,
+  "host_tests_failed": 0,
+  "host_test_crates_with_tests": 16,
+  "build_and_clippy_logs": {
+    "build-default.log": {
+      "finished_marker": true,
+      "diagnostic_errors": false,
+      "diagnostic_warnings": false
+    },
+    "build-nested.log": {
+      "finished_marker": true,
+      "diagnostic_errors": false,
+      "diagnostic_warnings": false
+    },
+    "clippy-default.log": {
+      "finished_marker": true,
+      "diagnostic_errors": false,
+      "diagnostic_warnings": false
+    },
+    "clippy-nested.log": {
+      "finished_marker": true,
+      "diagnostic_errors": false,
+      "diagnostic_warnings": false
+    }
+  },
+  "format_log_empty": true,
+  "report_bytes": 318155,
+  "report_sha256": "accc4a9096941cec8f5f6632b583eedd2e9ac0955fceef3fdddc518060fee496",
+  "pulzar_guest_boot_run": false,
+  "privileged_guest_conformance_run": false,
+  "timing_and_vtpm_excluded": true,
+  "production_source_changed": false
+}

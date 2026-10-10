@@ -1,0 +1,46 @@
+@@@ old
+    extern crate std;
+
+    use std::vec::Vec;
+
+    use super::*;
+=== new
+    extern crate std;
+
+    use std::{
+        alloc::{Layout, alloc_zeroed},
+        vec::Vec,
+    };
+
+    use paging::chunk;
+    use x86_64::VirtAddr;
+
+    use super::*;
+@@@ old
+    #[test]
+    fn the_paging_maps_the_first_gigabyte_as_itself() {
+=== new
+    #[test]
+    fn the_whole_guest_loads_into_a_chunk() {
+        let size = as_usize(chunk::CHUNK_SIZE);
+        let layout = Layout::from_size_align(size, as_usize(chunk::CHUNK_ALIGN))
+            .expect("the chunk describes a layout");
+        // SAFETY: the layout is of a non-zero size, which is the whole of what
+        // this asks of a caller.
+        let base = unsafe { alloc_zeroed(layout) };
+        assert!(!base.is_null(), "the test chunk could not be allocated");
+        let window = DirectMap::new(VirtAddr::from_ptr(base), chunk::CHUNK_SIZE)
+            .expect("a window over the test chunk");
+        // SAFETY: the run was just allocated, is a whole chunk long and chunk
+        // aligned, is reached through a window that begins at its first byte,
+        // and is never freed or handed to anything else, as the chunk on a
+        // machine is not.
+        let mut frames = unsafe { Frames::create(PhysAddr::new(0), window) }
+            .expect("an allocator over the test chunk");
+        let memory = Memory::load(&mut frames, window).expect("the guest loads");
+        assert!(memory.mailbox().is_aligned(FRAME_SIZE * 2));
+        assert_ne!(memory.nested_cr3(), memory.mailbox());
+    }
+
+    #[test]
+    fn the_paging_maps_the_first_gigabyte_as_itself() {

@@ -1,0 +1,308 @@
+0x000686a0 push r15                                   | commit@lib.rs:286
+0x000686a2 push r14                                   | commit@lib.rs:286
+0x000686a4 push rsi                                   | commit@lib.rs:286
+0x000686a5 push rdi                                   | commit@lib.rs:286
+0x000686a6 push rbx                                   | commit@lib.rs:286
+0x000686a7 sub rsp, 0xb0                              | commit@lib.rs:286
+0x000686ae mov rsi, rdx                               | commit@lib.rs:286
+0x000686b1 mov r14, qword ptr [rdx + 0x98]            | as_ref@non_null.rs:446 < control@vcpu.rs:632 < choose@lib.rs:323 < commit@lib.rs:292
+0x000686b8 test byte ptr [r14 + 0xab], 0x80           | choose@lib.rs:323 < commit@lib.rs:292
+0x000686c0 jne 0x6872b                                | choose@lib.rs:323 < commit@lib.rs:292
+0x000686c2 mov rax, qword ptr [rcx + 0x10]            | replace@mod.rs:969 < take@option.rs:1901 < choose@lib.rs:329 < commit@lib.rs:292
+0x000686c6 mov qword ptr [rcx + 0x10], 2              | replace@mod.rs:970 < take@option.rs:1901 < choose@lib.rs:329 < commit@lib.rs:292
+0x000686ce cmp rax, 2                                 | choose@lib.rs:329 < commit@lib.rs:292
+0x000686d2 jne 0x687f6                                | choose@lib.rs:329 < commit@lib.rs:292
+0x000686d8 mov ebx, r9d                               | choose@lib.rs:334 < commit@lib.rs:292
+0x000686db movzx eax, byte ptr [rcx + 0x2b]           | choose@lib.rs:334 < commit@lib.rs:292
+0x000686df test al, al                                | choose@lib.rs:334 < commit@lib.rs:292
+0x000686e1 je 0x689c6                                 | choose@lib.rs:334 < commit@lib.rs:292
+0x000686e7 test byte ptr [r14 + 0x68], 1              | nmi_deliverable@lib.rs:368 < choose@lib.rs:334 < commit@lib.rs:292
+0x000686ec jne 0x689c6                                | nmi_deliverable@lib.rs:368 < choose@lib.rs:334 < commit@lib.rs:292
+0x000686f2 cmp byte ptr [rcx + 0x2a], 1               | nmi_deliverable@lib.rs:371 < choose@lib.rs:334 < commit@lib.rs:292
+0x000686f6 jne 0x6892b                                | nmi_deliverable@lib.rs:371 < choose@lib.rs:334 < commit@lib.rs:292
+0x000686fc cmp byte ptr [rcx + 0x28], 0               | choose@lib.rs:334 < commit@lib.rs:292
+0x00068700 jne 0x689c6                                | choose@lib.rs:334 < commit@lib.rs:292
+0x00068706 dec al                                     | choose@lib.rs:335 < commit@lib.rs:292
+0x00068708 mov byte ptr [rcx + 0x2b], al              | choose@lib.rs:335 < commit@lib.rs:292
+0x0006870b mov byte ptr [rcx + 0x28], 1               | block_nmi@lib.rs:387 < choose@lib.rs:336 < commit@lib.rs:292
+0x0006870f mov qword ptr [rcx], 0                     | block_nmi@lib.rs:388 < choose@lib.rs:336 < commit@lib.rs:292
+0x00068716 or byte ptr [r14 + 0xe], 0x10              | insert@intercept.rs:198 < insert@intercept.rs:198 < bitor_assign@intercept.rs:198 < block_nmi@lib.rs:390
+0x0006871b mov eax, 0x1ffe                            | insert@intercept.rs:198 < insert@intercept.rs:198 < bitor_assign@intercept.rs:198 < block_nmi@lib.rs:390
+0x00068720 and eax, dword ptr [rsi + 0xa8]            | from_bits_truncate@clean.rs:47 < from_bits_truncate@clean.rs:47 < soil@clean.rs:146 < soil@vcpu.rs:466
+0x00068726 jmp 0x68941                                | from_bits_truncate@clean.rs:47 < from_bits_truncate@clean.rs:47 < soil@clean.rs:146 < soil@vcpu.rs:466
+0x0006872b mov rax, qword ptr [rip + 0xa139e]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < choose@lib.rs:324
+0x00068732 cmp rax, 4                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x00068736 jbe 0x68a99                                | choose@lib.rs:324 < commit@lib.rs:292
+0x0006873c mov qword ptr [rsp + 0x58], 5              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068745 lea rax, [rip + 0x85995]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006874c mov qword ptr [rsp + 0x60], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068751 mov qword ptr [rsp + 0x68], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006875a lea rdx, [rip + 0x85ac3]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068761 mov qword ptr [rsp + 0x78], rdx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068766 mov qword ptr [rsp + 0x80], 0x95           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068772 mov qword ptr [rsp + 0x28], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006877b mov qword ptr [rsp + 0x30], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068780 mov qword ptr [rsp + 0x38], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068789 mov qword ptr [rsp + 0x40], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068792 lea rax, [rip + 0x8592f]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068799 mov qword ptr [rsp + 0x48], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006879e mov qword ptr [rsp + 0x50], 0x18           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687a7 movabs rax, 0x14400000001                  | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687b1 mov qword ptr [rsp + 0x70], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687b6 mov rax, qword ptr [rip + 0xa10fb]         | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < logger@lib.rs:1616 < build@__private_api.rs:49
+0x000687bd cmp rax, 2                                 | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687c1 lea r8, [rip + 0x85ee8]                    | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687c8 cmove r8, qword ptr [rip + 0x9c878]        | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687d0 lea rax, [rip + 0x85f09]                   | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687d7 cmove rax, qword ptr [rip + 0x9c861]       | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687df lea rdx, [rsp + 0x28]                      | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687e4 mov rdi, rcx                               | logger@lib.rs:1616 < build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000687e7 mov rcx, rax                               | build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:0
+0x000687ea call qword ptr [r8 + 0x20]                 | build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:0
+0x000687ee mov rcx, rdi                               | build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:0
+0x000687f1 jmp 0x68a99                                | build@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:0
+0x000687f6 mov qword ptr [rsp + 0x98], rax            | choose@lib.rs:329 < commit@lib.rs:292
+0x000687fe mov r8, qword ptr [rcx + 0x18]             | choose@lib.rs:329 < commit@lib.rs:292
+0x00068802 mov rdx, qword ptr [rcx + 0x20]            | choose@lib.rs:329 < commit@lib.rs:292
+0x00068806 mov qword ptr [rsp + 0xa0], r8             | choose@lib.rs:329 < commit@lib.rs:292
+0x0006880e mov qword ptr [rsp + 0xa8], rdx            | choose@lib.rs:329 < commit@lib.rs:292
+0x00068816 test al, 1                                 | inject@lib.rs:492 < choose@lib.rs:330 < commit@lib.rs:292
+0x00068818 je 0x68829                                 | inject@lib.rs:492 < choose@lib.rs:330 < commit@lib.rs:292
+0x0006881a mov rax, qword ptr [rsp + 0xa0]            | choose@lib.rs:330 < commit@lib.rs:292
+0x00068822 mov qword ptr [r14 + 0xc8], rax            | inject@lib.rs:493 < choose@lib.rs:330 < commit@lib.rs:292
+0x00068829 mov qword ptr [r14 + 0xa8], rdx            | inject@lib.rs:357 < inject@lib.rs:495 < choose@lib.rs:330 < commit@lib.rs:292
+0x00068830 and dword ptr [rsi + 0xa8], 0x1ff7         | soil@vcpu.rs:466 < inject@lib.rs:358 < inject@lib.rs:495 < choose@lib.rs:330
+0x0006883a mov rax, qword ptr [rip + 0xa128f]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < choose@lib.rs:331
+0x00068841 cmp rax, 5                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x00068845 jb 0x68923                                 | choose@lib.rs:331 < commit@lib.rs:292
+0x0006884b lea rax, [rsp + 0xa8]                      | choose@lib.rs:331 < commit@lib.rs:292
+0x00068853 mov qword ptr [rsp + 0x88], rax            | choose@lib.rs:331 < commit@lib.rs:292
+0x0006885b lea rax, [rip + 0x3331e]                   | choose@lib.rs:331 < commit@lib.rs:292
+0x00068862 mov qword ptr [rsp + 0x90], rax            | choose@lib.rs:331 < commit@lib.rs:292
+0x0006886a mov qword ptr [rsp + 0x58], 5              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068873 lea rax, [rip + 0x85867]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006887a mov qword ptr [rsp + 0x60], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006887f mov qword ptr [rsp + 0x68], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068888 lea rdx, [rip + 0x858be]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006888f mov qword ptr [rsp + 0x78], rdx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068894 lea rdx, [rsp + 0x88]                      | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x0006889c mov qword ptr [rsp + 0x80], rdx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688a4 mov qword ptr [rsp + 0x28], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688ad mov qword ptr [rsp + 0x30], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688b2 mov qword ptr [rsp + 0x38], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688bb mov qword ptr [rsp + 0x40], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688c4 lea rax, [rip + 0x857fd]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688cb mov qword ptr [rsp + 0x48], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688d0 mov qword ptr [rsp + 0x50], 0x18           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688d9 movabs rax, 0x14b00000001                  | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688e3 mov qword ptr [rsp + 0x70], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688e8 mov rax, qword ptr [rip + 0xa0fc9]         | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < logger@lib.rs:1616 < log@__private_api.rs:49
+0x000688ef cmp rax, 2                                 | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688f3 lea r8, [rip + 0x85db6]                    | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x000688fa cmove r8, qword ptr [rip + 0x9c746]        | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068902 lea rax, [rip + 0x85dd7]                   | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068909 cmove rax, qword ptr [rip + 0x9c72f]       | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068911 lea rdx, [rsp + 0x28]                      | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068916 mov rdi, rcx                               | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068919 mov rcx, rax                               | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:331
+0x0006891c call qword ptr [r8 + 0x20]                 | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:331
+0x00068920 mov rcx, rdi                               | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:331
+0x00068923 mov dil, 3                                 | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:331
+0x00068926 jmp 0x68a9b                                | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < choose@lib.rs:331
+0x0006892b test byte ptr [r14 + 0x61], 0x10           | virtual_nmi_masked@control.rs:362 < nmi_deliverable@lib.rs:372 < choose@lib.rs:334 < commit@lib.rs:292
+0x00068930 jne 0x689c6                                | choose@lib.rs:334 < commit@lib.rs:292
+0x00068936 dec al                                     | choose@lib.rs:335 < commit@lib.rs:292
+0x00068938 mov byte ptr [rcx + 0x2b], al              | choose@lib.rs:335 < commit@lib.rs:292
+0x0006893b mov eax, dword ptr [rsi + 0xa8]            | soil@vcpu.rs:466 < inject@lib.rs:358 < choose@lib.rs:337 < commit@lib.rs:292
+0x00068941 mov edx, 0x80000000                        | inject@lib.rs:357 < choose@lib.rs:337 < commit@lib.rs:292
+0x00068946 or rdx, 0x202                              | inject@lib.rs:357 < choose@lib.rs:337 < commit@lib.rs:292
+0x0006894d mov qword ptr [r14 + 0xa8], rdx            | inject@lib.rs:357 < choose@lib.rs:337 < commit@lib.rs:292
+0x00068954 and eax, 0x1ff7                            | from_bits_truncate@clean.rs:47 < from_bits_truncate@clean.rs:47 < soil@clean.rs:146 < soil@vcpu.rs:466
+0x00068959 mov dword ptr [rsi + 0xa8], eax            | soil@vcpu.rs:466 < inject@lib.rs:358 < choose@lib.rs:337 < commit@lib.rs:292
+0x0006895f mov rax, qword ptr [rip + 0xa116a]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < choose@lib.rs:338
+0x00068966 mov dil, 2                                 | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < choose@lib.rs:338
+0x00068969 cmp rax, 5                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x0006896d jb 0x68a9b                                 | choose@lib.rs:338 < commit@lib.rs:292
+0x00068973 lea rax, [rip + 0x85767]                   | choose@lib.rs:338 < commit@lib.rs:292
+0x0006897a mov qword ptr [rsp + 0x28], rax            | choose@lib.rs:338 < commit@lib.rs:292
+0x0006897f mov qword ptr [rsp + 0x30], 6              | choose@lib.rs:338 < commit@lib.rs:292
+0x00068988 mov qword ptr [rsp + 0x38], rax            | choose@lib.rs:338 < commit@lib.rs:292
+0x0006898d mov qword ptr [rsp + 0x40], 6              | choose@lib.rs:338 < commit@lib.rs:292
+0x00068996 lea rax, [rip + 0x85803]                   | choose@lib.rs:338 < commit@lib.rs:292
+0x0006899d mov qword ptr [rsp + 0x48], rax            | choose@lib.rs:338 < commit@lib.rs:292
+0x000689a2 lea rax, [rip + 0x857c4]                   | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689a9 lea r8, [rsp + 0x28]                       | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689ae mov edx, 0x63                              | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689b3 mov rbx, rcx                               | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689b6 mov rcx, rax                               | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689b9 call 0x68db0                               | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689be mov rcx, rbx                               | log@__private_api.rs:96 < choose@lib.rs:338 < commit@lib.rs:292
+0x000689c1 jmp 0x68a9b                                | choose@lib.rs:338 < commit@lib.rs:292
+0x000689c6 test r8b, r8b                              | choose@lib.rs:341 < commit@lib.rs:292
+0x000689c9 je 0x68a99                                 | choose@lib.rs:341 < commit@lib.rs:292
+0x000689cf test byte ptr [r14 + 0x68], 1              | window_open@lib.rs:584 < choose@lib.rs:342 < commit@lib.rs:292
+0x000689d4 jne 0x689e4                                | window_open@lib.rs:584 < choose@lib.rs:342 < commit@lib.rs:292
+0x000689d6 test byte ptr [r14 + 0x571], 2             | window_open@lib.rs:587 < choose@lib.rs:342 < commit@lib.rs:292
+0x000689de jne 0x68cf4                                | choose@lib.rs:342 < commit@lib.rs:292
+0x000689e4 mov byte ptr [rsp + 0x88], bl              | choose@lib.rs:347 < commit@lib.rs:292
+0x000689eb mov rax, qword ptr [rip + 0xa10de]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < choose@lib.rs:348
+0x000689f2 cmp rax, 4                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x000689f6 jbe 0x68a99                                | choose@lib.rs:348 < commit@lib.rs:292
+0x000689fc lea rax, [rsp + 0x88]                      | choose@lib.rs:348 < commit@lib.rs:292
+0x00068a04 mov qword ptr [rsp + 0x98], rax            | choose@lib.rs:348 < commit@lib.rs:292
+0x00068a0c lea rax, [rip - 0x2b573]                   | choose@lib.rs:348 < commit@lib.rs:292
+0x00068a13 mov qword ptr [rsp + 0xa0], rax            | choose@lib.rs:348 < commit@lib.rs:292
+0x00068a1b mov qword ptr [rsp + 0x58], 5              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a24 lea rax, [rip + 0x856b6]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a2b mov qword ptr [rsp + 0x60], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a30 mov qword ptr [rsp + 0x68], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a39 lea rdx, [rip + 0x857a8]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a40 mov qword ptr [rsp + 0x78], rdx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a45 lea rdx, [rsp + 0x98]                      | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a4d mov qword ptr [rsp + 0x80], rdx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a55 mov qword ptr [rsp + 0x28], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a5e mov qword ptr [rsp + 0x30], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a63 mov qword ptr [rsp + 0x38], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a6c mov qword ptr [rsp + 0x40], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a75 lea rax, [rip + 0x8564c]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a7c mov qword ptr [rsp + 0x48], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a81 mov qword ptr [rsp + 0x50], 0x18           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a8a movabs rax, 0x15c00000001                  | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a94 jmp 0x687b1                                | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a99 xor edi, edi                               | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068a9b cmp byte ptr [rsp + 0x100], 0              | filter@option.rs:1579 < commit@lib.rs:303
+0x00068aa3 je 0x68ba4                                 | filter@option.rs:1579 < commit@lib.rs:303
+0x00068aa9 movzx r9d, byte ptr [rsp + 0x108]          | commit@lib.rs:304
+0x00068ab2 mov rdx, rsi                               | commit@lib.rs:304
+0x00068ab5 mov r8b, 1                                 | commit@lib.rs:304
+0x00068ab8 call 0x68e70                               | commit@lib.rs:304
+0x00068abd mov rax, qword ptr [rsi + 0x98]            | as_ref@non_null.rs:446 < control@vcpu.rs:632 < armed_for@lib.rs:611 < commit@lib.rs:311
+0x00068ac4 test byte ptr [rax + 0x61], 1              | then@bool.rs:66 < armed_for@lib.rs:614 < commit@lib.rs:311
+0x00068ac8 jne 0x68b9f                                | then@bool.rs:66 < armed_for@lib.rs:614 < commit@lib.rs:311
+0x00068ace mov eax, 1                                 | atomic_add@atomic.rs:3985 < fetch_add@atomic.rs:3187 < unarmed@lib.rs:625 < commit@lib.rs:312
+0x00068ad3 lock xadd dword ptr [rip + 0xa0c95], eax   | atomic_add@atomic.rs:3985 < fetch_add@atomic.rs:3187 < unarmed@lib.rs:625 < commit@lib.rs:312
+0x00068adb test eax, eax                              | unarmed@lib.rs:625 < commit@lib.rs:312
+0x00068add jne 0x68b9f                                | unarmed@lib.rs:625 < commit@lib.rs:312
+0x00068ae3 mov rax, qword ptr [rip + 0xa0fe6]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < unarmed@lib.rs:626
+0x00068aea cmp rax, 2                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x00068aee jb 0x68b9f                                 | unarmed@lib.rs:626 < commit@lib.rs:312
+0x00068af4 mov qword ptr [rsp + 0x58], 2              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068afd lea rax, [rip + 0x855dd]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b04 mov qword ptr [rsp + 0x60], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b09 mov qword ptr [rsp + 0x68], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b12 lea rcx, [rip + 0x85540]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b19 mov qword ptr [rsp + 0x78], rcx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b1e mov qword ptr [rsp + 0x80], 0xdf           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b2a mov qword ptr [rsp + 0x28], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b33 mov qword ptr [rsp + 0x30], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b38 mov qword ptr [rsp + 0x38], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b41 mov qword ptr [rsp + 0x40], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b4a lea rax, [rip + 0x85577]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b51 mov qword ptr [rsp + 0x48], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b56 mov qword ptr [rsp + 0x50], 0x18           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b5f movabs rax, 0x27200000001                  | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b69 mov qword ptr [rsp + 0x70], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b6e mov rax, qword ptr [rip + 0xa0d43]         | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < logger@lib.rs:1616 < log@__private_api.rs:49
+0x00068b75 cmp rax, 2                                 | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b79 lea rax, [rip + 0x85b30]                   | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b80 cmove rax, qword ptr [rip + 0x9c4c0]       | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b88 lea rcx, [rip + 0x85b51]                   | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b8f cmove rcx, qword ptr [rip + 0x9c4a9]       | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b97 lea rdx, [rsp + 0x28]                      | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068b9c call qword ptr [rax + 0x20]                | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < unarmed@lib.rs:626
+0x00068b9f jmp 0x68ce1                                | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < unarmed@lib.rs:626
+0x00068ba4 mov r14, qword ptr [rsi + 0x98]            | as_ref@non_null.rs:446 < control@vcpu.rs:632 < armed_for@lib.rs:611 < arm_window@lib.rs:438
+0x00068bab movzx eax, byte ptr [rcx + 0x28]           | arm_window@lib.rs:437 < commit@lib.rs:304
+0x00068baf and al, byte ptr [rcx + 0x2a]              | arm_window@lib.rs:437 < commit@lib.rs:304
+0x00068bb2 mov r15, qword ptr [rcx]                   | arm_window@lib.rs:437 < commit@lib.rs:304
+0x00068bb5 xor r15b, 1                                | arm_window@lib.rs:437 < commit@lib.rs:304
+0x00068bb9 and r15b, al                               | arm_window@lib.rs:437 < commit@lib.rs:304
+0x00068bbc mov rax, qword ptr [r14 + 0x60]            | armed_for@lib.rs:611 < arm_window@lib.rs:438 < commit@lib.rs:304
+0x00068bc0 test eax, 0x100                            | then@bool.rs:66 < armed_for@lib.rs:614 < arm_window@lib.rs:438 < commit@lib.rs:304
+0x00068bc5 jne 0x68beb                                | then@bool.rs:66 < armed_for@lib.rs:614 < arm_window@lib.rs:438 < commit@lib.rs:304
+0x00068bc7 test r15b, r15b                            | arm_window@lib.rs:439 < commit@lib.rs:304
+0x00068bca je 0x68ce1                                 | arm_window@lib.rs:439 < commit@lib.rs:304
+0x00068bd0 movabs rcx, 0xffffff00fff0feff             | set_virtual_priority_checked@control.rs:362 < set_virtual_priority@control.rs:362 < with_virtual_priority@control.rs:362 < arm_window@lib.rs:467
+0x00068bda and rax, rcx                               | set_virtual_priority_checked@control.rs:362 < set_virtual_priority@control.rs:362 < with_virtual_priority@control.rs:362 < arm_window@lib.rs:467
+0x00068bdd mov qword ptr [r14 + 0x60], rax            | arm_window@lib.rs:457 < commit@lib.rs:304
+0x00068be1 and byte ptr [r14 + 0xc], 0xef             | remove@intercept.rs:198 < set@intercept.rs:198 < set@intercept.rs:198 < arm_window@lib.rs:471
+0x00068be6 jmp 0x68cd7                                | arm_window@lib.rs:474 < commit@lib.rs:304
+0x00068beb mov rcx, qword ptr [rip + 0xa0ede]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < arm_window@lib.rs:453
+0x00068bf2 cmp rcx, 5                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x00068bf6 jb 0x68cab                                 | arm_window@lib.rs:453 < commit@lib.rs:304
+0x00068bfc mov qword ptr [rsp + 0x58], 5              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c05 lea rax, [rip + 0x854d5]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c0c mov qword ptr [rsp + 0x60], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c11 mov qword ptr [rsp + 0x68], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c1a lea rcx, [rip + 0x854c6]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c21 mov qword ptr [rsp + 0x78], rcx            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c26 mov qword ptr [rsp + 0x80], 0x51           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c32 mov qword ptr [rsp + 0x28], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c3b mov qword ptr [rsp + 0x30], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c40 mov qword ptr [rsp + 0x38], 6              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c49 mov qword ptr [rsp + 0x40], 0              | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c52 lea rax, [rip + 0x8546f]                   | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c59 mov qword ptr [rsp + 0x48], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c5e mov qword ptr [rsp + 0x50], 0x18           | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c67 movabs rax, 0x1c500000001                  | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c71 mov qword ptr [rsp + 0x70], rax            | clone@lib.rs:867 < build@lib.rs:1135 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c76 mov rax, qword ptr [rip + 0xa0c3b]         | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < logger@lib.rs:1616 < log@__private_api.rs:49
+0x00068c7d cmp rax, 2                                 | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c81 lea rax, [rip + 0x85a28]                   | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c88 cmove rax, qword ptr [rip + 0x9c3b8]       | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c90 lea rcx, [rip + 0x85a49]                   | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c97 cmove rcx, qword ptr [rip + 0x9c3a1]       | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068c9f lea rdx, [rsp + 0x28]                      | logger@lib.rs:1616 < log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96
+0x00068ca4 call qword ptr [rax + 0x20]                | log@__private_api.rs:49 < log_impl@__private_api.rs:83 < log@__private_api.rs:96 < arm_window@lib.rs:453
+0x00068ca7 mov rax, qword ptr [r14 + 0x60]            | arm_window@lib.rs:463 < commit@lib.rs:304
+0x00068cab movabs rcx, 0xffffff00fff0feff             | set_virtual_priority_checked@control.rs:362 < set_virtual_priority@control.rs:362 < with_virtual_priority@control.rs:362 < arm_window@lib.rs:467
+0x00068cb5 and rcx, rax                               | set_virtual_priority_checked@control.rs:362 < set_virtual_priority@control.rs:362 < with_virtual_priority@control.rs:362 < arm_window@lib.rs:467
+0x00068cb8 mov qword ptr [r14 + 0x60], rcx            | arm_window@lib.rs:457 < commit@lib.rs:304
+0x00068cbc mov eax, dword ptr [r14 + 0xc]             | remove@intercept.rs:198 < set@intercept.rs:198 < set@intercept.rs:198 < arm_window@lib.rs:471
+0x00068cc0 mov ecx, eax                               | difference@intercept.rs:198 < remove@intercept.rs:198 < set@intercept.rs:198 < set@intercept.rs:198
+0x00068cc2 and ecx, 0xffffffef                        | difference@intercept.rs:198 < remove@intercept.rs:198 < set@intercept.rs:198 < set@intercept.rs:198
+0x00068cc5 mov dword ptr [r14 + 0xc], ecx             | remove@intercept.rs:198 < set@intercept.rs:198 < set@intercept.rs:198 < arm_window@lib.rs:471
+0x00068cc9 test r15b, r15b                            | arm_window@lib.rs:474 < commit@lib.rs:304
+0x00068ccc jne 0x68cd7                                | arm_window@lib.rs:474 < commit@lib.rs:304
+0x00068cce and eax, 0xffefffef                        | difference@intercept.rs:198 < remove@intercept.rs:198 < remove@intercept.rs:198 < arm_window@lib.rs:475
+0x00068cd3 mov dword ptr [r14 + 0xc], eax             | remove@intercept.rs:198 < remove@intercept.rs:198 < arm_window@lib.rs:475 < commit@lib.rs:304
+0x00068cd7 and dword ptr [rsi + 0xa8], 0x1ff6         | soil@vcpu.rs:466 < arm_window@lib.rs:477 < commit@lib.rs:304
+0x00068ce1 mov eax, edi                               | commit@lib.rs:315
+0x00068ce3 mov edx, ebx                               | commit@lib.rs:315
+0x00068ce5 add rsp, 0xb0                              | commit@lib.rs:315
+0x00068cec pop rbx                                    | commit@lib.rs:315
+0x00068ced pop rdi                                    | commit@lib.rs:315
+0x00068cee pop rsi                                    | commit@lib.rs:315
+0x00068cef pop r14                                    | commit@lib.rs:315
+0x00068cf1 pop r15                                    | commit@lib.rs:315
+0x00068cf3 ret                                        | commit@lib.rs:315
+0x00068cf4 mov byte ptr [rsp + 0x88], bl              | choose@lib.rs:342 < commit@lib.rs:292
+0x00068cfb movzx eax, bl                              | set_vector_checked@event.rs:83 < set_vector@event.rs:83 < with_vector@event.rs:83 < interrupt@event.rs:181
+0x00068cfe mov edx, 0x80000000                        | set_vector_checked@event.rs:83 < set_vector@event.rs:83 < with_vector@event.rs:83 < interrupt@event.rs:181
+0x00068d03 or rdx, rax                                | set_vector_checked@event.rs:83 < set_vector@event.rs:83 < with_vector@event.rs:83 < interrupt@event.rs:181
+0x00068d06 mov qword ptr [r14 + 0xa8], rdx            | inject@lib.rs:357 < choose@lib.rs:343 < commit@lib.rs:292
+0x00068d0d and dword ptr [rsi + 0xa8], 0x1ff7         | soil@vcpu.rs:466 < inject@lib.rs:358 < choose@lib.rs:343 < commit@lib.rs:292
+0x00068d17 mov rax, qword ptr [rip + 0xa0db2]         | atomic_load@atomic.rs:3952 < load@atomic.rs:756 < max_level@lib.rs:1429 < choose@lib.rs:344
+0x00068d1e cmp rax, 5                                 | is_le@cmp.rs:532 < call_once@function.rs:250 < is_some_and@option.rs:662 < le@cmp.rs:1441
+0x00068d22 jb 0x68d9c                                 | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d24 lea rax, [rsp + 0x88]                      | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d2c mov qword ptr [rsp + 0x98], rax            | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d34 lea rax, [rip - 0x2b89b]                   | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d3b mov qword ptr [rsp + 0xa0], rax            | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d43 lea rax, [rip + 0x85397]                   | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d4a mov qword ptr [rsp + 0x28], rax            | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d4f mov qword ptr [rsp + 0x30], 6              | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d58 mov qword ptr [rsp + 0x38], rax            | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d5d mov qword ptr [rsp + 0x40], 6              | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d66 lea rax, [rip + 0x85463]                   | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d6d mov qword ptr [rsp + 0x48], rax            | choose@lib.rs:344 < commit@lib.rs:292
+0x00068d72 lea rax, [rip + 0x8543f]                   | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d79 lea rdx, [rsp + 0x98]                      | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d81 lea r8, [rsp + 0x28]                       | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d86 mov rdi, rcx                               | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d89 mov rcx, rax                               | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d8c call 0x68db0                               | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d91 mov rcx, rdi                               | log@__private_api.rs:96 < choose@lib.rs:344 < commit@lib.rs:292
+0x00068d94 movzx ebx, byte ptr [rsp + 0x88]           | choose@lib.rs:345 < commit@lib.rs:292
+0x00068d9c mov dil, 1                                 | choose@lib.rs:345 < commit@lib.rs:292
+0x00068d9f jmp 0x68bab                                | choose@lib.rs:345 < commit@lib.rs:292

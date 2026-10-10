@@ -1,0 +1,438 @@
+state:8: A8/B6      | /`, `[APM2 §x p.N]`, item ids A8/B6/…, gotc
+state:36: B3         | write the field on `#VMEXIT` (B3 / `hard
+state:38: A8         | of whichever level runs (I-5, A8, B6) |
+state:38: B6         | hichever level runs (I-5, A8, B6) |
+state:56: C7         |  use, publishes 0 (§5 step 4, C7). |
+state:57: A19        | INTERRUPT_SHADOW ← 0, and the A19 `#DB` i
+state:58: B1         | canonicalized bases/SSP/ISST, B1). For e
+state:59: B9         | 1h/068h, save area undefined (B9, [APM2 
+state:60: C126       | IP as an injection input (row C126). For e
+state:62: B10        | ge; a hit is an L0 merge bug (B10, DEC-17
+state:70: C1–C39     | check id C1–C39 when §1
+state:74: B3         |  | — (all bits defined) | nw (B3) | unch
+state:75: B3         | _INTR_MASKING = 0** | — | nw (B3) | unch
+state:102: C68/C69    | — | nw | unch | filter fields C68/C69 follow 
+state:106: C70        | EC-10) | — | nw | unch | IOPM C70 |
+state:111: A1         |  I | **forced 1** (mandatory, A1) | **NE
+state:111: C13        | *NE-13**: 12's bit = 0 → INV (C13, gotcha
+state:113: C120       |  `slot.flags.vmsave_virt_l2` (C120) ∧ 12's
+state:114: C40        |  | VMSAVE | `VMSAVE` | I | as C40 | — | n
+state:115: C89        |  0 when `slot.flags.vgif_l2` (C89) ∧ 12's
+state:116: C42        | h b5 | CLGI | `CLGI` | I | as C42 | — | n
+state:124: B6         |  | XCR0 is shared live state (B6) |
+state:138: C30        |  could never report A6h: HLT (C30) is for
+state:142: B3         | ertised; else 0 | NE-21 | nw (B3; "not w
+state:143: C14        | Fh) + 2FFFh ≥ 2^PA(L1) → INV (C14; checke
+state:144: S93        |  ∪ L0 extras (SPEC_CTRL fold, S93); MSRPM
+state:144: C14        | : last byte ≥ 2^PA(L1) → INV (C14); bits 
+state:145: A7/A8      | UST writes change 01 (Section A7/A8) | reco
+state:146: C16        | 8) | **NE-15**: 12 = 0 → INV (C16, gotcha
+state:147: B3         |  | normalize (no fault) | nw (B3; "reads
+state:151: B1         |  bits 7:4: mask | ← 02.V_TPR (B1). The 0
+state:151: C1/C2      | rdware; = 0: CR8 intercepted (C1/C2), write
+state:153: C89        | IF_EN = 0) | NE-21 (mask with C89) | ← 02
+state:153: B1         | ) | ← 02.V_GIF iff `vgif_l2` (B1; [APM2 
+state:153: B5         | L1's GIF = 0 after `#VMEXIT`, B5, DEC-12
+state:155: C7         | ysical NMIs still exit to L0 (C7) |
+state:161: C5         | ) | **forced 1** (I-8, SEC-7, C5) | 12 =
+state:161: C1/C2      | ic, §7.3) and the CR8 bits of C1/C2 |
+state:162: C42/C43    | ∧ 12 does not intercept them (C42/C43); witho
+state:163: C7         | ∧ 12 lacks the NMI intercept (C7's opera
+state:163: C28        | tercept (C7's operand) → INV (C28, gotcha
+state:163: C26        |  L2's NMI blocking with IRET (C26) |
+state:165: C29        | \* | 0 (SEC-6) | mask (NE-22; C29 not eva
+state:169: B1         | hadow` | unc | 12 | — | ← 02 (B1, F6); t
+state:175: B7         |  — | ← 02 for hardware exits (B7); exits
+state:176: C25        | 12 = 1 ∧ 01.CR0.PG = 0 → INV (C25); phase
+state:176: C118       | w | unch | selects the N_CR3 (C118) and G_
+state:176: S85        | s the N_CR3 (C118) and G_PAT (S85) source
+state:180: C32        | check` | — | 0 | mask (NE-22; C32 not eva
+state:190: C22        | *NE-16**: TYPE 1/5/6/7 → INV (C22); TYPE 
+state:190: C23        | ption vector (incl. 2) → INV (C23); event
+state:190: C24        |  with EFER.LMA ∧ CS.L) → INV (C24); EV ru
+state:191: C26        |  (L1 PA width, format) → INV (C26); **SEC
+state:191: B3         | ); **SEC-4**, **SEC-9** | nw (B3; "not s
+state:195: S46–S57    | | PMC MSRs shared live state (S46–S57) |
+state:199: A13        | TYPE 4, or TYPE 3 vector 3/4 (A13, gotcha
+state:208: C31        | max_index` | AVIC | 0 | mask (C31 not eva
+state:209: C30        | e.pointer` | AVIC | 0 | mask (C30 not eva
+state:218: C64        | d` | — | 0 (intercept masked, C64) | mask
+state:218: B1         | 2) | nw (feature not offered; B1 applies
+state:245: A8         | egisters with its own VMLOAD, A8), the
+state:246: B6         | ither (L1's VMSAVE does that, B6, [APM2 
+state:252: B4         |  | ← 02 | unch (L1's host ES, B4) | — |
+state:257: C12        |  CR4.PAE ∧ CS.L ∧ CS.D → INV (C12); NE-23
+state:258: A18        | d the limit is a `#GP` in L2, A18) | ← 02
+state:269: S17        | 4) | — | nw | L2's value | as S17 |
+state:270: S17        | 4) | — | nw | L2's value | as S17 |
+state:271: S17        | 4) | — | nw | L2's value | as S17 |
+state:272: S17        | 4) | — | nw | L2's value | as S17 |
+state:273: S17        | 4) | — | nw | L2's value | as S17 |
+state:274: S17        | 4) | — | nw | L2's value | as S17 |
+state:275: S17        | 4) | — | nw | L2's value | as S17 |
+state:280: S17        | LDTR survives `#VMEXIT`) | as S17 |
+state:281: S17        | 4) | — | nw | L2's value | as S17 |
+state:282: S17        | 4) | — | nw | L2's value | as S17 |
+state:283: S17        | 4) | — | nw | L2's value | as S17 |
+state:288: S17        | 4) | — | nw | L2's value | as S17 |
+state:289: S17        | 4) | — | nw | L2's value | as S17 |
+state:290: S17        | 4) | — | nw | L2's value | as S17 |
+state:291: S17        | 4) | — | nw | L2's value | as S17 |
+state:293: A18        | → 0 and 12.RFLAGS.VM = 1 → 3 (A18, gotcha
+state:293: B4         |  (L1 executed VMRUN at CPL 0; B4 "CPL = 
+state:295: C1         | ) | **NE-6**: SVME = 0 → INV (C1, gotcha
+state:295: C8         | Tlbi per `Advertised`) → INV (C8); **NE-
+state:295: C9–C11     | ised`) → INV (C8); **NE-12**: C9–C11 | ← 02 
+state:295: B4         | t.l2_svme` | unch (L1's EFER, B4) | L2's
+state:295: A1         |  writes are emulated (Section A1): 02.SV
+state:297: C122       |  | 0 (PMC virtualization off, C122: hardwa
+state:297: S46–S57    | dware neither loads nor saves S46–S57, S67–S6
+state:297: S67–S69    | ther loads nor saves S46–S57, S67–S69) | mask
+state:298: S46        | — | 0 | mask | nw | unch | as S46 |
+state:299: S46        | — | 0 | mask | nw | unch | as S46 |
+state:300: S46        | — | 0 | mask | nw | unch | as S46 |
+state:301: S46        | — | 0 | mask | nw | unch | as S46 |
+state:302: S46        | — | 0 | mask | nw | unch | as S46 |
+state:303: S46        | — | 0 | mask | nw | unch | as S46 |
+state:304: S46        | — | 0 | mask | nw | unch | as S46 |
+state:305: S46        | — | 0 | mask | nw | unch | as S46 |
+state:306: S46        | — | 0 | mask | nw | unch | as S46 |
+state:307: S46        | — | 0 | mask | nw | unch | as S46 |
+state:308: S46        | — | 0 | mask | nw | unch | as S46 |
+state:310: C5         | t from L1's CPUID view → INV (C5); **NE-
+state:310: C18        | 7**: CR4.CET ∧ ¬CR0.WP → INV (C18) | ← 02
+state:311: C4         | mode and L1's PA width → INV (C4); **NE-
+state:311: C21        | al view; reserved bits → INV (C21, A-06) 
+state:312: C2         | E-7**: CD = 0 ∧ NW = 1 → INV (C2); 63:32
+state:312: C3         |  → INV (C2); 63:32 ≠ 0 → INV (C3); **NE-
+state:312: C18        |  accepted (gotcha 18); NE-17 (C18) | ← 02
+state:313: C7         | | **NE-10**: 63:32 ≠ 0 → INV (C7) | ← 02
+state:313: B4         | ** (all breakpoints disabled; B4, A-31);
+state:314: C6         | | **NE-10**: 63:32 ≠ 0 → INV (C6) | ← 02
+state:315: A19        | s completed on the host side, A19; Issue 
+state:315: A19        | irst instruction in hardware (A19) |
+state:316: A18        | -canonical → `#GP` inside L2, A18) | ← 02
+state:316: B4         | way) | **← `host.next_rip`** (B4) | L0 h
+state:318: S46        | — | 0 | mask | nw | unch | as S46 |
+state:319: S46        | — | 0 | mask | nw | unch | as S46 |
+state:320: S46        | — | 0 | mask | nw | unch | as S46 |
+state:321: B4         |  | — | ← 02 | unch (L1's RSP, B4) | — |
+state:322: C17        | ts (per L1's CET view) → INV (C17) | ← 02
+state:325: B4         | ** (the GPA L1 passed in rAX, B4) | L0's
+state:327: S75        | 4) | — | nw | L2's value | as S75 |
+state:328: S75        | 4) | — | nw | L2's value | as S75 |
+state:329: S75        | 4) | — | nw | L2's value | as S75 |
+state:330: S75        | 4) | — | nw | L2's value | as S75 |
+state:331: S75        | 4) | — | nw | L2's value | as S75 |
+state:332: S75        | 4) | — | nw | L2's value | as S75 |
+state:333: S75        | 4) | — | nw | L2's value | as S75 |
+state:336: C27        | oding ∨ reserved bits) → INV (C27); 12.NP
+state:336: A6         |  read/write 02.G_PAT (Section A6); 01.G_
+state:337: C119       |  | 0 (LBR virtualization off, C119) | mask
+state:338: S86        | R | 0 | mask | nw | unch | as S86 |
+state:339: S86        | R | 0 | mask | nw | unch | as S86 |
+state:340: S86        | R | 0 | mask | nw | unch | as S86 |
+state:341: S86        | R | 0 | mask | nw | unch | as S86 |
+state:342: S86        | — | 0 | mask | nw | unch | as S86 |
+state:344: A9         |  `slot.l2_spec_ctrl` (Section A9); Issue
+state:346: S86        | — | 0 | mask | nw | unch | as S86 |
+state:347: S86        | — | 0 | mask | nw | unch | as S86 |
+state:348: C121       |  | 0 (IBS virtualization off, C121) | mask
+state:349: S97        | — | 0 | mask | nw | unch | as S97 |
+state:350: S97        | — | 0 | mask | nw | unch | as S97 |
+state:351: S97        | — | 0 | mask | nw | unch | as S97 |
+state:352: S97        | — | 0 | mask | nw | unch | as S97 |
+state:353: S97        | — | 0 | mask | nw | unch | as S97 |
+state:354: S97        | — | 0 | mask | nw | unch | as S97 |
+state:355: S97        | — | 0 | mask | nw | unch | as S97 |
+state:356: S97        | — | 0 | mask | nw | unch | as S97 |
+state:357: S97        | — | 0 | mask | nw | unch | as S97 |
+state:358: S97        | — | 0 | mask | nw | unch | as S97 |
+state:359: S97        | — | 0 | mask | nw | unch | as S97 |
+state:360: S97        | — | 0 | mask | nw | unch | as S97 |
+state:361: S97        | — | 0 | mask | nw | unch | as S97 |
+state:362: S97        | — | 0 | mask | nw | unch | as S97 |
+state:400: S3         |  `#GP`; LMA kept; the phase-1 S3 fixes) 
+state:400: C1         |  to 02.EFER; 02.SVME stays 1 (C1), the w
+state:402: S1         | -0 task 0.1 (security finding S1) | shar
+state:405: S85        | d to 01.G_PAT at the reflect (S85) | 2 |
+state:408: S93        | only while the fold is armed (S93) | per 
+state:413: A13        |  MTRRdefType 02FF | as A13 | share
+state:414: A13        | RphysBase/Mask 0200–020F | as A13 | share
+state:414: A14        | 0–020F | as A13 | shared | as A14 | as A1
+state:414: A14        | as A13 | shared | as A14 | as A14 | 2 |
+state:415: A13        | 0, 0258, 0259, 0268–026F | as A13 | share
+state:415: A14        | 8–026F | as A13 | shared | as A14 | as A1
+state:415: A14        | as A13 | shared | as A14 | as A14 | 2 |
+state:416: A13        |  SYSCFG C001_0010 | as A13 (MTRR f
+state:427: B30–B36    |  fields those of `Slot`. Rows B30–B36 and the
+state:427: B22        | 0–B36 and the Parked owner of B22 are
+state:434: A2         | rites; L2 unreflected writes (A2) | INIT
+state:435: A3         | rites; L2 unreflected writes (A3) | 0 on
+state:437: S74        |  01.RAX at the emulated exit (S74) |
+state:438: B6         | t_rip` | CPU | §5 step 2 | as B6 | 01.RI
+state:438: S65        | | §5 step 2 | as B6 | 01.RIP (S65) |
+state:439: B6         | l1_if` | CPU | §5 step 2 | as B6 | `rout
+state:440: B6         | l1_tf` | CPU | §5 step 2 | as B6 | A19 `
+state:440: A19        | ` | CPU | §5 step 2 | as B6 | A19 `#DB` a
+state:447: B2         | d (§5 step 3) | LRU eviction, B2 clearin
+state:449: C71        | ion / MSR_PROT / fold change (C71) | fram
+state:449: C71        | es live as long as the slot | C71 |
+state:450: C70        |  base change or epoch change (C70) | unus
+state:450: C70        | used while 12.IOIO_PROT = 0 | C70 |
+state:451: C118       | new, or composer epoch moved (C118) | rele
+state:451: C118       |  12.NP = 0, `Nested::reset` | C118 |
+state:452: C102       | ect (reported in EXITINTINFO, C102), at ev
+state:452: C102       | from 12.EVENTINJ), at reset | C102, C117, 
+state:452: C117       | 2.EVENTINJ), at reset | C102, C117, C126 |
+state:452: C126       | TINJ), at reset | C102, C117, C126 |
+state:453: C79        | 12 (F3) and the owner reset | C79, C82, `
+state:453: C82        | 3) and the owner reset | C79, C82, `exit-
+state:454: C79        | ated STGI/CLGI (DEC-15) | — | C79, C82; L
+state:454: C82        | STGI/CLGI (DEC-15) | — | C79, C82; L1-lev
+state:455: C103       | gs.np` | slot | nested entry (C103) | — | 
+state:455: C118       | t | nested entry (C103) | — | C118, S85, `
+state:455: S85        | sted entry (C103) | — | C118, S85, `exit-
+state:456: C88        | sking` | slot | nested entry (C88) | — | 
+state:456: C1/C2      | ot | nested entry (C88) | — | C1/C2, `route
+state:457: C89        | if_l2` | slot | nested entry (C89) | — | 
+state:457: C42/C43    | ot | nested entry (C89) | — | C42/C43, C80 |
+state:457: C80        | ed entry (C89) | — | C42/C43, C80 |
+state:458: C90        | mi_l2` | slot | nested entry (C90) | — | 
+state:458: C82/C83    | ot | nested entry (C90) | — | C82/C83, `exit-
+state:460: B31        | en an IRET is proven retired (B31), at ev
+state:460: C26        | B31), at eviction, at reset | C26, `exit-
+state:461: C120       | sking) | slot | nested entry (C120) | — | 
+state:461: C40/C41    | t | nested entry (C120) | — | C40/C41, `exit-
+state:462: B29        | inject/src/lib.rs:216-221`) | B29 |
+state:463: A1         | L2's unreflected EFER writes (A1) | S44 
+state:463: S44        | nreflected EFER writes (A1) | S44 writeba
+state:464: C73        |  any ASID is a flush point) | C73 (`neste
+state:465: C74        | lished at the next L2 entry | C74 |
+state:466: S93        | armed` | slot | nested entry (S93); `l2_s
+state:466: A9         | (S93); `l2_spec_ctrl` also by A9 | — | S
+state:466: S93        | 2_spec_ctrl` also by A9 | — | S93 writeba
+state:466: C71        | so by A9 | — | S93 writeback, C71, A9 |
+state:466: A9         |  A9 | — | S93 writeback, C71, A9 |
+state:467: C102       | of VMCB02 | A-19 EXITINTINFO (C102), EVENT
+state:467: C117       | INFO (C102), EVENTINJ.V rule (C117) |
+state:469: C74        | ock | soiled per G-2; TLB per C74 | reset
+state:469: C74        | eset after each publication | C74, C124 |
+state:469: C124       | after each publication | C74, C124 |
+state:479: B2         | rtual EFER.SVME = 1 (`#UD`) | B2 (no VMC
+state:480: S61        | .PE = 1, not v86 (`#UD`) | 01.S61 (CR0), 
+state:480: S64        | 86 (`#UD`) | 01.S61 (CR0), 01.S64 (RFLAGS
+state:481: S74        | igned, < 2^PA (`#GP(0)`) | 01.S74 (RAX), 
+state:481: S6         | (`#GP(0)`) | 01.S74 (RAX), 01.S6 (CS.L/D
+state:481: B6         | CS.L/D for the address size), B6 |
+state:482: B4         |  VM_HSAVE_PA ≠ 0 (`#GP(0)`) | B4 |
+state:483: B16        | ge is ordinary L1 RAM (INV) | B16 |
+state:484: S44        | | NE-6 | 12.EFER.SVME = 1 | S44 |
+state:485: S61        | E-7 | CR0 CD/NW, CR0[63:32] | S61 |
+state:486: S60        | | NE-8 | CR3 MBZ | S60 |
+state:487: S59        | incl. unadvertised features | S59 |
+state:488: S62        | | NE-10 | DR6/DR7 [63:32] | S62, S63 |
+state:488: S63        | E-10 | DR6/DR7 [63:32] | S62, S63 |
+state:489: S44        | incl. unadvertised features | S44 |
+state:490: S44        |  ⇒ PAE ∧ PE; ¬(CS.L ∧ CS.D) | S44, S59, S
+state:490: S59        | E ∧ PE; ¬(CS.L ∧ CS.D) | S44, S59, S61, S
+state:490: S61        | E; ¬(CS.L ∧ CS.D) | S44, S59, S61, S6 |
+state:490: S6         | CS.L ∧ CS.D) | S44, S59, S61, S6 |
+state:491: C38        | NE-13 | VMRUN intercept set | C38 |
+state:492: C70        | MSRPM/IOPM last byte < 2^PA | C70, C71 |
+state:492: C71        | /IOPM last byte < 2^PA | C70, C71 |
+state:493: C73        |  NE-15 | ASID ≠ 0, ASID < N | C73 |
+state:494: C117       | | NE-16 | EVENTINJ legality | C117 (+ S44,
+state:494: S44        | | EVENTINJ legality | C117 (+ S44, S6, S6
+state:494: S6         | NTINJ legality | C117 (+ S44, S6, S61 fo
+state:494: S61        | J legality | C117 (+ S44, S6, S61 for "po
+state:494: C126       |  for "possible in L2's mode"; C126 for the
+state:495: S59        |  ⇒ WP; S_CET/SSP/ISST rules | S59, S61, S
+state:495: S61        | ; S_CET/SSP/ISST rules | S59, S61, S71, S
+state:495: S71        | ET/SSP/ISST rules | S59, S61, S71, S72, S
+state:495: S72        | P/ISST rules | S59, S61, S71, S72, S73 |
+state:495: S73        | T rules | S59, S61, S71, S72, S73 |
+state:496: C103       |  N_CR3 MBZ; G_PAT encodings | C103, C118, 
+state:496: C118       |  MBZ; G_PAT encodings | C103, C118, S85 (+
+state:496: S85        | G_PAT encodings | C103, C118, S85 (+ 01.S
+state:496: S61        | dings | C103, C118, S85 (+ 01.S61) |
+state:497: S60        |  | PAE L2 without NP: PDPEs | S60 (+ C103
+state:497: C103       | L2 without NP: PDPEs | S60 (+ C103, S59, S
+state:497: S59        | hout NP: PDPEs | S60 (+ C103, S59, S61, S
+state:497: S61        | NP: PDPEs | S60 (+ C103, S59, S61, S44) |
+state:497: S44        | DPEs | S60 (+ C103, S59, S61, S44) |
+state:498: C90        | E-20 | vNMI ⇒ NMI intercept | C90, C7 |
+state:498: C7         | | vNMI ⇒ NMI intercept | C90, C7 |
+state:499: C80        | r: masked unless advertised | C80, C89, C
+state:499: C89        | sked unless advertised | C80, C89, C120, 
+state:499: C120       | unless advertised | C80, C89, C120, C110, 
+state:499: C110       |  advertised | C80, C89, C120, C110, C63, C
+state:499: C63        | tised | C80, C89, C120, C110, C63, C68, C
+state:499: C68        |  | C80, C89, C120, C110, C63, C68, C69 |
+state:499: C69        | 0, C89, C120, C110, C63, C68, C69 |
+state:500: C53        | B, ALLOW_LARGER_RAP: masked | C53, C54, C
+state:500: C54        | LOW_LARGER_RAP: masked | C53, C54, C56, C
+state:500: C56        | ARGER_RAP: masked | C53, C54, C56, C57, C
+state:500: C57        | _RAP: masked | C53, C54, C56, C57, C64, C
+state:500: C64        |  masked | C53, C54, C56, C57, C64, C75, C
+state:500: C75        | ed | C53, C54, C56, C57, C64, C75, C92, C
+state:500: C92        | C53, C54, C56, C57, C64, C75, C92, C93, C
+state:500: C93        | C54, C56, C57, C64, C75, C92, C93, C104–C
+state:500: C104–C109  | C56, C57, C64, C75, C92, C93, C104–C109, C112, 
+state:500: C112       | 64, C75, C92, C93, C104–C109, C112, C114, 
+state:500: C114       | 5, C92, C93, C104–C109, C112, C114, C116, 
+state:500: C116       | , C93, C104–C109, C112, C114, C116, C119, 
+state:500: C119       |  C104–C109, C112, C114, C116, C119, C121, 
+state:500: C121       | C109, C112, C114, C116, C119, C121, C122, 
+state:500: C122       | C112, C114, C116, C119, C121, C122, C129, 
+state:500: C129       | C114, C116, C119, C121, C122, C129, C133, 
+state:500: C133       | C116, C119, C121, C122, C129, C133, C135, 
+state:500: C135       | C119, C121, C122, C129, C133, C135, C136, 
+state:500: C136       | C121, C122, C129, C133, C135, C136, C140, 
+state:500: C140       | C122, C129, C133, C135, C136, C140, C142, 
+state:500: C142       | C129, C133, C135, C136, C140, C142, C143, 
+state:500: C143       | C133, C135, C136, C140, C142, C143, C145, 
+state:500: C145       | C135, C136, C140, C142, C143, C145, C148, 
+state:500: C148       | C136, C140, C142, C143, C145, C148, C149, 
+state:500: C149       | C140, C142, C143, C145, C148, C149, C151, 
+state:500: C151       | C142, C143, C145, C148, C149, C151, C152, 
+state:500: C152       | C143, C145, C148, C149, C151, C152, C154–C
+state:500: C154–C156  | C145, C148, C149, C151, C152, C154–C156, C158, 
+state:500: C158       |  C149, C151, C152, C154–C156, C158, C159 |
+state:500: C159       |  C151, C152, C154–C156, C158, C159 |
+state:501: S1–S16     | nts normalized, CPL forcing | S1–S16, S42 |
+state:501: S42        | alized, CPL forcing | S1–S16, S42 |
+state:502: S61        |  | paged real mode accepted | S61 |
+state:503: B16        | sses only through L0's view | B16, C70, C
+state:503: C70        | only through L0's view | B16, C70, C71, C
+state:503: C71        | through L0's view | B16, C70, C71, C118; 
+state:503: C118       | gh L0's view | B16, C70, C71, C118; VMLOAD
+state:504: C6         | tercepts ⊇ `L0_REQUIRED_02` | C6, C7, C2
+state:504: C7         | epts ⊇ `L0_REQUIRED_02` | C6, C7, C24, C
+state:504: C24        |  ⊇ `L0_REQUIRED_02` | C6, C7, C24, C30, C
+state:504: C30        | 0_REQUIRED_02` | C6, C7, C24, C30, C32, C
+state:504: C32        | UIRED_02` | C6, C7, C24, C30, C32, C34, C
+state:504: C34        | _02` | C6, C7, C24, C30, C32, C34, C37, C
+state:504: C37        | | C6, C7, C24, C30, C32, C34, C37, C38, C
+state:504: C38        |  C7, C24, C30, C32, C34, C37, C38, C39, C
+state:504: C39        | C24, C30, C32, C34, C37, C38, C39, C40–C4
+state:504: C40–C44    | C30, C32, C34, C37, C38, C39, C40–C44 (`exit-
+state:505: C71        | | SEC-3 | MSRPM02 ⊇ MSRPM01 | C71 |
+state:506: C103       | posed roots}; NP_ENABLE = 1 | C103, C118 |
+state:506: C118       | roots}; NP_ENABLE = 1 | C103, C118 |
+state:507: C73        | 5 | ASID ∈ [BASE, BASE + N) | C73 |
+state:508: C53–C58    | y "mask" row with VMCB02 = 0: C53–C58, C64–C6
+state:508: C64–C67    | row with VMCB02 = 0: C53–C58, C64–C67, C75, C
+state:508: C75        | VMCB02 = 0: C53–C58, C64–C67, C75, C81, C
+state:508: C81        | 2 = 0: C53–C58, C64–C67, C75, C81, C84, C
+state:508: C84        | : C53–C58, C64–C67, C75, C81, C84, C87, C
+state:508: C87        | –C58, C64–C67, C75, C81, C84, C87, C91–C9
+state:508: C91–C93    |  C64–C67, C75, C81, C84, C87, C91–C93, C95, C
+state:508: C95        |  C75, C81, C84, C87, C91–C93, C95, C97, C
+state:508: C97        |  C81, C84, C87, C91–C93, C95, C97, C98, C
+state:508: C98        |  C84, C87, C91–C93, C95, C97, C98, C104–C
+state:508: C104–C109  |  C87, C91–C93, C95, C97, C98, C104–C109, C111–C
+state:508: C111–C116  | 93, C95, C97, C98, C104–C109, C111–C116, C119, 
+state:508: C119       | 7, C98, C104–C109, C111–C116, C119, C121–C
+state:508: C121–C123  | , C104–C109, C111–C116, C119, C121–C123, C125, 
+state:508: C125       | , C111–C116, C119, C121–C123, C125, C129–C
+state:508: C129–C160  | –C116, C119, C121–C123, C125, C129–C160 |
+state:509: C88        |  SEC-7 | V_INTR_MASKING = 1 | C88 |
+state:510: C72        | EC-8 | TSC_OFFSET = 01 + 12 | C72 |
+state:511: C118       | | composed entries obey I-3 | C118 (`neste
+state:515: C5         | and 9 (C5), IDLE_
+state:515: C65        | and 9 (C5), IDLE_HLT (C65), 060h 
+state:516: S93        | _CTRL bits outside L1's view (S93); and t
+state:517: C76        | (C76).
+state:525: C5         | _REQUIRED_02` ∪ dynamic bits (C5, C8, C9
+state:525: C8         | UIRED_02` ∪ dynamic bits (C5, C8, C9, C5
+state:525: C9         | D_02` ∪ dynamic bits (C5, C8, C9, C53–C6
+state:525: C53–C66    | ` ∪ dynamic bits (C5, C8, C9, C53–C66; `exit-
+state:526: A7/A8      | TSC_OFFSET (DEC-19 semantics, A7/A8). | G-9
+state:527: C120       |  or L1 not in 64-bit mode). | C120 enables
+state:528: A19        | ion of VMRUN clears host RF", A19) and an
+state:528: S64        | 1's post-VMRUN instruction. | S64 (RF ← 0
+state:528: C96        |  instruction. | S64 (RF ← 0), C96 (shadow
+state:529: S93        |  back as its own. | The fold (S93, A9, B3
+state:529: A9         |  as its own. | The fold (S93, A9, B35, C
+state:529: B35        | its own. | The fold (S93, A9, B35, C71): 
+state:529: C71        | wn. | The fold (S93, A9, B35, C71): OR in
+state:530: S113–S120  | as today. | Mask/not carried (S113–S120, C155, 
+state:530: C155       |  Mask/not carried (S113–S120, C155, C156);
+state:530: C156       | not carried (S113–S120, C155, C156); needs
+state:531: C76        | ation L1 has on bare metal. | C76: CLEAR_
+state:532: S85        | 68h bit 1, reserved bytes). | S85 (write 
+state:532: C96–C98    | te back only when 12.NP = 1); C96–C98, S41–S4
+state:532: S41–S43    | nly when 12.NP = 1); C96–C98, S41–S43 (only b
+state:533: C79        | IRQ/V_NMI while `l2_gif` = 0 (C79, C82, B
+state:533: C82        | _NMI while `l2_gif` = 0 (C79, C82, B22); 
+state:533: B22        | while `l2_gif` = 0 (C79, C82, B22); L1-le
+state:534: B22        | vmsave_virt_l2`. | Section B: B22 (Parked
+state:534: B30–B36    | `. | Section B: B22 (Parked), B30–B36. |
+state:536: S17–S24    | 01.G_PAT for the `RootKey`. | S17–S24, S75–S8
+state:536: S75–S82    | for the `RootKey`. | S17–S24, S75–S82, A10, A
+state:536: A10        | RootKey`. | S17–S24, S75–S82, A10, A12, C
+state:536: A12        | ey`. | S17–S24, S75–S82, A10, A12, C118; 
+state:536: C118       | | S17–S24, S75–S82, A10, A12, C118; the au
+state:537: C71        | a cost L1 did not ask for). | C71: MSRPM1
+state:538: C117       | without rewriting EVENTINJ. | C117: V ← 0 
+state:539: C2         | exit writes back to VMCB12. | C2, C78: 0
+state:539: C78        |  writes back to VMCB12. | C2, C78: 02.V_T
+state:540: C65        | its have no NE rule either. | C65, C5, C5
+state:540: C5         | ave no NE rule either. | C65, C5, C53–C5
+state:540: C53–C57    | no NE rule either. | C65, C5, C53–C57 mask th
+exit-:37: B1         | tes all verbatim from VMCB02 (B1, B2, B7
+exit-:37: B2         | all verbatim from VMCB02 (B1, B2, B7; `s
+exit-:37: B7         | verbatim from VMCB02 (B1, B2, B7; `state
+exit-:37: C99–C102   | 1, B2, B7; `state-mapping.md` C99–C102, C126–C
+exit-:37: C126–C128  |  `state-mapping.md` C99–C102, C126–C128), with 
+exit-:55: C1         | ING = 0** (`state-mapping.md` C1) | R; *
+exit-:71: C2         | hile 12.V_INTR_MASKING = 0** (C2) | R; *
+exit-:143: C6         | R | 00Ch b0 · w1.32 | always (C6) | L0 |
+exit-:144: C7         | I | 00Ch b1 · w1.33 | always (C7) | L0 |
+exit-:145: C8         | MCB02 does not intercept SMI (C8, §7.6) 
+exit-:146: C9         | ical INIT is not intercepted (C9, parity
+exit-:147: C10        | hile `slot.v_irq = L0Window` (C10) | C | 
+exit-:161: C24        |  | 00Ch b18 · w1.50 | always (C24) | R | 
+exit-:163: C26        | i_window` ∧ no IRET awaiting (C26) | C | 
+exit-:166: C68/C69    | d from 12, `state-mapping.md` C68/C69) | R | 
+exit-:167: C30        |  | 00Ch b24 · w1.56 | always (C30) | C | 
+exit-:167: C65        | HltIntercept is unadvertised, C65) ∧ no v
+exit-:169: C32        |  | 00Ch b26 · w1.58 | always (C32) | C | 
+exit-:171: C34        |  | 00Ch b28 · w1.60 | always (C34) | C | 
+exit-:171: A20        | apping.md` Section A for msr (A20 for VML
+exit-:174: C37        |  | 00Ch b31 · w1.63 | always (C37) | R | 
+exit-:174: B9         | ed — L0 writes back as usual, B9, `state
+exit-:175: C38        | UN | 010h b0 · w2.0 | always (C38) | R | 
+exit-:176: C39        | LL | 010h b1 · w2.1 | always (C39); also 
+exit-:177: C40        | .vmsave_virt_l2` ∧ ¬12's bit (C40) | C | 
+exit-:178: C41        | VE | 010h b3 · w2.3 | as 82h (C41) | C | 
+exit-:179: C42        |  `flags.vgif_l2` ∧ ¬12's bit (C42) | C | 
+exit-:179: B22        | to VMCB02 (`state-mapping.md` B22); L1-le
+exit-:180: C43        | GI | 010h b5 · w2.5 | as 84h (C43) | C | 
+exit-:181: C44        | IT | 010h b6 · w2.6 | always (C44) | C | 
+exit-:190: C53        | ver: SEV-ES only, bit masked (C53) | R | 
+exit-:191: C54        | | never: SEV-ES only, masked (C54) | R | 
+exit-:192: C55        | 17 | never: reserved, masked (C55) | R | 
+exit-:194: C56        | | never: SEV-ES only, masked (C56) | R | 
+exit-:195: C57        | | never: SEV-ES only, masked (C57) | R | 
+exit-:196: C58        | 21 | never: reserved, masked (C58) | R | 
+exit-:211: C63        |  iff 12 ∧ TlbiCtl advertised (C63) | R | 
+exit-:212: C64        | shold not advertised, masked (C64) | R | 
+exit-:213: C65        | h b6 · w2.38 | never: masked (C65) — and 
+exit-:214: C66        | 63 | never: reserved, masked (C66) | R | 
+exit-:221: C112       | FULL | — | never: PML masked (C112) | L0 |
+exit-:227: B10        | only through an L0 merge bug (B10) | L0 |
+exit-:278: B12        | ged — `state-mapping.md` G-1, B12):
+exit-:330: C13        |  in every VMCB hardware runs (C13, A1). |
+exit-:330: A1         | very VMCB hardware runs (C13, A1). |
+exit-:352: B10        | mits::host()); stop  (DEC-17, B10)
+exit-:368: B2         | `state-mapping.md` B2). Every
+exit-:374: A2         |  | always | svme = 0 → `#UD` (A2; hardwa
+exit-:375: S3         | me; write: today's rules plus S3 (`#GP` 
+exit-:399: B36        | .EVENTINJ on the first entry (B36); else 
+exit-:417: C120       | 64-bit). | `state-mapping.md` C120 enables
+exit-:421: C65        | 6h masked (`state-mapping.md` C65); 78h s
+exit-:426: B21        | the event (`state-mapping.md` B21, C126).
+exit-:426: C126       | vent (`state-mapping.md` B21, C126). |
+exit-:428: A20        | 1. | 7Ch → `state-mapping.md` A20: VMLOAD

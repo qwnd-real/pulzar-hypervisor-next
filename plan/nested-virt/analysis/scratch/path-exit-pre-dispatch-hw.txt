@@ -1,0 +1,176 @@
+0x0004b710 push r15                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b712 push r14                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b714 push r13                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b716 push r12                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b718 push rsi                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b719 push rdi                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b71a push rbp                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b71b push rbx                                         | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b71c mov eax, 0x14b8                                  | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b721 call 0xbfc10                                     | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b726 sub rsp, rax                                     | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b729 mov rdi, rdx                                     | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b72c mov rbx, rcx                                     | exits::Exits::exit@exits/src/lib.rs:263
+0x0004b72f mov rax, qword ptr [rdx + 0x98]                  | core::ptr::non_null::NonNull::as_ref@core/src/ptr/non_null.rs:446 <- vcpu::vcpu::Vcpu::control@vcpu/src/vcpu.rs:632 <- exits::Exits::exit@exits/src/lib.rs:264
+0x0004b736 mov r9, qword ptr [rax + 0x70]                   | exits::Exits::exit@exits/src/lib.rs:264
+0x0004b73a mov qword ptr [rsp + 0x398], r9                  | exits::Exits::exit@exits/src/lib.rs:264
+0x0004b742 mov r8, qword ptr [rcx + 0x88]                   | exits::Exits::exit@exits/src/lib.rs:269
+0x0004b749 mov rcx, qword ptr gs:[0]                        | cpu::block::current@cpu/src/block.rs:136 <- partition::here@partition/src/lib.rs:554 <- partition::Partition::after_exit@partition/src/lib.rs:370 <- exits::Exit
+0x0004b752 mov rdx, qword ptr [rcx + 8]                     | cpu::block::current@cpu/src/block.rs:79 <- partition::here@partition/src/lib.rs:554 <- partition::Partition::after_exit@partition/src/lib.rs:370 <- exits::Exits
+0x0004b756 mov rcx, r9                                      | cpu::block::current@cpu/src/block.rs:79 <- partition::here@partition/src/lib.rs:554 <- partition::Partition::after_exit@partition/src/lib.rs:370 <- exits::Exits
+0x0004b759 cmp rdx, qword ptr [r8 + 0xc8]                   | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- npt::coherence::Coherence::left@npt/src/coh
+0x0004b760 jae 0x4b77d                                      | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- npt::coherence::Coherence::left@npt/src/coh
+0x0004b762 mov rax, qword ptr [r8 + 0xc0]                   | npt::coherence::Coherence::left@npt/src/coherence.rs:339 <- npt::Npt::after_exit@npt/src/lib.rs:513 <- partition::Partition::after_exit@partition/src/lib.rs:370
+0x0004b769 shl rdx, 6                                       | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- npt::coherence::Coherence::left@npt/src/coh
+0x0004b76d mov byte ptr [rax + rdx + 8], 0                  | core::sync::atomic::atomic_store@core/src/sync/atomic.rs:3937 <- core::sync::atomic::Atomic::store@core/src/sync/atomic.rs:787 <- npt::coherence::Station::left@
+0x0004b772 mov rax, qword ptr [rdi + 0x98]                  | exits::Exits::exit@exits/src/lib.rs:270
+0x0004b779 mov rcx, qword ptr [rax + 0x70]                  | exits::census::Census::record@exits/src/census.rs:115 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b77d lea r13, [rbx + 0x188]                           | exits::Exits::exit@exits/src/lib.rs:270
+0x0004b784 cmp rcx, 0x100                                   | exits::census::Census::record@exits/src/census.rs:120 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b78b jae 0x4b7a5                                      | exits::census::Census::record@exits/src/census.rs:120 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b78d mov edx, dword ptr [r13 + rcx*4]                 | exits::census::Census::record@exits/src/census.rs:122 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b792 inc edx                                          | core::num::impl$8::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:122 <- exits::Exits::exit@exits/src/lib.
+0x0004b794 mov r8d, 0xffffffff                              | core::num::impl$8::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:122 <- exits::Exits::exit@exits/src/lib.
+0x0004b79a cmovne r8d, edx                                  | core::num::impl$8::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:122 <- exits::Exits::exit@exits/src/lib.
+0x0004b79e mov dword ptr [r13 + rcx*4], r8d                 | exits::census::Census::record@exits/src/census.rs:122 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b7a3 jmp 0x4b803                                      | exits::census::Census::record@exits/src/census.rs:122 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b803 mov rcx, qword ptr [rbx + 0xa18]                 | exits::census::Census::record@exits/src/census.rs:126 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b80a mov rdx, qword ptr [rbx + 0xa20]                 | exits::census::Census::record@exits/src/census.rs:127 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b811 inc rcx                                          | core::num::impl$9::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:126 <- exits::Exits::exit@exits/src/lib.
+0x0004b814 mov r8, 0xffffffffffffffff                       | core::num::impl$9::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:126 <- exits::Exits::exit@exits/src/lib.
+0x0004b81b cmove rcx, r8                                    | core::num::impl$9::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:126 <- exits::Exits::exit@exits/src/lib.
+0x0004b81f mov qword ptr [rbx + 0xa18], rcx                 | exits::census::Census::record@exits/src/census.rs:126 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b826 inc rdx                                          | core::num::impl$9::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:127 <- exits::Exits::exit@exits/src/lib.
+0x0004b829 cmove rdx, r8                                    | core::num::impl$9::saturating_add@core/src/num/uint_macros.rs:2456 <- exits::census::Census::record@exits/src/census.rs:127 <- exits::Exits::exit@exits/src/lib.
+0x0004b82d mov qword ptr [rbx + 0xa20], rdx                 | exits::census::Census::record@exits/src/census.rs:127 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b834 cmp rcx, 0x7d0                                   | exits::census::Census::record@exits/src/census.rs:128 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b83b mov qword ptr [rsp + 0x30], rdi                  | exits::census::Census::record@exits/src/census.rs:128 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b840 mov qword ptr [rsp + 0x38], r9                   | exits::census::Census::record@exits/src/census.rs:128 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004b845 jb 0x4c67f                                       | exits::census::Census::record@exits/src/census.rs:128 <- exits::Exits::exit@exits/src/lib.rs:270
+0x0004c67f mov rax, qword ptr [rax + 0x60]                  | vlapic::avic::activation::face_of@vlapic/src/avic/activation.rs:1067 <- vlapic::avic::activation::accelerated@vlapic/src/avic/activation.rs:1114 <- vlapic::avic
+0x0004c683 movzx ecx, byte ptr [rip + 0xbd46e]              | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3953 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:756 <- spin::once::status::AtomicStatus
+0x0004c68a cmp cl, 2                                        | spin::once::Once::get@spin-0.12.2/src/once.rs:494 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::current@v
+0x0004c68d jne 0x4c760                                      | core::option::Option::copied@core/src/option.rs:2137 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::curren
+0x0004c693 mov rcx, qword ptr [rip + 0xbd456]               | core::option::Option::copied@core/src/option.rs:2138 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::curren
+0x0004c69a mov rdx, qword ptr gs:[0]                        | cpu::block::current@cpu/src/block.rs:136 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vla
+0x0004c6a3 mov rdx, qword ptr [rdx + 8]                     | cpu::block::current@cpu/src/block.rs:79 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vlap
+0x0004c6a7 cmp rdx, qword ptr [rcx + 8]                     | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c6ab jae 0x4c760                                      | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c6b1 imul rsi, rdx, 0x1c0                             | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c6b8 add rsi, qword ptr [rcx]                         | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c6bb test eax, eax                                    | vlapic::avic::activation::face_of@core/src/macros/mod.rs:434 <- vlapic::avic::activation::accelerated@vlapic/src/avic/activation.rs:1114 <- vlapic::avic::accele
+0x0004c6bd js 0x4c6d0                                       | vlapic::avic::activation::TaskPriority::owner@vlapic/src/avic/activation.rs:2596 <- vlapic::machine::exits::observe_task_priority@vlapic/src/machine/exits.rs:12
+0x0004c6d0 movzx eax, byte ptr [rip + 0xbd411]              | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3953 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:756 <- spin::once::status::AtomicStatus
+0x0004c6d7 cmp al, 2                                        | spin::once::Once::get@spin-0.12.2/src/once.rs:494 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation.rs:2620 <- vlapic::machine::exits::
+0x0004c6d9 jne 0x4c760                                      | core::option::Option::ok_or@core/src/option.rs:1334 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation.rs:2620 <- vlapic::machine::exits
+0x0004c6df mov rax, qword ptr [rip + 0xbd3fa]               | vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation.rs:2621 <- vlapic::machine::exits::observe_task_priority@vlapic/src/machine/exits.rs:126
+0x0004c6e6 mov rcx, qword ptr [rsi + 0x90]                  | vlapic::registers::Vlapic::index@vlapic/src/registers/file.rs:198 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation.rs:2621 <- vlapic::
+0x0004c6ed cmp rcx, qword ptr [rax + 0x38]                  | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::registers::Vlapic::index@vlapic/src
+0x0004c6f1 jae 0x4c760                                      | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::registers::Vlapic::index@vlapic/src
+0x0004c6f3 mov rdx, qword ptr [rax + 0x30]                  | vlapic::registers::Vlapic::index@vlapic/src/avic/activation.rs:2379 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation.rs:2621 <- vlapic
+0x0004c6f7 shl rcx, 4                                       | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::registers::Vlapic::index@vlapic/src
+0x0004c6fb cmp dword ptr [rdx + rcx], 1                     | core::option::Option::ok_or@core/src/option.rs:1334 <- vlapic::registers::Vlapic::index@vlapic/src/avic/activation.rs:2383 <- vlapic::avic::activation::sync_tas
+0x0004c6ff jne 0x4c760                                      | core::option::Option::ok_or@core/src/option.rs:1334 <- vlapic::registers::Vlapic::index@vlapic/src/avic/activation.rs:2383 <- vlapic::avic::activation::sync_tas
+0x0004c701 add rdx, rcx                                     | core::option::Option::copied@core/src/option.rs:2138 <- vlapic::registers::Vlapic::index@vlapic/src/avic/activation.rs:2381 <- vlapic::avic::activation::sync_ta
+0x0004c704 mov rcx, qword ptr [rdx + 8]                     | core::option::Option::copied@core/src/option.rs:2138 <- vlapic::registers::Vlapic::index@vlapic/src/avic/activation.rs:2381 <- vlapic::avic::activation::sync_ta
+0x0004c708 lea r9, [rcx + 0x80]                             | vlapic::avic::activation::Activation::word@vlapic/src/avic/activation.rs:2408 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation.rs:2623
+0x0004c70f mov rdx, r9                                      | x86_64::addr::PhysAddr::try_new@x86_64-0.15.5/src/addr.rs:588 <- x86_64::addr::PhysAddr::new@x86_64-0.15.5/src/addr.rs:549 <- vlapic::avic::activation::Activati
+0x0004c712 shr rdx, 0x34                                    | x86_64::addr::PhysAddr::try_new@x86_64-0.15.5/src/addr.rs:588 <- x86_64::addr::PhysAddr::new@x86_64-0.15.5/src/addr.rs:549 <- vlapic::avic::activation::Activati
+0x0004c716 jne 0x529d7                                      | x86_64::addr::PhysAddr::try_new@x86_64-0.15.5/src/addr.rs:588 <- x86_64::addr::PhysAddr::new@x86_64-0.15.5/src/addr.rs:549 <- vlapic::avic::activation::Activati
+0x0004c71c test cl, 3                                       | core::num::impl$9::is_multiple_of@core/src/num/uint_macros.rs:3835 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:177 <- paging::direct::DirectMap
+0x0004c71f jne 0x4c760                                      | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:177 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c721 mov rdx, qword ptr [rax + 0x20]                  | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c725 mov r8, qword ptr [rax + 0x28]                   | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c729 mov qword ptr [rsp + 0x20], 4                    | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c732 lea rcx, [rsp + 0x4b8]                           | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c73a call 0x7ecb0                                     | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c73f cmp dword ptr [rsp + 0x4b8], -1                  | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c747 setne cl                                         | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c74a mov rax, qword ptr [rsp + 0x4c0]                 | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c752 test rax, rax                                    | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c755 sete dl                                          | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c758 or dl, cl                                        | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c75a je 0x4f27d                                       | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004f27d mov eax, dword ptr [rax]                         | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3952 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:756 <- vlapic::avic::activation::sync_t
+0x0004f27f movzx eax, al                                    | vlapic::registers::Vlapic::set_task_priority@vlapic/src/registers/task_priority.rs:30 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation
+0x0004f282 jmp 0x4c6c5                                      | vlapic::registers::Vlapic::set_task_priority@vlapic/src/registers/task_priority.rs:30 <- vlapic::avic::activation::sync_task_priority@vlapic/src/avic/activation
+0x0004c6c5 mov dword ptr [rsi + 0xcc], eax                  | core::convert::num::impl$61::from@core/src/convert/num.rs:72 <- vlapic::priority::Priority::of_class@core/src/convert/mod.rs:780 <- vlapic::registers::Vlapic::o
+0x0004c6cb jmp 0x4c760                                      | core::convert::num::impl$61::from@core/src/convert/num.rs:72 <- vlapic::priority::Priority::of_class@core/src/convert/mod.rs:780 <- vlapic::registers::Vlapic::o
+0x0004c760 movzx eax, byte ptr [rip + 0xbd391]              | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3953 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:756 <- spin::once::status::AtomicStatus
+0x0004c767 cmp al, 2                                        | spin::once::Once::get@spin-0.12.2/src/once.rs:494 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::current@v
+0x0004c769 jne 0x4c798                                      | core::option::Option::copied@core/src/option.rs:2137 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::curren
+0x0004c76b mov rax, qword ptr [rip + 0xbd37e]               | core::option::Option::copied@core/src/option.rs:2138 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::curren
+0x0004c772 mov rcx, qword ptr gs:[0]                        | cpu::block::current@cpu/src/block.rs:136 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vla
+0x0004c77b mov rcx, qword ptr [rcx + 8]                     | cpu::block::current@cpu/src/block.rs:79 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vlap
+0x0004c77f cmp rcx, qword ptr [rax + 8]                     | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c783 jae 0x4c798                                      | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c785 mov rax, qword ptr [rax]                         | vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:51 <- vlapic::machine::registry::current@vlapic/src/machine/registry.rs:62 <- vlapic::ma
+0x0004c788 imul rcx, rcx, 0x1c0                             | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c78f xor edx, edx                                     | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c791 xchg byte ptr [rax + rcx + 0x194], dl            | core::sync::atomic::atomic_store@core/src/sync/atomic.rs:3939 <- core::sync::atomic::Atomic::store@core/src/sync/atomic.rs:787 <- vlapic::registers::Vlapic::set
+0x0004c798 movzx eax, byte ptr [rip + 0xbd349]              | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3953 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:756 <- spin::once::status::AtomicStatus
+0x0004c79f cmp al, 2                                        | spin::once::Once::get@spin-0.12.2/src/once.rs:494 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1552 <- vlapic::avic::unpublish_r
+0x0004c7a1 jne 0x4c86e                                      | core::option::Option::ok_or@core/src/option.rs:1334 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1552 <- vlapic::avic::unpublish
+0x0004c7a7 mov rax, qword ptr [rip + 0xbd332]               | vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1553 <- vlapic::avic::unpublish_running@vlapic/src/avic/mod.rs:286 <- exits::Exits::ex
+0x0004c7ae cmp byte ptr [rax + 0x85], 1                     | vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1553 <- vlapic::avic::unpublish_running@vlapic/src/avic/mod.rs:286 <- exits::Exits::ex
+0x0004c7b5 jne 0x4c86e                                      | vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1553 <- vlapic::avic::unpublish_running@vlapic/src/avic/mod.rs:286 <- exits::Exits::ex
+0x0004c7bb movzx eax, byte ptr [rip + 0xbd336]              | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3953 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:756 <- spin::once::status::AtomicStatus
+0x0004c7c2 cmp al, 2                                        | spin::once::Once::get@spin-0.12.2/src/once.rs:494 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::current@v
+0x0004c7c4 jne 0x4c86e                                      | core::option::Option::copied@core/src/option.rs:2137 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::curren
+0x0004c7ca mov rax, qword ptr [rip + 0xbd31f]               | core::option::Option::copied@core/src/option.rs:2138 <- vlapic::machine::registry::lapics@vlapic/src/machine/registry.rs:86 <- vlapic::machine::registry::curren
+0x0004c7d1 mov rcx, qword ptr gs:[0]                        | cpu::block::current@cpu/src/block.rs:136 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vla
+0x0004c7da mov rcx, qword ptr [rcx + 8]                     | cpu::block::current@cpu/src/block.rs:79 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vlap
+0x0004c7de cmp rcx, qword ptr [rax + 8]                     | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c7e2 jae 0x4c86e                                      | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c7e8 mov rdx, qword ptr [rax]                         | vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:51 <- vlapic::machine::registry::current@vlapic/src/machine/registry.rs:62 <- vlapic::av
+0x0004c7eb imul rcx, rcx, 0x1c0                             | core::slice::index::impl$2::get@core/src/slice/index.rs:186 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::machine::registry::Page::current@vl
+0x0004c7f2 mov rax, qword ptr [rip + 0xbd2e7]               | vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1557 <- vlapic::avic::unpublish_running@vlapic/src/avic/mod.rs:286 <- exits::Exits::ex
+0x0004c7f9 mov ecx, dword ptr [rdx + rcx + 0xc8]            | vlapic::registers::Vlapic::apic_id@vlapic/src/registers/file.rs:204 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1558 <- vlapic:
+0x0004c800 movzx edx, word ptr [rax + 0x80]                 | vlapic::avic::activation::Activation::entry@vlapic/src/avic/activation.rs:2422 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1558
+0x0004c807 cmp ecx, edx                                     | vlapic::avic::activation::Activation::entry@vlapic/src/avic/activation.rs:2422 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1558
+0x0004c809 ja 0x4c86e                                       | vlapic::avic::activation::Activation::entry@vlapic/src/avic/activation.rs:2422 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1558
+0x0004c80b mov rdx, qword ptr [rax + 0x70]                  | vlapic::avic::activation::Activation::entry@vlapic/src/avic/activation.rs:2429 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1558
+0x0004c80f lea r9, [rdx + rcx*8]                            | vlapic::avic::activation::Activation::entry@vlapic/src/avic/activation.rs:2429 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activation.rs:1558
+0x0004c813 mov rcx, r9                                      | x86_64::addr::PhysAddr::try_new@x86_64-0.15.5/src/addr.rs:588 <- x86_64::addr::PhysAddr::new@x86_64-0.15.5/src/addr.rs:549 <- vlapic::avic::activation::Activati
+0x0004c816 shr rcx, 0x34                                    | x86_64::addr::PhysAddr::try_new@x86_64-0.15.5/src/addr.rs:588 <- x86_64::addr::PhysAddr::new@x86_64-0.15.5/src/addr.rs:549 <- vlapic::avic::activation::Activati
+0x0004c81a jne 0x529d7                                      | x86_64::addr::PhysAddr::try_new@x86_64-0.15.5/src/addr.rs:588 <- x86_64::addr::PhysAddr::new@x86_64-0.15.5/src/addr.rs:549 <- vlapic::avic::activation::Activati
+0x0004c820 test dl, 7                                       | core::num::impl$9::is_multiple_of@core/src/num/uint_macros.rs:3835 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:177 <- paging::direct::DirectMap
+0x0004c823 jne 0x4c86e                                      | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:177 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c825 mov rdx, qword ptr [rax + 0x20]                  | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c829 mov r8, qword ptr [rax + 0x28]                   | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c82d mov qword ptr [rsp + 0x20], 8                    | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c836 lea rcx, [rsp + 0x4b8]                           | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c83e call 0x7ecb0                                     | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation
+0x0004c843 cmp dword ptr [rsp + 0x4b8], -1                  | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c84b setne cl                                         | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c84e mov rax, qword ptr [rsp + 0x4c0]                 | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c856 test rax, rax                                    | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c859 sete dl                                          | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c85c or dl, cl                                        | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c85e jne 0x4c86e                                      | core::result::impl$27::branch@core/src/result.rs:2176 <- paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/
+0x0004c860 movabs rcx, 0xbfffffffffffffff                   | core::sync::atomic::atomic_and@core/src/sync/atomic.rs:4155 <- core::sync::atomic::Atomic::fetch_and@core/src/sync/atomic.rs:3254 <- vlapic::avic::activation::u
+0x0004c86a lock and qword ptr [rax], rcx                    | core::sync::atomic::atomic_and@core/src/sync/atomic.rs:4155 <- core::sync::atomic::Atomic::fetch_and@core/src/sync/atomic.rs:3254 <- vlapic::avic::activation::u
+0x0004c86e mov rdx, qword ptr [rdi + 0x98]                  | exits::Exits::exit@exits/src/lib.rs:292
+0x0004c875 cmp dword ptr [rbx], 1                           | core::option::Option::is_some_and@core/src/option.rs:660 <- inject::Pending::complete_iret@inject/src/lib.rs:217 <- exits::Exits::exit@exits/src/lib.rs:291
+0x0004c878 jne 0x4c892                                      | core::option::Option::is_some_and@core/src/option.rs:660 <- inject::Pending::complete_iret@inject/src/lib.rs:217 <- exits::Exits::exit@exits/src/lib.rs:291
+0x0004c892 mov rsi, qword ptr [rdx + 0x88]                  | inject::Pending::needs_next_rip@inject/src/lib.rs:154 <- exits::Exits::exit@exits/src/lib.rs:292
+0x0004c899 test esi, esi                                    | inject::Pending::needs_next_rip@inject/src/lib.rs:155 <- exits::Exits::exit@exits/src/lib.rs:292
+0x0004c89b js 0x4c8aa                                       | inject::Pending::needs_next_rip@inject/src/lib.rs:155 <- exits::Exits::exit@exits/src/lib.rs:292
+0x0004c89d mov qword ptr [rsp + 0xe0], rsi                  | inject::Pending::harvest@inject/src/lib.rs:132 <- exits::Exits::exit@exits/src/lib.rs:308
+0x0004c8a5 jmp 0x4cd4b                                      | inject::Pending::harvest@inject/src/lib.rs:132 <- exits::Exits::exit@exits/src/lib.rs:308
+0x0004cd4b movzx eax, byte ptr [rbx + 0x80]                 | exits::Exits::exit@exits/src/lib.rs:312
+0x0004cd52 cmp al, 0xff                                     | exits::Exits::exit@exits/src/lib.rs:312
+0x0004cd54 je 0x4cd9b                                       | exits::Exits::exit@exits/src/lib.rs:312
+0x0004cd9b mov rdi, qword ptr [rsp + 0x30]                  | exits::Exits::exit@exits/src/lib.rs:312
+0x0004cda0 mov rbp, qword ptr [rsp + 0x38]                  | exits::Exits::exit@exits/src/lib.rs:312
+0x0004cda5 jmp 0x4cf52                                      | exits::Exits::exit@exits/src/lib.rs:312
+SUMMARY {'instructions': 166, 'calls': 3, 'locked/xchg': 2, 'fences': 0, 'gs loads': 4, 'push/pop': 8, 'cond branches': 25} ended at 0x4cf52
+  NOTABLE 0x0004b721 call 0xbfc10                             | exits::Exits::exit@exits/src/lib.rs:263
+  NOTABLE 0x0004b749 mov rcx, qword ptr gs:[0]                | cpu::block::current@cpu/src/block.rs:136 <- partition::here@partition/src/lib.rs:554 <- partition::Partition::after_exit@partition/src/lib.rs:370 <- exits::Exits::exit@exits/src/lib.rs:269
+  NOTABLE 0x0004c69a mov rdx, qword ptr gs:[0]                | cpu::block::current@cpu/src/block.rs:136 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vlapic/src/machine/registry.rs:62 <- vlapic
+  NOTABLE 0x0004c73a call 0x7ecb0                             | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation::word@vlapic/src/avic/activation.rs:240
+  NOTABLE 0x0004c772 mov rcx, qword ptr gs:[0]                | cpu::block::current@cpu/src/block.rs:136 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vlapic/src/machine/registry.rs:62 <- vlapic
+  NOTABLE 0x0004c791 xchg byte ptr [rax + rcx + 0x194], dl    | core::sync::atomic::atomic_store@core/src/sync/atomic.rs:3939 <- core::sync::atomic::Atomic::store@core/src/sync/atomic.rs:787 <- vlapic::registers::Vlapic::set_away@vlapic/src/registers/startup.rs:69
+  NOTABLE 0x0004c7d1 mov rcx, qword ptr gs:[0]                | cpu::block::current@cpu/src/block.rs:136 <- vlapic::machine::registry::Page::current@vlapic/src/machine/registry.rs:50 <- vlapic::machine::registry::current@vlapic/src/machine/registry.rs:62 <- vlapic
+  NOTABLE 0x0004c83e call 0x7ecb0                             | paging::direct::DirectMap::bytes_ptr@paging/src/direct.rs:180 <- paging::direct::DirectMap::ptr@paging/src/direct.rs:159 <- vlapic::avic::activation::Activation::entry@vlapic/src/avic/activation.rs:24
+  NOTABLE 0x0004c86a lock and qword ptr [rax], rcx            | core::sync::atomic::atomic_and@core/src/sync/atomic.rs:4155 <- core::sync::atomic::Atomic::fetch_and@core/src/sync/atomic.rs:3254 <- vlapic::avic::activation::unpublish_running@vlapic/src/avic/activat

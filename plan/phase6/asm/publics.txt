@@ -1,0 +1,1973 @@
+
+
+                       Public Symbols                       
+============================================================
+  Records
+   27524 | S_PUB32 [size = 76] `??_C@_0DO@PPDKHBJC@unable?5to?5perform?5a?5read?5from?5fi@`
+           flags = none, addr = 0002:183040
+   10888 | S_PUB32 [size = 64] `??_C@_0BF@BPDEPEPO@Microsoft?5Windows?5NT?$AA@`
+           flags = none, addr = 0002:175960
+   47792 | S_PUB32 [size = 44] `uacpi_execute_control_method`
+           flags = function, addr = 0001:987200
+    1776 | S_PUB32 [size = 44] `??_C@_04OBGBJLGF@_CID?$AA@`
+           flags = none, addr = 0002:171024
+   27448 | S_PUB32 [size = 76] `??_C@_0DO@MKNHMHMB@unable?5to?5perform?5a?5read?5from?5fi@`
+           flags = none, addr = 0002:183104
+   31960 | S_PUB32 [size = 64] `??_C@_0L@PGIHPFJD@?$CFs?5?$CFs?5?$EA?$CFp?6?$AA@`
+           flags = none, addr = 0002:182656
+   26024 | S_PUB32 [size = 80] `??_C@_0DK@IIPILICJ@Load?3?5table?5size?5?$CFu?5is?5larger?5th@`
+           flags = none, addr = 0002:180456
+   52648 | S_PUB32 [size = 44] `uacpi_recursive_lock_deinit`
+           flags = function, addr = 0001:1029152
+   49048 | S_PUB32 [size = 44] `uacpi_kernel_create_spinlock`
+           flags = function, addr = 0001:814272
+   45204 | S_PUB32 [size = 24] `__udivti3`
+           flags = function, addr = 0001:963744
+   52008 | S_PUB32 [size = 40] `uacpi_object_detach_child`
+           flags = function, addr = 0001:1024224
+   19608 | S_PUB32 [size = 72] `??_C@_0CF@GIAJEGLD@reached?5maximum?5AML?5call?5stack?5d@`
+           flags = none, addr = 0002:174008
+   51076 | S_PUB32 [size = 60] `uacpi_namespace_node_generate_absolute_path`
+           flags = function, addr = 0001:975904
+   18696 | S_PUB32 [size = 76] `??_C@_0CD@MLKJNDMC@both?5RSDT?5?$CG?5XSDT?5tables?5are?5NULL@`
+           flags = none, addr = 0002:186296
+   53716 | S_PUB32 [size = 36] `uacpi_system_io_write`
+           flags = function, addr = 0001:1033872
+   48184 | S_PUB32 [size = 44] `uacpi_get_current_init_level`
+           flags = function, addr = 0001:953376
+   28160 | S_PUB32 [size = 80] `??_C@_0EA@JLDBKMDA@invalid?5argument?5for?5Index?3?5?$CFs?0?5@`
+           flags = none, addr = 0002:187552
+   24188 | S_PUB32 [size = 80] `??_C@_0DE@DEPPFGDI@found?5a?5PCI?5root?5node?5?$CF?44s?5contr@`
+           flags = none, addr = 0002:181616
+   16568 | S_PUB32 [size = 68] `??_C@_0BO@IMBJIAJI@UnresolvedNameString_RootChar?$AA@`
+           flags = none, addr = 0002:172264
+   25684 | S_PUB32 [size = 80] `??_C@_0DJ@MEMFAGCM@SuperName?5?3?$DN?5SimpleName?5?$HM?5DebugO@`
+           flags = none, addr = 0002:174888
+   38380 | S_PUB32 [size = 52] `??_C@_0N@HHGCCOIK@Invalid_0xB0?$AA@`
+           flags = none, addr = 0002:180176
+   18512 | S_PUB32 [size = 96] `??_C@_0CD@LACLABGJ@?$CFs?5Buffer?5Index?5?$CFp?$FL?$CFzu?$FN?5?$DN?$DO?50x?$CF02@`
+           flags = none, addr = 0002:184472
+   35312 | S_PUB32 [size = 52] `??_C@_0N@DNPDPIEP@Invalid_0xCD?$AA@`
+           flags = none, addr = 0002:177608
+   38068 | S_PUB32 [size = 52] `??_C@_0N@HDOPFCDI@Invalid_0xD0?$AA@`
+           flags = none, addr = 0002:180144
+   52316 | S_PUB32 [size = 48] `uacpi_opregion_uninstall_handler`
+           flags = function, addr = 0001:978128
+    1560 | S_PUB32 [size = 44] `??_C@_04HGLBBMGG@OrOp?$AA@`
+           flags = none, addr = 0002:170572
+   26332 | S_PUB32 [size = 84] `??_C@_0DL@BHDLEAMF@buffer?5is?5too?5large?5?$CI?$CFllu?$CJ?0?5assu@`
+           flags = none, addr = 0002:182768
+   20036 | S_PUB32 [size = 72] `??_C@_0CG@GHIMKODF@unusable?1empty?5operation?5region?5@`
+           flags = none, addr = 0002:181576
+   17132 | S_PUB32 [size = 84] `??_C@_0BP@NMAMNHAL@invalid?5bit?5field?5length?5?$CI?$CFu?$CJ?6?$AA@`
+           flags = none, addr = 0002:184792
+    1516 | S_PUB32 [size = 44] `??_C@_04HCKDAFDF@?$CFllX?$AA@`
+           flags = none, addr = 0002:170848
+    5144 | S_PUB32 [size = 44] `??_C@_07OBMOJOFG@MatchOp?$AA@`
+           flags = none, addr = 0002:172872
+   31032 | S_PUB32 [size = 72] `??_C@_0FO@HHMEFLLE@requested?5StartDependentFn?5resou@`
+           flags = none, addr = 0002:187696
+   50340 | S_PUB32 [size = 36] `uacpi_kernel_stall`
+           flags = function, addr = 0001:815296
+   49512 | S_PUB32 [size = 40] `uacpi_kernel_io_read32`
+           flags = function, addr = 0001:814624
+    2260 | S_PUB32 [size = 44] `??_C@_05GCNIINAF@Event?$AA@`
+           flags = none, addr = 0002:170484
+      40 | S_PUB32 [size = 36] `.weak.memcmp.default`
+           flags = function, addr = 0001:963952
+    3376 | S_PUB32 [size = 48] `??_C@_06IBAGLEAI@0x?$CF02X?$AA@`
+           flags = none, addr = 0002:170856
+   42812 | S_PUB32 [size = 60] `??_C@_0P@PDMMHEPF@?$DMunknown?9path?$DO?$AA@`
+           flags = none, addr = 0002:178448
+   25380 | S_PUB32 [size = 72] `??_C@_0DI@CABMOKLD@attempting?5to?5uninstall?5a?5dangli@`
+           flags = none, addr = 0002:181672
+   39212 | S_PUB32 [size = 52] `??_C@_0N@KEOGCLJK@Invalid_0xA9?$AA@`
+           flags = none, addr = 0002:178648
+   47560 | S_PUB32 [size = 28] `uacpi_eval`
+           flags = function, addr = 0001:955488
+    7252 | S_PUB32 [size = 48] `??_C@_09NILFLICP@read?5from?$AA@`
+           flags = none, addr = 0002:173760
+   40832 | S_PUB32 [size = 52] `??_C@_0N@OONKJJEO@SystemMemory?$AA@`
+           flags = none, addr = 0002:171112
+   13048 | S_PUB32 [size = 64] `??_C@_0BH@IMIHOBAK@UnresolvedNameString_K?$AA@`
+           flags = none, addr = 0002:176816
+    4352 | S_PUB32 [size = 44] `??_C@_07EDADKEAH@Integer?$AA@`
+           flags = none, addr = 0002:172184
+   34116 | S_PUB32 [size = 52] `??_C@_0N@CFLFPFLO@Invalid_0xD6?$AA@`
+           flags = none, addr = 0002:179088
+   26724 | S_PUB32 [size = 84] `??_C@_0DM@IIPPIDPB@package?5is?5too?5large?5?$CI?$CFllu?$CJ?0?5ass@`
+           flags = none, addr = 0002:182832
+   11540 | S_PUB32 [size = 76] `??_C@_0BF@OJADDBON@?$CFs?3?5invalid?5?$CFs?5?8?$CFs?8?6?$AA@`
+           flags = none, addr = 0002:185952
+   26492 | S_PUB32 [size = 76] `??_C@_0DL@IILCMOHL@bank?5value?50x?$CFllX?5doesn?8t?5fit?5in@`
+           flags = none, addr = 0002:182368
+   52200 | S_PUB32 [size = 44] `uacpi_object_type_to_string`
+           flags = function, addr = 0001:1023248
+    5280 | S_PUB32 [size = 48] `??_C@_08BFAJELFN@UnloadOp?$AA@`
+           flags = none, addr = 0002:173376
+   45788 | S_PUB32 [size = 28] `aml_resources`
+           flags = none, addr = 0002:168896
+   47388 | S_PUB32 [size = 44] `uacpi_deinitialize_registers`
+           flags = function, addr = 0001:982000
+    4264 | S_PUB32 [size = 44] `??_C@_07DIJALEPN@ResetOp?$AA@`
+           flags = none, addr = 0002:172536
+   36456 | S_PUB32 [size = 52] `??_C@_0N@FLEGNFJF@Invalid_0xF3?$AA@`
+           flags = none, addr = 0002:179472
+   18036 | S_PUB32 [size = 108] `??_C@_0CC@KKAJEPBL@?$CFs?5?$FL?$CFs?$FN?5?$CFs?5pins?$FL?$CFu?4?4?$CFu?$FN?5?$DN?50x?$CFllX@`
+           flags = none, addr = 0002:184152
+   24580 | S_PUB32 [size = 88] `??_C@_0DF@GLFNCCPN@?$CFs?5OperationRegion?5?$CIASID?5?$CFd?$CJ?50x?$CF@`
+           flags = none, addr = 0002:184096
+    8764 | S_PUB32 [size = 56] `??_C@_0BB@OBPFKKHN@LOAD_TRUE_OBJECT?$AA@`
+           flags = none, addr = 0002:176088
+   42872 | S_PUB32 [size = 116] `_RNCNvNtNtCs5oXqWxNgfQ6_17compiler_builtins3mem5impls13compare_bytess1_0B7_.llvm.5884454444968669536`
+           flags = function, addr = 0001:1028368
+    4660 | S_PUB32 [size = 44] `??_C@_07GIICDCJM@DebugOp?$AA@`
+           flags = none, addr = 0002:172880
+   40936 | S_PUB32 [size = 52] `??_C@_0N@PBNFCJPN@Invalid_0x09?$AA@`
+           flags = none, addr = 0002:178728
+   31764 | S_PUB32 [size = 52] `??_C@_0L@LIFGAICD@table?5load?$AA@`
+           flags = none, addr = 0002:175512
+   50016 | S_PUB32 [size = 40] `uacpi_kernel_pci_write16`
+           flags = function, addr = 0001:815040
+   41404 | S_PUB32 [size = 52] `??_C@_0O@BEFDDLJC@CreateFieldOp?$AA@`
+           flags = none, addr = 0002:173280
+   36820 | S_PUB32 [size = 52] `??_C@_0N@GICNILKH@Invalid_0xAB?$AA@`
+           flags = none, addr = 0002:178104
+   44884 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes_4load`
+           flags = function, addr = 0001:0432
+   25452 | S_PUB32 [size = 72] `??_C@_0DJ@BADGPDHL@AML?5attempted?5to?5acquire?5a?5mutex@`
+           flags = none, addr = 0002:173808
+   53320 | S_PUB32 [size = 36] `uacpi_shareable_unref`
+           flags = function, addr = 0001:986832
+   15896 | S_PUB32 [size = 68] `??_C@_0BM@JFNELCAF@Processor?5Aggregator?5Device?$AA@`
+           flags = none, addr = 0002:174984
+     380 | S_PUB32 [size = 40] `??_C@_01JBBJJEPG@p?$AA@`
+           flags = none, addr = 0002:170740
+   54072 | S_PUB32 [size = 44] `uacpi_table_mark_as_loaded`
+           flags = function, addr = 0001:961232
+   32920 | S_PUB32 [size = 52] `??_C@_0N@BAGHEOGP@Invalid_0x32?$AA@`
+           flags = none, addr = 0002:179752
+   41352 | S_PUB32 [size = 52] `??_C@_0O@BAGIDJDI@RECORD_AML_PC?$AA@`
+           flags = none, addr = 0002:177848
+   18284 | S_PUB32 [size = 68] `??_C@_0CC@PKPMHBFA@uacpi_namespace_do_for_each_chil@`
+           flags = none, addr = 0002:175176
+   47912 | S_PUB32 [size = 48] `uacpi_field_unit_get_bit_length`
+           flags = function, addr = 0001:1033440
+   16828 | S_PUB32 [size = 72] `??_C@_0BP@CEGPLBHB@uacpi_setup_early_table_access?$AA@`
+           flags = none, addr = 0002:171568
+   12152 | S_PUB32 [size = 64] `??_C@_0BH@BCNIIKKJ@SKIP_WITH_WARN_IF_NULL?$AA@`
+           flags = none, addr = 0002:176728
+   31184 | S_PUB32 [size = 48] `??_C@_0L@BGKGBOND@OpRegionOp?$AA@`
+           flags = none, addr = 0002:172768
+    5900 | S_PUB32 [size = 48] `??_C@_08JOKDACAG@Local5Op?$AA@`
+           flags = none, addr = 0002:173448
+   34012 | S_PUB32 [size = 52] `??_C@_0N@CEOIMJAO@Invalid_0xCE?$AA@`
+           flags = none, addr = 0002:177376
+   53792 | S_PUB32 [size = 40] `uacpi_system_memory_write`
+           flags = function, addr = 0001:1033632
+   36092 | S_PUB32 [size = 52] `??_C@_0N@EGDNOJOJ@Invalid_0x34?$AA@`
+           flags = none, addr = 0002:179424
+   20748 | S_PUB32 [size = 76] `??_C@_0CI@EPBPIIAK@init?5level?5too?5low?1high?5for?5this@`
+           flags = none, addr = 0002:173560
+   40988 | S_PUB32 [size = 52] `??_C@_0N@PCFBPNJD@Invalid_0x29?$AA@`
+           flags = none, addr = 0002:178680
+   43164 | S_PUB32 [size = 60] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4read5store`
+           flags = function, addr = 0001:0000
+   46508 | S_PUB32 [size = 44] `pulzar_trampoline_protected`
+           flags = none, addr = 0001:1065046
+    5804 | S_PUB32 [size = 48] `??_C@_08JCIDMEKA@ReturnOp?$AA@`
+           flags = none, addr = 0002:172736
+    4220 | S_PUB32 [size = 44] `??_C@_07CLADBEDJ@ToBCDOp?$AA@`
+           flags = none, addr = 0002:173392
+   34324 | S_PUB32 [size = 52] `??_C@_0N@CHGMBNGA@Invalid_0xAE?$AA@`
+           flags = none, addr = 0002:177408
+   26808 | S_PUB32 [size = 88] `??_C@_0DM@IMGNDIEN@_STA?5calls?3?5?$CFzu?5?$CI?$CFzu?5errors?$CJ?0?5_I@`
+           flags = none, addr = 0002:184976
+   17516 | S_PUB32 [size = 104] `??_C@_0CA@HMBPEFLL@?$CFs?5Buffer?5?$EA?$CFp?5?$CI?$CFp?$CJ?5?$CI?$CFzu?5bytes?$CJ?6?$AA@`
+           flags = none, addr = 0002:185096
+     220 | S_PUB32 [size = 40] `??_C@_00CNPNBAHC@?$AA@`
+           flags = none, addr = 0002:170444
+    8476 | S_PUB32 [size = 56] `??_C@_0BB@KIOFKIDA@namespace?5loaded?$AA@`
+           flags = none, addr = 0002:175464
+   24344 | S_PUB32 [size = 80] `??_C@_0DE@MGMDFAHG@operation?5region?5?$EA?$CFp?5not?5in?5the?5@`
+           flags = none, addr = 0002:185792
+   48888 | S_PUB32 [size = 44] `uacpi_kernel_acquire_mutex`
+           flags = function, addr = 0001:814144
+   16972 | S_PUB32 [size = 80] `??_C@_0BP@HCNCJIKK@faking?5a?5PCI?5device?5?$CFs?5access?6?$AA@`
+           flags = none, addr = 0002:181128
+   43864 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads_5store`
+           flags = function, addr = 0001:0176
+   38744 | S_PUB32 [size = 52] `??_C@_0N@IKCAOCFB@Windows?52017?$AA@`
+           flags = none, addr = 0002:179040
+    4572 | S_PUB32 [size = 44] `??_C@_07FGFPKICP@WhileOp?$AA@`
+           flags = none, addr = 0002:173096
+   49008 | S_PUB32 [size = 40] `uacpi_kernel_create_mutex`
+           flags = function, addr = 0001:814240
+   14840 | S_PUB32 [size = 64] `??_C@_0BJ@LNAFJMJM@SWITCH_TO_NEXT_IF_EQUALS?$AA@`
+           flags = none, addr = 0002:176224
+   48104 | S_PUB32 [size = 40] `uacpi_free_absolute_path`
+           flags = function, addr = 0001:976064
+   46356 | S_PUB32 [size = 36] `pulzar_portal_start`
+           flags = none, addr = 0001:1060864
+   49776 | S_PUB32 [size = 32] `uacpi_kernel_map`
+           flags = function, addr = 0001:814848
+   47096 | S_PUB32 [size = 48] `uacpi_create_internal_reference`
+           flags = function, addr = 0001:1026512
+   16404 | S_PUB32 [size = 68] `??_C@_0BN@MLINFMLM@InternalOpReadFieldAsInteger?$AA@`
+           flags = none, addr = 0002:172120
+   38900 | S_PUB32 [size = 52] `??_C@_0N@JDDLNDBA@Windows?52016?$AA@`
+           flags = none, addr = 0002:179200
+    4528 | S_PUB32 [size = 44] `??_C@_07FEDAHNII@Package?$AA@`
+           flags = none, addr = 0002:174808
+   20408 | S_PUB32 [size = 80] `??_C@_0CH@HDBAHEI@invalid?5SystemIO?5read?5?$CFp?$EA?$CFzu?5wid@`
+           flags = none, addr = 0002:183480
+   24104 | S_PUB32 [size = 84] `??_C@_0DE@CAFMFDJB@?$CFs?3?5invalid?5argument?5?8?$CFs?8?0?5expec@`
+           flags = none, addr = 0002:180968
+    3732 | S_PUB32 [size = 44] `??_C@_06LBMCOACO@Buffer?$AA@`
+           flags = none, addr = 0002:170500
+    7788 | S_PUB32 [size = 56] `??_C@_0BB@DMFMKDPK@TYPECHECK_ONE_OF?$AA@`
+           flags = none, addr = 0002:177064
+   22968 | S_PUB32 [size = 88] `??_C@_0CP@FMGLNMLH@bogus?5table?5?8?$CF?44s?8?5?$CI0x?$CF016llX?$CJ?5s@`
+           flags = none, addr = 0002:181368
+   46320 | S_PUB32 [size = 36] `pulzar_portal_halt`
+           flags = none, addr = 0001:1061010
+   35156 | S_PUB32 [size = 52] `??_C@_0N@DMKOMEPP@Invalid_0xD7?$AA@`
+           flags = none, addr = 0002:178928
+   35988 | S_PUB32 [size = 52] `??_C@_0N@EFFEEMAI@Invalid_0xB2?$AA@`
+           flags = none, addr = 0002:179736
+   26416 | S_PUB32 [size = 76] `??_C@_0DL@FEBDCGNO@invalid?5number?5of?5arguments?5?$CFzu?5@`
+           flags = none, addr = 0002:183904
+   31668 | S_PUB32 [size = 48] `??_C@_0L@KPAEGKKH@BytePrefix?$AA@`
+           flags = none, addr = 0002:171184
+   53356 | S_PUB32 [size = 56] `uacpi_shareable_unref_and_delete_if_last`
+           flags = function, addr = 0001:986880
+   42040 | S_PUB32 [size = 52] `??_C@_0P@BNCIBAKI@RootPathString?$AA@`
+           flags = none, addr = 0002:174144
+    8876 | S_PUB32 [size = 64] `??_C@_0BB@PCOICCIP@?$DMinvalid?5status?$DO?$AA@`
+           flags = none, addr = 0002:178408
+   40312 | S_PUB32 [size = 52] `??_C@_0N@NJDPPFPE@VarPackageOp?$AA@`
+           flags = none, addr = 0002:173120
+   18844 | S_PUB32 [size = 96] `??_C@_0CE@BADPKJIL@?$CFs?5Package?5?$EA?$CFp?5?$CI?$CFp?$CJ?5?$CI?$CFzu?5element@`
+           flags = none, addr = 0002:184936
+   54180 | S_PUB32 [size = 48] `uacpi_this_thread_owns_aml_mutex`
+           flags = function, addr = 0001:1028768
+   49384 | S_PUB32 [size = 52] `uacpi_kernel_handle_firmware_request`
+           flags = function, addr = 0001:814528
+   41984 | S_PUB32 [size = 56] `??_C@_0P@BCBHPFF@Windows?52001?41?$AA@`
+           flags = none, addr = 0002:180096
+   22332 | S_PUB32 [size = 88] `??_C@_0CM@DFINFGFK@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5unhandled?5pars@`
+           flags = none, addr = 0002:186112
+   19384 | S_PUB32 [size = 72] `??_C@_0CF@EELKEONJ@resource?5template?5without?5an?5end@`
+           flags = none, addr = 0002:174360
+   42144 | S_PUB32 [size = 56] `??_C@_0P@DCAHFKPK@Windows?52017?42?$AA@`
+           flags = none, addr = 0002:179848
+   41880 | S_PUB32 [size = 52] `??_C@_0O@PLCGGNIC@Module?5Device?$AA@`
+           flags = none, addr = 0002:175040
+   45852 | S_PUB32 [size = 24] `efi_main`
+           flags = function, addr = 0001:78928
+   37028 | S_PUB32 [size = 52] `??_C@_0N@GKGLDFPO@Invalid_0xBB?$AA@`
+           flags = none, addr = 0002:178088
+   50456 | S_PUB32 [size = 40] `uacpi_load_op_decode_ops`
+           flags = none, addr = 0003:1496
+   10012 | S_PUB32 [size = 60] `??_C@_0BD@JPIJEMIO@COMPUTATIONAL_DATA?$AA@`
+           flags = none, addr = 0002:178240
+   45944 | S_PUB32 [size = 32] `g_uacpi_rt_ctx`
+           flags = none, addr = 0003:27984
+   27916 | S_PUB32 [size = 80] `??_C@_0DP@NJJPBNLP@unexpected?5table?5?8?$CF?44s?8?5flags?5?$CF0@`
+           flags = none, addr = 0002:182592
+   21868 | S_PUB32 [size = 72] `??_C@_0CL@EBJEBCJK@invalid?5table?5installation?5dispo@`
+           flags = none, addr = 0002:183560
+   22804 | S_PUB32 [size = 92] `??_C@_0CP@CEDLIDMO@?$CFs?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF?46s?8?5OEM?5Tab@`
+           flags = none, addr = 0002:185848
+   10440 | S_PUB32 [size = 64] `??_C@_0BE@CPPEEBBG@3?40?5_SCP?5Extensions?$AA@`
+           flags = none, addr = 0002:171600
+   12856 | S_PUB32 [size = 64] `??_C@_0BH@GKPALMFH@UnresolvedNameString_W?$AA@`
+           flags = none, addr = 0002:175760
+   46468 | S_PUB32 [size = 40] `pulzar_trampoline_long`
+           flags = none, addr = 0001:1065148
+   42756 | S_PUB32 [size = 56] `??_C@_0P@LPIEGNHB@internal?5error?$AA@`
+           flags = none, addr = 0002:171976
+   15288 | S_PUB32 [size = 64] `??_C@_0BK@LEKIGNBA@LOAD_INLINE_IMM_AS_OBJECT?$AA@`
+           flags = none, addr = 0002:176032
+   13428 | S_PUB32 [size = 64] `??_C@_0BH@NKNNEGIM@UnresolvedNameString_M?$AA@`
+           flags = none, addr = 0002:176544
+   18940 | S_PUB32 [size = 72] `??_C@_0CE@CEONDFOJ@unable?5to?5find?5PCI?5root?5controll@`
+           flags = none, addr = 0002:174272
+   23056 | S_PUB32 [size = 88] `??_C@_0CP@GLNDBFHL@invalid?5opcode?5?8?$CFs?8?5?$CI0x?$CF04X?$CJ?5at?5@`
+           flags = none, addr = 0002:180640
+    2128 | S_PUB32 [size = 44] `??_C@_05EMIGJNOG@AndOp?$AA@`
+           flags = none, addr = 0002:170652
+   50944 | S_PUB32 [size = 36] `uacpi_namespace_load`
+           flags = function, addr = 0001:953776
+   12344 | S_PUB32 [size = 64] `??_C@_0BH@CFLBCKJA@UnresolvedNameString_P?$AA@`
+           flags = none, addr = 0002:176336
+     184 | S_PUB32 [size = 36] `.weak.strlen.default`
+           flags = function, addr = 0001:964448
+     664 | S_PUB32 [size = 44] `??_C@_02DPKJAMEF@?$CFd?$AA@`
+           flags = none, addr = 0002:170836
+    5660 | S_PUB32 [size = 48] `??_C@_08GADJJEHO@SignalOp?$AA@`
+           flags = none, addr = 0002:172848
+   33284 | S_PUB32 [size = 52] `??_C@_0N@BFGBKFOI@Windows?52009?$AA@`
+           flags = none, addr = 0002:178744
+   49124 | S_PUB32 [size = 40] `uacpi_kernel_free_event`
+           flags = function, addr = 0001:814336
+   29048 | S_PUB32 [size = 72] `??_C@_0EE@DFHLDFEE@attempted?5to?5release?5not?9previou@`
+           flags = none, addr = 0002:188672
+   27376 | S_PUB32 [size = 72] `??_C@_0DO@DIOMBNND@fixed?5up?5misaligned?5early?5tables@`
+           flags = none, addr = 0002:185520
+   14640 | S_PUB32 [size = 72] `??_C@_0BJ@KFIAAFKB@unable?5to?5find?5DSDT?3?5?$CFs?6?$AA@`
+           flags = none, addr = 0002:182176
+   35052 | S_PUB32 [size = 52] `??_C@_0N@DMDBJCHI@Invalid_0xBD?$AA@`
+           flags = none, addr = 0002:177624
+   36144 | S_PUB32 [size = 52] `??_C@_0N@EHPPIDNO@Invalid_0x24?$AA@`
+           flags = none, addr = 0002:179440
+   11416 | S_PUB32 [size = 64] `??_C@_0BF@LKHJAKLM@failed?5to?5map?5memory?$AA@`
+           flags = none, addr = 0002:171072
+    1256 | S_PUB32 [size = 44] `??_C@_04DODNBDMJ@_INI?$AA@`
+           flags = none, addr = 0002:170964
+   49552 | S_PUB32 [size = 36] `uacpi_kernel_io_read8`
+           flags = function, addr = 0001:814656
+   15480 | S_PUB32 [size = 64] `??_C@_0BK@PDFOAOAD@InternalOpMethodCall0Args?$AA@`
+           flags = none, addr = 0002:171872
+   42584 | S_PUB32 [size = 56] `??_C@_0P@JMPGEHOM@Windows?52006?41?$AA@`
+           flags = none, addr = 0002:180080
+    8532 | S_PUB32 [size = 60] `??_C@_0BB@LFKAAPAN@Windows?52006?5SP2?$AA@`
+           flags = none, addr = 0002:179624
+   20904 | S_PUB32 [size = 88] `??_C@_0CI@JPBEBAMH@unable?5to?5?$CFs?5named?5object?5?8?$CFs?$CFs?$CF@`
+           flags = none, addr = 0002:182272
+   52604 | S_PUB32 [size = 44] `uacpi_recursive_lock_acquire`
+           flags = function, addr = 0001:1029264
+   23544 | S_PUB32 [size = 80] `??_C@_0DC@MIHGLEIM@?$CF?44s?4_CID?3?5empty?5EISA?5ID?5string?5@`
+           flags = none, addr = 0002:184688
+   39108 | S_PUB32 [size = 52] `??_C@_0N@KCCNOJHB@Invalid_0xD9?$AA@`
+           flags = none, addr = 0002:178600
+    6188 | S_PUB32 [size = 48] `??_C@_08LGDNPGPF@ConcatOp?$AA@`
+           flags = none, addr = 0002:172576
+   41248 | S_PUB32 [size = 52] `??_C@_0N@PMFJKMN@Invalid_0xCF?$AA@`
+           flags = none, addr = 0002:177120
+   16184 | S_PUB32 [size = 76] `??_C@_0BN@EHGPLAOL@?$CFs?0?5this?5may?5cause?5problems?6?$AA@`
+           flags = none, addr = 0002:181336
+   10320 | S_PUB32 [size = 60] `??_C@_0BD@OKHOFDMC@Windows?52001?41?5SP1?$AA@`
+           flags = none, addr = 0002:179912
+   29984 | S_PUB32 [size = 88] `??_C@_0EO@BDPCLJKM@table?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF?46s?8?5OEM?5@`
+           flags = none, addr = 0002:186816
+   24268 | S_PUB32 [size = 76] `??_C@_0DE@IIBOGFEA@de?9initializing?5rw_lock?5?$CFp?5with?5@`
+           flags = none, addr = 0002:181280
+    1036 | S_PUB32 [size = 44] `??_C@_04CGIKCJAO@IfOp?$AA@`
+           flags = none, addr = 0002:170596
+   32236 | S_PUB32 [size = 52] `??_C@_0M@EOGNHFPH@CondRefOfOp?$AA@`
+           flags = none, addr = 0002:172960
+   33024 | S_PUB32 [size = 52] `??_C@_0N@BCCBPADG@Invalid_0x02?$AA@`
+           flags = none, addr = 0002:179816
+    5424 | S_PUB32 [size = 48] `??_C@_08CEFDBFKB@DeviceOp?$AA@`
+           flags = none, addr = 0002:173168
+   47960 | S_PUB32 [size = 48] `uacpi_field_unit_get_read_type`
+           flags = function, addr = 0001:1033312
+   49340 | S_PUB32 [size = 44] `uacpi_kernel_get_thread_id`
+           flags = function, addr = 0001:814496
+   22256 | S_PUB32 [size = 76] `??_C@_0CM@DFDFDPEI@Load?3?5operation?5region?5is?5not?5Sy@`
+           flags = none, addr = 0002:180344
+   13556 | S_PUB32 [size = 64] `??_C@_0BH@OIOLCEAO@UnresolvedNameString_O?$AA@`
+           flags = none, addr = 0002:176376
+   31620 | S_PUB32 [size = 48] `??_C@_0L@KJGAKDIO@RevisionOp?$AA@`
+           flags = none, addr = 0002:172752
+   32180 | S_PUB32 [size = 56] `??_C@_0M@DPGAJJLI@?$FLAML?5DEBUG?$FN?$AA@`
+           flags = none, addr = 0002:175608
+   21536 | S_PUB32 [size = 80] `??_C@_0CK@MBMCHABH@invalid?5PCI_Config?5write?5?$CFp?$EA?$CFzu?5@`
+           flags = none, addr = 0002:183344
+   51548 | S_PUB32 [size = 48] `uacpi_namespace_node_uninstall`
+           flags = function, addr = 0001:971136
+   46000 | S_PUB32 [size = 24] `memcpy`
+           flags = function, addr = 0001:964176
+   10768 | S_PUB32 [size = 60] `??_C@_0BE@KPJKLLLI@PlatformRtMechanism?$AA@`
+           flags = none, addr = 0002:173736
+   13240 | S_PUB32 [size = 60] `??_C@_0BH@LBPPNMF@UnresolvedNameString_D?$AA@`
+           flags = none, addr = 0002:177456
+   48292 | S_PUB32 [size = 48] `uacpi_index_field_op_decode_ops`
+           flags = none, addr = 0003:1440
+   39368 | S_PUB32 [size = 52] `??_C@_0N@KIKIMEI@Invalid_0xDF?$AA@`
+           flags = none, addr = 0002:177104
+   49304 | S_PUB32 [size = 36] `uacpi_kernel_get_rsdp`
+           flags = function, addr = 0001:814464
+   34844 | S_PUB32 [size = 52] `??_C@_0N@DKGFAGBE@Invalid_0xA7?$AA@`
+           flags = none, addr = 0002:178976
+   53208 | S_PUB32 [size = 36] `uacpi_shareable_init`
+           flags = function, addr = 0001:986720
+   40468 | S_PUB32 [size = 52] `??_C@_0N@NODMPLIO@Windows?52021?$AA@`
+           flags = none, addr = 0002:180048
+    9636 | S_PUB32 [size = 56] `??_C@_0BD@BDAPKDE@EMPTY_OBJECT_ALLOC?$AA@`
+           flags = none, addr = 0002:177864
+   37080 | S_PUB32 [size = 52] `??_C@_0N@GKIGEEHB@Invalid_0x1D?$AA@`
+           flags = none, addr = 0002:177808
+   37236 | S_PUB32 [size = 52] `??_C@_0N@GLKJFPMJ@Invalid_0xCB?$AA@`
+           flags = none, addr = 0002:178072
+   53516 | S_PUB32 [size = 40] `uacpi_status_to_string`
+           flags = function, addr = 0001:952992
+   54148 | S_PUB32 [size = 32] `uacpi_table_unref`
+           flags = function, addr = 0001:960256
+   19316 | S_PUB32 [size = 68] `??_C@_0CE@NCPDJHHP@EXISTING_NAMESTRING_OR_NULL_IF_L@`
+           flags = none, addr = 0002:177656
+   17284 | S_PUB32 [size = 72] `??_C@_0CA@FANEHNLO@UnresolvedNameString_Underscore?$AA@`
+           flags = none, addr = 0002:174600
+   29280 | S_PUB32 [size = 88] `??_C@_0EE@ONIECBIB@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5bad?5object?5typ@`
+           flags = none, addr = 0002:189184
+   15352 | S_PUB32 [size = 64] `??_C@_0BK@LOJGKPAI@InternalOpMethodCall2Args?$AA@`
+           flags = none, addr = 0002:171808
+   37184 | S_PUB32 [size = 52] `??_C@_0N@GLDGAJEO@Invalid_0xE1?$AA@`
+           flags = none, addr = 0002:179952
+   17788 | S_PUB32 [size = 84] `??_C@_0CB@HCACFKOH@invalid?5field?$EA?$CFp?5update?5rule?5?$CFd?6@`
+           flags = none, addr = 0002:183784
+   26176 | S_PUB32 [size = 80] `??_C@_0DK@PGNNCGFA@invalid?5argument?3?5?8?$CF?44s?8?5is?5not?5@`
+           flags = none, addr = 0002:185368
+    3280 | S_PUB32 [size = 44] `??_C@_06HOBLOCED@Arg5Op?$AA@`
+           flags = none, addr = 0002:170692
+   36612 | S_PUB32 [size = 52] `??_C@_0N@FNINBHHO@Invalid_0xC3?$AA@`
+           flags = none, addr = 0002:179520
+   32548 | S_PUB32 [size = 52] `??_C@_0M@KOANKMKK@ToIntegerOp?$AA@`
+           flags = none, addr = 0002:172680
+   48932 | S_PUB32 [size = 36] `uacpi_kernel_alloc`
+           flags = function, addr = 0001:814176
+   52128 | S_PUB32 [size = 40] `uacpi_object_is_one_of`
+           flags = function, addr = 0001:1024320
+   40148 | S_PUB32 [size = 52] `??_C@_0N@NBPMCAEG@Buffer?5Index?$AA@`
+           flags = none, addr = 0002:171352
+    4084 | S_PUB32 [size = 44] `??_C@_07BKOKIPGE@RefOfOp?$AA@`
+           flags = none, addr = 0002:172976
+   26896 | S_PUB32 [size = 88] `??_C@_0DM@KKOKCIC@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5invalid?5argume@`
+           flags = none, addr = 0002:181816
+   51724 | S_PUB32 [size = 36] `uacpi_namespace_root`
+           flags = function, addr = 0001:970448
+   47760 | S_PUB32 [size = 32] `uacpi_eval_typed`
+           flags = function, addr = 0001:955824
+   29824 | S_PUB32 [size = 84] `??_C@_0EK@CICNDCM@?$CFs?3?5unable?5to?5find?5table?5?8?$CF?44s?8?5@`
+           flags = none, addr = 0002:187232
+   25308 | S_PUB32 [size = 72] `??_C@_0DH@PDKNLDLH@this?5functionality?5has?5been?5comp@`
+           flags = none, addr = 0002:175120
+   46024 | S_PUB32 [size = 24] `memmove`
+           flags = function, addr = 0001:964240
+    7108 | S_PUB32 [size = 48] `??_C@_09JOCICBA@Processor?$AA@`
+           flags = none, addr = 0002:171944
+   53896 | S_PUB32 [size = 44] `uacpi_table_find_by_signature`
+           flags = function, addr = 0001:960064
+   53088 | S_PUB32 [size = 36] `uacpi_rw_unlock_read`
+           flags = function, addr = 0001:1029760
+   16112 | S_PUB32 [size = 72] `??_C@_0BN@DFDOJFAH@incompatible?5AML?5object?5type?$AA@`
+           flags = none, addr = 0002:174632
+   47688 | S_PUB32 [size = 40] `uacpi_eval_simple_integer`
+           flags = function, addr = 0001:956256
+    5756 | S_PUB32 [size = 48] `??_C@_08IMBGKNOI@Local6Op?$AA@`
+           flags = none, addr = 0002:173432
+   27060 | S_PUB32 [size = 80] `??_C@_0DN@BGCKBHNP@unexpected?5table?5?8?$CF?44s?8?5flags?5?$CF0@`
+           flags = none, addr = 0002:180904
+   50688 | S_PUB32 [size = 36] `uacpi_method_unref`
+           flags = function, addr = 0001:1023728
+   54228 | S_PUB32 [size = 40] `uacpi_trace_region_error`
+           flags = function, addr = 0001:977520
+   39316 | S_PUB32 [size = 52] `??_C@_0N@KHGCPPPE@Invalid_0xC9?$AA@`
+           flags = none, addr = 0002:178616
+   12088 | S_PUB32 [size = 64] `??_C@_0BH@BCAEMMIE@UnresolvedNameString_E?$AA@`
+           flags = none, addr = 0002:177232
+    2752 | S_PUB32 [size = 44] `??_C@_05PFMCAOMA@NorOp?$AA@`
+           flags = none, addr = 0002:170556
+    1428 | S_PUB32 [size = 44] `??_C@_04FPCIHFGK@_ADR?$AA@`
+           flags = none, addr = 0002:170920
+   13872 | S_PUB32 [size = 64] `??_C@_0BH@PLAOFMAI@hanging?5AML?5while?5loop?$AA@`
+           flags = none, addr = 0002:172296
+   36768 | S_PUB32 [size = 52] `??_C@_0N@FPCGNIKI@Invalid_0x35?$AA@`
+           flags = none, addr = 0002:179296
+   13680 | S_PUB32 [size = 64] `??_C@_0BH@ONGIKAJI@UnresolvedNameString_X?$AA@`
+           flags = none, addr = 0002:175736
+   14000 | S_PUB32 [size = 64] `??_C@_0BI@EDILALDL@uacpi_reg_all_opregions?$AA@`
+           flags = none, addr = 0002:171624
+   40572 | S_PUB32 [size = 52] `??_C@_0N@OJAMHCIL@Invalid_0x18?$AA@`
+           flags = none, addr = 0002:178872
+   21464 | S_PUB32 [size = 72] `??_C@_0CK@KNGGBMPK@unable?5to?5schedule?5notification?5@`
+           flags = none, addr = 0002:182072
+   35208 | S_PUB32 [size = 52] `??_C@_0N@DMNMODPH@Invalid_0x1B?$AA@`
+           flags = none, addr = 0002:178184
+   53412 | S_PUB32 [size = 40] `uacpi_signatures_match`
+           flags = function, addr = 0001:959200
+    5852 | S_PUB32 [size = 48] `??_C@_08JLCJABND@Element?3?$AA@`
+           flags = none, addr = 0002:178568
+   39940 | S_PUB32 [size = 52] `??_C@_0N@MDJAEPDE@Buffer?5Field?$AA@`
+           flags = none, addr = 0002:175216
+   11744 | S_PUB32 [size = 80] `??_C@_0BG@HPADBEDH@?5?5?5?5pOP?3?5?$CFs?5?$CI0x?$CF02X?$CJ?6?$AA@`
+           flags = none, addr = 0002:185768
+   15032 | S_PUB32 [size = 64] `??_C@_0BK@DIACNNKG@InternalOpMethodCall1Args?$AA@`
+           flags = none, addr = 0002:171840
+   28892 | S_PUB32 [size = 76] `??_C@_0EE@BMDHAKDB@while?5evaluating?5?$CFs?3?5invalid?5ini@`
+           flags = none, addr = 0002:189520
+   44820 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes9_4load`
+           flags = function, addr = 0001:0416
+   10132 | S_PUB32 [size = 68] `??_C@_0BD@MFFIHGAK@invalid?5path?5?8?$CFs?8?6?$AA@`
+           flags = none, addr = 0002:185976
+   12536 | S_PUB32 [size = 64] `??_C@_0BH@EBNNOPJE@UnresolvedNameString_T?$AA@`
+           flags = none, addr = 0002:175896
+   19176 | S_PUB32 [size = 68] `??_C@_0CE@IKIJFPJA@UnresolvedNameString_DualNamePre@`
+           flags = none, addr = 0002:171200
+   15680 | S_PUB32 [size = 68] `??_C@_0BM@DHGALNPG@InternalOpReadFieldAsBuffer?$AA@`
+           flags = none, addr = 0002:172192
+   10624 | S_PUB32 [size = 64] `??_C@_0BE@IBKEIAIH@unable?5to?5map?5an?5IO?$AA@`
+           flags = none, addr = 0002:176440
+    4836 | S_PUB32 [size = 44] `??_C@_07JFCGHIGC@AliasOp?$AA@`
+           flags = none, addr = 0002:172632
+   35832 | S_PUB32 [size = 52] `??_C@_0N@EEAJHALI@Invalid_0xEA?$AA@`
+           flags = none, addr = 0002:178264
+   16332 | S_PUB32 [size = 72] `??_C@_0BN@LIHHKGJG@bad?5AML?5instruction?5encoding?$AA@`
+           flags = none, addr = 0002:174312
+   48372 | S_PUB32 [size = 44] `uacpi_initialize_interfaces`
+           flags = function, addr = 0001:976080
+   22568 | S_PUB32 [size = 80] `??_C@_0CN@BCKFMAPL@SimpleName?5?3?$DN?5NameString?5?$HM?5ArgOb@`
+           flags = none, addr = 0002:173960
+   32444 | S_PUB32 [size = 52] `??_C@_0M@JDLKAOGJ@ConcatResOp?$AA@`
+           flags = none, addr = 0002:172600
+   39472 | S_PUB32 [size = 52] `??_C@_0N@LEIOGHP@Invalid_0xEF?$AA@`
+           flags = none, addr = 0002:177088
+   50980 | S_PUB32 [size = 44] `uacpi_namespace_node_alloc`
+           flags = function, addr = 0001:971616
+    9052 | S_PUB32 [size = 56] `??_C@_0BC@ENMDBJFL@CreateWordFieldOp?$AA@`
+           flags = none, addr = 0002:173296
+    3908 | S_PUB32 [size = 44] `??_C@_06OIEJKIHP@Device?$AA@`
+           flags = none, addr = 0002:170812
+   43100 | S_PUB32 [size = 64] `_RNvCsfwsEbg7H0cK_7___rustc17___rust_probestack`
+           flags = function, addr = 0001:963680
+    7564 | S_PUB32 [size = 56] `??_C@_0BA@JJHFFOF@STORE_TO_TARGET?$AA@`
+           flags = none, addr = 0002:175984
+    3148 | S_PUB32 [size = 44] `??_C@_06HDLAOICJ@NandOp?$AA@`
+           flags = none, addr = 0002:170636
+   34376 | S_PUB32 [size = 52] `??_C@_0N@CHIBGMOP@Invalid_0x2C?$AA@`
+           flags = none, addr = 0002:177984
+   33596 | S_PUB32 [size = 52] `??_C@_0N@CAGFLFLM@Invalid_0xEE?$AA@`
+           flags = none, addr = 0002:177320
+   42532 | S_PUB32 [size = 52] `??_C@_0P@IHFCPDIC@EMIT_SKIP_WARN?$AA@`
+           flags = none, addr = 0002:176512
+   10564 | S_PUB32 [size = 60] `??_C@_0BE@HMGJAKEJ@OBJECT_COPY_TO_PREV?$AA@`
+           flags = none, addr = 0002:175824
+   49472 | S_PUB32 [size = 40] `uacpi_kernel_io_read16`
+           flags = function, addr = 0001:814592
+   52732 | S_PUB32 [size = 44] `uacpi_recursive_lock_release`
+           flags = function, addr = 0001:1029360
+    5520 | S_PUB32 [size = 48] `??_C@_08DEKKMKIN@Local7Op?$AA@`
+           flags = none, addr = 0002:173416
+    2172 | S_PUB32 [size = 44] `??_C@_05GCEHECN@ModOp?$AA@`
+           flags = none, addr = 0002:170628
+   52424 | S_PUB32 [size = 40] `uacpi_parse_op_to_string`
+           flags = function, addr = 0001:1035264
+    3424 | S_PUB32 [size = 44] `??_C@_06IGECGLFO@STRING?$AA@`
+           flags = none, addr = 0002:170980
+   15612 | S_PUB32 [size = 68] `??_C@_0BM@DAPOPJAM@EXISTING_NAMESTRING_OR_NULL?$AA@`
+           flags = none, addr = 0002:176696
+     996 | S_PUB32 [size = 40] `??_C@_03OIOLNLHN@JMP?$AA@`
+           flags = none, addr = 0002:170928
+   48540 | S_PUB32 [size = 48] `uacpi_initialize_opregion_node`
+           flags = function, addr = 0001:979952
+   12472 | S_PUB32 [size = 64] `??_C@_0BH@DMKKBLNB@UnresolvedNameString_Q?$AA@`
+           flags = none, addr = 0002:176312
+   15224 | S_PUB32 [size = 64] `??_C@_0BK@KDJDJPLA@InternalOpMethodCall5Args?$AA@`
+           flags = none, addr = 0002:171712
+   41512 | S_PUB32 [size = 52] `??_C@_0O@CINBDLBJ@ToHexStringOp?$AA@`
+           flags = none, addr = 0002:172888
+    6816 | S_PUB32 [size = 52] `??_C@_09EEKGDCPH@?$DMunknown?$DO?$AA@`
+           flags = none, addr = 0002:178432
+   46104 | S_PUB32 [size = 32] `probe_read_resume`
+           flags = none, addr = 0001:0533
+   33440 | S_PUB32 [size = 52] `??_C@_0N@BHIDJHDM@Invalid_0xD4?$AA@`
+           flags = none, addr = 0002:179376
+   46760 | S_PUB32 [size = 44] `uacpi_address_space_to_string`
+           flags = function, addr = 0001:1023088
+   51236 | S_PUB32 [size = 44] `uacpi_namespace_node_install`
+           flags = function, addr = 0001:970320
+   20672 | S_PUB32 [size = 76] `??_C@_0CH@PBONIHAO@aborting?5?$CFs?5due?5to?5previous?5erro@`
+           flags = none, addr = 0002:182032
+   50544 | S_PUB32 [size = 24] `uacpi_log`
+           flags = function, addr = 0001:968560
+   39160 | S_PUB32 [size = 52] `??_C@_0N@KDOPIDEG@Invalid_0xE9?$AA@`
+           flags = none, addr = 0002:178584
+   50056 | S_PUB32 [size = 40] `uacpi_kernel_pci_write32`
+           flags = function, addr = 0001:815072
+    2576 | S_PUB32 [size = 44] `??_C@_05MMFAAGKE@early?$AA@`
+           flags = none, addr = 0002:170452
+    6572 | S_PUB32 [size = 48] `??_C@_08PPPEOJJN@BufferOp?$AA@`
+           flags = none, addr = 0002:172712
+    2884 | S_PUB32 [size = 44] `??_C@_06FLHALNJP@Arg3Op?$AA@`
+           flags = none, addr = 0002:170708
+   50220 | S_PUB32 [size = 44] `uacpi_kernel_schedule_work`
+           flags = function, addr = 0001:815200
+   34584 | S_PUB32 [size = 52] `??_C@_0N@DFIAMMEE@ShiftRightOp?$AA@`
+           flags = none, addr = 0002:172504
+   35676 | S_PUB32 [size = 52] `??_C@_0N@EBNJDALK@Invalid_0xD2?$AA@`
+           flags = none, addr = 0002:179704
+   41196 | S_PUB32 [size = 52] `??_C@_0N@PHFHBGBE@Windows?52012?$AA@`
+           flags = none, addr = 0002:179800
+   40728 | S_PUB32 [size = 52] `??_C@_0N@OLEKMMNC@Invalid_0x28?$AA@`
+           flags = none, addr = 0002:178856
+   11160 | S_PUB32 [size = 64] `??_C@_0BF@GEICOJFM@handler?5mismatch?5for?$AA@`
+           flags = none, addr = 0002:172024
+   50096 | S_PUB32 [size = 40] `uacpi_kernel_pci_write8`
+           flags = function, addr = 0001:815104
+   35416 | S_PUB32 [size = 52] `??_C@_0N@DOJKFNKO@Invalid_0x2B?$AA@`
+           flags = none, addr = 0002:178168
+   23392 | S_PUB32 [size = 76] `??_C@_0CP@JIOEJAHP@too?5many?5buffer?5initializers?3?5?$CFu@`
+           flags = none, addr = 0002:184824
+    3556 | S_PUB32 [size = 44] `??_C@_06JNJLBPLI@TARGET?$AA@`
+           flags = none, addr = 0002:170864
+   48672 | S_PUB32 [size = 64] `uacpi_install_address_space_handler_with_flags`
+           flags = function, addr = 0001:979200
+   52280 | S_PUB32 [size = 36] `uacpi_opregion_attach`
+           flags = function, addr = 0001:977760
+    4308 | S_PUB32 [size = 44] `??_C@_07DLEPIHGB@SleepOp?$AA@`
+           flags = none, addr = 0002:172728
+   39004 | S_PUB32 [size = 52] `??_C@_0N@JOBJDDM@IF_LAST_TRUE?$AA@`
+           flags = none, addr = 0002:177256
+   11948 | S_PUB32 [size = 64] `??_C@_0BG@KDLPAAPG@namespace?5initialized?$AA@`
+           flags = none, addr = 0002:175272
+    5568 | S_PUB32 [size = 44] `??_C@_08DHEDKLP@Local2Op?$AA@`
+           flags = none, addr = 0002:173496
+   42256 | S_PUB32 [size = 52] `??_C@_0P@DKLMLKFA@IF_LAST_EQUALS?$AA@`
+           flags = none, addr = 0002:176208
+   31912 | S_PUB32 [size = 48] `??_C@_0L@OJKCBJAC@SubtractOp?$AA@`
+           flags = none, addr = 0002:172560
+   44756 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes8_4load`
+           flags = function, addr = 0001:0400
+   26568 | S_PUB32 [size = 80] `??_C@_0DM@GIOMJDFN@ignoring?5firmware?5Notify?$CI?$CFs?0?50x?$CF@`
+           flags = none, addr = 0002:181216
+   29368 | S_PUB32 [size = 72] `??_C@_0EG@CEBKKMII@failing?5an?5attempt?5to?5acquire?5mu@`
+           flags = none, addr = 0002:186976
+    5996 | S_PUB32 [size = 48] `??_C@_08KJHPOLBC@MethodOp?$AA@`
+           flags = none, addr = 0002:173184
+   48632 | S_PUB32 [size = 40] `uacpi_initialize_tables`
+           flags = function, addr = 0001:957904
+   20340 | S_PUB32 [size = 68] `??_C@_0CH@ELBMNCDM@TERM_ARG_OR_NAMED_OBJECT_OR_UNRE@`
+           flags = none, addr = 0002:177504
+   36352 | S_PUB32 [size = 52] `??_C@_0N@FJHCEMME@Invalid_0x0F?$AA@`
+           flags = none, addr = 0002:177216
+   53244 | S_PUB32 [size = 36] `uacpi_shareable_ref`
+           flags = function, addr = 0001:986784
+   46392 | S_PUB32 [size = 36] `pulzar_trampoline_end`
+           flags = none, addr = 0001:1065190
+    2532 | S_PUB32 [size = 44] `??_C@_05LIAKKPML@LorOp?$AA@`
+           flags = none, addr = 0002:170564
+   16744 | S_PUB32 [size = 84] `??_C@_0BO@OPOKDBCJ@Operand?5?3?$DN?5TermArg?5?$DN?$DO?5Integer?$AA@`
+           flags = none, addr = 0002:172152
+   48228 | S_PUB32 [size = 32] `uacpi_get_op_spec`
+           flags = function, addr = 0001:1035200
+   46204 | S_PUB32 [size = 36] `pulzar_portal_data`
+           flags = none, addr = 0001:1064960
+   52692 | S_PUB32 [size = 40] `uacpi_recursive_lock_init`
+           flags = function, addr = 0001:1029088
+   32024 | S_PUB32 [size = 52] `??_C@_0M@BNINEKLE@ProcessorOp?$AA@`
+           flags = none, addr = 0002:172640
+   50376 | S_PUB32 [size = 36] `uacpi_kernel_unmap`
+           flags = function, addr = 0001:815328
+   44184 | S_PUB32 [size = 60] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5write4load`
+           flags = function, addr = 0001:0256
+   49624 | S_PUB32 [size = 40] `uacpi_kernel_io_write16`
+           flags = function, addr = 0001:814720
+   25060 | S_PUB32 [size = 80] `??_C@_0DG@CKNHDHGN@unable?5to?5free?5nested?5package?5?$EA?$CF@`
+           flags = none, addr = 0002:180288
+    1212 | S_PUB32 [size = 44] `??_C@_04DGJCKAPJ@SSDT?$AA@`
+           flags = none, addr = 0002:170880
+   20592 | S_PUB32 [size = 80] `??_C@_0CH@MJGODGJI@PkgLength?5overflow?3?5start?$DN?$CFu?0?5si@`
+           flags = none, addr = 0002:180600
+   34740 | S_PUB32 [size = 52] `??_C@_0N@DJHOIEPN@Invalid_0xED?$AA@`
+           flags = none, addr = 0002:177488
+   35728 | S_PUB32 [size = 52] `??_C@_0N@ECFNOENE@Invalid_0xF2?$AA@`
+           flags = none, addr = 0002:179672
+   37808 | S_PUB32 [size = 52] `??_C@_0N@HAGLIGFG@Invalid_0xF0?$AA@`
+           flags = none, addr = 0002:180112
+    2840 | S_PUB32 [size = 44] `??_C@_06ENNEIMBA@String?$AA@`
+           flags = none, addr = 0002:170784
+   53452 | S_PUB32 [size = 32] `uacpi_snprintf`
+           flags = function, addr = 0001:968528
+   51412 | S_PUB32 [size = 52] `uacpi_namespace_node_release_object`
+           flags = function, addr = 0001:972752
+   13936 | S_PUB32 [size = 64] `??_C@_0BI@BEIJFIAF@OBJECT_TRANSFER_TO_PREV?$AA@`
+           flags = none, addr = 0002:175848
+   24424 | S_PUB32 [size = 80] `??_C@_0DE@NHNFIINM@?$CF?44s?4_CID?3?5invalid?5package?5sub?9o@`
+           flags = none, addr = 0002:182120
+   21224 | S_PUB32 [size = 72] `??_C@_0CJ@ONMHEBHC@the?5requested?5action?5has?5been?5ov@`
+           flags = none, addr = 0002:173664
+   37704 | S_PUB32 [size = 52] `??_C@_0N@GPLLHFPM@Invalid_0xC1?$AA@`
+           flags = none, addr = 0002:179984
+    1168 | S_PUB32 [size = 44] `??_C@_04DGGABMGE@_HID?$AA@`
+           flags = none, addr = 0002:171016
+    1692 | S_PUB32 [size = 40] `??_C@_04LPCIJEJ@RSDT?$AA@`
+           flags = none, addr = 0002:170888
+   11824 | S_PUB32 [size = 60] `??_C@_0BG@JDPJLBEM@InternalOpNamedObject?$AA@`
+           flags = none, addr = 0002:171480
+     148 | S_PUB32 [size = 36] `.weak.memset.default`
+           flags = function, addr = 0001:964368
+    3060 | S_PUB32 [size = 44] `??_C@_06GMKOENKN@Arg6Op?$AA@`
+           flags = none, addr = 0002:170684
+   19892 | S_PUB32 [size = 72] `??_C@_0CF@NCBPMCD@refusing?5to?5unload?5a?5table?5from?5@`
+           flags = none, addr = 0002:184560
+   41668 | S_PUB32 [size = 56] `??_C@_0O@KEKJFBKP@unable?5to?5map?$AA@`
+           flags = none, addr = 0002:172320
+   12408 | S_PUB32 [size = 64] `??_C@_0BH@DJCJJPEH@UnresolvedNameString_F?$AA@`
+           flags = none, addr = 0002:177040
+   54436 | S_PUB32 [size = 40] `uacpi_write_buffer_field`
+           flags = function, addr = 0001:1030096
+   53484 | S_PUB32 [size = 32] `uacpi_state_reset`
+           flags = function, addr = 0001:953312
+   33128 | S_PUB32 [size = 52] `??_C@_0N@BDAOOLIO@Invalid_0xB4?$AA@`
+           flags = none, addr = 0002:179408
+     540 | S_PUB32 [size = 40] `??_C@_01LPLHEDKD@d?$AA@`
+           flags = none, addr = 0002:170840
+   30376 | S_PUB32 [size = 72] `??_C@_0FB@BDCEHDKD@requested?5IRQ?5resource?5length?5is@`
+           flags = none, addr = 0002:187792
+    6044 | S_PUB32 [size = 48] `??_C@_08KNKBHFKG@write?5to?$AA@`
+           flags = none, addr = 0002:173544
+   17620 | S_PUB32 [size = 76] `??_C@_0CA@PGNBOCAJ@error?5during?5handler?5detach?5for?$AA@`
+           flags = none, addr = 0002:172048
+    1080 | S_PUB32 [size = 44] `??_C@_04CLPDABDI@_REG?$AA@`
+           flags = none, addr = 0002:170996
+   52980 | S_PUB32 [size = 36] `uacpi_rw_lock_init`
+           flags = function, addr = 0001:1029424
+     340 | S_PUB32 [size = 40] `??_C@_01HHGOMJKL@l?$AA@`
+           flags = none, addr = 0002:170752
+    7060 | S_PUB32 [size = 48] `??_C@_09IJBHPIPJ@PackageOp?$AA@`
+           flags = none, addr = 0002:173136
+    7844 | S_PUB32 [size = 56] `??_C@_0BB@EFFJKECB@GenericSerialBus?$AA@`
+           flags = none, addr = 0002:171504
+   42200 | S_PUB32 [size = 56] `??_C@_0P@DJJPPFHK@wait?5timed?5out?$AA@`
+           flags = none, addr = 0002:171368
+    8416 | S_PUB32 [size = 60] `??_C@_0BB@KIKFDPLF@Windows?52001?5SP2?$AA@`
+           flags = none, addr = 0002:179648
+   11096 | S_PUB32 [size = 64] `??_C@_0BF@FJKHLICE@host?9invoked?5load?5of?$AA@`
+           flags = none, addr = 0002:174400
+   38120 | S_PUB32 [size = 52] `??_C@_0N@HEALILGL@Invalid_0x36?$AA@`
+           flags = none, addr = 0002:179152
+   51184 | S_PUB32 [size = 52] `uacpi_namespace_node_get_object_typed`
+           flags = function, addr = 0001:972672
+   31524 | S_PUB32 [size = 48] `??_C@_0L@JKPBLNIE@ToBufferOp?$AA@`
+           flags = none, addr = 0002:172696
+   11016 | S_PUB32 [size = 80] `??_C@_0BF@EHLHJFOD@?$CFs?5OP?5?8?$CFs?8?5?$CI0x?$CF04X?$CJ?6?$AA@`
+           flags = none, addr = 0002:185680
+   53124 | S_PUB32 [size = 36] `uacpi_rw_unlock_write`
+           flags = function, addr = 0001:1029872
+   50412 | S_PUB32 [size = 44] `uacpi_kernel_wait_for_event`
+           flags = function, addr = 0001:815360
+   36976 | S_PUB32 [size = 52] `??_C@_0N@GJHALHBH@Invalid_0xF1?$AA@`
+           flags = none, addr = 0002:179936
+   38172 | S_PUB32 [size = 52] `??_C@_0N@HFCLDNDF@Thermal?5Zone?$AA@`
+           flags = none, addr = 0002:174712
+   46968 | S_PUB32 [size = 40] `uacpi_bugged_shareable`
+           flags = function, addr = 0001:986736
+    2928 | S_PUB32 [size = 44] `??_C@_06FMHFAPKB@LoadOp?$AA@`
+           flags = none, addr = 0002:170676
+   43608 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads6_5store`
+           flags = function, addr = 0001:0112
+   43672 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads7_5store`
+           flags = function, addr = 0001:0128
+   43480 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads4_5store`
+           flags = function, addr = 0001:0080
+   43544 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads5_5store`
+           flags = function, addr = 0001:0096
+   43352 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads2_5store`
+           flags = function, addr = 0001:0048
+   34480 | S_PUB32 [size = 52] `??_C@_0N@DBODFPJM@OBJECT_ALLOC?$AA@`
+           flags = none, addr = 0002:177888
+   43416 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads3_5store`
+           flags = function, addr = 0001:0064
+   26256 | S_PUB32 [size = 76] `??_C@_0DK@PNFIDONK@requested?5invalid?5table?5index?5?$CFz@`
+           flags = none, addr = 0002:185584
+   43224 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads0_5store`
+           flags = function, addr = 0001:0016
+   43288 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads1_5store`
+           flags = function, addr = 0001:0032
+   29200 | S_PUB32 [size = 80] `??_C@_0EE@HKLMMKJI@successfully?5loaded?5?$CFu?5AML?5blob?$CF@`
+           flags = none, addr = 0002:188592
+   41932 | S_PUB32 [size = 52] `??_C@_0O@POIMKPEB@IF_LAST_FALSE?$AA@`
+           flags = none, addr = 0002:177272
+   14064 | S_PUB32 [size = 64] `??_C@_0BI@FFKKEJJA@find_table_by_signature?$AA@`
+           flags = none, addr = 0002:174552
+   43736 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads8_5store`
+           flags = function, addr = 0001:0144
+   43800 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4reads9_5store`
+           flags = function, addr = 0001:0160
+   38640 | S_PUB32 [size = 52] `??_C@_0N@ICNCMDMN@IndexFieldOp?$AA@`
+           flags = none, addr = 0002:173200
+   36040 | S_PUB32 [size = 52] `??_C@_0N@EFMLBKIP@Invalid_0xDA?$AA@`
+           flags = none, addr = 0002:178280
+   24668 | S_PUB32 [size = 80] `??_C@_0DF@IJGHNIMO@?$CF?44s?4_HID?3?5empty?1invalid?5EISA?5ID@`
+           flags = none, addr = 0002:185040
+   53280 | S_PUB32 [size = 40] `uacpi_shareable_refcount`
+           flags = function, addr = 0001:986960
+   13808 | S_PUB32 [size = 64] `??_C@_0BH@PEHDJBNJ@UnresolvedNameString_Y?$AA@`
+           flags = none, addr = 0002:175648
+   30860 | S_PUB32 [size = 84] `??_C@_0FJ@BLCODHOC@too?5many?5references?5for?5?8?$CF?44s?8?5?$CI@`
+           flags = none, addr = 0002:186464
+   51136 | S_PUB32 [size = 48] `uacpi_namespace_node_get_object`
+           flags = function, addr = 0001:972640
+   49976 | S_PUB32 [size = 40] `uacpi_kernel_pci_read8`
+           flags = function, addr = 0001:815008
+   54268 | S_PUB32 [size = 40] `uacpi_unmap_gas_nofree`
+           flags = function, addr = 0001:1033984
+   32340 | S_PUB32 [size = 52] `??_C@_0M@HCANAJCG@ShiftLeftOp?$AA@`
+           flags = none, addr = 0002:172520
+   35104 | S_PUB32 [size = 52] `??_C@_0N@DMDKOJKP@ObjectTypeOp?$AA@`
+           flags = none, addr = 0002:173056
+    4040 | S_PUB32 [size = 44] `??_C@_06PPGAKMJI@RESUME?$AA@`
+           flags = none, addr = 0002:171004
+    9280 | S_PUB32 [size = 64] `??_C@_0BC@JBEJEJBC@?$DMvendor?5specific?$DO?$AA@`
+           flags = none, addr = 0002:178512
+   44120 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4readsd_5store`
+           flags = function, addr = 0001:0240
+   49744 | S_PUB32 [size = 32] `uacpi_kernel_log`
+           flags = function, addr = 0001:814816
+   43992 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4readsb_5store`
+           flags = function, addr = 0001:0208
+   44056 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4readsc_5store`
+           flags = function, addr = 0001:0224
+   43928 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm4readsa_5store`
+           flags = function, addr = 0001:0192
+   19752 | S_PUB32 [size = 72] `??_C@_0CF@KNCAKHHP@the?5requested?5action?5has?5been?5de@`
+           flags = none, addr = 0002:175424
+   39992 | S_PUB32 [size = 52] `??_C@_0N@MEBEOKD@Invalid_0xAF?$AA@`
+           flags = none, addr = 0002:177152
+   40884 | S_PUB32 [size = 52] `??_C@_0N@PABHEDMK@Invalid_0x19?$AA@`
+           flags = none, addr = 0002:178696
+    3236 | S_PUB32 [size = 44] `??_C@_06HIAADFPK@LnotOp?$AA@`
+           flags = none, addr = 0002:170516
+   28480 | S_PUB32 [size = 92] `??_C@_0EB@CJNNKECF@write?9then?9read?5from?5?$FL?$CFs?$FN?5?$CFs?$FL0x?$CF@`
+           flags = none, addr = 0002:188416
+   41040 | S_PUB32 [size = 52] `??_C@_0N@PDJDJHKE@Invalid_0x39?$AA@`
+           flags = none, addr = 0002:178664
+   53980 | S_PUB32 [size = 48] `uacpi_table_install_with_origin`
+           flags = function, addr = 0001:959232
+   37288 | S_PUB32 [size = 52] `??_C@_0N@GMNCNABN@Invalid_0x27?$AA@`
+           flags = none, addr = 0002:179008
+   53680 | S_PUB32 [size = 36] `uacpi_system_io_read`
+           flags = function, addr = 0001:1033712
+   21940 | S_PUB32 [size = 80] `??_C@_0CL@GPDOJJBD@Notify?$CI?$CJ?5called?5on?5an?5invalid?5ob@`
+           flags = none, addr = 0002:181528
+   38848 | S_PUB32 [size = 52] `??_C@_0N@JCPJLJCH@Windows?52006?$AA@`
+           flags = none, addr = 0002:179216
+   46168 | S_PUB32 [size = 36] `probe_write_resume`
+           flags = none, addr = 0001:0558
+   53864 | S_PUB32 [size = 32] `uacpi_table_find`
+           flags = function, addr = 0001:960304
+   33388 | S_PUB32 [size = 52] `??_C@_0N@BGEBPNAL@Invalid_0xE4?$AA@`
+           flags = none, addr = 0002:179360
+   11288 | S_PUB32 [size = 68] `??_C@_0BF@IKADPHK@FACS?50x?$CF016llX?5?$CF08X?6?$AA@`
+           flags = none, addr = 0002:184320
+   10688 | S_PUB32 [size = 80] `??_C@_0BE@INCOGOLD@?$CFs?5Method?5?$EA?$CFp?5?$CI?$CFp?$CJ?6?$AA@`
+           flags = none, addr = 0002:185496
+   50900 | S_PUB32 [size = 44] `uacpi_namespace_initialize`
+           flags = function, addr = 0001:954656
+    1996 | S_PUB32 [size = 44] `??_C@_05CAENOPEG@XorOp?$AA@`
+           flags = none, addr = 0002:170548
+   12216 | S_PUB32 [size = 64] `??_C@_0BH@BHIHEIBC@UnresolvedNameString_R?$AA@`
+           flags = none, addr = 0002:176256
+   23784 | S_PUB32 [size = 72] `??_C@_0DD@EHCPCO@denying?5access?5to?5temporary?5name@`
+           flags = none, addr = 0002:185896
+   32652 | S_PUB32 [size = 52] `??_C@_0M@MNKKGHBL@BankFieldOp?$AA@`
+           flags = none, addr = 0002:173240
+    6092 | S_PUB32 [size = 48] `??_C@_08KPGNCAEM@ITEM_POP?$AA@`
+           flags = none, addr = 0002:176360
+   53556 | S_PUB32 [size = 28] `uacpi_strcmp`
+           flags = function, addr = 0001:964864
+   13176 | S_PUB32 [size = 64] `??_C@_0BH@KHKKLCMJ@UnresolvedNameString_H?$AA@`
+           flags = none, addr = 0002:176904
+   53624 | S_PUB32 [size = 28] `uacpi_strlen`
+           flags = function, addr = 0001:964784
+   41828 | S_PUB32 [size = 52] `??_C@_0O@PHDCMPHN@LOAD_ZERO_IMM?$AA@`
+           flags = none, addr = 0002:176592
+   41616 | S_PUB32 [size = 52] `??_C@_0O@JJGDKLBA@IMM_DECREMENT?$AA@`
+           flags = none, addr = 0002:175920
+   47304 | S_PUB32 [size = 40] `uacpi_deinitialize_notify`
+           flags = function, addr = 0001:976960
+    4128 | S_PUB32 [size = 48] `??_C@_07BPGDELBO@load?5of?$AA@`
+           flags = none, addr = 0002:174432
+    9224 | S_PUB32 [size = 56] `??_C@_0BC@IFFOOJDL@CreateByteFieldOp?$AA@`
+           flags = none, addr = 0002:173256
+    6716 | S_PUB32 [size = 48] `??_C@_09CHEONMOC@table_ctl?$AA@`
+           flags = none, addr = 0002:173776
+   15416 | S_PUB32 [size = 64] `??_C@_0BK@OOFLDOLL@InternalOpMethodCall7Args?$AA@`
+           flags = none, addr = 0002:171648
+   11884 | S_PUB32 [size = 64] `??_C@_0BG@JPFMHKFP@subsystem?5initialized?$AA@`
+           flags = none, addr = 0002:175248
+   38432 | S_PUB32 [size = 52] `??_C@_0N@HHIPFPAF@Invalid_0x16?$AA@`
+           flags = none, addr = 0002:179184
+   15096 | S_PUB32 [size = 64] `??_C@_0BK@GIMPEMBF@InternalOpMethodCall4Args?$AA@`
+           flags = none, addr = 0002:171744
+    5056 | S_PUB32 [size = 44] `??_C@_07LKIHNKAL@EventOp?$AA@`
+           flags = none, addr = 0002:172416
+   17356 | S_PUB32 [size = 84] `??_C@_0CA@FMLODMLA@Load?3?5buffer?5is?5too?5small?3?5?$CFzu?6?$AA@`
+           flags = none, addr = 0002:180520
+   53752 | S_PUB32 [size = 40] `uacpi_system_memory_read`
+           flags = function, addr = 0001:1033536
+    4616 | S_PUB32 [size = 44] `??_C@_07GGDMALDG@PNP0A08?$AA@`
+           flags = none, addr = 0002:178904
+   50756 | S_PUB32 [size = 48] `uacpi_namespace_do_for_each_child`
+           flags = function, addr = 0001:972960
+   29440 | S_PUB32 [size = 88] `??_C@_0EH@FAEBNHKH@invalid?5table?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF?4@`
+           flags = none, addr = 0002:189264
+    7300 | S_PUB32 [size = 48] `??_C@_09OEJBDJBM@DerefOfOp?$AA@`
+           flags = none, addr = 0002:172944
+   35624 | S_PUB32 [size = 52] `??_C@_0N@EBEGGGDN@Invalid_0xBA?$AA@`
+           flags = none, addr = 0002:178312
+    2084 | S_PUB32 [size = 44] `??_C@_05EMFLFCNO@Break?$AA@`
+           flags = none, addr = 0002:170756
+   51968 | S_PUB32 [size = 40] `uacpi_object_attach_child`
+           flags = function, addr = 0001:1024032
+   14416 | S_PUB32 [size = 64] `??_C@_0BI@NMKBECDD@invalid?5table?5signature?$AA@`
+           flags = none, addr = 0002:174576
+   39056 | S_PUB32 [size = 52] `??_C@_0N@KBFNKMP@Invalid_0xB5?$AA@`
+           flags = none, addr = 0002:179280
+   23320 | S_PUB32 [size = 72] `??_C@_0CP@JHDEFJDE@early?5table?5access?5buffer?5capaci@`
+           flags = none, addr = 0002:186248
+   49664 | S_PUB32 [size = 40] `uacpi_kernel_io_write32`
+           flags = function, addr = 0001:814752
+   22896 | S_PUB32 [size = 72] `??_C@_0CP@EHOHAOOG@invalid?1unsupported?5serial?5conne@`
+           flags = none, addr = 0002:183736
+   37444 | S_PUB32 [size = 52] `??_C@_0N@GOHJBPML@Invalid_0xB1?$AA@`
+           flags = none, addr = 0002:180000
+   28572 | S_PUB32 [size = 80] `??_C@_0EB@JDIHKEDM@ignoring?5mutex?5?$EA?$CFp?5release?5due?5t@`
+           flags = none, addr = 0002:188032
+    6868 | S_PUB32 [size = 48] `??_C@_09EFOHNCLM@SUPERNAME?$AA@`
+           flags = none, addr = 0002:177304
+   12280 | S_PUB32 [size = 64] `??_C@_0BH@CADCKOAG@UnresolvedNameString_G?$AA@`
+           flags = none, addr = 0002:176928
+   35884 | S_PUB32 [size = 52] `??_C@_0N@EEHLFHLA@Invalid_0x04?$AA@`
+           flags = none, addr = 0002:179456
+    4176 | S_PUB32 [size = 44] `??_C@_07CFOIOLDJ@TimerOp?$AA@`
+           flags = none, addr = 0002:172672
+   47620 | S_PUB32 [size = 32] `uacpi_eval_hid`
+           flags = function, addr = 0001:985152
+   47260 | S_PUB32 [size = 44] `uacpi_deinitialize_namespace`
+           flags = function, addr = 0001:970464
+     956 | S_PUB32 [size = 40] `??_C@_03LMDOAABO@PCC?$AA@`
+           flags = none, addr = 0002:171032
+    3600 | S_PUB32 [size = 44] `??_C@_06JOIPAPHP@OnesOp?$AA@`
+           flags = none, addr = 0002:170540
+   21796 | S_PUB32 [size = 72] `??_C@_0CL@DMPKEAOL@requested?5invalid?5predefined?5nam@`
+           flags = none, addr = 0002:183824
+   14776 | S_PUB32 [size = 64] `??_C@_0BJ@LMDPANJJ@STORE_TO_TARGET_INDIRECT?$AA@`
+           flags = none, addr = 0002:176000
+   51324 | S_PUB32 [size = 48] `uacpi_namespace_node_is_dangling`
+           flags = function, addr = 0001:971680
+   38484 | S_PUB32 [size = 52] `??_C@_0N@HHPNHIAN@Invalid_0xDC?$AA@`
+           flags = none, addr = 0002:177920
+   50136 | S_PUB32 [size = 44] `uacpi_kernel_release_mutex`
+           flags = function, addr = 0001:815136
+   35260 | S_PUB32 [size = 52] `??_C@_0N@DNGMKOMI@Invalid_0xE7?$AA@`
+           flags = none, addr = 0002:178912
+   33908 | S_PUB32 [size = 52] `??_C@_0N@CDJDEGNK@Invalid_0x20?$AA@`
+           flags = none, addr = 0002:180224
+   37756 | S_PUB32 [size = 52] `??_C@_0N@HABJKBFO@Invalid_0x3E?$AA@`
+           flags = none, addr = 0002:177424
+   34272 | S_PUB32 [size = 52] `??_C@_0N@CHBODKGI@Invalid_0x40?$AA@`
+           flags = none, addr = 0002:180192
+    6476 | S_PUB32 [size = 48] `??_C@_08NAIGDFGL@LEqualOp?$AA@`
+           flags = none, addr = 0002:172808
+    4484 | S_PUB32 [size = 44] `??_C@_07EPEDEAOB@IndexOp?$AA@`
+           flags = none, addr = 0002:172376
+   50568 | S_PUB32 [size = 40] `uacpi_logger_initialize`
+           flags = function, addr = 0001:952880
+   41776 | S_PUB32 [size = 52] `??_C@_0O@MGDGCKO@Uninitialized?$AA@`
+           flags = none, addr = 0002:175232
+   51848 | S_PUB32 [size = 52] `uacpi_node_get_address_space_handlers`
+           flags = function, addr = 0001:977664
+    7676 | S_PUB32 [size = 56] `??_C@_0BA@NFJBDGLH@EmbeddedControl?$AA@`
+           flags = none, addr = 0002:173792
+   31428 | S_PUB32 [size = 48] `??_C@_0L@IGPDOALD@PowerResOp?$AA@`
+           flags = none, addr = 0002:172616
+   28316 | S_PUB32 [size = 84] `??_C@_0EB@BGAPCFEG@unable?5to?5?$CFs?5named?5object?5?8?$CFs?8?5w@`
+           flags = none, addr = 0002:187312
+   31864 | S_PUB32 [size = 48] `??_C@_0L@OFKFIKJF@WordPrefix?$AA@`
+           flags = none, addr = 0002:171312
+    6236 | S_PUB32 [size = 48] `??_C@_08LJHDLOLO@Continue?$AA@`
+           flags = none, addr = 0002:174496
+   36560 | S_PUB32 [size = 52] `??_C@_0N@FNGAGGPB@Invalid_0x05?$AA@`
+           flags = none, addr = 0002:179344
+   16636 | S_PUB32 [size = 108] `??_C@_0BO@JNHEKKHD@?5?5?5?5?$CD?$CFzu?5in?5?$CFs?$CI?$CJ?$CL?$CFu?1?$CFu?5at?5?$CFs?6?$AA@`
+           flags = none, addr = 0002:181784
+   46932 | S_PUB32 [size = 36] `uacpi_buffer_to_view`
+           flags = function, addr = 0001:1025056
+   42480 | S_PUB32 [size = 52] `??_C@_0P@HKDFILMG@INVOKE_HANDLER?$AA@`
+           flags = none, addr = 0002:176280
+   30608 | S_PUB32 [size = 84] `??_C@_0FE@FLHDMLCL@tried?5to?5unref?5table?5?8?$CF?44s?8?5?$CIOEM@`
+           flags = none, addr = 0002:187136
+   47008 | S_PUB32 [size = 44] `uacpi_builtin_alloc_zeroed`
+           flags = function, addr = 0001:965120
+   17872 | S_PUB32 [size = 80] `??_C@_0CC@FOJAPDCE@Load?3?5table?5size?5?$CFu?5is?5too?5small@`
+           flags = none, addr = 0002:182896
+   48144 | S_PUB32 [size = 40] `uacpi_free_dynamic_string`
+           flags = function, addr = 0001:986672
+   32496 | S_PUB32 [size = 52] `??_C@_0M@KNPBKINP@IF_NOT_NULL?$AA@`
+           flags = none, addr = 0002:176680
+    8128 | S_PUB32 [size = 56] `??_C@_0BB@HHIHIJIH@AML_PC_DECREMENT?$AA@`
+           flags = none, addr = 0002:175936
+   47836 | S_PUB32 [size = 36] `uacpi_execute_table`
+           flags = function, addr = 0001:986976
+   34532 | S_PUB32 [size = 52] `??_C@_0N@DCMPLCEP@Invalid_0x9B?$AA@`
+           flags = none, addr = 0002:178120
+   44564 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes5_4load`
+           flags = function, addr = 0001:0352
+   47516 | S_PUB32 [size = 44] `uacpi_dispatch_opregion_io`
+           flags = function, addr = 0001:980624
+   20992 | S_PUB32 [size = 72] `??_C@_0CI@OKGFKBPE@timed?5out?5waiting?5for?5hardware?5r@`
+           flags = none, addr = 0002:174512
+   35780 | S_PUB32 [size = 52] `??_C@_0N@EDAANIGE@Invalid_0xAA?$AA@`
+           flags = none, addr = 0002:178328
+    4704 | S_PUB32 [size = 44] `??_C@_07HLOCJKJB@StoreOp?$AA@`
+           flags = none, addr = 0002:173032
+   36664 | S_PUB32 [size = 52] `??_C@_0N@FNPPDAHG@Invalid_0x6F?$AA@`
+           flags = none, addr = 0002:177168
+   46592 | S_PUB32 [size = 24] `strlen`
+           flags = function, addr = 0001:964448
+    2708 | S_PUB32 [size = 44] `??_C@_05NGFEDHGN@write?$AA@`
+           flags = none, addr = 0002:170792
+   11224 | S_PUB32 [size = 64] `??_C@_0BF@GPNKMKON@unable?5to?5perform?5IO?$AA@`
+           flags = none, addr = 0002:176464
+   47216 | S_PUB32 [size = 44] `uacpi_deinitialize_interfaces`
+           flags = function, addr = 0001:976528
+    4396 | S_PUB32 [size = 44] `??_C@_07EIFAGOCE@IF_NULL?$AA@`
+           flags = none, addr = 0002:176752
+    1820 | S_PUB32 [size = 44] `??_C@_04OEFCOLGL@DSDT?$AA@`
+           flags = none, addr = 0002:170904
+   14968 | S_PUB32 [size = 64] `??_C@_0BK@CFAHONBO@InternalOpMethodCall6Args?$AA@`
+           flags = none, addr = 0002:171680
+   32392 | S_PUB32 [size = 52] `??_C@_0M@HDDCANBA@IncrementOp?$AA@`
+           flags = none, addr = 0002:172424
+   23468 | S_PUB32 [size = 76] `??_C@_0DB@KEDDNIKE@invalid?5PCC?5operation?5region?5?$CF?44@`
+           flags = none, addr = 0002:184240
+    4968 | S_PUB32 [size = 44] `??_C@_07KMHMFALG@LLessOp?$AA@`
+           flags = none, addr = 0002:172592
+     460 | S_PUB32 [size = 40] `??_C@_01LFCBOECM@?4?$AA@`
+           flags = none, addr = 0002:171060
+   48416 | S_PUB32 [size = 44] `uacpi_initialize_namespace`
+           flags = function, addr = 0001:968720
+   12012 | S_PUB32 [size = 76] `??_C@_0BG@OBNOLIHH@?$CFs?5Integer?5?$DN?$DO?50x?$CF08X?6?$AA@`
+           flags = none, addr = 0002:184296
+   28652 | S_PUB32 [size = 76] `??_C@_0EB@LDIBHBHN@invalid?5argument?5for?5Sizeof?3?5?$CFs?0@`
+           flags = none, addr = 0002:187616
+   48500 | S_PUB32 [size = 40] `uacpi_initialize_opregion`
+           flags = function, addr = 0001:977488
+   37652 | S_PUB32 [size = 52] `??_C@_0N@GPFGAEHD@Invalid_0x07?$AA@`
+           flags = none, addr = 0002:179056
+   53160 | S_PUB32 [size = 48] `uacpi_setup_early_table_access`
+           flags = function, addr = 0001:956352
+   37340 | S_PUB32 [size = 52] `??_C@_0N@GNBALKCK@Invalid_0x37?$AA@`
+           flags = none, addr = 0002:178992
+   26104 | S_PUB32 [size = 72] `??_C@_0DK@OOMAOJII@attempted?5to?5perform?5an?5invalid?5@`
+           flags = none, addr = 0002:185432
+   40364 | S_PUB32 [size = 52] `??_C@_0N@NLIPOJO@Windows?52018?$AA@`
+           flags = none, addr = 0002:178888
+   41724 | S_PUB32 [size = 52] `??_C@_0O@LKONOCBE@ThermalZoneOp?$AA@`
+           flags = none, addr = 0002:173080
+    9580 | S_PUB32 [size = 56] `??_C@_0BC@PODOOELF@CREATE_NAMESTRING?$AA@`
+           flags = none, addr = 0002:177016
+   52244 | S_PUB32 [size = 36] `uacpi_object_unref`
+           flags = function, addr = 0001:1023856
+   20108 | S_PUB32 [size = 68] `??_C@_0CG@MLIFKODC@UnresolvedNameString_ParentPrefi@`
+           flags = none, addr = 0002:172224
+   28240 | S_PUB32 [size = 76] `??_C@_0EA@NLEPMPBK@BUG?3?5attempting?5to?5free?5an?5opreg@`
+           flags = none, addr = 0002:187968
+   22020 | S_PUB32 [size = 88] `??_C@_0CL@JACLGELK@invalid?5index?5?$CFzu?0?5?$CFs?$EA?$CFp?5has?5?$CFzu@`
+           flags = none, addr = 0002:181080
+   52944 | S_PUB32 [size = 36] `uacpi_rw_lock_deinit`
+           flags = function, addr = 0001:1029504
+   12984 | S_PUB32 [size = 64] `??_C@_0BH@HGGIAJIA@UnresolvedNameString_A?$AA@`
+           flags = none, addr = 0002:178200
+    2216 | S_PUB32 [size = 44] `??_C@_05GCIPIGEI@Debug?$AA@`
+           flags = none, addr = 0002:170776
+   38692 | S_PUB32 [size = 52] `??_C@_0N@IGOIJEKJ@PciBarTarget?$AA@`
+           flags = none, addr = 0002:171424
+    5376 | S_PUB32 [size = 48] `??_C@_08BNLLOILC@SizeOfOp?$AA@`
+           flags = none, addr = 0002:172984
+    3776 | S_PUB32 [size = 44] `??_C@_06MGKHIFCG@Arg4Op?$AA@`
+           flags = none, addr = 0002:170700
+   37860 | S_PUB32 [size = 52] `??_C@_0N@HBDGLKOG@Invalid_0xAC?$AA@`
+           flags = none, addr = 0002:177952
+   43044 | S_PUB32 [size = 56] `_RNvCs6sWYRE2ohl0_5probe13attempt_write`
+           flags = function, addr = 0001:0544
+   31328 | S_PUB32 [size = 52] `??_C@_0L@EJMNCCAM@Field?5Unit?$AA@`
+           flags = none, addr = 0002:171408
+   54356 | S_PUB32 [size = 48] `uacpi_upgrade_to_opregion_lock`
+           flags = function, addr = 0001:978064
+   52496 | S_PUB32 [size = 32] `uacpi_pci_write`
+           flags = function, addr = 0001:1034176
+   51372 | S_PUB32 [size = 40] `uacpi_namespace_node_name`
+           flags = function, addr = 0001:972832
+    7204 | S_PUB32 [size = 48] `??_C@_09MMHBCBHL@ReleaseOp?$AA@`
+           flags = none, addr = 0002:173016
+   39836 | S_PUB32 [size = 52] `??_C@_0N@LOHJMOLF@Invalid_0xC8?$AA@`
+           flags = none, addr = 0002:178792
+    8244 | S_PUB32 [size = 60] `??_C@_0BB@JOINFMMO@Windows?52006?5SP1?$AA@`
+           flags = none, addr = 0002:179864
+   24908 | S_PUB32 [size = 80] `??_C@_0DG@BBAMHCJF@invalid?5argument?5for?5Mid?3?5?$CFs?0?5ex@`
+           flags = none, addr = 0002:182472
+   38952 | S_PUB32 [size = 52] `??_C@_0N@JHMHPCO@Invalid_0x33?$AA@`
+           flags = none, addr = 0002:179552
+    6620 | S_PUB32 [size = 48] `??_C@_09BNLKIJJM@TYPECHECK?$AA@`
+           flags = none, addr = 0002:176840
+     748 | S_PUB32 [size = 40] `??_C@_02IIDLDAAC@ll?$AA@`
+           flags = none, addr = 0002:170748
+   32704 | S_PUB32 [size = 52] `??_C@_0M@MOLMILLK@DecrementOp?$AA@`
+           flags = none, addr = 0002:172440
+   36872 | S_PUB32 [size = 52] `??_C@_0N@GIMAPKCI@Invalid_0x2D?$AA@`
+           flags = none, addr = 0002:177792
+   45876 | S_PUB32 [size = 36] `fadt_version_sizes`
+           flags = none, addr = 0003:0104
+   19244 | S_PUB32 [size = 72] `??_C@_0CE@JOLFIAHO@poor?5time?5source?5precision?5detec@`
+           flags = none, addr = 0002:175384
+   22648 | S_PUB32 [size = 72] `??_C@_0CN@MBOKHFJF@attempted?5to?5store?5to?5an?5invalid@`
+           flags = none, addr = 0002:181944
+   47180 | S_PUB32 [size = 36] `uacpi_create_object`
+           flags = function, addr = 0001:1023424
+   27676 | S_PUB32 [size = 68] `??_C@_0DP@CFJFGLDE@uacpi_kernel_get_nanoseconds_sin@`
+           flags = none, addr = 0002:175528
+   24016 | S_PUB32 [size = 88] `??_C@_0DD@MJIKAFGD@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5skipping?5due?5t@`
+           flags = none, addr = 0002:181160
+   36508 | S_PUB32 [size = 52] `??_C@_0N@FMEPHNEJ@Invalid_0xB3?$AA@`
+           flags = none, addr = 0002:179536
+   52364 | S_PUB32 [size = 24] `uacpi_osi`
+           flags = function, addr = 0001:1001248
+     420 | S_PUB32 [size = 40] `??_C@_01KBJDNOO@i?$AA@`
+           flags = none, addr = 0002:170764
+   27300 | S_PUB32 [size = 76] `??_C@_0DN@NEJHFDHN@Load?3?5failed?5to?5map?5operation?5re@`
+           flags = none, addr = 0002:184032
+   23144 | S_PUB32 [size = 104] `??_C@_0CP@HELGIMGJ@?$CFs?5?$FL?$CFs?$FN?5?$CFs?$FL0x?$CF016llX?$FN?5?$DN?5?$DMbuffer?5@`
+           flags = none, addr = 0002:184600
+   35468 | S_PUB32 [size = 52] `??_C@_0N@DPFIDHJJ@Invalid_0x3B?$AA@`
+           flags = none, addr = 0002:178152
+   51900 | S_PUB32 [size = 32] `uacpi_notify_all`
+           flags = function, addr = 0001:977008
+    7960 | S_PUB32 [size = 56] `??_C@_0BB@FCMFBGOM@invalid?5argument?$AA@`
+           flags = none, addr = 0002:171384
+   11616 | S_PUB32 [size = 64] `??_C@_0BF@OKKGLKEK@object?5type?5mismatch?$AA@`
+           flags = none, addr = 0002:174072
+   44500 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes4_4load`
+           flags = function, addr = 0001:0336
+   27744 | S_PUB32 [size = 88] `??_C@_0DP@GAKBLDJA@failed?5to?5load?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF@`
+           flags = none, addr = 0002:182208
+   17440 | S_PUB32 [size = 76] `??_C@_0CA@GEIMIGJB@error?5during?5_REG?5execution?5for?$AA@`
+           flags = none, addr = 0002:171992
+   45140 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writesd_4load`
+           flags = function, addr = 0001:0496
+   32600 | S_PUB32 [size = 52] `??_C@_0M@MGJCHBJJ@DWordPrefix?$AA@`
+           flags = none, addr = 0002:171296
+   33960 | S_PUB32 [size = 52] `??_C@_0N@CEHHJPIJ@Invalid_0xE6?$AA@`
+           flags = none, addr = 0002:179072
+   12600 | S_PUB32 [size = 64] `??_C@_0BH@EEFOGLAC@UnresolvedNameString_C?$AA@`
+           flags = none, addr = 0002:177824
+   35572 | S_PUB32 [size = 52] `??_C@_0N@EAIEAMAK@Invalid_0xCA?$AA@`
+           flags = none, addr = 0002:178296
+   30148 | S_PUB32 [size = 76] `??_C@_0FA@IAECBMKO@while?5evaluating?5?$CFs?3?5init?5level?5@`
+           flags = none, addr = 0002:189440
+    1648 | S_PUB32 [size = 44] `??_C@_04KPGHPLGL@_BBN?$AA@`
+           flags = none, addr = 0002:170956
+    9456 | S_PUB32 [size = 60] `??_C@_0BC@NHHJCHCD@3?40?5Thermal?5Model?$AA@`
+           flags = none, addr = 0002:173872
+   15820 | S_PUB32 [size = 76] `??_C@_0BM@EEOEFPOL@invalid?5field?5unit?5kind?5?$CFd?6?$AA@`
+           flags = none, addr = 0002:183872
+    9952 | S_PUB32 [size = 60] `??_C@_0BD@IDHLOACO@CreateDWordFieldOp?$AA@`
+           flags = none, addr = 0002:173344
+   46656 | S_PUB32 [size = 56] `uacpi_address_space_handler_is_default`
+           flags = function, addr = 0001:978528
+   10504 | S_PUB32 [size = 60] `??_C@_0BE@FLBKKOMC@DISPATCH_TABLE_LOAD?$AA@`
+           flags = none, addr = 0002:177736
+   28968 | S_PUB32 [size = 80] `??_C@_0EE@CGDDCKOI@cannot?5invoke?5method?5?$EA?$CFp?0?5sync?5l@`
+           flags = none, addr = 0002:188848
+    2972 | S_PUB32 [size = 44] `??_C@_06FNGHPIEM@lookup?$AA@`
+           flags = none, addr = 0002:170508
+   11356 | S_PUB32 [size = 60] `??_C@_0BF@JEDFECHG@uacpi_namespace_load?$AA@`
+           flags = none, addr = 0002:175488
+   21296 | S_PUB32 [size = 92] `??_C@_0CJ@OPGPBIAH@?$CF?44s?50x?$CF016llX?5?$CF08X?5v?$CF02X?5?$CI?$CF6?46s@`
+           flags = none, addr = 0002:185128
+   31716 | S_PUB32 [size = 48] `??_C@_0L@LHNLHMJ@LGreaterOp?$AA@`
+           flags = none, addr = 0002:172656
+    8072 | S_PUB32 [size = 56] `??_C@_0BB@GIBGBIIA@Processor?5Device?$AA@`
+           flags = none, addr = 0002:175016
+    1732 | S_PUB32 [size = 44] `??_C@_04NIPBAIJM@_STA?$AA@`
+           flags = none, addr = 0002:171036
+    1300 | S_PUB32 [size = 44] `??_C@_04EBECJBOI@XSDT?$AA@`
+           flags = none, addr = 0002:170872
+   52048 | S_PUB32 [size = 48] `uacpi_object_get_string_or_buffer`
+           flags = function, addr = 0001:1025072
+   47432 | S_PUB32 [size = 40] `uacpi_deinitialize_tables`
+           flags = function, addr = 0001:957632
+    1344 | S_PUB32 [size = 44] `??_C@_04FCIJFPNK@?$CFllu?$AA@`
+           flags = none, addr = 0002:170476
+   10952 | S_PUB32 [size = 64] `??_C@_0BF@DEDHJHAH@invalid?5table?5length?$AA@`
+           flags = none, addr = 0002:174048
+    1604 | S_PUB32 [size = 44] `??_C@_04JDEPGGFN@_SEG?$AA@`
+           flags = none, addr = 0002:170988
+   29752 | S_PUB32 [size = 72] `??_C@_0EJ@JOBDNBDF@ignoring?5attempt?5to?5acquire?5mute@`
+           flags = none, addr = 0002:188928
+   47728 | S_PUB32 [size = 32] `uacpi_eval_sta`
+           flags = function, addr = 0001:986256
+   51464 | S_PUB32 [size = 44] `uacpi_namespace_node_resolve`
+           flags = function, addr = 0001:971776
+    9692 | S_PUB32 [size = 60] `??_C@_0BD@CKFDPFOH@CreateQWordFieldOp?$AA@`
+           flags = none, addr = 0002:173320
+   51804 | S_PUB32 [size = 44] `uacpi_namespace_write_unlock`
+           flags = function, addr = 0001:968704
+   40624 | S_PUB32 [size = 52] `??_C@_0N@OJIKGHN@Invalid_0xD5?$AA@`
+           flags = none, addr = 0002:179248
+   30072 | S_PUB32 [size = 76] `??_C@_0EO@HPBFIBGD@FADT?5length?5?$CFu?5doesn?8t?5match?5exp@`
+           flags = none, addr = 0002:186640
+   10072 | S_PUB32 [size = 60] `??_C@_0BD@LBFAJHFA@bad?5table?5checksum?$AA@`
+           flags = none, addr = 0002:173712
+   19824 | S_PUB32 [size = 68] `??_C@_0CF@MCDEANGJ@UnresolvedNameString_MultiNamePr@`
+           flags = none, addr = 0002:171240
+   29604 | S_PUB32 [size = 76] `??_C@_0EI@LFLEGCND@unexpected?5?8?$CFs?8?5object?5returned?5@`
+           flags = none, addr = 0002:188336
+   14480 | S_PUB32 [size = 80] `??_C@_0BJ@EEGNNDHK@?$CFs?5Integer?5?$DN?$DO?50x?$CF016llX?6?$AA@`
+           flags = none, addr = 0002:184000
+   53832 | S_PUB32 [size = 32] `uacpi_table_count`
+           flags = function, addr = 0001:956336
+    4440 | S_PUB32 [size = 44] `??_C@_07EJAGEGDH@FatalOp?$AA@`
+           flags = none, addr = 0002:172824
+   23696 | S_PUB32 [size = 88] `??_C@_0DC@PBCGPJFL@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5no?5dedicated?5h@`
+           flags = none, addr = 0002:183232
+    8708 | S_PUB32 [size = 56] `??_C@_0BB@NOMBJFNJ@GeneralPurposeIO?$AA@`
+           flags = none, addr = 0002:176416
+   32808 | S_PUB32 [size = 60] `??_C@_0M@OPHFJPNF@?$DMEND?9OF?9OP?$DO?$AA@`
+           flags = none, addr = 0002:178536
+    6140 | S_PUB32 [size = 48] `??_C@_08KPNDKLJK@RSD?5PTR?5?$AA@`
+           flags = none, addr = 0002:180272
+   41564 | S_PUB32 [size = 52] `??_C@_0O@HBLJLDOM@unimplemented?$AA@`
+           flags = none, addr = 0002:175296
+     708 | S_PUB32 [size = 40] `??_C@_02FHOKNKPD@de?$AA@`
+           flags = none, addr = 0002:170808
+   52568 | S_PUB32 [size = 36] `uacpi_read_field_unit`
+           flags = function, addr = 0001:1030272
+   47472 | S_PUB32 [size = 44] `uacpi_device_matches_pnp_id`
+           flags = function, addr = 0001:986336
+    8304 | S_PUB32 [size = 56] `??_C@_0BB@KCOJCHMP@FindSetLeftBitOp?$AA@`
+           flags = none, addr = 0002:172480
+   52528 | S_PUB32 [size = 40] `uacpi_read_buffer_field`
+           flags = function, addr = 0001:1029936
+    1908 | S_PUB32 [size = 44] `??_C@_04POLDLDMI@read?$AA@`
+           flags = none, addr = 0002:170828
+   10380 | S_PUB32 [size = 60] `??_C@_0BE@BJFFDECD@EXISTING_NAMESTRING?$AA@`
+           flags = none, addr = 0002:176992
+   13364 | S_PUB32 [size = 64] `??_C@_0BH@MDMGHHMN@UnresolvedNameString_L?$AA@`
+           flags = none, addr = 0002:176640
+    5328 | S_PUB32 [size = 48] `??_C@_08BJFCJCNA@TERM_ARG?$AA@`
+           flags = none, addr = 0002:176952
+   52096 | S_PUB32 [size = 32] `uacpi_object_is`
+           flags = function, addr = 0001:1024304
+     828 | S_PUB32 [size = 48] `??_C@_02NGMLHCAB@?$CF?$CF?$AA@`
+           flags = none, addr = 0002:171068
+   44692 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes7_4load`
+           flags = function, addr = 0001:0384
+    9108 | S_PUB32 [size = 56] `??_C@_0BC@EPJGJMHC@ToDecimalStringOp?$AA@`
+           flags = none, addr = 0002:172920
+   22108 | S_PUB32 [size = 76] `??_C@_0CL@JJNLNEOA@Load?3?5operation?5region?5is?5too?5sm@`
+           flags = none, addr = 0002:180552
+     260 | S_PUB32 [size = 40] `??_C@_01BDACAMKP@h?$AA@`
+           flags = none, addr = 0002:170772
+   52776 | S_PUB32 [size = 40] `uacpi_reg_all_opregions`
+           flags = function, addr = 0001:978544
+   36404 | S_PUB32 [size = 52] `??_C@_0N@FLDEPCJN@Invalid_0x3F?$AA@`
+           flags = none, addr = 0002:177184
+   25936 | S_PUB32 [size = 88] `??_C@_0DK@FNPHCAEL@table?5?8?$CF?44s?8?5?$CI0x?$CF016llX?$CJ?5install@`
+           flags = none, addr = 0002:180784
+    5188 | S_PUB32 [size = 44] `??_C@_07ODDAJNII@StallOp?$AA@`
+           flags = none, addr = 0002:172800
+   22496 | S_PUB32 [size = 72] `??_C@_0CM@FCOJNJGM@attempting?5to?5use?5a?5dangling?5nam@`
+           flags = none, addr = 0002:174816
+    2620 | S_PUB32 [size = 44] `??_C@_05MODAJLPD@OneOp?$AA@`
+           flags = none, addr = 0002:170612
+   53052 | S_PUB32 [size = 36] `uacpi_rw_lock_write`
+           flags = function, addr = 0001:1029840
+    2796 | S_PUB32 [size = 44] `??_C@_06EJMFBCHB@Arg0Op?$AA@`
+           flags = none, addr = 0002:170732
+   50852 | S_PUB32 [size = 48] `uacpi_namespace_get_predefined`
+           flags = function, addr = 0001:971536
+   16032 | S_PUB32 [size = 80] `??_C@_0BM@OHOABMCF@String?5?3?$DN?5TermArg?5?$DN?$DO?5String?$AA@`
+           flags = none, addr = 0002:174240
+   37600 | S_PUB32 [size = 52] `??_C@_0N@GPCECDHL@Invalid_0xEB?$AA@`
+           flags = none, addr = 0002:178040
+   19088 | S_PUB32 [size = 88] `??_C@_0CE@IIEPKEJB@invalid?5table?5?8?$CF?44s?8?5?$CI?$CFp?$CJ?5size?3?5@`
+           flags = none, addr = 0002:180744
+      76 | S_PUB32 [size = 36] `.weak.memcpy.default`
+           flags = function, addr = 0001:964176
+   12728 | S_PUB32 [size = 64] `??_C@_0BH@FIMGNONF@UnresolvedNameString_U?$AA@`
+           flags = none, addr = 0002:175872
+   20488 | S_PUB32 [size = 104] `??_C@_0CH@MBGNLMDA@?$CFs?5Mutex?5?$EA?$CFp?5?$CI?$CFp?5?$DN?$DO?5?$CFp?$CJ?5sync?5lev@`
+           flags = none, addr = 0002:183608
+   49436 | S_PUB32 [size = 36] `uacpi_kernel_io_map`
+           flags = function, addr = 0001:814560
+     500 | S_PUB32 [size = 40] `??_C@_01LKDEMHDF@s?$AA@`
+           flags = none, addr = 0002:170496
+   29908 | S_PUB32 [size = 76] `??_C@_0EL@NOBOBKGL@unexpected?5?8?$CFs?8?5object?5returned?5@`
+           flags = none, addr = 0002:188256
+   15748 | S_PUB32 [size = 72] `??_C@_0BM@EEMKHIMN@attempted?5access?5to?5deleted?$AA@`
+           flags = none, addr = 0002:175312
+   21616 | S_PUB32 [size = 76] `??_C@_0CL@CEIBMOMH@attempting?5to?5?$CFs?5outside?5of?5a?5Wh@`
+           flags = none, addr = 0002:182936
+   32868 | S_PUB32 [size = 52] `??_C@_0M@PAJHCELD@LoadTableOp?$AA@`
+           flags = none, addr = 0002:173104
+   34168 | S_PUB32 [size = 52] `??_C@_0N@CFMHNCLG@Invalid_0x1C?$AA@`
+           flags = none, addr = 0002:178000
+   18608 | S_PUB32 [size = 88] `??_C@_0CD@MAGNEGLN@loaded?5?$CFu?5AML?5blob?$CFs?5?$CI?$CFu?5error?$CFs@`
+           flags = none, addr = 0002:185272
+   40252 | S_PUB32 [size = 60] `??_C@_0N@NFGIIKAL@?$DMINVALID?9OP?$DO?$AA@`
+           flags = none, addr = 0002:178552
+   31280 | S_PUB32 [size = 48] `??_C@_0L@CLOPAILB@ExternalOp?$AA@`
+           flags = none, addr = 0002:172832
+   48848 | S_PUB32 [size = 40] `uacpi_is_valid_nameseg`
+           flags = function, addr = 0001:985040
+    8996 | S_PUB32 [size = 56] `??_C@_0BB@PNFLEANL@uacpi_table_find?$AA@`
+           flags = none, addr = 0002:175096
+     580 | S_PUB32 [size = 44] `??_C@_01NBENCBCI@?$CK?$AA@`
+           flags = none, addr = 0002:171064
+   18144 | S_PUB32 [size = 68] `??_C@_0CC@OLKJHEKN@CREATE_NAMESTRING_OR_NULL_IF_LOA@`
+           flags = none, addr = 0002:177696
+   16472 | S_PUB32 [size = 96] `??_C@_0BO@FJAAMCKJ@?$CFs?5Processor?$FL?$CFd?$FN?50x?$CF08X?5?$CI?$CFd?$CJ?6?$AA@`
+           flags = none, addr = 0002:185648
+   25848 | S_PUB32 [size = 88] `??_C@_0DJ@NHDGFOL@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5invalid?5argume@`
+           flags = none, addr = 0002:181880
+    6764 | S_PUB32 [size = 52] `??_C@_09DPMBDOD@?$DMinvalid?$DO?$AA@`
+           flags = none, addr = 0002:178496
+   28728 | S_PUB32 [size = 88] `??_C@_0ED@FEMKDPKM@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5bad?5object?5typ@`
+           flags = none, addr = 0002:189104
+    5232 | S_PUB32 [size = 48] `??_C@_08BBMBJFFB@Local1Op?$AA@`
+           flags = none, addr = 0002:173512
+   14560 | S_PUB32 [size = 80] `??_C@_0BJ@HDGMDJAN@?$CFs?5Power?5Resource?5?$CFd?5?$CFd?6?$AA@`
+           flags = none, addr = 0002:183968
+   26648 | S_PUB32 [size = 76] `??_C@_0DM@HMBNMNAN@no?5value?5returned?5from?5method?5?$CFs@`
+           flags = none, addr = 0002:184408
+   54116 | S_PUB32 [size = 32] `uacpi_table_match`
+           flags = function, addr = 0001:959744
+   26984 | S_PUB32 [size = 76] `??_C@_0DM@LOAFHKAI@don?8t?5know?5how?5to?5do?5a?5logical?5c@`
+           flags = none, addr = 0002:186048
+    7900 | S_PUB32 [size = 60] `??_C@_0BB@FACBCGAJ@no?5handler?5found?$AA@`
+           flags = none, addr = 0002:175072
+   41144 | S_PUB32 [size = 52] `??_C@_0N@PFKMMEK@Invalid_0xE5?$AA@`
+           flags = none, addr = 0002:179232
+   14904 | S_PUB32 [size = 64] `??_C@_0BJ@NMHKIMJD@TERM_ARG_OR_NAMED_OBJECT?$AA@`
+           flags = none, addr = 0002:176136
+    5612 | S_PUB32 [size = 48] `??_C@_08DMDBKLFO@SystemIO?$AA@`
+           flags = none, addr = 0002:176400
+   48056 | S_PUB32 [size = 48] `uacpi_for_each_installed_table`
+           flags = function, addr = 0001:958080
+   34428 | S_PUB32 [size = 52] `??_C@_0N@CMPEHJJL@StringPrefix?$AA@`
+           flags = none, addr = 0002:171168
+   24988 | S_PUB32 [size = 72] `??_C@_0DG@CKBFHGOJ@attempting?5to?5install?5a?5dangling@`
+           flags = none, addr = 0002:181728
+    6524 | S_PUB32 [size = 48] `??_C@_08PLOOINE@no?5error?$AA@`
+           flags = none, addr = 0002:171960
+    6428 | S_PUB32 [size = 48] `??_C@_08MMDGFDKO@FFixedHW?$AA@`
+           flags = none, addr = 0002:175784
+   13112 | S_PUB32 [size = 64] `??_C@_0BH@JFJMNAEL@UnresolvedNameString_J?$AA@`
+           flags = none, addr = 0002:176856
+   33232 | S_PUB32 [size = 52] `??_C@_0N@BEKDMPNP@Windows?52019?$AA@`
+           flags = none, addr = 0002:178712
+    2488 | S_PUB32 [size = 44] `??_C@_05ILMMJGEC@BEGIN?$AA@`
+           flags = none, addr = 0002:170940
+    1472 | S_PUB32 [size = 44] `??_C@_04HBDCNKCJ@PSDT?$AA@`
+           flags = none, addr = 0002:170896
+   18212 | S_PUB32 [size = 72] `??_C@_0CC@ONCHIMLP@Extended?5Address?5Space?5Descripto@`
+           flags = none, addr = 0002:171904
+   37912 | S_PUB32 [size = 52] `??_C@_0N@HCCNDIAP@Invalid_0xE0?$AA@`
+           flags = none, addr = 0002:180128
+    5472 | S_PUB32 [size = 48] `??_C@_08CGBPGFGD@Local4Op?$AA@`
+           flags = none, addr = 0002:173464
+    3688 | S_PUB32 [size = 44] `??_C@_06KPKMBBIM@Method?$AA@`
+           flags = none, addr = 0002:170820
+   44628 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes6_4load`
+           flags = function, addr = 0001:0368
+   38796 | S_PUB32 [size = 52] `??_C@_0N@ILOBFBJ@Invalid_0x23?$AA@`
+           flags = none, addr = 0002:179568
+   46892 | S_PUB32 [size = 40] `uacpi_bit_scan_forward`
+           flags = function, addr = 0001:965056
+   33648 | S_PUB32 [size = 52] `??_C@_0N@CAPKODDL@Invalid_0xC6?$AA@`
+           flags = none, addr = 0002:179104
+   21388 | S_PUB32 [size = 76] `??_C@_0CK@CLDIFFOH@unsupported?5field?$EA?$CFp?5access?5attr@`
+           flags = none, addr = 0002:183648
+   32972 | S_PUB32 [size = 52] `??_C@_0N@BBKFCEFI@Invalid_0x22?$AA@`
+           flags = none, addr = 0002:179768
+   13744 | S_PUB32 [size = 64] `??_C@_0BH@PBPABFEP@UnresolvedNameString_N?$AA@`
+           flags = none, addr = 0002:176488
+   46240 | S_PUB32 [size = 32] `pulzar_portal_end`
+           flags = none, addr = 0001:1065000
+    6668 | S_PUB32 [size = 48] `??_C@_09CCKBHBPD@AcquireOp?$AA@`
+           flags = none, addr = 0002:173040
+    4924 | S_PUB32 [size = 44] `??_C@_07KDFLGLLB@ScopeOp?$AA@`
+           flags = none, addr = 0002:173072
+   13492 | S_PUB32 [size = 64] `??_C@_0BH@NPFOMCBK@UnresolvedNameString_Z?$AA@`
+           flags = none, addr = 0002:175624
+   15544 | S_PUB32 [size = 68] `??_C@_0BL@BNNHCMGN@uacpi_namespace_initialize?$AA@`
+           flags = none, addr = 0002:174464
+   33856 | S_PUB32 [size = 52] `??_C@_0N@CDHODHFF@Invalid_0xA6?$AA@`
+           flags = none, addr = 0002:179136
+   36196 | S_PUB32 [size = 52] `??_C@_0N@FILACGPD@Invalid_0x1F?$AA@`
+           flags = none, addr = 0002:177200
+   49164 | S_PUB32 [size = 40] `uacpi_kernel_free_mutex`
+           flags = function, addr = 0001:814368
+   50496 | S_PUB32 [size = 48] `uacpi_load_table_op_decode_ops`
+           flags = none, addr = 0003:1520
+    7620 | S_PUB32 [size = 56] `??_C@_0BA@LKMCPCBI@dynamic?5load?5of?$AA@`
+           flags = none, addr = 0002:174424
+    9752 | S_PUB32 [size = 60] `??_C@_0BD@DKEOFGLE@LOAD_IMM_AS_OBJECT?$AA@`
+           flags = none, addr = 0002:176064
+   49204 | S_PUB32 [size = 44] `uacpi_kernel_free_spinlock`
+           flags = function, addr = 0001:814400
+     300 | S_PUB32 [size = 40] `??_C@_01GLPGHMHM@z?$AA@`
+           flags = none, addr = 0002:170448
+   12792 | S_PUB32 [size = 64] `??_C@_0BH@FNEFFKED@UnresolvedNameString_B?$AA@`
+           flags = none, addr = 0002:178016
+   36300 | S_PUB32 [size = 52] `??_C@_0N@FJAAGLMM@Invalid_0xE3?$AA@`
+           flags = none, addr = 0002:179488
+   34688 | S_PUB32 [size = 52] `??_C@_0N@DILMOOMK@Invalid_0xDD?$AA@`
+           flags = none, addr = 0002:177592
+    8820 | S_PUB32 [size = 56] `??_C@_0BB@OEPGJEMG@OemTableIDString?$AA@`
+           flags = none, addr = 0002:174216
+   50652 | S_PUB32 [size = 36] `uacpi_memcpy_zerout`
+           flags = function, addr = 0001:964960
+   42092 | S_PUB32 [size = 52] `??_C@_0P@CKDIODBN@TRACKED_PKGLEN?$AA@`
+           flags = none, addr = 0002:176528
+    8592 | S_PUB32 [size = 56] `??_C@_0BB@NBNODGJO@CreateBitFieldOp?$AA@`
+           flags = none, addr = 0002:173216
+   54476 | S_PUB32 [size = 40] `uacpi_write_field_unit`
+           flags = function, addr = 0001:1032496
+   12664 | S_PUB32 [size = 64] `??_C@_0BH@FFDGLFDF@INSTALL_NAMESPACE_NODE?$AA@`
+           flags = none, addr = 0002:177352
+   25228 | S_PUB32 [size = 80] `??_C@_0DG@OPBPAKHF@offset?50x?$CFX?5doesn?8t?5fit?5in?5the?5?$CF@`
+           flags = none, addr = 0002:182312
+   50304 | S_PUB32 [size = 36] `uacpi_kernel_sleep`
+           flags = function, addr = 0001:815264
+   51596 | S_PUB32 [size = 44] `uacpi_namespace_node_unref`
+           flags = function, addr = 0001:971664
+   48008 | S_PUB32 [size = 48] `uacpi_find_aml_resource_end_tag`
+           flags = function, addr = 0001:1037360
+   46428 | S_PUB32 [size = 40] `pulzar_trampoline_extent`
+           flags = none, addr = 0005:0000
+    7012 | S_PUB32 [size = 48] `??_C@_09IDLEHADD@LoadTable?$AA@`
+           flags = none, addr = 0002:174792
+   31476 | S_PUB32 [size = 48] `??_C@_0L@IJHLFL@MultiplyOp?$AA@`
+           flags = none, addr = 0002:172336
+   14260 | S_PUB32 [size = 88] `??_C@_0BI@MGFACHKM@?$CFs?5Reference?5?$EA?$CFp?5?$DN?$DO?5?$CFp?6?$AA@`
+           flags = none, addr = 0002:182672
+   51680 | S_PUB32 [size = 44] `uacpi_namespace_read_unlock`
+           flags = function, addr = 0001:968672
+   25140 | S_PUB32 [size = 88] `??_C@_0DG@JMBCCPEE@table?5?8?$CF?44s?8?5?$CI0x?$CF016llX?$CJ?5install@`
+           flags = none, addr = 0002:180848
+   37392 | S_PUB32 [size = 52] `??_C@_0N@GNIPOMKN@Invalid_0x5D?$AA@`
+           flags = none, addr = 0002:177760
+    2664 | S_PUB32 [size = 44] `??_C@_05NAKJFBBM@NotOp?$AA@`
+           flags = none, addr = 0002:170524
+   39264 | S_PUB32 [size = 52] `??_C@_0N@KGKAJFMD@Invalid_0xB9?$AA@`
+           flags = none, addr = 0002:178632
+   33076 | S_PUB32 [size = 52] `??_C@_0N@BCMMIBLJ@Invalid_0xC4?$AA@`
+           flags = none, addr = 0002:179392
+    3468 | S_PUB32 [size = 44] `??_C@_06IMKMPFJM@NameOp?$AA@`
+           flags = none, addr = 0002:170620
+   37964 | S_PUB32 [size = 52] `??_C@_0N@HDHAAELP@Invalid_0xBC?$AA@`
+           flags = none, addr = 0002:177936
+    9516 | S_PUB32 [size = 64] `??_C@_0BC@OCOIPOPA@?$CFs?5Uninitialized?6?$AA@`
+           flags = none, addr = 0002:183168
+   27220 | S_PUB32 [size = 80] `??_C@_0DN@LNBLHIKH@trying?5to?5uninstall?5a?5node?5?$CF?44s?5@`
+           flags = none, addr = 0002:182528
+   48736 | S_PUB32 [size = 60] `uacpi_install_default_address_space_handlers`
+           flags = function, addr = 0001:982736
+   22420 | S_PUB32 [size = 76] `??_C@_0CM@EJMOMACN@loop?5time?5out?5after?5running?5for?5@`
+           flags = none, addr = 0002:181480
+   27140 | S_PUB32 [size = 80] `??_C@_0DN@JEKAINOM@TermArg?5?3?$DN?5ExpressionOpcode?5?$HM?5Da@`
+           flags = none, addr = 0002:173896
+    8360 | S_PUB32 [size = 56] `??_C@_0BB@KDDLKOBN@Operation?5Region?$AA@`
+           flags = none, addr = 0002:173640
+   41300 | S_PUB32 [size = 52] `??_C@_0N@PNLHPBB@InvalidExtOp?$AA@`
+           flags = none, addr = 0002:172384
+   29528 | S_PUB32 [size = 76] `??_C@_0EH@OLFLPIHM@vendor?5data?5too?5large?5for?5small?5@`
+           flags = none, addr = 0002:187472
+   34896 | S_PUB32 [size = 52] `??_C@_0N@DKIIHHJL@Invalid_0x21?$AA@`
+           flags = none, addr = 0002:180032
+   46712 | S_PUB32 [size = 48] `uacpi_address_space_handler_unref`
+           flags = function, addr = 0001:1023696
+    3324 | S_PUB32 [size = 52] `??_C@_06HPGEIPLA@?$DMnull?$DO?$AA@`
+           flags = none, addr = 0002:171044
+   42640 | S_PUB32 [size = 56] `??_C@_0P@KAALPHPG@Power?5Resource?$AA@`
+           flags = none, addr = 0002:174952
+   31816 | S_PUB32 [size = 48] `??_C@_0L@LOMIMFPF@PCI_Config?$AA@`
+           flags = none, addr = 0002:174344
+   48968 | S_PUB32 [size = 40] `uacpi_kernel_create_event`
+           flags = function, addr = 0001:814208
+    2040 | S_PUB32 [size = 44] `??_C@_05DHBKIMF@SMBus?$AA@`
+           flags = none, addr = 0002:170492
+   39576 | S_PUB32 [size = 52] `??_C@_0N@LIBGIAND@Windows?52015?$AA@`
+           flags = none, addr = 0002:179328
+   47652 | S_PUB32 [size = 36] `uacpi_eval_integer`
+           flags = function, addr = 0001:956192
+   48460 | S_PUB32 [size = 40] `uacpi_initialize_notify`
+           flags = function, addr = 0001:976912
+   46272 | S_PUB32 [size = 48] `pulzar_portal_exit_boot_services`
+           flags = none, addr = 0001:1061014
+   39524 | S_PUB32 [size = 52] `??_C@_0N@LFDOBEAP@BreakPointOp?$AA@`
+           flags = none, addr = 0002:172400
+   52856 | S_PUB32 [size = 44] `uacpi_release_opregion_lock`
+           flags = function, addr = 0001:978112
+   17052 | S_PUB32 [size = 80] `??_C@_0BP@KOPCJFLG@Target?5?3?$DN?5SuperName?5?$HM?5NullName?$AA@`
+           flags = none, addr = 0002:174728
+   46616 | S_PUB32 [size = 40] `uacpi_acquire_aml_mutex`
+           flags = function, addr = 0001:1028800
+   45976 | S_PUB32 [size = 24] `memcmp`
+           flags = function, addr = 0001:963952
+    8184 | S_PUB32 [size = 60] `??_C@_0BB@IDIIGMHG@Windows?52001?5SP1?$AA@`
+           flags = none, addr = 0002:179888
+   54308 | S_PUB32 [size = 48] `uacpi_unwrap_internal_reference`
+           flags = function, addr = 0001:1026656
+   20176 | S_PUB32 [size = 92] `??_C@_0CG@NPJKAOHB@_OSI?$CI?$CFs?$CJ?5?$DN?$DO?5reporting?5as?5?$CFssuppo@`
+           flags = none, addr = 0002:183192
+   51280 | S_PUB32 [size = 44] `uacpi_namespace_node_is_alias`
+           flags = function, addr = 0001:971696
+   31232 | S_PUB32 [size = 48] `??_C@_0L@CGGBHMF@ContinueOp?$AA@`
+           flags = none, addr = 0002:173000
+   35000 | S_PUB32 [size = 52] `??_C@_0N@DLNFELCL@Invalid_0x5B?$AA@`
+           flags = none, addr = 0002:178136
+   44308 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes1_4load`
+           flags = function, addr = 0001:0288
+   44948 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writesa_4load`
+           flags = function, addr = 0001:0448
+   40044 | S_PUB32 [size = 52] `??_C@_0N@MEKDBOKB@Windows?52000?$AA@`
+           flags = none, addr = 0002:180256
+    4792 | S_PUB32 [size = 44] `??_C@_07IPEHDFDA@FieldOp?$AA@`
+           flags = none, addr = 0002:173368
+   38536 | S_PUB32 [size = 52] `??_C@_0N@HMFDAHBA@IF_LAST_NULL?$AA@`
+           flags = none, addr = 0002:176664
+   49704 | S_PUB32 [size = 40] `uacpi_kernel_io_write8`
+           flags = function, addr = 0001:814784
+   14128 | S_PUB32 [size = 64] `??_C@_0BI@HDKKGJPA@SUPERNAME_OR_UNRESOLVED?$AA@`
+           flags = none, addr = 0002:177544
+   38276 | S_PUB32 [size = 52] `??_C@_0N@HGDPBCDK@Invalid_0xEC?$AA@`
+           flags = none, addr = 0002:177904
+   17952 | S_PUB32 [size = 84] `??_C@_0CC@JOCBNDNI@starting?5uACPI?0?5version?5?$CFd?4?$CFd?4?$CFd@`
+           flags = none, addr = 0002:183520
+   41456 | S_PUB32 [size = 56] `??_C@_0O@BNNCBLEN@out?5of?5memory?$AA@`
+           flags = none, addr = 0002:171096
+   52168 | S_PUB32 [size = 32] `uacpi_object_ref`
+           flags = function, addr = 0001:1023808
+    8648 | S_PUB32 [size = 60] `??_C@_0BB@NLJKDGIM@unable?5to?5attach?$AA@`
+           flags = none, addr = 0002:174096
+    5948 | S_PUB32 [size = 48] `??_C@_08KJHNPCDE@Local0Op?$AA@`
+           flags = none, addr = 0002:173528
+   27832 | S_PUB32 [size = 84] `??_C@_0DP@JHANAGAG@unexpected?5status?5?$CF08X?5?$CI?$CFs?$CJ?5whil@`
+           flags = none, addr = 0002:185704
+    7452 | S_PUB32 [size = 56] `??_C@_0BA@FCLLDAGH@DataTableRegion?$AA@`
+           flags = none, addr = 0002:173624
+   48588 | S_PUB32 [size = 44] `uacpi_initialize_registers`
+           flags = function, addr = 0001:981952
+   17216 | S_PUB32 [size = 68] `??_C@_0BP@OLLGJCL@OBJECT_CONVERT_TO_SHALLOW_COPY?$AA@`
+           flags = none, addr = 0002:175672
+   47588 | S_PUB32 [size = 32] `uacpi_eval_cid`
+           flags = function, addr = 0001:985568
+   21692 | S_PUB32 [size = 104] `??_C@_0CL@CKDNABCD@?$CFs?5?$FL?$CFs?$FN?5?$CI?$CFd?5bytes?$CJ?5?$CFs?$FL0x?$CF016llX?$FN@`
+           flags = none, addr = 0002:184192
+    2400 | S_PUB32 [size = 44] `??_C@_05IBGOOFKP@Mutex?$AA@`
+           flags = none, addr = 0002:170468
+    9164 | S_PUB32 [size = 60] `??_C@_0BC@GEKHIAJN@method?5invocation?$AA@`
+           flags = none, addr = 0002:173600
+    9344 | S_PUB32 [size = 56] `??_C@_0BC@MICAJLDH@FindSetRightBitOp?$AA@`
+           flags = none, addr = 0002:172456
+   51508 | S_PUB32 [size = 40] `uacpi_namespace_node_type`
+           flags = function, addr = 0001:972848
+   22184 | S_PUB32 [size = 72] `??_C@_0CL@NBIMEBPB@invalid?5resource?5template?5encodi@`
+           flags = none, addr = 0002:174664
+    4880 | S_PUB32 [size = 44] `??_C@_07JJEKALIH@OPERAND?$AA@`
+           flags = none, addr = 0002:177480
+    7396 | S_PUB32 [size = 56] `??_C@_0BA@BCOCJEON@TRUNCATE_NUMBER?$AA@`
+           flags = none, addr = 0002:176296
+     876 | S_PUB32 [size = 40] `??_C@_02OLFOFNNK@hh?$AA@`
+           flags = none, addr = 0002:170768
+   51760 | S_PUB32 [size = 44] `uacpi_namespace_write_lock`
+           flags = function, addr = 0001:968688
+    1124 | S_PUB32 [size = 44] `??_C@_04COIMKHFN@FACS?$AA@`
+           flags = none, addr = 0002:170912
+   34636 | S_PUB32 [size = 52] `??_C@_0N@DICDLIEN@Invalid_0xB7?$AA@`
+           flags = none, addr = 0002:178960
+   15964 | S_PUB32 [size = 68] `??_C@_0BM@NBNJHKEE@OBJECT_CONVERT_TO_DEEP_COPY?$AA@`
+           flags = none, addr = 0002:175704
+   40200 | S_PUB32 [size = 52] `??_C@_0N@NEFICEMP@CopyObjectOp?$AA@`
+           flags = none, addr = 0002:172544
+    5708 | S_PUB32 [size = 48] `??_C@_08GFANPFIJ@NotifyOp?$AA@`
+           flags = none, addr = 0002:172352
+    4748 | S_PUB32 [size = 44] `??_C@_07IFMINCPN@PNP0A03?$AA@`
+           flags = none, addr = 0002:179616
+   34948 | S_PUB32 [size = 52] `??_C@_0N@DLEKBNKM@Invalid_0x31?$AA@`
+           flags = none, addr = 0002:180016
+   11680 | S_PUB32 [size = 64] `??_C@_0BG@DBIAPKLC@object?5already?5exists?$AA@`
+           flags = none, addr = 0002:171528
+   28816 | S_PUB32 [size = 76] `??_C@_0ED@HLDJHHJB@invalid?5operation?5region?5?$CF?44s?5bo@`
+           flags = none, addr = 0002:188176
+   30448 | S_PUB32 [size = 88] `??_C@_0FC@JENLOAID@table?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF?46s?8?5OEM?5@`
+           flags = none, addr = 0002:186720
+   46072 | S_PUB32 [size = 32] `probe_read_fault`
+           flags = none, addr = 0001:0515
+   38588 | S_PUB32 [size = 52] `??_C@_0N@HPLBBEGJ@DataRegionOp?$AA@`
+           flags = none, addr = 0002:172784
+   45912 | S_PUB32 [size = 32] `g_opregion_lock`
+           flags = none, addr = 0003:29536
+   40780 | S_PUB32 [size = 52] `??_C@_0N@OOEMCHFF@Windows?52013?$AA@`
+           flags = none, addr = 0002:179584
+   31572 | S_PUB32 [size = 48] `??_C@_0L@JPDAHHJM@ToStringOp?$AA@`
+           flags = none, addr = 0002:172904
+   13300 | S_PUB32 [size = 64] `??_C@_0BH@LOLBIDII@UnresolvedNameString_I?$AA@`
+           flags = none, addr = 0002:176880
+   54404 | S_PUB32 [size = 32] `uacpi_vsnprintf`
+           flags = function, addr = 0001:965168
+   25524 | S_PUB32 [size = 88] `??_C@_0DJ@HLINIIMO@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5bad?5object?5typ@`
+           flags = none, addr = 0002:186184
+   44244 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes0_4load`
+           flags = function, addr = 0001:0272
+   28072 | S_PUB32 [size = 88] `??_C@_0EA@DLKPJIND@Op?50x?$CF04X?5?$CI?8?$CFs?8?$CJ?3?5don?8t?5know?5how@`
+           flags = none, addr = 0002:188112
+   23248 | S_PUB32 [size = 72] `??_C@_0CP@HGOJOMLJ@Increment?1Decrement?3?5invalid?5obj@`
+           flags = none, addr = 0002:186000
+   50804 | S_PUB32 [size = 48] `uacpi_namespace_for_each_child`
+           flags = function, addr = 0001:975856
+   39784 | S_PUB32 [size = 52] `??_C@_0N@LNPNBKNL@Invalid_0xA8?$AA@`
+           flags = none, addr = 0002:178824
+   39888 | S_PUB32 [size = 52] `??_C@_0N@LPLLKEIC@Invalid_0xB8?$AA@`
+           flags = none, addr = 0002:178808
+    8016 | S_PUB32 [size = 56] `??_C@_0BB@FDKAAAHK@IF_SWITCHED_FROM?$AA@`
+           flags = none, addr = 0002:176568
+    3952 | S_PUB32 [size = 44] `??_C@_06ONOFJLFL@ElseOp?$AA@`
+           flags = none, addr = 0002:170604
+    3820 | S_PUB32 [size = 44] `??_C@_06ODMMNKPK@Arg2Op?$AA@`
+           flags = none, addr = 0002:170716
+   49936 | S_PUB32 [size = 40] `uacpi_kernel_pci_read32`
+           flags = function, addr = 0001:814976
+   33804 | S_PUB32 [size = 52] `??_C@_0N@CCFBCMON@Invalid_0x30?$AA@`
+           flags = none, addr = 0002:180208
+   45228 | S_PUB32 [size = 56] `__xmm@00000000000000000000000000000a0a`
+           flags = none, addr = 0002:154304
+   45340 | S_PUB32 [size = 56] `__xmm@00000000000000000101010101010101`
+           flags = none, addr = 0002:167696
+   45396 | S_PUB32 [size = 56] `__xmm@00000000000000010000000000000001`
+           flags = none, addr = 0002:154352
+   45452 | S_PUB32 [size = 56] `__xmm@00000000000000030000000000000003`
+           flags = none, addr = 0002:154336
+   45508 | S_PUB32 [size = 56] `__xmm@00000003000000020000000100000000`
+           flags = none, addr = 0002:167680
+   45564 | S_PUB32 [size = 56] `__xmm@00000007000000060000000500000004`
+           flags = none, addr = 0002:167664
+   45620 | S_PUB32 [size = 56] `__xmm@00000008000000080000000800000008`
+           flags = none, addr = 0002:167712
+   45676 | S_PUB32 [size = 56] `__xmm@000000ff000000ff000000ff000000ff`
+           flags = none, addr = 0002:167632
+   45732 | S_PUB32 [size = 56] `__xmm@01010101010101010101010101010101`
+           flags = none, addr = 0002:167648
+   37132 | S_PUB32 [size = 52] `??_C@_0N@GKPEGDHJ@Invalid_0xD1?$AA@`
+           flags = none, addr = 0002:179968
+   50608 | S_PUB32 [size = 44] `uacpi_make_shareable_bugged`
+           flags = function, addr = 0001:986768
+   29680 | S_PUB32 [size = 72] `??_C@_0EJ@IDIPNAGC@namespace?5initialization?5done?5in@`
+           flags = none, addr = 0002:187056
+   20268 | S_PUB32 [size = 72] `??_C@_0CH@DNNAPCHI@attempted?5to?5calculate?5modulo?5of@`
+           flags = none, addr = 0002:182728
+   49808 | S_PUB32 [size = 44] `uacpi_kernel_pci_device_close`
+           flags = function, addr = 0001:814880
+   22720 | S_PUB32 [size = 84] `??_C@_0CO@OLIACFDN@detected?5PCI?5device?5?$CF?44s?$EA?$CF04X?3?$CF0@`
+           flags = none, addr = 0002:184512
+   49852 | S_PUB32 [size = 44] `uacpi_kernel_pci_device_open`
+           flags = function, addr = 0001:814912
+   12920 | S_PUB32 [size = 64] `??_C@_0BH@HDOLINBG@UnresolvedNameString_V?$AA@`
+           flags = none, addr = 0002:175800
+   27600 | S_PUB32 [size = 76] `??_C@_0DP@BOBEKCAC@namespace?5initialization?5done?3?5?$CF@`
+           flags = none, addr = 0002:181416
+   47144 | S_PUB32 [size = 36] `uacpi_create_mutex`
+           flags = function, addr = 0001:1023520
+   14192 | S_PUB32 [size = 68] `??_C@_0BI@KABBJCAK@out?5of?5bounds?5AML?5index?$AA@`
+           flags = none, addr = 0002:171328
+   29120 | S_PUB32 [size = 80] `??_C@_0EE@EPHPLLOE@Load?3?5invalid?5argument?5?8?$CFs?8?0?5exp@`
+           flags = none, addr = 0002:187392
+    3512 | S_PUB32 [size = 44] `??_C@_06JKBOPGA@ZeroOp?$AA@`
+           flags = none, addr = 0002:170588
+   19680 | S_PUB32 [size = 72] `??_C@_0CF@GJBBHIGL@attempted?5to?5create?5an?5empty?5buf@`
+           flags = none, addr = 0002:182432
+   27996 | S_PUB32 [size = 76] `??_C@_0DP@NPJMLJPC@no?5value?5returned?5from?5method?5?$CFs@`
+           flags = none, addr = 0002:184344
+   45284 | S_PUB32 [size = 56] `__xmm@00000000000000000000000000006464`
+           flags = none, addr = 0002:154320
+    2348 | S_PUB32 [size = 52] `??_C@_05HAIPKAHF@?$DM?4?4?4?$DO?$AA@`
+           flags = none, addr = 0002:171052
+   53940 | S_PUB32 [size = 40] `uacpi_table_get_by_index`
+           flags = function, addr = 0001:961264
+   14348 | S_PUB32 [size = 68] `??_C@_0BI@MGNAOIBJ@invalid?5AML?5name?5string?$AA@`
+           flags = none, addr = 0002:174120
+   53584 | S_PUB32 [size = 40] `uacpi_string_to_integer`
+           flags = function, addr = 0001:984256
+   30772 | S_PUB32 [size = 88] `??_C@_0FG@CGGLNMLL@invalid?5table?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF?4@`
+           flags = none, addr = 0002:189008
+     624 | S_PUB32 [size = 40] `??_C@_01PAPGNFGE@c?$AA@`
+           flags = none, addr = 0002:170844
+   33700 | S_PUB32 [size = 52] `??_C@_0N@CBDIIJAM@Invalid_0xB6?$AA@`
+           flags = none, addr = 0002:179120
+    1864 | S_PUB32 [size = 44] `??_C@_04OHCHCBJH@?$CFllx?$AA@`
+           flags = none, addr = 0002:170460
+   24824 | S_PUB32 [size = 84] `??_C@_0DF@LEELADJJ@?$CFs?3?5invalid?5argument?5?8?$CFs?8?0?5expec@`
+           flags = none, addr = 0002:181024
+   39628 | S_PUB32 [size = 52] `??_C@_0N@LKPELCAH@Invalid_0xE8?$AA@`
+           flags = none, addr = 0002:178760
+   49092 | S_PUB32 [size = 32] `uacpi_kernel_free`
+           flags = function, addr = 0001:814304
+   16900 | S_PUB32 [size = 72] `??_C@_0BP@GFPJACAA@uacpi_for_each_installed_table?$AA@`
+           flags = none, addr = 0002:174760
+   32128 | S_PUB32 [size = 52] `??_C@_0M@DMJGKJAF@IF_HAS_DATA?$AA@`
+           flags = none, addr = 0002:178224
+   15160 | S_PUB32 [size = 64] `??_C@_0BK@HFMKHMKN@InternalOpMethodCall3Args?$AA@`
+           flags = none, addr = 0002:171776
+   49588 | S_PUB32 [size = 36] `uacpi_kernel_io_unmap`
+           flags = function, addr = 0001:814688
+   10260 | S_PUB32 [size = 60] `??_C@_0BD@OIEBIGPK@invalid?5AML?5opcode?$AA@`
+           flags = none, addr = 0002:174864
+   46852 | S_PUB32 [size = 40] `uacpi_bit_scan_backward`
+           flags = function, addr = 0001:965088
+   23936 | S_PUB32 [size = 80] `??_C@_0DD@MDHKEBOG@_OSI?3?5invalid?5argument?5type?5?$CFs?0?5@`
+           flags = none, addr = 0002:182984
+   45816 | S_PUB32 [size = 36] `convert_irq_to_aml`
+           flags = none, addr = 0002:167728
+   36248 | S_PUB32 [size = 52] `??_C@_0N@FIMCABPL@Invalid_0xD3?$AA@`
+           flags = none, addr = 0002:179504
+   53016 | S_PUB32 [size = 36] `uacpi_rw_lock_read`
+           flags = function, addr = 0001:1029632
+   41092 | S_PUB32 [size = 52] `??_C@_0N@PFBBKIEN@Windows?52022?$AA@`
+           flags = none, addr = 0002:179784
+    3104 | S_PUB32 [size = 44] `??_C@_06HBNONAG@create?$AA@`
+           flags = none, addr = 0002:170800
+   33336 | S_PUB32 [size = 52] `??_C@_0N@BFLHAOGN@Invalid_0x2A?$AA@`
+           flags = none, addr = 0002:178376
+    3996 | S_PUB32 [size = 44] `??_C@_06PBHJHFBE@Arg1Op?$AA@`
+           flags = none, addr = 0002:170724
+    7156 | S_PUB32 [size = 48] `??_C@_09KPGCGBJA@FromBCDOp?$AA@`
+           flags = none, addr = 0002:173400
+   49248 | S_PUB32 [size = 56] `uacpi_kernel_get_nanoseconds_since_boot`
+           flags = function, addr = 0001:814432
+   32076 | S_PUB32 [size = 52] `??_C@_0M@DDOGHBHB@OemIDString?$AA@`
+           flags = none, addr = 0002:174200
+   31104 | S_PUB32 [size = 80] `??_C@_0HC@FLNAGEJH@ComputationalData?5?3?$DN?5ByteConst?5?$HM@`
+           flags = none, addr = 0002:186336
+    9400 | S_PUB32 [size = 56] `??_C@_0BC@NGNHCAJG@LOAD_FALSE_OBJECT?$AA@`
+           flags = none, addr = 0002:176112
+   35364 | S_PUB32 [size = 52] `??_C@_0N@DOHHCMCB@Invalid_0xAD?$AA@`
+           flags = none, addr = 0002:177640
+   32288 | S_PUB32 [size = 52] `??_C@_0M@FCCJOLHF@QWordPrefix?$AA@`
+           flags = none, addr = 0002:171280
+   48796 | S_PUB32 [size = 52] `uacpi_is_buffer_access_address_space`
+           flags = function, addr = 0001:980592
+   33752 | S_PUB32 [size = 52] `??_C@_0N@CBKHNPIL@Invalid_0xDE?$AA@`
+           flags = none, addr = 0002:177336
+   37496 | S_PUB32 [size = 52] `??_C@_0N@GOJEGOEE@Invalid_0x17?$AA@`
+           flags = none, addr = 0002:179024
+   10200 | S_PUB32 [size = 60] `??_C@_0BD@OHADNLNG@CONVERT_NAMESTRING?$AA@`
+           flags = none, addr = 0002:176968
+   47344 | S_PUB32 [size = 44] `uacpi_deinitialize_opregion`
+           flags = function, addr = 0001:977504
+   44436 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes3_4load`
+           flags = function, addr = 0001:0320
+   13620 | S_PUB32 [size = 60] `??_C@_0BH@OJMHJFD@UnresolvedNameString_S?$AA@`
+           flags = none, addr = 0002:176168
+   20824 | S_PUB32 [size = 80] `??_C@_0CI@GDNHGBMM@invalid?5SystemIO?5write?5?$CFp?$EA?$CFzu?5wi@`
+           flags = none, addr = 0002:183392
+   45076 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writesc_4load`
+           flags = function, addr = 0001:0480
+   16260 | S_PUB32 [size = 72] `??_C@_0BN@EIKEJCPD@attempted?5to?5divide?5by?5zero?6?$AA@`
+           flags = none, addr = 0002:182696
+    1388 | S_PUB32 [size = 40] `??_C@_04FKBPEJO@FACP?$AA@`
+           flags = none, addr = 0002:170932
+   39732 | S_PUB32 [size = 52] `??_C@_0N@LNHLAPI@Invalid_0xC5?$AA@`
+           flags = none, addr = 0002:179264
+   40096 | S_PUB32 [size = 52] `??_C@_0N@MHCHMKMP@Windows?52020?$AA@`
+           flags = none, addr = 0002:180240
+   48340 | S_PUB32 [size = 32] `uacpi_initialize`
+           flags = function, addr = 0001:953392
+   51024 | S_PUB32 [size = 52] `uacpi_namespace_node_find_sub_node`
+           flags = function, addr = 0001:971712
+   54028 | S_PUB32 [size = 44] `uacpi_table_load_with_cause`
+           flags = function, addr = 0001:960480
+    5012 | S_PUB32 [size = 44] `??_C@_07KNAGIELE@MutexOp?$AA@`
+           flags = none, addr = 0002:172368
+    6964 | S_PUB32 [size = 48] `??_C@_09GNNAFPDF@not?5found?$AA@`
+           flags = none, addr = 0002:175056
+   23624 | S_PUB32 [size = 72] `??_C@_0DC@OJIEAJEH@object?5refcount?5bug?0?5marking?5cha@`
+           flags = none, addr = 0002:183288
+    6332 | S_PUB32 [size = 48] `??_C@_08MBNMNMPO@DivideOp?$AA@`
+           flags = none, addr = 0002:173152
+   46136 | S_PUB32 [size = 32] `probe_write_fault`
+           flags = none, addr = 0001:0550
+   39420 | S_PUB32 [size = 52] `??_C@_0N@LDKMBHH@Invalid_0x03?$AA@`
+           flags = none, addr = 0002:179600
+    5100 | S_PUB32 [size = 44] `??_C@_07MOCHCHBJ@BreakOp?$AA@`
+           flags = none, addr = 0002:172864
+   24504 | S_PUB32 [size = 76] `??_C@_0DF@BNOBKOE@too?5many?5package?5initializers?3?5?$CF@`
+           flags = none, addr = 0002:180688
+    6380 | S_PUB32 [size = 48] `??_C@_08MGJCJNMC@LOAD_IMM?$AA@`
+           flags = none, addr = 0002:176624
+   36716 | S_PUB32 [size = 52] `??_C@_0N@FOOELCJP@Invalid_0x25?$AA@`
+           flags = none, addr = 0002:179312
+   42988 | S_PUB32 [size = 56] `_RNvCs6sWYRE2ohl0_5probe12attempt_read`
+           flags = function, addr = 0001:0512
+   19964 | S_PUB32 [size = 72] `??_C@_0CG@EHIPHDAD@unable?5to?5find?5device?5responsibl@`
+           flags = none, addr = 0002:172080
+   40676 | S_PUB32 [size = 52] `??_C@_0N@OKIIKGOF@Invalid_0x38?$AA@`
+           flags = none, addr = 0002:178840
+   34792 | S_PUB32 [size = 52] `??_C@_0N@DJOBNCHK@Invalid_0xC7?$AA@`
+           flags = none, addr = 0002:178944
+   32756 | S_PUB32 [size = 52] `??_C@_0M@NPCCBAJN@SIMPLE_NAME?$AA@`
+           flags = none, addr = 0002:177288
+   36924 | S_PUB32 [size = 52] `??_C@_0N@GJACJABP@Invalid_0x3D?$AA@`
+           flags = none, addr = 0002:177776
+    3016 | S_PUB32 [size = 44] `??_C@_06GDMPLKLL@WaitOp?$AA@`
+           flags = none, addr = 0002:170532
+   48260 | S_PUB32 [size = 32] `uacpi_handle_osi`
+           flags = function, addr = 0001:976704
+   10828 | S_PUB32 [size = 60] `??_C@_0BE@PMEFPEB@ParameterPathString?$AA@`
+           flags = none, addr = 0002:174160
+    1952 | S_PUB32 [size = 44] `??_C@_04POMKNHKH@IPMI?$AA@`
+           flags = none, addr = 0002:170972
+   30536 | S_PUB32 [size = 72] `??_C@_0FC@KLCLEFGI@out?9of?9bounds?5access?5to?5opregion@`
+           flags = none, addr = 0002:188752
+   38016 | S_PUB32 [size = 52] `??_C@_0N@HDJNHFDA@Invalid_0x1E?$AA@`
+           flags = none, addr = 0002:177440
+   21064 | S_PUB32 [size = 80] `??_C@_0CJ@HFFBKOGL@invalid?5PCI_Config?5read?5?$CFp?$EA?$CFzu?5w@`
+           flags = none, addr = 0002:183432
+     112 | S_PUB32 [size = 36] `.weak.memmove.default`
+           flags = function, addr = 0001:964240
+       0 | S_PUB32 [size = 40] `.weak.__udivti3.default`
+           flags = function, addr = 0001:963744
+   47052 | S_PUB32 [size = 44] `uacpi_context_set_log_level`
+           flags = function, addr = 0001:952848
+   42424 | S_PUB32 [size = 56] `??_C@_0P@HHAFEIPD@already?5exists?$AA@`
+           flags = none, addr = 0002:171552
+   53652 | S_PUB32 [size = 28] `uacpi_strnlen`
+           flags = function, addr = 0001:964816
+   50724 | S_PUB32 [size = 32] `uacpi_mutex_unref`
+           flags = function, addr = 0001:1023616
+   50264 | S_PUB32 [size = 40] `uacpi_kernel_signal_event`
+           flags = function, addr = 0001:815232
+   18440 | S_PUB32 [size = 72] `??_C@_0CD@KPMDFBOL@AML?5referenced?5an?5undefined?5obje@`
+           flags = none, addr = 0002:171440
+   51640 | S_PUB32 [size = 40] `uacpi_namespace_read_lock`
+           flags = function, addr = 0001:968656
+   35520 | S_PUB32 [size = 52] `??_C@_0N@EABLFKIN@Invalid_0xE2?$AA@`
+           flags = none, addr = 0002:179688
+    7508 | S_PUB32 [size = 56] `??_C@_0BA@FPOJMPGA@SignatureString?$AA@`
+           flags = none, addr = 0002:174184
+   30224 | S_PUB32 [size = 80] `??_C@_0FA@IKPGLKC@FADT?5revision?5?$CI?$CFzu?$CJ?5is?5likely?5gr@`
+           flags = none, addr = 0002:186560
+   23856 | S_PUB32 [size = 80] `??_C@_0DD@FCHNALNA@invalid?5argument?3?5?8?$CF?44s?8?5is?5not?5@`
+           flags = none, addr = 0002:185312
+   42308 | S_PUB32 [size = 60] `??_C@_0P@EADJHMAB@?$DMInvalid?5type?$DO?$AA@`
+           flags = none, addr = 0002:178480
+   19456 | S_PUB32 [size = 72] `??_C@_0CF@EPNGLIKH@time?5source?5backwards?5drift?5dete@`
+           flags = none, addr = 0002:175344
+    7732 | S_PUB32 [size = 56] `??_C@_0BA@OCGPMNJO@LOAD_INLINE_IMM?$AA@`
+           flags = none, addr = 0002:176608
+   19012 | S_PUB32 [size = 76] `??_C@_0CE@FMEEFNEB@attempted?5to?5read?5from?5a?5write?9o@`
+           flags = none, addr = 0002:171128
+   33544 | S_PUB32 [size = 52] `??_C@_0N@BJOCOBIM@Invalid_0x9A?$AA@`
+           flags = none, addr = 0002:178344
+   44372 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writes2_4load`
+           flags = function, addr = 0001:0304
+   37548 | S_PUB32 [size = 52] `??_C@_0N@GOOGEJEM@Invalid_0xDB?$AA@`
+           flags = none, addr = 0002:178056
+   45012 | S_PUB32 [size = 64] `_RNvNvNtCs7FZ3x46L0RO_7emulate3xmm5writesb_4load`
+           flags = function, addr = 0001:0464
+   39680 | S_PUB32 [size = 52] `??_C@_0N@LLDGNIDA@Invalid_0xD8?$AA@`
+           flags = none, addr = 0002:178776
+    2304 | S_PUB32 [size = 44] `??_C@_05GDGIFEH@AddOp?$AA@`
+           flags = none, addr = 0002:170668
+   25612 | S_PUB32 [size = 72] `??_C@_0DJ@LOAFKKOC@de?9initializing?5active?5recursive@`
+           flags = none, addr = 0002:180392
+   28400 | S_PUB32 [size = 80] `??_C@_0EB@BJKLGOGM@invalid?5buffer?5field?3?5bits?5?$FL?$CFzu?4@`
+           flags = none, addr = 0002:186896
+   49896 | S_PUB32 [size = 40] `uacpi_kernel_pci_read16`
+           flags = function, addr = 0001:814944
+    6916 | S_PUB32 [size = 48] `??_C@_09GAIEMPGH@TableData?$AA@`
+           flags = none, addr = 0002:175592
+   14712 | S_PUB32 [size = 64] `??_C@_0BJ@LIPPJOGL@TERM_ARG_UNWRAP_INTERNAL?$AA@`
+           flags = none, addr = 0002:176784
+    9812 | S_PUB32 [size = 80] `??_C@_0BD@FDNOMDPN@?$CFs?5String?5?$DN?$DO?5?$CC?$CFs?$CC?6?$AA@`
+           flags = none, addr = 0002:186160
+   50180 | S_PUB32 [size = 40] `uacpi_kernel_reset_event`
+           flags = function, addr = 0001:815168
+     788 | S_PUB32 [size = 40] `??_C@_02KJPKMKHP@un?$AA@`
+           flags = none, addr = 0002:170744
+   30692 | S_PUB32 [size = 80] `??_C@_0FE@LNNKDKPD@?$CFsactivated?5all?5?8?$CFs?8?5opregions?5c@`
+           flags = none, addr = 0002:188496
+    7348 | S_PUB32 [size = 48] `??_C@_09OGLAPBDF@Reference?$AA@`
+           flags = none, addr = 0002:174968
+   18352 | S_PUB32 [size = 88] `??_C@_0CD@CAOAJOHA@RSDP?50x?$CF016llX?5?$CF08X?5v?$CF02X?5?$CI?$CF6?46s@`
+           flags = none, addr = 0002:185176
+   42696 | S_PUB32 [size = 60] `??_C@_0P@KADBPPEI@?$DMinvalid?9path?$DO?$AA@`
+           flags = none, addr = 0002:178464
+    3644 | S_PUB32 [size = 44] `??_C@_06KLKBGACB@NoopOp?$AA@`
+           flags = none, addr = 0002:170580
+   38224 | S_PUB32 [size = 52] `??_C@_0N@HFMJOBFM@Invalid_0x26?$AA@`
+           flags = none, addr = 0002:179168
+   19528 | S_PUB32 [size = 80] `??_C@_0CF@FFGPOPON@invalid?5field?5?8?$CF?44s?8?5access?5type@`
+           flags = none, addr = 0002:183696
+   52900 | S_PUB32 [size = 44] `uacpi_round_up_bits_to_bytes`
+           flags = function, addr = 0001:1029920
+   52464 | S_PUB32 [size = 32] `uacpi_pci_read`
+           flags = function, addr = 0001:1034016
+   30304 | S_PUB32 [size = 72] `??_C@_0FA@ODFFDCAN@resource?5declares?5no?5source?5inde@`
+           flags = none, addr = 0002:187888
+   52816 | S_PUB32 [size = 40] `uacpi_release_aml_mutex`
+           flags = function, addr = 0001:1029040
+   46804 | S_PUB32 [size = 48] `uacpi_bank_field_op_decode_ops`
+           flags = none, addr = 0003:1384
+     916 | S_PUB32 [size = 40] `??_C@_03JMGAKCCH@END?$AA@`
+           flags = none, addr = 0002:171012
+   46552 | S_PUB32 [size = 40] `pulzar_trampoline_start`
+           flags = none, addr = 0001:1065008
+   18772 | S_PUB32 [size = 72] `??_C@_0CD@PFMELANH@MultiNamePrefix?5but?5SegCount?5is?5@`
+           flags = none, addr = 0002:184648
+   17696 | S_PUB32 [size = 92] `??_C@_0CB@EMKNICOB@?$CFs?5?$CI?$CFs?$CJ?5operation?5region?5?$CFs?3?5?$CFs?6@`
+           flags = none, addr = 0002:181992
+   40416 | S_PUB32 [size = 52] `??_C@_0N@NNLICPOA@Windows?52001?$AA@`
+           flags = none, addr = 0002:180064
+   47872 | S_PUB32 [size = 40] `uacpi_field_op_decode_ops`
+           flags = none, addr = 0003:1328
+   51932 | S_PUB32 [size = 36] `uacpi_object_assign`
+           flags = function, addr = 0001:1024336
+   31380 | S_PUB32 [size = 48] `??_C@_0L@GPNFCCML@SystemCMOS?$AA@`
+           flags = none, addr = 0002:176192
+   24748 | S_PUB32 [size = 76] `??_C@_0DF@JBKBPKPP@refusing?5to?5uninstall?5node?5?$CF?44s?5@`
+           flags = none, addr = 0002:185216
+    2444 | S_PUB32 [size = 44] `??_C@_05IJGEIBIN@MidOp?$AA@`
+           flags = none, addr = 0002:170660
+    9892 | S_PUB32 [size = 60] `??_C@_0BD@GPEMFLNO@OBJECT_ALLOC_TYPED?$AA@`
+           flags = none, addr = 0002:177568
+   40520 | S_PUB32 [size = 52] `??_C@_0N@OAHPAPK@Invalid_0xBF?$AA@`
+           flags = none, addr = 0002:177136
+   11480 | S_PUB32 [size = 60] `??_C@_0BF@MFHBKFAH@DISPATCH_METHOD_CALL?$AA@`
+           flags = none, addr = 0002:176760
+   21144 | S_PUB32 [size = 80] `??_C@_0CJ@LJNBDCDI@?$CF?44s?4_CID?3?5buffer?5size?5overflow?5@`
+           flags = none, addr = 0002:184744
+   52388 | S_PUB32 [size = 36] `uacpi_package_fill`
+           flags = function, addr = 0001:1023280
+    6284 | S_PUB32 [size = 48] `??_C@_08LLMIFNNK@Local3Op?$AA@`
+           flags = none, addr = 0002:173480
+   25764 | S_PUB32 [size = 84] `??_C@_0DJ@MHOGCCEC@invalid?5method?5?$CF?44s?5bounds?5?$FL?$CFu?4?4@`
+           flags = none, addr = 0002:184872
+   33492 | S_PUB32 [size = 52] `??_C@_0N@BHPBLADE@Invalid_0x1A?$AA@`
+           flags = none, addr = 0002:178392
+   34064 | S_PUB32 [size = 52] `??_C@_0N@CFCKKDDJ@Invalid_0xBE?$AA@`
+           flags = none, addr = 0002:177392
+   38328 | S_PUB32 [size = 52] `??_C@_0N@HGKAEELN@Invalid_0xC0?$AA@`
+           flags = none, addr = 0002:180160
+   42368 | S_PUB32 [size = 56] `??_C@_0P@GKGEEKKM@Windows?52018?42?$AA@`
+           flags = none, addr = 0002:179832
+   46048 | S_PUB32 [size = 24] `memset`
+           flags = function, addr = 0001:964368
+   30944 | S_PUB32 [size = 88] `??_C@_0FJ@NGCGBHGF@table?5?8?$CF?44s?8?5?$CIOEM?5ID?5?8?$CF?46s?8?5OEM?5@`
+           flags = none, addr = 0002:189344
+    3864 | S_PUB32 [size = 44] `??_C@_06OECPPJAA@LandOp?$AA@`
+           flags = none, addr = 0002:170644
+    3192 | S_PUB32 [size = 44] `??_C@_06HGDHNOF@PKGLEN?$AA@`
+           flags = none, addr = 0002:170948
+   35936 | S_PUB32 [size = 52] `??_C@_0N@EEJGCGDP@Invalid_0xC2?$AA@`
+           flags = none, addr = 0002:179720
+    8940 | S_PUB32 [size = 56] `??_C@_0BB@PFGNAIDM@uacpi_initialize?$AA@`
+           flags = none, addr = 0002:174440
+   33180 | S_PUB32 [size = 52] `??_C@_0N@BEHFGEFK@Invalid_0x3A?$AA@`
+           flags = none, addr = 0002:178360
+   34220 | S_PUB32 [size = 52] `??_C@_0N@CGEDAGNI@Invalid_0x3C?$AA@`
+           flags = none, addr = 0002:177968

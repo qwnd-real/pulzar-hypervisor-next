@@ -1,0 +1,157 @@
+0x0006aef0 push r15                                   | from_vcpu@addressing.rs:92
+0x0006aef2 push r14                                   | from_vcpu@addressing.rs:92
+0x0006aef4 push r13                                   | from_vcpu@addressing.rs:92
+0x0006aef6 push r12                                   | from_vcpu@addressing.rs:92
+0x0006aef8 push rsi                                   | from_vcpu@addressing.rs:92
+0x0006aef9 push rdi                                   | from_vcpu@addressing.rs:92
+0x0006aefa push rbp                                   | from_vcpu@addressing.rs:92
+0x0006aefb push rbx                                   | from_vcpu@addressing.rs:92
+0x0006aefc sub rsp, 0x68                              | from_vcpu@addressing.rs:92
+0x0006af00 mov rsi, rcx                               | from_vcpu@addressing.rs:92
+0x0006af03 mov r14, qword ptr [rdx + 0x558]           | from_save@addressing.rs:61 < from_vcpu@addressing.rs:93
+0x0006af0a mov rcx, qword ptr [rdx + 0x570]           | from_save@addressing.rs:61 < from_vcpu@addressing.rs:93
+0x0006af11 test r14b, 1                               | from_save@addressing.rs:75 < from_vcpu@addressing.rs:93
+0x0006af15 jne 0x6af1c                                | from_save@addressing.rs:75 < from_vcpu@addressing.rs:93
+0x0006af17 xor r8d, r8d                               | from_save@addressing.rs:75 < from_vcpu@addressing.rs:93
+0x0006af1a jmp 0x6af2f                                | from_save@addressing.rs:75 < from_vcpu@addressing.rs:93
+0x0006af1c mov r8b, 3                                 | from_save@addressing.rs:77 < from_vcpu@addressing.rs:93
+0x0006af1f test ecx, 0x20000                          | from_save@addressing.rs:77 < from_vcpu@addressing.rs:93
+0x0006af25 jne 0x6af2f                                | from_save@addressing.rs:77 < from_vcpu@addressing.rs:93
+0x0006af27 movzx r8d, byte ptr [rdx + 0x4cb]          | from_save@addressing.rs:80 < from_vcpu@addressing.rs:93
+0x0006af2f mov r12, qword ptr [rdx + 0x550]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af36 mov r13, qword ptr [rdx + 0x548]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af3d mov rbx, qword ptr [rdx + 0x4d0]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af44 mov rdi, qword ptr [rdx + 0x408]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af4b mov r9, qword ptr [rdx + 0x418]            | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af52 mov r10, qword ptr [rdx + 0x428]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af59 mov r11, qword ptr [rdx + 0x438]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af60 mov rax, qword ptr [rdx + 0x448]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af67 mov qword ptr [rsp + 0x60], rax            | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af6c mov rax, qword ptr [rdx + 0x458]           | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af73 mov qword ptr [rsp + 0x58], rax            | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af78 movzx ebp, word ptr [rdx + 0x412]          | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af7f movzx eax, byte ptr [rip + 0x9eb03]        | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006af86 cmp al, 2                                  | get@once.rs:494 < try_call_once@once.rs:226 < call_once@once.rs:186
+0x0006af88 jne 0x6b0bf                                | try_call_once@once.rs:226 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006af8e movzx eax, byte ptr [rip + 0x9eaf5]        | min@cmp.rs:1089 < from_save@addressing.rs:83 < from_vcpu@addressing.rs:93
+0x0006af95 cmp al, 0x34                               | min@cmp.rs:1089 < from_save@addressing.rs:83 < from_vcpu@addressing.rs:93
+0x0006af97 mov r15d, 0x34                             | min@cmp.rs:1089 < from_save@addressing.rs:83 < from_vcpu@addressing.rs:93
+0x0006af9d cmovb r15d, eax                            | min@cmp.rs:1089 < from_save@addressing.rs:83 < from_vcpu@addressing.rs:93
+0x0006afa1 movzx eax, byte ptr [rip + 0x9eae8]        | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006afa8 cmp al, 2                                  | get@once.rs:494 < try_call_once@once.rs:226 < call_once@once.rs:186
+0x0006afaa jne 0x6b101                                | try_call_once@once.rs:226 < call_once@once.rs:186 < features@lib.rs:215
+0x0006afb0 mov qword ptr [rsi + 8], r14               | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afb4 mov qword ptr [rsi + 0x10], r12            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afb8 mov qword ptr [rsi + 0x18], r13            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afbc mov qword ptr [rsi + 0x20], rbx            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afc0 mov qword ptr [rsi + 0x28], rdi            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afc4 mov qword ptr [rsi + 0x30], r9             | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afc8 mov qword ptr [rsi + 0x38], r10            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afcc mov qword ptr [rsi + 0x40], r11            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afd0 mov rax, qword ptr [rsp + 0x60]            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afd5 mov qword ptr [rsi + 0x48], rax            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afd9 mov rax, qword ptr [rsp + 0x58]            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afde mov qword ptr [rsi + 0x50], rax            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afe2 mov eax, ebp                               | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afe4 shr eax, 9                                 | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afe7 and al, 1                                  | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afe9 mov byte ptr [rsi + 0x60], al              | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afec shr ebp, 0xa                               | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afef and bpl, 1                                 | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006aff3 mov byte ptr [rsi + 0x61], bpl             | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006aff7 mov byte ptr [rsi + 0x63], r8b             | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006affb mov qword ptr [rsi + 0x58], rcx            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006afff movzx eax, byte ptr [rip + 0x9ea86]        | features@lib.rs:215 < from_save@addressing.rs:84 < from_vcpu@addressing.rs:93
+0x0006b006 mov byte ptr [rsi + 0x64], r15b            | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006b00a and al, 1                                  | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006b00c mov byte ptr [rsi + 0x62], al              | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006b00f mov dword ptr [rsi], 0                     | from_save@addressing.rs:60 < from_vcpu@addressing.rs:93
+0x0006b015 mov rbx, qword ptr [rdx + 0x4d0]           | protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b01c mov rdi, qword ptr [rdx + 0x548]           | protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b023 movzx eax, byte ptr [rip + 0x9ea66]        | atomic_load@atomic.rs:3953 < load@atomic.rs:756 < load@once.rs:102
+0x0006b02a cmp al, 2                                  | get@once.rs:494 < try_call_once@once.rs:226 < call_once@once.rs:186
+0x0006b02c jne 0x6b147                                | try_call_once@once.rs:226 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b032 test byte ptr [rip + 0x9ea54], 4           | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b039 je 0x6b0ae                                 | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b03b and ebx, 0x400                             | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b041 je 0x6b0ae                                 | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b043 and edi, 0x400000                          | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b049 je 0x6b0ae                                 | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b04b pushfq                                     | read_raw@rflags.rs:86 < read@rflags.rs:77 < are_enabled@interrupts.rs:10
+0x0006b04c pop rax                                    | read_raw@rflags.rs:86 < read@rflags.rs:77 < are_enabled@interrupts.rs:10
+0x0006b04d test eax, 0x200                            | contains@rflags.rs:8 < read@rflags.rs:8 < are_enabled@interrupts.rs:10
+0x0006b052 jne 0x6b06d                                | without_interrupts@interrupts.rs:70 < read@protection.rs:25 < protection_key_rights@vcpu.rs:571
+0x0006b054 mov r8, cr4                                | read_raw@control.rs:503 < closure$0@protection.rs:26 < without_interrupts@interrupts.rs:75
+0x0006b058 mov rax, r8                                | closure$0@protection.rs:27 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b05b or rax, 0x400000                           | closure$0@protection.rs:27 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b061 cmp r8, rax                                | closure$0@protection.rs:28 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b064 jne 0x6b089                                | closure$0@protection.rs:28 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b066 xor ecx, ecx                               | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b068 rdpkru                                     | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b06b jmp 0x6b0a5                                | closure$0@protection.rs:49 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b06d cli                                        | disable@interrupts.rs:37 < without_interrupts@interrupts.rs:71 < read@protection.rs:25
+0x0006b06e mov r8, cr4                                | read_raw@control.rs:503 < closure$0@protection.rs:26 < without_interrupts@interrupts.rs:75
+0x0006b072 mov rax, r8                                | closure$0@protection.rs:27 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b075 or rax, 0x400000                           | closure$0@protection.rs:27 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b07b cmp r8, rax                                | closure$0@protection.rs:28 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b07e jne 0x6b097                                | closure$0@protection.rs:28 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b080 xor ecx, ecx                               | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b082 rdpkru                                     | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b085 sti                                        | enable@interrupts.rs:25 < without_interrupts@interrupts.rs:79 < read@protection.rs:25
+0x0006b086 nop                                        | enable@interrupts.rs:25 < without_interrupts@interrupts.rs:79 < read@protection.rs:25
+0x0006b087 jmp 0x6b0a5                                | enable@interrupts.rs:25 < without_interrupts@interrupts.rs:79 < read@protection.rs:25
+0x0006b089 mov cr4, rax                               | write_raw@control.rs:541 < closure$0@protection.rs:32 < without_interrupts@interrupts.rs:75
+0x0006b08c xor ecx, ecx                               | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b08e rdpkru                                     | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b091 mov cr4, r8                                | write_raw@control.rs:541 < closure$0@protection.rs:52 < without_interrupts@interrupts.rs:75
+0x0006b095 jmp 0x6b0a5                                | write_raw@control.rs:541 < closure$0@protection.rs:52 < without_interrupts@interrupts.rs:75
+0x0006b097 mov cr4, rax                               | write_raw@control.rs:541 < closure$0@protection.rs:32 < without_interrupts@interrupts.rs:75
+0x0006b09a xor ecx, ecx                               | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b09c rdpkru                                     | closure$0@protection.rs:40 < without_interrupts@interrupts.rs:75 < read@protection.rs:25
+0x0006b09f mov cr4, r8                                | write_raw@control.rs:541 < closure$0@protection.rs:52 < without_interrupts@interrupts.rs:75
+0x0006b0a3 sti                                        | enable@interrupts.rs:25 < without_interrupts@interrupts.rs:79 < read@protection.rs:25
+0x0006b0a4 nop                                        | enable@interrupts.rs:25 < without_interrupts@interrupts.rs:79 < read@protection.rs:25
+0x0006b0a5 mov dword ptr [rsi], 1                     | with_protection_key_rights@addressing.rs:102 < closure$0@addressing.rs:95 < map_or@option.rs:1228
+0x0006b0ab mov dword ptr [rsi + 4], eax               | with_protection_key_rights@addressing.rs:102 < closure$0@addressing.rs:95 < map_or@option.rs:1228
+0x0006b0ae add rsp, 0x68                              | from_vcpu@addressing.rs:96
+0x0006b0b2 pop rbx                                    | from_vcpu@addressing.rs:96
+0x0006b0b3 pop rbp                                    | from_vcpu@addressing.rs:96
+0x0006b0b4 pop rdi                                    | from_vcpu@addressing.rs:96
+0x0006b0b5 pop rsi                                    | from_vcpu@addressing.rs:96
+0x0006b0b6 pop r12                                    | from_vcpu@addressing.rs:96
+0x0006b0b8 pop r13                                    | from_vcpu@addressing.rs:96
+0x0006b0ba pop r14                                    | from_vcpu@addressing.rs:96
+0x0006b0bc pop r15                                    | from_vcpu@addressing.rs:96
+0x0006b0be ret                                        | from_vcpu@addressing.rs:96
+0x0006b0bf mov qword ptr [rsp + 0x48], rdx            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0c4 mov r15, rcx                               | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0c7 mov dword ptr [rsp + 0x2c], r8d            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0cc mov qword ptr [rsp + 0x40], r9             | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0d1 mov qword ptr [rsp + 0x38], r10            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0d6 mov qword ptr [rsp + 0x30], r11            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0db call 0xd6230                               | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0e0 mov r11, qword ptr [rsp + 0x30]            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0e5 mov r10, qword ptr [rsp + 0x38]            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0ea mov r9, qword ptr [rsp + 0x40]             | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0ef mov r8d, dword ptr [rsp + 0x2c]            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0f4 mov rcx, r15                               | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0f7 mov rdx, qword ptr [rsp + 0x48]            | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b0fc jmp 0x6af8e                                | try_call_once@once.rs:229 < call_once@once.rs:186 < physical_address_bits@lib.rs:230
+0x0006b101 mov qword ptr [rsp + 0x48], rdx            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b106 mov qword ptr [rsp + 0x50], rcx            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b10b mov dword ptr [rsp + 0x2c], r8d            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b110 mov qword ptr [rsp + 0x40], r9             | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b115 mov qword ptr [rsp + 0x38], r10            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b11a mov qword ptr [rsp + 0x30], r11            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b11f call 0xd6310                               | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b124 mov r11, qword ptr [rsp + 0x30]            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b129 mov r10, qword ptr [rsp + 0x38]            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b12e mov r9, qword ptr [rsp + 0x40]             | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b133 mov r8d, dword ptr [rsp + 0x2c]            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b138 mov rcx, qword ptr [rsp + 0x50]            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b13d mov rdx, qword ptr [rsp + 0x48]            | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b142 jmp 0x6afb0                                | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b147 call 0xd6310                               | try_call_once@once.rs:229 < call_once@once.rs:186 < features@lib.rs:215
+0x0006b14c test byte ptr [rip + 0x9e93a], 4           | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b153 jne 0x6b03b                                | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94
+0x0006b159 jmp 0x6b0ae                                | read@protection.rs:18 < protection_key_rights@vcpu.rs:571 < from_vcpu@addressing.rs:94

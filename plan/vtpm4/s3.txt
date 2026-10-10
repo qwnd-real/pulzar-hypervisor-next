@@ -1,0 +1,19 @@
+@@@ old
+    /// Makes `target` the control block the next entry runs.
+=== new
+    /// Makes `snapshot` the control block the processor's own state comes back
+    /// from on the way out of every guest entered through this block.
+    pub(crate) const fn set_snapshot(&mut self, snapshot: PhysAddr) {
+        self.snapshot = snapshot.as_u64();
+    }
+
+    /// Makes `target` the control block the next entry runs.
+@@@ old
+/// The global interrupt flag must already be clear and the ordinary one set:
+/// this clears neither and sets neither, for the reasons given in this module.
+=== new
+/// The global interrupt flag must already be clear: this does not clear it, for
+/// the reasons given in this module. Nor does it touch the ordinary one, which
+/// with interrupt masking virtualized decides whether a physical interrupt
+/// stops the guest: [`Vcpu::run`](crate::Vcpu::run) keeps it set, so that one
+/// always does.

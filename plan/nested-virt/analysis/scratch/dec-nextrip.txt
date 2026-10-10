@@ -1,0 +1,6 @@
+0x3e9be F # reason decodes
+0x3e9ca F
+0x3e9d8 F
+0x3e9e1 T # NRIPS supported
+0x3eb02 F
+0x3eb19 F # exit class supplies nRIP

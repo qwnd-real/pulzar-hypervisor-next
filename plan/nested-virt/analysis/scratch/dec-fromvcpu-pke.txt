@@ -1,0 +1,10 @@
+0x6af15 T # CR0.PE
+0x6af25 F # not v86
+0x6af88 F
+0x6afaa F
+0x6b02c F
+0x6b039 F # PKU implemented
+0x6b041 F # EFER.LMA
+0x6b049 F # guest CR4.PKE set
+0x6b052 T # IF set in host (interrupts enabled at Exit phase) -> cli path
+0x6b07e T # host CR4.PKE clear -> write CR4

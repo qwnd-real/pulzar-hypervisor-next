@@ -1,0 +1,21 @@
+0x000b770e F # zero bitmap word
+0x000b7727 F # zero bitmap word
+0x000b7731 F # zero bitmap word
+0x000b773b F # zero bitmap word
+0x000b7745 F # zero bitmap word
+0x000b774f F # zero bitmap word
+0x000b7759 F # zero bitmap word
+0x000b7763 F # zero bitmap word
+0x000b776c T # zero bitmap word
+0x000b7788 F # zero bitmap word
+0x000b7792 F # zero bitmap word
+0x000b779c F # zero bitmap word
+0x000b77a6 F # zero bitmap word
+0x000b77b0 F # zero bitmap word
+0x000b77ba F # zero bitmap word
+0x000b77c4 F # zero bitmap word
+0x000b77ce F # zero bitmap word
+0x000b77da T # zero bitmap word
+0xb7702 T # apic enabled in base (xAPIC)
+0xb77fe T # nothing requested: no filter
+0xb7875 T # trace disabled

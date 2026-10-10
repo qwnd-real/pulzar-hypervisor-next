@@ -1,0 +1,7 @@
+0x3f3c1 F # DR7 enables a breakpoint
+0x3f3e2 F # TF clear
+0x3f3e9 T
+0x3f446 F
+0x3f456 T # BREAKPOINT_ADDRESS_MASK present
+0x3f48a T # extended masks present
+0x3f4da F

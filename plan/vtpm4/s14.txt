@@ -1,0 +1,13 @@
+@@@ old
+vlapic = { workspace = true }
+x86_64 = { workspace = true }
+=== new
+vlapic = { workspace = true }
+# The TPM of the hypervisor's own, compiled only into the image that has one:
+# building it compiles the TPM and its cryptography.
+vtpm = { workspace = true, optional = true }
+x86_64 = { workspace = true }
+@@@ old
+vtpm = ["config/vtpm"]
+=== new
+vtpm = ["config/vtpm", "dep:vtpm"]

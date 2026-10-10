@@ -1,0 +1,7 @@
+0x686c0 F # EVENTINJ not valid
+0x686d2 F # interrupted is None
+0x686e1 T # no NMI owed
+0x689c9 T # candidate None
+0x68aa3 T # blocked None -> waiting None (inlined arm_window path)
+0x68bc5 F # no V_IRQ armed
+0x68bca T # no IRET window: early return

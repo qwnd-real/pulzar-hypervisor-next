@@ -1,0 +1,30 @@
+0x0004aa50 push r15                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa52 push r14                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa54 push r13                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa56 push r12                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa58 push rsi                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa59 push rdi                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa5a push rbp                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa5b push rbx                                         | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa5c sub rsp, 0x128                                   | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:816
+0x0004aa63 cmp r8, qword ptr [rcx + 0x48]                   | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::avic::activation::Activation::autho
+0x0004aa67 jae 0x4aa7c                                      | core::slice::index::impl$2::get@core/src/slice/index.rs:184 <- core::slice::impl$0::get@core/src/slice/mod.rs:576 <- vlapic::avic::activation::Activation::autho
+0x0004aa69 mov rbx, qword ptr [rcx + 0x40]                  | vlapic::avic::activation::Activation::authority@vlapic/src/avic/activation.rs:2351 <- vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/act
+0x0004aa6d movzx eax, byte ptr [rbx + r8]                   | core::sync::atomic::atomic_load@core/src/sync/atomic.rs:3952 <- core::sync::atomic::Atomic::load@core/src/sync/atomic.rs:757 <- vlapic::avic::activation::settle
+0x0004aa72 test al, al                                      | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:824
+0x0004aa74 sete al                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:824
+0x0004aa77 xor al, r9b                                      | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:824
+0x0004aa7a je 0x4aa83                                       | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:824
+0x0004aa7c xor eax, eax                                     | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:824
+0x0004aa7e jmp 0x4aff2                                      | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:824
+0x0004aff2 add rsp, 0x128                                   | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004aff9 pop rbx                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004affa pop rbp                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004affb pop rdi                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004affc pop rsi                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004affd pop r12                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004afff pop r13                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004b001 pop r14                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004b003 pop r15                                          | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+0x0004b005 ret                                              | vlapic::avic::activation::settle<partition::Partition>@vlapic/src/avic/activation.rs:851
+SUMMARY {'instructions': 29, 'calls': 0, 'locked/xchg': 0, 'fences': 0, 'gs loads': 0, 'push/pop': 16, 'cond branches': 2} ended at 0x4b005
