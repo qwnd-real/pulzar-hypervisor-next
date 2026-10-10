@@ -26,13 +26,15 @@
 //! 3. **A sunk page**, which the guest may write and nothing reads back — or,
 //!    while nothing is performing its accesses for it, one whose accesses fault
 //!    exactly as a region's do.
-//! 4. **A page of the hypervisor's own memory the guest is shown on purpose.**
-//! 5. **The rest of the hypervisor's own memory**, which reads as one shared
+//! 4. **A backed page**, which the guest may read and write as memory and whose
+//!    contents the hypervisor reads and writes too.
+//! 5. **A page of the hypervisor's own memory the guest is shown on purpose.**
+//! 6. **The rest of the hypervisor's own memory**, which reads as one shared
 //!    page of zeroes and can never take a write.
-//! 6. **Ordinary memory**, which is the machine's own at the same address.
+//! 7. **Ordinary memory**, which is the machine's own at the same address.
 //!
-//! Steps 2 to 4 are exclusive of each other, refused when a range is recorded
-//! rather than untangled at every lookup. Step 5 is not: a region may lie
+//! Steps 2 to 5 are exclusive of each other, refused when a range is recorded
+//! rather than untangled at every lookup. Step 6 is not: a region may lie
 //! inside the hypervisor's own memory, and the order is what makes such an
 //! address answer as the region.
 //!
@@ -74,6 +76,9 @@ pub(crate) struct Map {
     /// The pages the guest may write that nothing reads back, and the frames
     /// their writes are kept by.
     sinks: Regions<Sunk, SINKS>,
+    /// The pages the guest reaches as memory of the hypervisor's, and the frame
+    /// behind each.
+    backed: Regions<PhysAddr, BACKED>,
     /// The pages of the hypervisor's own memory the guest is shown, and what it
     /// may do with each.
     exposures: Regions<Access, EXPOSED_PAGES>,
@@ -99,6 +104,7 @@ impl Map {
             limit: 1 << bits,
             regions: Regions::new(),
             sinks: Regions::new(),
+            backed: Regions::new(),
             exposures: Regions::new(),
         }
     }
@@ -142,6 +148,13 @@ impl Map {
                 },
             );
         }
+        if let Some(backed) = self.backed.find(address) {
+            return verdict(
+                backed.range.first(),
+                backed.range.end(),
+                Kind::Backed { spa: backed.what },
+            );
+        }
         if let Some(shown) = self.exposures.find(address) {
             return verdict(
                 shown.range.first(),
@@ -157,6 +170,7 @@ impl Map {
         let (first, end) = [
             self.regions.run(address),
             self.sinks.run(address),
+            self.backed.run(address),
             self.exposures.run(address),
             self.chunk.run(address),
         ]
@@ -238,6 +252,7 @@ impl Map {
             range,
             self.sinks
                 .clashing(range)
+                .or_else(|| self.backed.clashing(range))
                 .or_else(|| self.exposures.clashing(range)),
         )?;
         let tag = self.name()?;
@@ -286,6 +301,7 @@ impl Map {
             page,
             self.regions
                 .clashing(page)
+                .or_else(|| self.backed.clashing(page))
                 .or_else(|| self.exposures.clashing(page)),
         )?;
         let tag = self.name()?;
@@ -333,6 +349,35 @@ impl Map {
         Ok(self.sinks.remove(page)?.spa)
     }
 
+    /// Records one page as the guest's view of `frame`, a frame of the
+    /// hypervisor's whose contents it reads and writes as well.
+    ///
+    /// For good: a page backed this way is backed for as long as the guest
+    /// runs, so nothing takes the record back. Unnamed, because nothing answers
+    /// for the page's accesses: the guest reaches the frame as memory, and
+    /// whatever reads the frame does so on its own schedule.
+    ///
+    /// # Errors
+    ///
+    /// [`MapError::Geometry`] unless the address is page aligned,
+    /// [`MapError::Unaddressable`] if it is past what the processor can
+    /// address, [`MapError::Overlaps`] if it is already described another
+    /// way — a page already backed, and a page of the hypervisor's own memory,
+    /// included — or [`MapError::Full`] if there is no room for another.
+    pub(crate) fn back(&mut self, page: PhysAddr, frame: PhysAddr) -> Result<(), MapError> {
+        let page = Range::new(page, chunk::FRAME_SIZE)?;
+        self.addressable(page)?;
+        exclusive(
+            page,
+            self.regions
+                .clashing(page)
+                .or_else(|| self.sinks.clashing(page))
+                .or_else(|| self.exposures.clashing(page))
+                .or_else(|| self.chunk.overlaps(page).then_some(self.chunk)),
+        )?;
+        self.backed.insert(page, frame)
+    }
+
     /// Records a range of the hypervisor's own memory as one the guest is
     /// shown.
     ///
@@ -354,7 +399,8 @@ impl Map {
             range,
             self.regions
                 .clashing(range)
-                .or_else(|| self.sinks.clashing(range)),
+                .or_else(|| self.sinks.clashing(range))
+                .or_else(|| self.backed.clashing(range)),
         )?;
         range
             .pages()
@@ -418,6 +464,13 @@ impl Map {
                 } else {
                     "withheld, so every access to it is the region's to answer"
                 },
+            );
+        }
+        for backed in self.backed.iter() {
+            info!(
+                "{who}: npt backs guest physical {:#x} with frame {:#x}, read and written by both",
+                backed.range.first(),
+                backed.what,
             );
         }
         for shown in self.exposures.iter() {
@@ -538,6 +591,13 @@ pub enum Kind {
     /// what it translates to.
     Sink {
         /// The frame the guest's writes are kept by.
+        spa: PhysAddr,
+    },
+    /// Present and writable, backed by a frame of the hypervisor's that it
+    /// reads and writes as well: a device the hypervisor presents as memory
+    /// both sides share.
+    Backed {
+        /// The frame behind the page.
         spa: PhysAddr,
     },
     /// The hypervisor answers, not the hardware behind it.
@@ -881,6 +941,13 @@ const REGIONS: usize = 64;
 /// to want the same treatment without the limit being what stops it.
 const SINKS: usize = 4;
 
+/// How many pages may be backed at once.
+///
+/// The pages of a TPM's command response buffer interface: five locality pages
+/// where it has them, or a control area and the buffers wherever firmware put
+/// them, each of which the TPM's own guest can reach no more than sixteen of.
+const BACKED: usize = 16;
+
 /// How many pages of the hypervisor's own memory may be shown to the guest at
 /// once.
 ///
@@ -1118,6 +1185,73 @@ mod tests {
             map.resolve(PhysAddr::new(page + PAGE)).base.as_u64(),
             page + PAGE,
             "and the run above it starts where it ends"
+        );
+    }
+
+    #[test]
+    fn a_backed_page_answers_as_its_frame_and_clips_the_memory_around_it() {
+        let mut map = map();
+        let page = NOWHERE + LARGE;
+        let frame = PhysAddr::new(CHUNK + 4 * PAGE);
+        map.back(PhysAddr::new(page), frame)
+            .expect("a page of ordinary memory can be backed");
+
+        let verdict = map.resolve(PhysAddr::new(page));
+        assert_eq!(verdict.kind, Kind::Backed { spa: frame });
+        assert_eq!((verdict.base.as_u64(), verdict.span), (page, PAGE));
+        let below = map.resolve(PhysAddr::new(page - PAGE));
+        assert_eq!(
+            below.base.as_u64() + below.span,
+            page,
+            "the memory below stops at the page"
+        );
+        assert_eq!(
+            map.resolve(PhysAddr::new(page + PAGE)).base.as_u64(),
+            page + PAGE,
+            "and the memory above starts after it"
+        );
+        assert_eq!(
+            map.region(PhysAddr::new(page)),
+            None,
+            "nothing answers for a backed page's accesses"
+        );
+    }
+
+    #[test]
+    fn a_backed_page_is_described_no_other_way() {
+        let mut map = map();
+        let frame = PhysAddr::new(CHUNK + 4 * PAGE);
+        map.back(PhysAddr::new(DEVICE), frame)
+            .expect("a device's page can be backed");
+        let overlaps = Err(MapError::Overlaps {
+            base: DEVICE,
+            other: DEVICE,
+        });
+        assert_eq!(
+            map.back(PhysAddr::new(DEVICE), frame),
+            overlaps,
+            "a page is backed once"
+        );
+        assert_eq!(map.sink(PhysAddr::new(DEVICE), frame).map(|_| ()), overlaps);
+        assert_eq!(
+            map.interpose(range(DEVICE, PAGE), Trap::Everything)
+                .map(|_| ()),
+            overlaps
+        );
+        assert_eq!(
+            map.back(PhysAddr::new(CHUNK + PAGE), frame),
+            Err(MapError::Overlaps {
+                base: CHUNK + PAGE,
+                other: CHUNK,
+            }),
+            "the hypervisor's own memory is never the guest's to write"
+        );
+        assert_eq!(
+            map.back(PhysAddr::new(DEVICE + 1), frame),
+            Err(MapError::Geometry {
+                base: DEVICE + 1,
+                bytes: PAGE,
+            })
         );
     }
 

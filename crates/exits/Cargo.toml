@@ -44,8 +44,9 @@ thiserror = { workspace = true }
 vcpu = { workspace = true }
 vlapic = { workspace = true }
 # The TPM of the hypervisor's own, which runs in the guest's place where the
-# exit loop gives it time. Only in the image that has one: building it compiles
-# the TPM and its cryptography.
+# exit loop gives it time and takes the machine's TPM's place when firmware's
+# services end. Only in the image that has one: building it compiles the TPM
+# and its cryptography.
 vtpm = { workspace = true, optional = true }
 x86_64 = { workspace = true }
 

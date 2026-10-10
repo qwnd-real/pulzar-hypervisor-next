@@ -169,6 +169,7 @@ impl Tree {
             Kind::Ram { .. }
             | Kind::Exposed { .. }
             | Kind::Sink { .. }
+            | Kind::Backed { .. }
             | Kind::Interposed { .. }
             | Kind::Unaddressable => {
                 let at = self.descend(frames, gpa, self.coarsest(verdict, gpa))?;
@@ -519,11 +520,12 @@ impl Tree {
                 .find(|level| verdict.covers(gpa.align_down(level.span()), level.span()))
                 .unwrap_or(Level::Page),
             Kind::Shadow => SHADOW,
-            // A page sunk, shown or trapped is one page by construction, and an
-            // address the machine does not have is not described at all. A
-            // larger entry would describe a run of frames beginning at one of
+            // A page sunk, backed, shown or trapped is one page by construction,
+            // and an address the machine does not have is not described at all.
+            // A larger entry would describe a run of frames beginning at one of
             // them, which is not what any of them is.
             Kind::Sink { .. }
+            | Kind::Backed { .. }
             | Kind::Exposed { .. }
             | Kind::Interposed { .. }
             | Kind::Unaddressable => Level::Page,
@@ -552,7 +554,7 @@ impl Tree {
             // described begins that far into whatever is behind the run.
             Kind::Ram { spa, .. } => spa + (base - verdict.base),
             // One frame each, however far the run around them reaches.
-            Kind::Sink { spa } | Kind::Exposed { spa, .. } => spa,
+            Kind::Sink { spa } | Kind::Backed { spa } | Kind::Exposed { spa, .. } => spa,
             // Every page of the hypervisor's own memory reads as one shared
             // frame.
             Kind::Shadow => self.zero,

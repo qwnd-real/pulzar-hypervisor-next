@@ -256,8 +256,10 @@ const fn permitted(kind: Kind) -> Option<Access> {
         // The machine's own memory, as the guest is allowed to use it.
         Kind::Ram { access, .. } => access,
         // What the interrupt acceleration needs of a page whose contents it
-        // never reads: memory the guest may write, going nowhere.
-        Kind::Sink { .. } => Access::all(),
+        // never reads: memory the guest may write, going nowhere. And a frame
+        // the hypervisor shares with the guest, standing in for memory or a
+        // device the guest reached there with every access before.
+        Kind::Sink { .. } | Kind::Backed { .. } => Access::all(),
         // Readable and executable, so that a guest walking physical memory sees
         // zeroes rather than a fault; never writable, because the one frame it
         // reads as stands in for all of the hypervisor's memory at once and a
@@ -405,7 +407,7 @@ const OPEN: Kind = Kind::Ram {
 
 /// Every kind of run an entry can describe, which is what the assertions below
 /// and the tests quantify over.
-const KINDS: [Kind; 8] = [
+const KINDS: [Kind; 9] = [
     OPEN,
     Kind::Shadow,
     Kind::Exposed {
@@ -417,6 +419,7 @@ const KINDS: [Kind; 8] = [
         access: Access::empty(),
     },
     Kind::Sink { spa: SOMEWHERE },
+    Kind::Backed { spa: SOMEWHERE },
     Kind::Interposed {
         tag: NAMED,
         trap: Trap::Writes,
@@ -643,6 +646,7 @@ mod tests {
                 Some((false, false)),
             ),
             (Kind::Sink { spa: SOMEWHERE }, Some((true, true))),
+            (Kind::Backed { spa: SOMEWHERE }, Some((true, true))),
             (
                 Kind::Interposed {
                     tag: NAMED,

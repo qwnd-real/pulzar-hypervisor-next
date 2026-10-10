@@ -143,6 +143,16 @@
 //! withholding it takes permission away, and that is the direction a barrier is
 //! owed for.
 //!
+//! # Pages backed by frames the hypervisor shares
+//!
+//! [`Npt::back`] describes one page as a frame of the hypervisor's that the
+//! guest reads and writes as memory and the hypervisor reads and writes too:
+//! a device presented as memory both sides share, which the hypervisor
+//! services on its own schedule instead of on the guest's accesses. Such a
+//! page is backed for good, unnamed because nothing answers for its
+//! accesses, and recorded for the reason a sunk page is, so that no fault
+//! describes a large page over it.
+//!
 //! # Every region has a name, whichever way it is described
 //!
 //! Both operations hand out a [`RegionTag`], and [`Npt::region`] answers with
@@ -481,7 +491,7 @@ impl Npt {
             } else {
                 Outcome::Filled
             }),
-            Kind::Ram { .. } | Kind::Sink { .. } => {
+            Kind::Ram { .. } | Kind::Sink { .. } | Kind::Backed { .. } => {
                 self.tree.fill(&self.frames, verdict, gpa)?;
                 Ok(Outcome::Filled)
             }
@@ -1155,6 +1165,42 @@ impl Npt {
         }
     }
 
+    /// Describes one page as `frame`, a frame of the hypervisor's that the
+    /// guest reads and writes as memory and the hypervisor reads and writes
+    /// as well, for as long as the guest runs.
+    ///
+    /// The frame is the caller's, filled with what the page is to hold before
+    /// this is called, and is never handed back: nothing takes a backed page
+    /// back. Whatever larger page covers the address is broken up first, as
+    /// for a trapped region, and the page is recorded so that no fault
+    /// describes a large page over it again.
+    ///
+    /// Answers with what it made stricter, which is a translation of the page
+    /// to whatever was behind it before wherever one was described: a
+    /// processor that has entered this guest may still reach that until the
+    /// barrier has passed.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::Map`] if the map will not record the page — it is not page
+    /// aligned or addressable, something already describes it another way, it
+    /// is the hypervisor's own memory, or there is no room for another — or
+    /// [`NptError::OutOfFrames`], [`NptError::Unreachable`] or
+    /// [`NptError::Coarser`] for the tables describing it takes.
+    pub fn back(
+        &self,
+        frames: &mut Frames,
+        gpa: PhysAddr,
+        frame: PhysAddr,
+    ) -> Result<Change, NptError> {
+        let page = Range::new(gpa, chunk::FRAME_SIZE)?;
+        let mut map = self.map.write();
+        // Recorded before it is described, for the reason a sunk page is: the
+        // map is what a fault consults.
+        map.back(gpa, frame)?;
+        Ok(owed(self.interpose(&map, frames, gpa)?, page))
+    }
+
     /// The region something other than the hardware answers for that `gpa` is
     /// in, or `None` if the hardware answers for it.
     ///
@@ -1254,13 +1300,15 @@ impl Npt {
         Ok(change)
     }
 
-    /// Describes one page of a trapped region as the map now says it is.
+    /// Describes one page of a trapped region, or a backed page, as the map
+    /// now says it is.
     ///
-    /// A write-trapped page is described as the memory really there and
-    /// read-only, so that reads reach the hardware without an exit. A page
-    /// where every access is trapped is described as nothing at all: a
-    /// present entry has no bit that denies a read, so not present is the
-    /// only encoding that faults on one.
+    /// A backed page is described as its frame. A write-trapped page is
+    /// described as the memory really there and read-only, so that reads
+    /// reach the hardware without an exit. A page where every access is
+    /// trapped is described as nothing at all: a present entry has no bit
+    /// that denies a read, so not present is the only encoding that faults
+    /// on one.
     fn interpose(
         &self,
         map: &Map,
@@ -2029,6 +2077,58 @@ pub(crate) mod tests {
                 .expect("the fault can be answered"),
             Outcome::Filled,
             "a described page that faults anyway is described rather than reported"
+        );
+    }
+
+    #[test]
+    fn a_backed_page_translates_to_its_frame_and_leaves_its_neighbours_alone() {
+        let (mut frames, window) = reserved();
+        let npt = Npt::create(&mut frames, window).expect("tables over the chunk");
+        let page = PhysAddr::new(RAM + LARGE + FRAME_SIZE);
+        describe(&npt, &mut frames, page);
+        let frame = frames
+            .allocate(0)
+            .expect("a frame to back the page with")
+            .start_address();
+
+        let change = npt
+            .back(&mut frames, page, frame)
+            .expect("the page can be backed");
+        assert_eq!(
+            change,
+            Change::Tightened {
+                first: page,
+                bytes: FRAME_SIZE,
+            },
+            "the page translated to the memory behind it before"
+        );
+        discharge(&npt, change);
+
+        let translation = npt
+            .translate(page)
+            .expect("the tables can be walked")
+            .expect("a backed page is described");
+        assert_eq!(
+            (translation.spa, translation.writable, translation.span),
+            (frame, true, FRAME_SIZE)
+        );
+        let neighbour = npt
+            .translate(page + FRAME_SIZE)
+            .expect("the tables can be walked")
+            .expect("the split left the neighbour described");
+        assert_eq!(neighbour.spa, page + FRAME_SIZE, "and as the memory it is");
+        assert_eq!(
+            npt.fault(page, fault(true))
+                .expect("the fault can be answered"),
+            Outcome::Filled
+        );
+        assert_eq!(npt.region(page), None);
+        assert_eq!(
+            npt.sink(&mut frames, page).map(|_| ()),
+            Err(NptError::Map(MapError::Overlaps {
+                base: page.as_u64(),
+                other: page.as_u64(),
+            }))
         );
     }
 

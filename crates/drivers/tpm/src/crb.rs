@@ -65,9 +65,36 @@ const STATE_TIMEOUT: Duration = Duration::from_millis(200);
 /// non-volatile memory.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Where the machine's TPM is: everything a TPM presented in its place, at
+/// the same addresses, has to occupy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    /// The control area, as the TPM2 table gives it.
+    pub control: PhysAddr,
+    /// Whether the control area follows locality registers in locality 0's
+    /// page, as the profile lays a TPM out, with a page for each of the
+    /// profile's five localities from there.
+    pub localities: bool,
+    /// The command buffer, as the control area gives it.
+    pub command: Extent,
+    /// The response buffer, as the control area gives it.
+    pub response: Extent,
+}
+
+/// A buffer of the TPM's: where it is and how many bytes it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    /// Its first byte.
+    pub at: PhysAddr,
+    /// How many bytes it holds.
+    pub size: u32,
+}
+
 /// The machine's TPM, opened: locality 0 held where it has localities, ready
 /// for commands, and its buffers mapped.
 pub struct Crb {
+    /// Where everything of it is.
+    layout: Layout,
     /// The command buffer.
     command: Buffer,
     /// The response buffer.
@@ -110,9 +137,17 @@ impl Crb {
             .transpose()?;
         let localities = Localities::find(at)?;
         let control = ControlArea::ready(at, !acpi)?;
+        let command = Buffer::map(control.command()?)?;
+        let response = Buffer::map(control.response()?)?;
         let crb = Self {
-            command: Buffer::map(control.command()?)?,
-            response: Buffer::map(control.response()?)?,
+            layout: Layout {
+                control: at,
+                localities: localities.is_some(),
+                command: command.extent(),
+                response: response.extent(),
+            },
+            command,
+            response,
             device,
             control,
             localities,
@@ -131,6 +166,12 @@ impl Crb {
             crb.response.at.as_u64(),
         );
         Ok(crb)
+    }
+
+    /// Where everything of the TPM is.
+    #[must_use]
+    pub const fn layout(&self) -> Layout {
+        self.layout
     }
 
     /// Runs one command and returns the TPM's response to it, header and
@@ -454,6 +495,14 @@ impl Buffer {
             at,
             size,
         })
+    }
+
+    /// Where it is and how large.
+    const fn extent(&self) -> Extent {
+        Extent {
+            at: self.at,
+            size: self.size,
+        }
     }
 
     /// Fails unless `bytes` fit.

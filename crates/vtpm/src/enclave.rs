@@ -50,6 +50,7 @@ use vcpu::{
     Flow, RunPhase, Service, Vcpu,
     xstate::{self, Area, Mask},
 };
+use x86_64::PhysAddr;
 
 use crate::{Memory, VtpmError, block, mailbox::Mailbox};
 
@@ -60,6 +61,9 @@ pub struct Enclave {
     running: Mutex<Running>,
     /// The mailbox the guest is talked to through.
     mailbox: Mailbox,
+    /// The guest's memory, whose window is described once the interface it
+    /// shows is presented.
+    memory: Mutex<Memory>,
     /// Whether the guest has failed, which is for good.
     ///
     /// Written only by the processor running the guest, so the lock orders
@@ -146,8 +150,27 @@ impl Enclave {
                 own,
             }),
             mailbox: Mailbox::at(window, memory.mailbox())?,
+            memory: Mutex::new(memory),
             failed: AtomicBool::new(false),
         })
+    }
+
+    /// Gives the guest the pages of the interface it answers commands
+    /// through, `pages` in the order of its window.
+    ///
+    /// Once, while the guest has no work: nothing runs it then, and it reaches
+    /// nothing of the window before its first command.
+    ///
+    /// # Errors
+    ///
+    /// As [`Memory::window`].
+    pub fn reveal(&self, frames: &mut Frames, pages: &[PhysAddr]) -> Result<(), VtpmError> {
+        self.memory.lock().window(frames, pages)
+    }
+
+    /// The mailbox the guest is talked to through.
+    pub(crate) const fn mailbox(&self) -> &Mailbox {
+        &self.mailbox
     }
 
     /// Whether the guest has failed and is not run again.
@@ -179,14 +202,56 @@ impl Enclave {
     ) -> Result<(), VtpmError> {
         let sequence = self.mailbox.init(ticks_per_second);
         // SAFETY: the caller guarantees what a slice requires.
+        match unsafe { self.answer(on, sequence) }? {
+            TPM_RC_SUCCESS => Ok(()),
+            code => Err(VtpmError::PowerOn { code }),
+        }
+    }
+
+    /// Asks the guest for `request`, one of
+    /// [`request`](tpm_guest::layout::request)'s other than `INIT` and
+    /// `EXECUTE`, on `input`, running it on the processor `on` runs on
+    /// until it has answered.
+    ///
+    /// For a guest that has no work, while nothing else can run it: the
+    /// requests that make the TPM the machine's, before it is presented.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::TooLarge`] if `input` does not fit the mailbox,
+    /// [`VtpmError::Failed`] if the guest failed, [`VtpmError::Unanswered`]
+    /// if it stopped without answering, or [`VtpmError::Refused`] with the
+    /// TPM's response code if it did not do what it was asked.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Enclave::run_slice`].
+    pub unsafe fn ask(&self, on: &Vcpu, request: u32, input: &[u8]) -> Result<(), VtpmError> {
+        let sequence = self.mailbox.request(request, input)?;
+        // SAFETY: the caller guarantees what a slice requires.
+        match unsafe { self.answer(on, sequence) }? {
+            TPM_RC_SUCCESS => Ok(()),
+            code => Err(VtpmError::Refused { request, code }),
+        }
+    }
+
+    /// Runs the guest on the processor `on` runs on until it has nothing left
+    /// to do, and answers its response code for the request of `sequence`.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::Failed`] if the guest failed, or [`VtpmError::Unanswered`]
+    /// if it stopped without answering.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Enclave::run_slice`].
+    unsafe fn answer(&self, on: &Vcpu, sequence: u32) -> Result<u32, VtpmError> {
+        // SAFETY: the caller guarantees what a slice requires.
         if unsafe { self.run_slice(on, || true) } == Ended::Failed {
             return Err(VtpmError::Failed);
         }
-        match self.mailbox.answer(sequence) {
-            None => Err(VtpmError::Unanswered),
-            Some(TPM_RC_SUCCESS) => Ok(()),
-            Some(code) => Err(VtpmError::PowerOn { code }),
-        }
+        self.mailbox.answer(sequence).ok_or(VtpmError::Unanswered)
     }
 
     /// Runs the TPM's guest on the processor `on` runs on, for as long as

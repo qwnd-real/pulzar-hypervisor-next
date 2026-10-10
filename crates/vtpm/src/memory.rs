@@ -13,6 +13,11 @@
 //! first access, and nothing the guest does can widen what it reaches,
 //! because the tables that say so are out of its reach.
 //!
+//! The window is the one piece not loaded with the rest: its pages are the
+//! interface the guest the hypervisor runs for the machine drives the TPM
+//! through, which exist only once that interface is presented, and are
+//! described then ([`Memory::window`]).
+//!
 //! The frames are taken once, here, and never given back: the guest exists
 //! for as long as the machine does. The chunk hands them out zeroed, which is
 //! the image's uninitialized data and everything else that starts empty.
@@ -28,8 +33,8 @@ use crate::VtpmError;
 /// The TPM's guest's memory, loaded.
 #[derive(Debug)]
 pub struct Memory {
-    /// The root of the nested tables describing it.
-    nested_cr3: PhysAddr,
+    /// The nested tables describing it.
+    tables: Fixed,
     /// Where the mailbox's frames begin, its pages one after the other.
     mailbox: PhysAddr,
 }
@@ -56,16 +61,37 @@ impl Memory {
         for section in image::SECTIONS.iter().map(section) {
             pages(frames, window, &mut tables, &section)?;
         }
-        Ok(Self {
-            nested_cr3: tables.root(),
-            mailbox,
-        })
+        Ok(Self { tables, mailbox })
+    }
+
+    /// Describes `pages` as the window's, one after the other from its first
+    /// page, written as data.
+    ///
+    /// Once, while the guest is not running: the window's pages are described
+    /// nowhere until then, and a description added to nested tables needs no
+    /// processor to forget anything.
+    ///
+    /// # Errors
+    ///
+    /// [`VtpmError::WindowFull`] if there are more pages than the window
+    /// holds, which describes none of them, or [`VtpmError::Npt`] if a page
+    /// cannot be described.
+    pub fn window(&mut self, frames: &mut Frames, pages: &[PhysAddr]) -> Result<(), VtpmError> {
+        let window = layout::CRB_WINDOW;
+        if pages.len() > as_usize(window.size / FRAME_SIZE) {
+            return Err(VtpmError::WindowFull { pages: pages.len() });
+        }
+        for (address, frame) in (window.base..).step_by(PAGE).zip(pages) {
+            self.tables
+                .map(frames, PhysAddr::new(address), *frame, Access::WRITE)?;
+        }
+        Ok(())
     }
 
     /// The value the guest's control block names its nested tables by.
     #[must_use]
     pub const fn nested_cr3(&self) -> PhysAddr {
-        self.nested_cr3
+        self.tables.root()
     }
 
     /// Where the mailbox's frames begin: [`layout::MAILBOX`]'s pages, one
@@ -385,9 +411,26 @@ mod tests {
         // machine is not.
         let mut frames = unsafe { Frames::create(PhysAddr::new(0), window) }
             .expect("an allocator over the test chunk");
-        let memory = Memory::load(&mut frames, window).expect("the guest loads");
+        let mut memory = Memory::load(&mut frames, window).expect("the guest loads");
         assert!(memory.mailbox().is_aligned(FRAME_SIZE * 2));
         assert_ne!(memory.nested_cr3(), memory.mailbox());
+
+        let pages = [PhysAddr::new(0x7000), PhysAddr::new(0x3000)];
+        memory
+            .window(&mut frames, &pages)
+            .expect("the window is described");
+        assert_eq!(
+            memory.window(&mut frames, &pages[1..]),
+            Err(VtpmError::Npt(npt::NptError::Taken {
+                gpa: layout::CRB_WINDOW.base
+            })),
+            "the window's first page is described already"
+        );
+        let too_many = [PhysAddr::new(0x9000); 17];
+        assert_eq!(
+            memory.window(&mut frames, &too_many),
+            Err(VtpmError::WindowFull { pages: 17 })
+        );
     }
 
     #[test]

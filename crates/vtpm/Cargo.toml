@@ -6,6 +6,8 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Firmware's TPM2 table, which says where the machine's TPM is.
+acpi = { workspace = true }
 # The rate of the time-stamp counter, which the TPM keeps its time by.
 clock = { workspace = true }
 # Which processor is running, and which processors there are to give the TPM
@@ -27,6 +29,9 @@ processor = { workspace = true }
 spin = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
+# Where the machine's TPM is, which is where this one is presented, and the
+# registers of the interface it is presented through.
+tpm = { workspace = true }
 # The image the TPM's guest runs, and where everything of it is.
 tpm-guest = { workspace = true }
 vcpu = { workspace = true }
