@@ -2,8 +2,9 @@
 //!
 //! How long the hypervisor has been running and by what clock, how many exits
 //! the calling processor has taken and of which kind, how many hypercalls have
-//! been answered and how, and how many exits the guest's own guests have taken
-//! on the same processor.
+//! been answered and how, how many exits the guest's own guests have taken on
+//! the same processor, and how much of the physical memory reserved for the
+//! hypervisor is in use.
 //!
 //! # Whose numbers
 //!
@@ -17,6 +18,10 @@
 //! The hypercall counts are the machine's: they are kept where every
 //! processor's calls are counted together, because nothing about a call
 //! belongs to the processor it happened to arrive on.
+//!
+//! So is the memory. The chunk the hypervisor owns is one region and the
+//! allocator over it is one allocator, so every processor's call answers the
+//! same numbers.
 
 use bitflags::bitflags;
 
@@ -42,6 +47,8 @@ pub struct MachineDump {
     /// How many exits the guest's own guests have taken on the calling
     /// processor.
     pub nested: NestedExits,
+    /// How much of the physical memory reserved for the hypervisor is in use.
+    pub memory: Memory,
     /// The calling processor's exits by the code they report, for every code
     /// below [`MACHINE_CODES`], indexed by the code.
     pub codes: [u64; MACHINE_CODES],
@@ -63,6 +70,7 @@ impl MachineDump {
             exits: Exits::default(),
             hypercalls: Hypercalls::default(),
             nested: NestedExits::default(),
+            memory: Memory::default(),
             codes: [0; MACHINE_CODES],
             sparse: [SparseCount::default(); SPARSE_CODES],
         }
@@ -154,6 +162,34 @@ pub struct NestedExits {
 
 impl Wire for NestedExits {}
 
+/// How much of the physical memory reserved for the hypervisor is in use.
+///
+/// The hypervisor owns one region of physical memory — the chunk firmware
+/// reserved for it — and everything it allocates for itself, for the
+/// description of a guest's memory and for the structures a guest's guests run
+/// with comes out of that region. So how much of it has been handed out is the
+/// whole of what says how close the hypervisor is to having nowhere to put
+/// anything.
+///
+/// The four counts always sum: what is reserved is the metadata at the front of
+/// the chunk, which the frame allocator never has, plus what it has handed out,
+/// plus what it has not. A reader that finds them disagreeing is reading a dump
+/// this build did not write.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct Memory {
+    /// Bytes of physical memory reserved for the hypervisor.
+    pub reserved_bytes: u64,
+    /// Of them, the bytes of metadata at the front of the chunk.
+    pub metadata_bytes: u64,
+    /// Of them, the bytes of frames the allocator has handed out.
+    pub allocated_bytes: u64,
+    /// Of them, the bytes of frames it has not.
+    pub free_bytes: u64,
+}
+
+impl Wire for Memory {}
+
 /// One exit code above the dense range, and how often it was reported.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
@@ -180,6 +216,8 @@ bitflags! {
         /// The guest may run guests of its own, and their exit counts on the
         /// calling processor were read.
         const NESTED = 1 << 3;
+        /// The memory reserved for the hypervisor was read.
+        const MEMORY = 1 << 4;
     }
 
     /// What is true of the clock.
@@ -249,6 +287,7 @@ const _: () = assert!(
         && size_of::<Exits>() == 16
         && size_of::<Hypercalls>() == STATUSES * 8
         && size_of::<NestedExits>() == 32
+        && size_of::<Memory>() == 32
         && size_of::<SparseCount>() == 16,
     "a section of the machine dump has changed size, so its fields no longer pack without padding",
 );
@@ -261,6 +300,7 @@ const _: () = assert!(
             + size_of::<Exits>()
             + size_of::<Hypercalls>()
             + size_of::<NestedExits>()
+            + size_of::<Memory>()
             + MACHINE_CODES * size_of::<u64>()
             + SPARSE_CODES * size_of::<SparseCount>()
         && align_of::<MachineDump>() as u64 == crate::ALIGNMENT,
@@ -278,7 +318,9 @@ mod tests {
     //! A header a reader can tell from its own zeroes, a name for every clock,
     //! and bytes that are the sections they claim to be.
 
-    use super::{ClockSource, MachineDump, MachinePresent, SPARSE_CODES, SparseCount, Time};
+    use super::{
+        ClockSource, MachineDump, MachinePresent, Memory, SPARSE_CODES, SparseCount, Time,
+    };
     use crate::{Dump, DumpHeader, Mismatch, Wire};
 
     #[test]
@@ -300,6 +342,7 @@ mod tests {
     #[test]
     fn a_section_travels_as_exactly_its_own_bytes() {
         assert_eq!(Time::default().wire().len(), size_of::<Time>());
+        assert_eq!(Memory::default().wire().len(), size_of::<Memory>());
         assert_eq!(
             [SparseCount::default(); SPARSE_CODES].wire().len(),
             SPARSE_CODES * size_of::<SparseCount>()

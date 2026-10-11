@@ -182,6 +182,22 @@ impl Frames {
         self.buddy.capacity() - as_usize(chunk::METADATA_FRAMES)
     }
 
+    /// Bytes of the chunk's frames that callers hold.
+    ///
+    /// In bytes rather than in frames because what a reader compares it against
+    /// — the metadata this allocator never has, and the chunk itself — are
+    /// sizes, and [`chunk`] gives both in bytes.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        (as_u64(self.capacity()) - as_u64(self.free())) * FRAME_SIZE
+    }
+
+    /// Bytes of them that are free.
+    #[must_use]
+    pub fn free_bytes(&self) -> u64 {
+        as_u64(self.free()) * FRAME_SIZE
+    }
+
     /// The chunk's state region, proved reachable in full.
     fn state(chunk_base: PhysAddr, window: DirectMap) -> Result<NonNull<u8>, PagingError> {
         if !chunk_base.as_u64().is_multiple_of(chunk::CHUNK_ALIGN) {

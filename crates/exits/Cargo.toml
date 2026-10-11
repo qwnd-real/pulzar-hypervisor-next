@@ -32,6 +32,9 @@ nested = { workspace = true }
 nvme = { workspace = true }
 ethernet = { workspace = true }
 npt = { workspace = true }
+# The chunk's frame allocator, which is what the memory reserved for the
+# hypervisor is accounted in.
+paging = { workspace = true }
 partition = { workspace = true }
 portal = { workspace = true }
 # How a register the machine may not have is reached: an access outside the

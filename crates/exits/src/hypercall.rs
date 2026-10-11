@@ -51,16 +51,17 @@ use descriptors::Vector;
 use hypercall::{
     ABSENT, ApicDump, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command, DebtKind, Decoded, Dump,
     DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header, Hypercalls, LOGICAL_ENTRIES,
-    LVT_ENTRIES, MACHINE_CODES, MachineDump, MachinePresent, Mode, NESTED_CODES, NestedBlock,
-    NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent, NestedSlot,
-    PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SPARSE_CODES,
-    STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags, TimerMode,
-    UNKNOWN, VtpmDump, VtpmPresent, Wire,
+    LVT_ENTRIES, MACHINE_CODES, MachineDump, MachinePresent, Memory, Mode, NESTED_CODES,
+    NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent,
+    NestedSlot, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES,
+    SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags,
+    TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
 use nested::{Nested, census::INTERCEPTED_CODES};
 use npt::nested::NptFormat;
+use paging::chunk;
 use partition::{Addressing, AsidBlock, Partition};
 use svm::ControlArea;
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
@@ -796,6 +797,10 @@ fn machine_dump(
         dump.time = time;
         present |= MachinePresent::TIME;
     }
+    if let Some(memory) = memory() {
+        dump.memory = memory;
+        present |= MachinePresent::MEMORY;
+    }
     let codes = sources.census.lifetime_codes();
     dump.codes = *codes.dense();
     for (slot, &(code, count)) in dump.sparse.iter_mut().zip(codes.sparse()) {
@@ -860,6 +865,11 @@ fn machine_dump(
                     MachinePresent::NESTED,
                     offset_of!(MachineDump, nested),
                     dump.nested.wire(),
+                ),
+                (
+                    MachinePresent::MEMORY,
+                    offset_of!(MachineDump, memory),
+                    dump.memory.wire(),
                 ),
             ] {
                 if present.contains(flag) {
@@ -926,6 +936,26 @@ fn vtpm_dump(
             buffer.section(offset_of!(VtpmDump, header), header.wire())
         },
     )
+}
+
+/// How much of the physical memory reserved for the hypervisor is in use, or
+/// `None` before that memory is the machine's rather than one function's.
+///
+/// The lock the address space lives behind is taken and released here, before
+/// the guest's own memory is reached at all — as every number this dump carries
+/// is read — because the walk of the caller's buffer takes it too and would
+/// wait for itself.
+fn memory() -> Option<Memory> {
+    paging::with(|space| {
+        let frames = space.frames();
+        Memory {
+            reserved_bytes: chunk::CHUNK_SIZE,
+            metadata_bytes: chunk::METADATA_SIZE,
+            allocated_bytes: frames.allocated_bytes(),
+            free_bytes: frames.free_bytes(),
+        }
+    })
+    .ok()
 }
 
 /// How long the hypervisor has been running and by what clock, or `None`

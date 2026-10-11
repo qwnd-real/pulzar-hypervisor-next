@@ -480,6 +480,7 @@ dependencies = [
  "nested",
  "npt",
  "nvme",
+ "paging",
  "partition",
  "portal",
  "probe",

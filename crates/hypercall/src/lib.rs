@@ -66,8 +66,8 @@ pub use crate::{
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{Answer, apic_dump, issue, machine_dump, nested_dump, vtpm_dump},
     machine::{
-        ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, NestedExits,
-        SPARSE_CODES, SparseCount, Time, TimeFlags,
+        ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
+        NestedExits, SPARSE_CODES, SparseCount, Time, TimeFlags,
     },
     nested::{
         GuestFlags, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest,
@@ -94,7 +94,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 5;
+pub const VERSION: u16 = 6;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;

@@ -27,9 +27,9 @@ mod vtpm;
 use std::process::ExitCode;
 
 use hypercall::{
-    Answer, ClockSource, Dump, DumpHeader, GuestFlags, MachineDump, MachinePresent, Mismatch,
-    NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest, NestedPresent, NestedSlot,
-    SlotFlags, Status, TimeFlags, UNKNOWN, VtpmDump,
+    Answer, ClockSource, Dump, DumpHeader, GuestFlags, MachineDump, MachinePresent, Memory,
+    Mismatch, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest, NestedPresent,
+    NestedSlot, SlotFlags, Status, TimeFlags, UNKNOWN, VtpmDump,
 };
 
 /// Asks for every dump, and prints them or says why there is none.
@@ -172,6 +172,37 @@ fn report_machine(dump: &MachineDump) {
             row("unanswered", &dump.nested.unanswered.to_string());
         },
     );
+    section(
+        present.contains(MachinePresent::MEMORY),
+        "the memory reserved for the hypervisor",
+        || {
+            memory(&dump.memory);
+        },
+    );
+}
+
+/// How much of the memory reserved for the hypervisor is in use.
+///
+/// The whole chunk is the hypervisor's, so what it is using is both what the
+/// frame allocator has handed out and the metadata at the front of the chunk,
+/// which the allocator never has. The two are printed apart because only the
+/// first says anything about what the running guest has cost: the metadata is
+/// the same number on every machine running an image of this build.
+fn memory(section: &Memory) {
+    let used = section.metadata_bytes + section.allocated_bytes;
+    row(
+        "used",
+        &format!(
+            "{} of {} ({})",
+            size(used),
+            size(section.reserved_bytes),
+            share(used, section.reserved_bytes)
+        ),
+    );
+    row("reserved", &bytes(section.reserved_bytes));
+    row("held by metadata", &bytes(section.metadata_bytes));
+    row("handed out", &bytes(section.allocated_bytes));
+    row("free", &bytes(section.free_bytes));
 }
 
 /// What a dump is of.
@@ -633,6 +664,44 @@ fn civil(nanos: u64) -> String {
     )
 }
 
+/// A number of bytes as a person reads one: the largest binary unit that does
+/// not make it a fraction of one, or the count itself below a kilobyte.
+fn size(count: u64) -> String {
+    for (unit, name) in [
+        (1_u64 << 40, "TiB"),
+        (1_u64 << 30, "GiB"),
+        (1_u64 << 20, "MiB"),
+        (1_u64 << 10, "KiB"),
+    ] {
+        if count >= unit {
+            let hundredths = u128::from(count) * 100 / u128::from(unit);
+            return format!("{}.{:02} {name}", hundredths / 100, hundredths % 100);
+        }
+    }
+    format!("{count} bytes")
+}
+
+/// A number of bytes with the exact count behind it, which is what a reader
+/// comparing it against another one has to be given: a size that rounds to the
+/// same figure as the total is not the same number of bytes as the total.
+fn bytes(count: u64) -> String {
+    let size = size(count);
+    if count < (1 << 10) {
+        size
+    } else {
+        format!("{size} ({count} bytes)")
+    }
+}
+
+/// How much of `whole` a part of it is, to a hundredth of a percent.
+fn share(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return "0.00%".to_owned();
+    }
+    let hundredths = u128::from(part) * 10_000 / u128::from(whole);
+    format!("{}.{:02}%", hundredths / 100, hundredths % 100)
+}
+
 /// How wide the name column is, which every line of the report lines up on.
 const COLUMN: usize = 32;
 
@@ -660,11 +729,14 @@ mod tests {
     //! section is present and for dumps with none.
 
     use hypercall::{
-        DumpHeader, MachineDump, MachinePresent, NestedDump, NestedFormat, NestedPresent,
+        DumpHeader, MachineDump, MachinePresent, Memory, NestedDump, NestedFormat, NestedPresent,
         SPARSE_CODES, SlotFlags, SparseCount, TimeFlags, UNKNOWN,
     };
 
-    use super::{bits, civil, code_name, format_name, report_machine, report_nested, uptime};
+    use super::{
+        bits, bytes, civil, code_name, format_name, report_machine, report_nested, share, size,
+        uptime,
+    };
 
     #[test]
     fn a_word_becomes_one_row_of_the_table() {
@@ -693,6 +765,33 @@ mod tests {
         assert_eq!(civil(1_700_000_000 * 1_000_000_000), "2023-11-14T22:13:20Z");
         assert_eq!(civil(951_782_400 * 1_000_000_000), "2000-02-29T00:00:00Z");
         assert!(uptime(90_061_500_000_000).starts_with("1d 01:01:01.500"));
+    }
+
+    #[test]
+    fn a_byte_count_reads_in_the_unit_that_fits_it() {
+        assert_eq!(size(0), "0 bytes");
+        assert_eq!(size(1023), "1023 bytes");
+        assert_eq!(size(1 << 10), "1.00 KiB");
+        assert_eq!(size(64 << 20), "64.00 MiB");
+        assert_eq!(size(128 << 20), "128.00 MiB");
+        assert_eq!(size(1 << 30), "1.00 GiB");
+        // With the exact count behind it where the size is not the count, which
+        // is every count a report carries: a size that rounds to the same figure
+        // as the total is not the same number of bytes as the total.
+        assert_eq!(bytes(0), "0 bytes");
+        assert_eq!(bytes(1023), "1023 bytes");
+        assert_eq!(bytes(1 << 10), "1.00 KiB (1024 bytes)");
+        assert_eq!(bytes(64 << 20), "64.00 MiB (67108864 bytes)");
+        assert_eq!(bytes((64 << 20) + 1), "64.00 MiB (67108865 bytes)");
+    }
+
+    #[test]
+    fn a_share_is_a_percentage_of_the_whole() {
+        assert_eq!(share(0, 0), "0.00%");
+        assert_eq!(share(0, 64), "0.00%");
+        assert_eq!(share(64, 64), "100.00%");
+        assert!(share(1, 3).starts_with("33.33"));
+        assert_eq!(share(3 << 20, 64 << 20), "4.68%");
     }
 
     #[test]
@@ -742,6 +841,12 @@ mod tests {
         // than read past the end.
         dump.exits.sparse_entries = u64::MAX;
         dump.hypercalls.answered = [u64::MAX; hypercall::STATUSES];
+        dump.memory = Memory {
+            reserved_bytes: 64 << 20,
+            metadata_bytes: 1 << 20,
+            allocated_bytes: 3 << 20,
+            free_bytes: 60 << 20,
+        };
         report_machine(&dump);
     }
 
