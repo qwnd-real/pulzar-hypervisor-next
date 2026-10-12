@@ -418,6 +418,17 @@ impl Class {
     /// The subclass of a bridge onto a `CardBus` socket.
     pub const CARDBUS: u8 = 0x07;
 
+    /// The base class of serial bus controllers, USB host controllers among
+    /// them.
+    pub const SERIAL_BUS: u8 = 0x0C;
+
+    /// The subclass of a USB host controller.
+    pub const USB: u8 = 0x03;
+
+    /// The programming interface of an xHCI host controller, whose BAR0 holds
+    /// the capability, operational, runtime and doorbell registers.
+    pub const XHCI: u8 = 0x30;
+
     /// What kind of device this is.
     #[must_use]
     pub const fn base(self) -> u8 {
@@ -461,6 +472,13 @@ impl Class {
     #[must_use]
     pub const fn is_ethernet(self) -> bool {
         self.base == Self::NETWORK && self.sub == Self::ETHERNET
+    }
+
+    /// Whether this function is an xHCI host controller, the kind that carries
+    /// a machine's USB devices on one register interface.
+    #[must_use]
+    pub const fn is_xhci(self) -> bool {
+        self.base == Self::SERIAL_BUS && self.sub == Self::USB && self.interface == Self::XHCI
     }
 
     /// What the base class is called.
@@ -897,5 +915,21 @@ mod tests {
         assert!(!class(Class::NETWORK, 0x80, 0x00).is_ethernet());
         assert!(!class(Class::BRIDGE, Class::HOST, 0x00).is_ethernet());
         assert!(class(Class::NETWORK, Class::ETHERNET, 0x11).is_ethernet());
+    }
+
+    #[test]
+    fn an_xhci_controller_is_recognised() {
+        assert!(class(Class::SERIAL_BUS, Class::USB, Class::XHCI).is_xhci());
+    }
+
+    #[test]
+    fn no_other_usb_controller_is() {
+        // The programming interface is what tells the host controller
+        // interfaces apart: OHCI is 0x10, UHCI 0x00, EHCI 0x20, and 0xFE a
+        // device rather than a host.
+        assert!(!class(Class::SERIAL_BUS, Class::USB, 0x20).is_xhci());
+        assert!(!class(Class::SERIAL_BUS, Class::USB, 0xFE).is_xhci());
+        assert!(!class(Class::SERIAL_BUS, 0x00, Class::XHCI).is_xhci());
+        assert!(!class(Class::MASS_STORAGE, Class::USB, Class::XHCI).is_xhci());
     }
 }
