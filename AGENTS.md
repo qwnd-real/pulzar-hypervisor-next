@@ -127,6 +127,13 @@ Nothing in them is part of the project; never cite them from the repository.
 | `vtpm` | Running that guest, and the interface the OS drives it through |
 | `drivers/tpm` | The machine's own TPM, read once for the firmware's measurements |
 
+**USB** — the machine's xHCI host controllers, behind the `xhci` feature:
+
+| Crate | Role |
+|---|---|
+| `usb` | What a USB device says and sends: descriptors, requests, HID reports |
+| `xhci` | The host controllers, taken over so input can be injected into what the guest sees |
+
 **Host and guest tools:**
 
 | Crate | Role |
@@ -166,11 +173,15 @@ cargo build -p hv-loader -p hv-core \
     --features hv-core/nested,hv-loader/nested          # the nested-capable images
 cargo build -p hv-loader -p hv-core \
     --features hv-core/vtpm                             # the image with the virtual TPM
+cargo build -p hv-loader -p hv-core \
+    --features hv-core/xhci                             # the image with the xHCI takeover
 cargo clippy --all-targets                              # whole workspace, zero warnings
 cargo clippy -p hv-loader -p hv-core \
     --features hv-core/nested,hv-loader/nested          # the nested images, zero warnings
 cargo clippy -p hv-loader -p hv-core \
     --features hv-core/vtpm                             # the virtual TPM image, zero warnings
+cargo clippy -p hv-loader -p hv-core \
+    --features hv-core/xhci                             # the xHCI image, zero warnings
 cargo fmt --all -- --check                              # must report no diff
 cargo test --release -p <crate>                         # host unit tests
 cargo xtask --help                                      # build | disk | run
@@ -186,11 +197,12 @@ cargo xtask --help                                      # build | disk | run
 | `quiet` | Compiles every log record out (for real hardware; `xtask --silent`). |
 | `efifb` | Adds the UEFI frame-buffer log backend. |
 
-`hv-core` alone takes a fourth:
+`hv-core` alone takes two more:
 
 | Feature | Effect |
 |---|---|
 | `vtpm` | Gives the guest a TPM 2.0 of pulzar's own in place of the machine's. Building it compiles C and assembly (see the NASM quirk below). |
+| `xhci` | Takes over the machine's xHCI host controllers so input can be injected into what the guest sees of its USB devices. |
 
 ### Host quirks (Windows)
 
@@ -352,10 +364,10 @@ it within these rules, report the failure with its output.
 
 A change is finished only when all of these hold:
 
-1. Both images build — with and without `nested`, and with and without
-   `vtpm` — with **zero** warnings.
-2. `cargo clippy --all-targets`, and clippy on the `nested` and `vtpm` images,
-   report **zero** warnings.
+1. Both images build — with and without `nested`, with and without `vtpm`,
+   and with and without `xhci` — with **zero** warnings.
+2. `cargo clippy --all-targets`, and clippy on the `nested`, `vtpm` and `xhci`
+   images, report **zero** warnings.
 3. `cargo fmt --all -- --check` reports no diff.
 4. Host tests of every touched crate pass (`cargo test --release -p <crate>`).
 5. No `unsafe` block lacks a `SAFETY:` comment and no public item or module
