@@ -1,52 +1,11 @@
 //! Replacing the strings and byte fields that identify a device with ones
 //! that identify it just as uniquely and nothing else about it.
-//!
-//! A serial number is a fingerprint: it names one physical device, and it
-//! travels in the identify responses a guest reads off its storage. What
-//! replaces it has to keep the properties a driver may be matching on — same
-//! length, same shape — and the property a machine's owner needs, stability
-//! across boots, while breaking the one it must not keep: the link to the
-//! hardware's real identity.
-//!
-//! # The classes
-//!
-//! A character never leaves its class. A digit is replaced by a digit, and a
-//! zero is never replaced at all — a zero is half of every serial number and
-//! would flatten the transform's variety if it moved. A hexadecimal letter is
-//! replaced by a hexadecimal letter in the same case, so a field whose format
-//! is hex-cased stays hex-cased; a letter outside the hexadecimal alphabet is
-//! replaced by one of those, so a serial that is plain text stays plain text;
-//! and anything that is not a letter or a digit — the dashes, the spaces a
-//! field is padded with — is left exactly where it was. The one exception is
-//! the binary transform, where a field of all zeroes is a field saying "no
-//! identifier here" and is returned untouched: giving an absent identifier a
-//! value would be a lie a guest could trip over.
-//!
-//! # Determinism
-//!
-//! The replacement is chosen by a stream of decisions keyed by the seed and
-//! varied by the whole input, so the same field under the same seed becomes
-//! the same replacement every time it is asked for — on every boot, on every
-//! processor — while two fields that differ anywhere are replaced by
-//! unrelated values. The same character at different positions is generally
-//! replaced by different characters, because the stream has moved on.
-//!
-//! # Not cryptography
-//!
-//! The mixing underneath is one round of a well-studied finalizer, chosen
-//! because it is short, side-effect free, and thoroughly scrambles its input.
-//! It is not a cryptographic primitive and this crate does not pretend it is
-//! one: someone holding the seed and the algorithm recovers nothing, because
-//! the transform needs no secret to invert by eye — its purpose is
-//! unlinkability from the original, which a good scramble delivers, not
-//! secrecy of the original, which nothing here provides.
-
 #![no_std]
 
 /// The key every replacement is chosen by.
 ///
 /// Two machines given the same seed present the same relationship between
-/// their devices' real and spoofed identities; two machines given different
+/// their devices' real and changed identities; two machines given different
 /// seeds present no relationship at all. What the seed should be is the
 /// machine owner's decision, recorded where machine-wide decisions live.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
