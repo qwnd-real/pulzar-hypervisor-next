@@ -59,3 +59,10 @@ pub const NESTED: bool = cfg!(feature = "nested");
 /// Off unless the image is built with the `vtpm` feature. Off, the machine's
 /// TPM, if it has one, stays exactly as the firmware left it.
 pub const VTPM: bool = cfg!(feature = "vtpm");
+
+/// Whether the machine's xHCI host controllers are taken over, so that input
+/// can be injected into what the guest sees of its USB devices.
+///
+/// Off unless the image is built with the `xhci` feature. Off, the controllers
+/// stay exactly as the firmware left them.
+pub const XHCI: bool = cfg!(feature = "xhci");
