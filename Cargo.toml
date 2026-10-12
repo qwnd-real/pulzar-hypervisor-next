@@ -197,6 +197,23 @@ cc = { version = "1.4", features = ["parallel"] }
 # format the image is in.
 object = { version = "0.40", default-features = false, features = ["read_core", "pe"] }
 
+# Byte-exact structures for what is a layout of bytes rather than of bits: a
+# USB descriptor, a setup packet, a table of addresses a controller reads.
+# Deriving the traits refuses a type with padding or a field that is not a whole
+# number of bytes, and the little-endian integer types carry the byte order the
+# specifications fix, so a wrong layout fails to compile instead of
+# misreading a device.
+zerocopy = { version = "0.8.62", default-features = false, features = ["derive"] }
+
+# Typed volatile access to a register block, declared as a struct whose fields
+# are the registers, so that an offset is written once as a field rather than
+# at each read and write.
+volatile = { version = "0.6.1", features = ["derive"] }
+
+# Fixed-capacity vectors and queues, for the structures consulted while the
+# guest is stopped, where an allocation would be a lock and a latency.
+heapless = "0.9.3"
+
 # Host-side dependencies, used only by the `xtask` runner.
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }
@@ -208,6 +225,11 @@ ureq = "3.3"
 # Native tests map foreign RAM without introducing Rust allocations, matching
 # guest memory's raw-access boundary. No Windows API reaches firmware builds.
 windows-sys = { version = "0.61.2", features = ["Win32_System_Memory"] }
+
+# Property tests with shrinking, for the host tests of the layers that decode
+# bytes a guest or a device wrote: they must neither panic on any input nor
+# disagree with a plain reference.
+proptest = "1.12.0"
 
 # Zero-warnings policy: every rustc warning and all of
 # clippy::pedantic are hard errors. Exceptions only as narrowly scoped
