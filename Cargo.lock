@@ -1487,6 +1487,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "usb"
+version = "0.1.0"
+
+[[package]]
 name = "utf8-zero"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1691,6 +1695,10 @@ dependencies = [
  "libc",
  "rustix",
 ]
+
+[[package]]
+name = "xhci"
+version = "0.1.0"
 
 [[package]]
 name = "xtask"

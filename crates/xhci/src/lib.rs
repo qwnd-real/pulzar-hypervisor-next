@@ -1,0 +1,19 @@
+//! The machine's xHCI host controllers, taken over from the guest.
+//!
+//! Once the guest has exited boot services, each controller is stopped, handed
+//! to rings the hypervisor owns, and restarted, with the guest's own rings kept
+//! as a shadow it can be shown. That is what lets the hypervisor put transfers
+//! of its own among the guest's, and keep them out of sight, while the guest
+//! believes it is driving the controller directly.
+//!
+//! # Invariants
+//!
+//! - Every address a controller is given to read or write is one the hypervisor
+//!   has checked to be guest memory it may let a device reach, or memory of its
+//!   own. A controller never reaches the hypervisor through a guest's address.
+//! - What the guest observes of a controller is what the specification allows
+//!   of one: a transfer or event the hypervisor added is never visible to it.
+
+#![no_std]
+
+extern crate alloc;

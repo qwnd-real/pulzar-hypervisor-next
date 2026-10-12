@@ -1,0 +1,9 @@
+[package]
+name = "usb"
+description = "What a USB device says about itself and what it sends: descriptors, requests and HID reports"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

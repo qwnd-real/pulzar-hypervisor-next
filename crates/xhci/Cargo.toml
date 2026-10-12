@@ -1,0 +1,9 @@
+[package]
+name = "xhci"
+description = "The machine's xHCI host controllers, shadowed so that input can be injected into what the guest sees"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
