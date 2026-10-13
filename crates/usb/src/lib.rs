@@ -17,6 +17,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+mod descriptor;
+mod request;
 mod setup;
 
-pub use crate::setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket};
+pub use crate::{
+    descriptor::DescriptorType,
+    request::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request},
+    setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket},
+};
