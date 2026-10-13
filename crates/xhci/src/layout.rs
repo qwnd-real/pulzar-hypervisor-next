@@ -8,8 +8,16 @@
 //! (xHCI §5.1.1, §6).
 
 mod aligned;
+mod codes;
+mod enums;
 
-pub use self::aligned::{
-    Aligned, CompletionParameter, EndpointId, InterrupterTarget, Ptr16, Ptr64, PtrPage,
-    ResidualLength, TdSize, TransferLength,
+pub use self::{
+    aligned::{
+        Aligned, CompletionParameter, EndpointId, InterrupterTarget, Ptr16, Ptr64, PtrPage,
+        ResidualLength, TdSize, TransferLength,
+    },
+    codes::{CompletionCodeRaw, EndpointStateRaw, PortSpeedId, SlotStateRaw, TrbTypeCode},
+    enums::{
+        CompletionCode, DefaultSpeed, EndpointState, EndpointType, SlotState, TransferType, TrbType,
+    },
 };

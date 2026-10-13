@@ -121,6 +121,8 @@ macro_rules! width_exact {
     };
 }
 
+pub(super) use width_exact;
+
 width_exact! {
     /// TRB Transfer Length of a transfer TRB: bytes to send, or the size of
     /// the buffer to receive into (xHCI Table 6-21). Valid values are 0 to

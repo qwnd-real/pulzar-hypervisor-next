@@ -2018,6 +2018,7 @@ dependencies = [
 name = "xhci"
 version = "0.1.0"
 dependencies = [
+ "bitfield-struct",
  "proptest",
 ]
 
