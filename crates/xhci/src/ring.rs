@@ -21,6 +21,7 @@ mod expect;
 #[cfg(test)]
 mod model;
 mod private;
+mod walk;
 
 use thiserror::Error;
 
@@ -33,6 +34,7 @@ pub use self::{
     event::{EventError, GuestEventRing, Pushed, Room, SHADOW_SEGMENTS, ShadowEventRing},
     expect::{EXPECTED, Expect, Expected},
     private::{Delivery, PRIVATE_TDS, PrivateError, PrivateRing},
+    walk::{WALK_SEGMENTS, WALK_TRBS, WalkError, predecessor, starts_td},
 };
 use crate::{DmaError, DmaSpace, Iova, arena::HostDma};
 

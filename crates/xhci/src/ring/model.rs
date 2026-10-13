@@ -240,6 +240,31 @@ impl<'m> Producer<'m> {
         self.pending.front().map(|&(at, _)| at)
     }
 
+    /// How many segments the ring has.
+    pub(super) fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+
+    /// Every TRB published that the consumer has not retired, oldest first.
+    pub(super) fn published(&self) -> impl Iterator<Item = (Iova, Trb)> {
+        self.pending.iter().copied()
+    }
+
+    /// Every TRB of the ring that is not a Link TRB, and the TRB before it
+    /// in ring order: the Link TRB of the segment before for a segment's
+    /// first, else the one just before it.
+    pub(super) fn predecessors(&self) -> Vec<(Iova, Iova)> {
+        let mut pairs = Vec::new();
+        for (index, segment) in self.segments.iter().enumerate() {
+            let before = &self.segments[(index + self.segments.len() - 1) % self.segments.len()];
+            pairs.push((segment.at(0), before.at(before.link())));
+            for slot in 1..segment.link() {
+                pairs.push((segment.at(slot), segment.at(slot - 1)));
+            }
+        }
+        pairs
+    }
+
     /// Where the consumer resumes, and with which cycle state: at the oldest
     /// TRB not retired, or where the next TRB is written.
     pub(super) fn resume(&self) -> (Iova, bool) {
