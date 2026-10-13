@@ -1846,6 +1846,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "442887c63f2c839b346c192d047a7c87e73d0689c9157b00b53dcc27dd5ea793"
 
 [[package]]
+name = "volatile"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af8ca9a5d4debca0633e697c88269395493cebf2e10db21ca2dbde37c1356452"
+dependencies = [
+ "volatile-macro",
+]
+
+[[package]]
+name = "volatile-macro"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c67ce935f3b4329e473ecaff7bab444fcdc3d1d19f8bae61fabfa90b84f93e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "vtpm"
 version = "0.1.0"
 dependencies = [
@@ -2001,7 +2021,7 @@ dependencies = [
  "bitflags",
  "const_fn",
  "rustversion",
- "volatile",
+ "volatile 0.4.6",
 ]
 
 [[package]]
@@ -2019,8 +2039,13 @@ name = "xhci"
 version = "0.1.0"
 dependencies = [
  "bitfield-struct",
+ "log",
+ "paging",
  "proptest",
+ "thiserror",
  "usb",
+ "volatile 0.6.1",
+ "x86_64",
  "zerocopy",
 ]
 
