@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod descriptor;
+mod evidence;
 #[cfg(test)]
 mod fixtures;
 mod request;
@@ -30,6 +31,10 @@ pub use crate::{
         EndpointAttributes, EndpointDescriptor, HID_CLASS, Hid, HidDescriptor, Interface,
         InterfaceDescriptor, Interfaces, Interval, KnownDescriptor, MaxPacketSize, Speed,
         StringDescriptor, StringError, TransferType, WalkError, WalkOutcome,
+    },
+    evidence::{
+        CONFIGURATION_BYTES, CONFIGURATIONS, DeviceEvidence, EvidenceError, FEATURE_BYTES,
+        FEATURE_REPORTS, IDLE_RATES,
     },
     request::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request},
     setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket},

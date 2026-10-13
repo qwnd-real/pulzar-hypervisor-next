@@ -428,28 +428,8 @@ mod protocol {
 
 #[cfg(test)]
 mod tests {
-    use zerocopy::FromBytes;
-
     use super::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request};
-    use crate::SetupPacket;
-
-    /// The setup packet with these fields, in Table 9-2 order.
-    fn setup(request_type: u8, request: u8, value: u16, index: u16, length: u16) -> SetupPacket {
-        let [value_low, value_high] = value.to_le_bytes();
-        let [index_low, index_high] = index.to_le_bytes();
-        let [length_low, length_high] = length.to_le_bytes();
-        let bytes = [
-            request_type,
-            request,
-            value_low,
-            value_high,
-            index_low,
-            index_high,
-            length_low,
-            length_high,
-        ];
-        SetupPacket::read_from_bytes(&bytes).expect("a setup packet is eight bytes")
-    }
+    use crate::fixtures::setup;
 
     fn classify(request_type: u8, request: u8, value: u16, index: u16, length: u16) -> Request {
         Request::classify(setup(request_type, request, value, index, length))

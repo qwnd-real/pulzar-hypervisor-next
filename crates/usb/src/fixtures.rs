@@ -1,4 +1,33 @@
-//! Descriptors from the specifications, shared by the tests.
+//! Descriptors from the specifications, and setup packets, shared by the
+//! tests.
+
+use zerocopy::FromBytes;
+
+use crate::SetupPacket;
+
+/// The setup packet with these fields, in USB 2.0 Table 9-2 order.
+pub(crate) fn setup(
+    request_type: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
+) -> SetupPacket {
+    let [value_low, value_high] = value.to_le_bytes();
+    let [index_low, index_high] = index.to_le_bytes();
+    let [length_low, length_high] = length.to_le_bytes();
+    let bytes = [
+        request_type,
+        request,
+        value_low,
+        value_high,
+        index_low,
+        index_high,
+        length_low,
+        length_high,
+    ];
+    SetupPacket::read_from_bytes(&bytes).expect("a setup packet is eight bytes")
+}
 
 /// The device descriptor of HID 1.11 Appendix E.1.
 pub(crate) const APPENDIX_E_DEVICE: [u8; 18] = [
