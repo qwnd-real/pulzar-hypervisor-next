@@ -14,6 +14,7 @@ pub mod bits;
 mod corpus;
 mod item;
 mod model;
+mod mouse;
 mod parser;
 mod usage;
 
@@ -23,6 +24,10 @@ pub use self::{
         COLLECTIONS, Collection, CollectionKind, DESCRIPTOR_BYTES, Extent, FIELDS, Field,
         MainFlags, NESTING, REPORT_BYTES, REPORTS, Report, ReportDescriptor, USAGE_RANGES,
         UsageRange, Warnings,
+    },
+    mouse::{
+        ARRAY_RANGES, BUTTON_ARRAYS, BUTTON_CONTROLS, Control, FieldPlan, MouseSpec, Movement,
+        Multiplier, PlanError, RESOLUTIONS, REST_FIELDS, ResolutionPlan, SYNTHESIZED_BYTES,
     },
     parser::{ITEM_USAGES, ParseError, STACK_DEPTH},
     usage::{Usage, UsagePage},
