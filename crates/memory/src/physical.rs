@@ -169,7 +169,7 @@ impl<'a> Physical<'a> {
     /// [`MemoryError::Npt`] if the nested tables could not be walked or
     /// described, or [`MemoryError::Paging`] if the hypervisor's own could
     /// not be asked.
-    pub(crate) fn own(&self, page: PhysAddr) -> Result<Option<bool>, MemoryError> {
+    pub fn own(&self, page: PhysAddr) -> Result<Option<bool>, MemoryError> {
         let there = match self.translate(page) {
             Err(MemoryError::Undescribed { .. }) => match self.npt.fault(page, read())? {
                 Outcome::Filled => self.translate(page),
