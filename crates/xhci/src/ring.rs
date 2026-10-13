@@ -17,6 +17,7 @@
 mod command;
 mod cursor;
 mod event;
+mod expect;
 #[cfg(test)]
 mod model;
 mod private;
@@ -30,6 +31,7 @@ pub use self::{
     },
     cursor::Cursor,
     event::{EventError, GuestEventRing, Pushed, Room, SHADOW_SEGMENTS, ShadowEventRing},
+    expect::{EXPECTED, Expect, Expected},
     private::{Delivery, PRIVATE_TDS, PrivateError, PrivateRing},
 };
 use crate::{DmaError, DmaSpace, Iova, arena::HostDma};
