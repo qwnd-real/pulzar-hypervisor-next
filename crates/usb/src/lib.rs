@@ -21,6 +21,7 @@ mod descriptor;
 mod evidence;
 #[cfg(test)]
 mod fixtures;
+pub mod hid;
 mod request;
 mod setup;
 
