@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod arena;
 pub mod hc;
 mod iova;
 pub mod layout;

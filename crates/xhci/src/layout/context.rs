@@ -314,7 +314,7 @@ pub struct DeviceContext {
 
 impl DeviceContext {
     /// Entries in a Device Context.
-    const ENTRIES: u64 = 32;
+    pub(crate) const ENTRIES: u64 = 32;
 
     /// The Device Context at `base`, unless it would run past the end of the
     /// address space.

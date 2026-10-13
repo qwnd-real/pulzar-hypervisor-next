@@ -375,7 +375,7 @@ fn upper_half(at: Iova) -> Result<Iova, DmaError> {
 }
 
 #[cfg(test)]
-pub(crate) use self::testing::TestMemory;
+pub(crate) use self::testing::{TestMemory, assert_batches_are_whole};
 
 #[cfg(test)]
 mod testing {
@@ -384,10 +384,11 @@ mod testing {
 
     extern crate std;
 
-    use alloc::{boxed::Box, collections::BTreeMap};
+    use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
     use std::sync::Mutex;
 
     use super::{DmaError, DmaSpace, Iova};
+    use crate::layout::Trb;
 
     /// Bytes in a page of test memory.
     const PAGE: usize = 4096;
@@ -507,6 +508,48 @@ mod testing {
         }
     }
 
+    /// Checks, with a thread publishing batches of TRBs from `at` while this
+    /// one reads them, that no TRB is ever seen older than the first of its
+    /// batch.
+    pub(crate) fn assert_batches_are_whole(memory: &(impl DmaSpace + Sync), at: Iova) {
+        const TRBS: u64 = 8;
+        const ROUNDS: u32 = 20_000;
+        let ring = |index: u64| Iova::new(at.as_u64() + index * 16);
+        let round = |round: u32| -> Vec<(Iova, Trb)> {
+            (0..TRBS)
+                .map(|index| {
+                    let trb = Trb::new()
+                        .with_parameter(u64::from(round))
+                        .with_status(round)
+                        .with_cycle_bit(round % 2 == 1);
+                    (ring(index), trb)
+                })
+                .collect()
+        };
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for number in 1..=ROUNDS {
+                    memory.publish_batch(&round(number)).expect("publish");
+                }
+            });
+            loop {
+                let first = memory.read_trb(ring(0)).expect("read");
+                let seen = first.status();
+                // The upper half was read first, so the rest is no older.
+                assert!(first.parameter() >= u64::from(seen));
+                assert_eq!(first.cycle_bit(), seen % 2 == 1);
+                for index in 1..TRBS {
+                    let trb = memory.read_trb(ring(index)).expect("read");
+                    assert!(trb.status() >= seen, "TRB {index} is older than the first");
+                    assert!(trb.parameter() >= u64::from(seen));
+                }
+                if seen == ROUNDS {
+                    break;
+                }
+            }
+        });
+    }
+
     /// The first byte of every page a range touches.
     fn pages_of(at: Iova, bytes: u64) -> impl Iterator<Item = u64> {
         let page = PAGE as u64;
@@ -527,7 +570,7 @@ mod tests {
 
     use x86_64::PhysAddr;
 
-    use super::{DmaError, DmaSpace, Iova, TestMemory, guest_physical};
+    use super::{DmaError, DmaSpace, Iova, TestMemory, assert_batches_are_whole, guest_physical};
     use crate::layout::{Trb, TrbType};
 
     /// Test memory that records where and how much every write wrote, in
@@ -694,43 +737,7 @@ mod tests {
 
     #[test]
     fn a_reader_never_sees_part_of_a_published_batch() {
-        const TRBS: u64 = 8;
-        const ROUNDS: u32 = 20_000;
-        let memory = memory();
-        let ring = |index: u64| Iova::new(0x1_0000 + index * 16);
-        let round = |round: u32| -> Vec<(Iova, Trb)> {
-            (0..TRBS)
-                .map(|index| {
-                    let trb = Trb::new()
-                        .with_parameter(u64::from(round))
-                        .with_status(round)
-                        .with_cycle_bit(round % 2 == 1);
-                    (ring(index), trb)
-                })
-                .collect()
-        };
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                for number in 1..=ROUNDS {
-                    memory.publish_batch(&round(number)).expect("publish");
-                }
-            });
-            loop {
-                let first = memory.read_trb(ring(0)).expect("read");
-                let seen = first.status();
-                // The upper half was read first, so the rest is no older.
-                assert!(first.parameter() >= u64::from(seen));
-                assert_eq!(first.cycle_bit(), seen % 2 == 1);
-                for index in 1..TRBS {
-                    let trb = memory.read_trb(ring(index)).expect("read");
-                    assert!(trb.status() >= seen, "TRB {index} is older than the first");
-                    assert!(trb.parameter() >= u64::from(seen));
-                }
-                if seen == ROUNDS {
-                    break;
-                }
-            }
-        });
+        assert_batches_are_whole(&memory(), Iova::new(0x1_0000));
     }
 
     #[test]
