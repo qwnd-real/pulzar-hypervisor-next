@@ -683,6 +683,8 @@ mod tests {
         made: u64,
         /// The shadow segments added so far.
         added: u64,
+        /// The events the guest has read so far, in either world.
+        read: usize,
     }
 
     impl<'m> Worlds<'m> {
@@ -728,6 +730,7 @@ mod tests {
                 guest: layered_guest,
                 made: 0,
                 added: shadow_sizes.len() as u64,
+                read: 0,
             }
         }
 
@@ -753,6 +756,7 @@ mod tests {
                 }
                 Action::Consume(most) => {
                     let bare = self.bare_guest.consume(self.bare, most.into());
+                    self.read += bare.len();
                     let layered = self.guest.consume(self.layered, most.into());
                     assert_eq!(layered, bare, "the guest reads what it reads bare");
                     if !bare.is_empty() {
@@ -825,9 +829,9 @@ mod tests {
         /// Reads both rings until there is nothing left to read.
         fn catch_up(&mut self) {
             for _ in 0..1_000 {
-                let before = self.bare_guest.erdp();
+                let before = self.read;
                 self.act(&Action::Consume(u8::MAX));
-                if self.bare_guest.erdp() == before {
+                if self.read == before {
                     return;
                 }
             }
