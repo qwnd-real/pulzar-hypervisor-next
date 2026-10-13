@@ -19,6 +19,7 @@ mod cursor;
 mod event;
 #[cfg(test)]
 mod model;
+mod private;
 
 use thiserror::Error;
 
@@ -29,6 +30,7 @@ pub use self::{
     },
     cursor::Cursor,
     event::{EventError, GuestEventRing, Pushed, Room, SHADOW_SEGMENTS, ShadowEventRing},
+    private::{Delivery, PRIVATE_TDS, PrivateError, PrivateRing},
 };
 use crate::{DmaError, DmaSpace, Iova, arena::HostDma};
 

@@ -12,7 +12,8 @@ use crate::{
     iova::TestMemory,
     layout::{
         CommandCompletionEventTrb, CompletionCode, EventRingSegmentTableEntry,
-        HostControllerEventTrb, LinkTrb, NormalTrb, Ptr16, Ptr64, TransferEventTrb, Trb, TrbView,
+        HostControllerEventTrb, LinkTrb, NormalTrb, Ptr16, Ptr64, ResidualLength, TransferEventTrb,
+        Trb, TrbView,
     },
 };
 
@@ -1027,5 +1028,117 @@ impl EventConsumer {
             first_pass,
         });
         self.size = self.segments.len();
+    }
+}
+
+/// A controller running an interrupt IN endpoint's transfer ring, as xHCI
+/// §4.9.2, §4.10.1 and Table 4-2 describe it, for a device that sends what it
+/// is given.
+pub(super) struct InterruptEndpoint {
+    /// The endpoint's Dequeue Pointer.
+    dequeue: Iova,
+    /// Its Consumer Cycle State.
+    ccs: bool,
+    /// Whether it is halted.
+    halted: bool,
+}
+
+impl InterruptEndpoint {
+    /// A running endpoint whose TR Dequeue Pointer is `dequeue` and DCS
+    /// `ccs`.
+    pub(super) fn new(dequeue: Iova, ccs: bool) -> Self {
+        Self {
+            dequeue,
+            ccs,
+            halted: false,
+        }
+    }
+
+    /// The device sends `report`: if a TD is queued, the controller puts the
+    /// report in it and returns the Transfer Event the TD's IOC asks for;
+    /// otherwise the device is not asked and keeps it.
+    pub(super) fn send(
+        &mut self,
+        memory: &impl DmaSpace,
+        report: &[u8],
+    ) -> Option<TransferEventTrb> {
+        let (at, trb) = self.next_td(memory)?;
+        let length = trb.trb_transfer_length().get();
+        let sent = u32::try_from(report.len()).expect("a short report");
+        let buffer = Iova::new(trb.data_buffer_pointer());
+        let event = TransferEventTrb::typed().with_trb_pointer(at.as_u64());
+        if sent > length {
+            // More than the TD holds: Babble Detected, and the endpoint halts.
+            let fits = usize::try_from(length).expect("a short TD");
+            memory
+                .write(buffer, &report[..fits])
+                .expect("buffer memory");
+            self.halted = true;
+            return Some(event.with_completion_code(CompletionCode::BabbleDetectedError.into()));
+        }
+        memory.write(buffer, report).expect("buffer memory");
+        self.dequeue = Iova::new(at.as_u64() + 16);
+        let residual = ResidualLength::new(length - sent).expect("a residual");
+        let code = if sent == length {
+            CompletionCode::Success
+        } else {
+            CompletionCode::ShortPacket
+        };
+        Some(
+            event
+                .with_completion_code(code.into())
+                .with_trb_transfer_length(residual),
+        )
+    }
+
+    /// The device stalls: the next TD, if one is queued, ends with a Stall
+    /// Error, and the endpoint halts.
+    pub(super) fn stall(&mut self, memory: &impl DmaSpace) -> Option<TransferEventTrb> {
+        let (at, _) = self.next_td(memory)?;
+        self.halted = true;
+        Some(
+            TransferEventTrb::typed()
+                .with_trb_pointer(at.as_u64())
+                .with_completion_code(CompletionCode::StallError.into()),
+        )
+    }
+
+    /// Software stopped the endpoint between TDs: the Stopped Transfer Event
+    /// of xHCI Table 4-2, pointing at the Dequeue Pointer, unless the
+    /// endpoint is halted, which a Stop Endpoint Command leaves as it is.
+    pub(super) fn stop(&self) -> Option<TransferEventTrb> {
+        (!self.halted).then(|| {
+            TransferEventTrb::typed()
+                .with_trb_pointer(self.dequeue.as_u64())
+                .with_completion_code(CompletionCode::StoppedLengthInvalid.into())
+        })
+    }
+
+    /// Software reset the endpoint and set its TR Dequeue Pointer to
+    /// `dequeue` with DCS `ccs`.
+    pub(super) fn reset(&mut self, dequeue: Iova, ccs: bool) {
+        self.dequeue = dequeue;
+        self.ccs = ccs;
+        self.halted = false;
+    }
+
+    /// The next TD handed to the controller, and where it is, unless the
+    /// endpoint is halted or none is.
+    fn next_td(&mut self, memory: &impl DmaSpace) -> Option<(Iova, NormalTrb)> {
+        if self.halted {
+            return None;
+        }
+        loop {
+            let trb = memory.read_trb(self.dequeue).expect("ring memory");
+            if trb.cycle_bit() != self.ccs {
+                return None;
+            }
+            if let Some(link) = trb.view::<LinkTrb>() {
+                self.dequeue = link.ring_segment_pointer().iova();
+                self.ccs ^= link.toggle_cycle();
+                continue;
+            }
+            return Some((self.dequeue, trb.view::<NormalTrb>().expect("a Normal TRB")));
+        }
     }
 }
