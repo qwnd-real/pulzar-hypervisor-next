@@ -1,6 +1,7 @@
 //! HID: the reports a human interface device sends, and the report
 //! descriptor that says how they are laid out (HID 1.11).
 
+pub mod bits;
 #[cfg(test)]
 mod corpus;
 mod item;
