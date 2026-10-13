@@ -15,10 +15,17 @@
 use bitfield_struct::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
 
-pub use self::walker::{Descriptor, DescriptorWalker, KnownDescriptor, WalkError, WalkOutcome};
+pub use self::{
+    tree::{Completeness, ConfigError, ConfigTree, Hid, Interface, Interfaces},
+    walker::{Descriptor, DescriptorWalker, KnownDescriptor, WalkError, WalkOutcome},
+};
 use crate::setup::Direction;
 
+mod tree;
 mod walker;
+
+/// The class code of a HID interface, in `bInterfaceClass` (HID 1.11 §4.1).
+pub const HID_CLASS: u8 = 0x03;
 
 /// The type of a descriptor: its second byte, and the high byte of `wValue`
 /// in a request for it.
@@ -188,6 +195,78 @@ pub struct EndpointDescriptor {
 
 const _: () = assert!(size_of::<EndpointDescriptor>() == 7);
 
+impl EndpointDescriptor {
+    /// How often the endpoint is serviced when the device runs at `speed`.
+    ///
+    /// Full- and low-speed interrupt endpoints count `bInterval` in frames;
+    /// full-speed isochronous endpoints count `2^(bInterval - 1)` frames, and
+    /// high-speed periodic endpoints `2^(bInterval - 1)` microframes (USB 2.0
+    /// Table 9-13), which is also what they count at the USB 3 speeds (xHCI
+    /// Table 6-12). `None` for a bulk or control endpoint, whose `bInterval` is
+    /// not a period, for an isochronous endpoint at low speed, which has
+    /// none, and for a `bInterval` outside the range the specification
+    /// allows.
+    #[must_use]
+    pub fn interval(&self, speed: Speed) -> Option<Interval> {
+        let exponent = self.b_interval;
+        let micros = match (self.bm_attributes.transfer_type(), speed) {
+            (TransferType::Interrupt, Speed::Low | Speed::Full) if exponent != 0 => {
+                u32::from(exponent) * Interval::MICROS_PER_FRAME
+            }
+            (TransferType::Isochronous, Speed::Full) => {
+                Interval::periods(exponent)? * Interval::MICROS_PER_FRAME
+            }
+            (TransferType::Interrupt | TransferType::Isochronous, Speed::High | Speed::Super) => {
+                Interval::periods(exponent)? * Interval::MICROS_PER_MICROFRAME
+            }
+            _ => return None,
+        };
+        Some(Interval { micros })
+    }
+}
+
+/// The speed a device runs at, which decides what its endpoints' `bInterval`
+/// counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speed {
+    /// Low speed, 1.5 Mb/s.
+    Low,
+    /// Full speed, 12 Mb/s.
+    Full,
+    /// High speed, 480 Mb/s.
+    High,
+    /// Any of the USB 3 speeds, which count intervals alike.
+    Super,
+}
+
+/// How often a periodic endpoint is serviced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Interval {
+    micros: u32,
+}
+
+impl Interval {
+    /// Microseconds in a frame.
+    const MICROS_PER_FRAME: u32 = 1000;
+    /// Microseconds in a microframe.
+    const MICROS_PER_MICROFRAME: u32 = 125;
+    /// The largest exponent a `bInterval` may hold (USB 2.0 Table 9-13).
+    const MAX_EXPONENT: u8 = 16;
+
+    /// The interval in microseconds.
+    #[must_use]
+    pub const fn micros(self) -> u32 {
+        self.micros
+    }
+
+    /// `2^(exponent - 1)`, for an exponent from 1 to 16.
+    fn periods(exponent: u8) -> Option<u32> {
+        (1..=Self::MAX_EXPONENT)
+            .contains(&exponent)
+            .then(|| 2_u32.pow(u32::from(exponent - 1)))
+    }
+}
+
 /// `bEndpointAddress` (USB 2.0 Table 9-13).
 #[bitfield(u8, new = false, default = false)]
 #[derive(PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
@@ -326,7 +405,7 @@ mod tests {
     use super::{
         ClassDescriptor, ConfigurationDescriptor, DescriptorType, DeviceDescriptor,
         EndpointAddress, EndpointAttributes, EndpointDescriptor, HidDescriptor,
-        InterfaceDescriptor, MaxPacketSize, StringDescriptor, TransferType,
+        InterfaceDescriptor, Interval, MaxPacketSize, Speed, StringDescriptor, TransferType,
     };
     use crate::{Direction, fixtures};
 
@@ -480,6 +559,49 @@ mod tests {
         let size = MaxPacketSize::read_from_bytes(&[0x40, 0xE0]).expect("two bytes");
         assert_eq!(size.max_packet_size(), 64);
         assert_eq!(size.additional_transactions(), 0);
+    }
+
+    #[test]
+    fn intervals_follow_table_9_13_and_xhci_table_6_12() {
+        const CONTROL: u8 = 0;
+        const ISOCHRONOUS: u8 = 1;
+        const BULK: u8 = 2;
+        const INTERRUPT: u8 = 3;
+        let rows = [
+            // Full- and low-speed interrupt: 1 to 255 frames.
+            (INTERRUPT, Speed::Low, 0, None),
+            (INTERRUPT, Speed::Low, 1, Some(1000)),
+            (INTERRUPT, Speed::Full, 10, Some(10_000)),
+            (INTERRUPT, Speed::Full, 255, Some(255_000)),
+            // Full-speed isochronous: 2^(n-1) frames for n from 1 to 16.
+            (ISOCHRONOUS, Speed::Full, 0, None),
+            (ISOCHRONOUS, Speed::Full, 1, Some(1000)),
+            (ISOCHRONOUS, Speed::Full, 16, Some(32_768_000)),
+            (ISOCHRONOUS, Speed::Full, 17, None),
+            (ISOCHRONOUS, Speed::Low, 1, None),
+            // High speed and SuperSpeed: 2^(n-1) microframes.
+            (INTERRUPT, Speed::High, 0, None),
+            (INTERRUPT, Speed::High, 1, Some(125)),
+            (INTERRUPT, Speed::High, 4, Some(1000)),
+            (INTERRUPT, Speed::Super, 16, Some(4_096_000)),
+            (ISOCHRONOUS, Speed::High, 17, None),
+            (ISOCHRONOUS, Speed::Super, 1, Some(125)),
+            // Bulk and control endpoints have no period.
+            (BULK, Speed::High, 1, None),
+            (BULK, Speed::Full, 1, None),
+            (CONTROL, Speed::Full, 1, None),
+        ];
+        for (transfer, speed, interval, micros) in rows {
+            let endpoint = EndpointDescriptor::read_from_bytes(&[
+                0x07, 0x05, 0x81, transfer, 0x08, 0x00, interval,
+            ])
+            .expect("an endpoint is 7 bytes");
+            assert_eq!(
+                endpoint.interval(speed).map(Interval::micros),
+                micros,
+                "{transfer} {speed:?} {interval}"
+            );
+        }
     }
 
     #[test]

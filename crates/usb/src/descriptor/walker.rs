@@ -128,6 +128,19 @@ impl<'a> DescriptorWalker<'a> {
         self.rest
     }
 
+    /// Walks the rest of the buffer, and says how the walk ended.
+    ///
+    /// # Errors
+    ///
+    /// Why the walk stopped before the end of the buffer.
+    pub fn finish(mut self) -> WalkOutcome {
+        loop {
+            if self.next().is_none() {
+                return self.outcome.unwrap_or(Ok(()));
+            }
+        }
+    }
+
     /// Ends the walk with `outcome`, returning the `None` that ends the
     /// iteration.
     fn end<T>(&mut self, outcome: WalkOutcome) -> Option<T> {

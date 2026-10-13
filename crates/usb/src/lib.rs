@@ -25,10 +25,11 @@ mod setup;
 
 pub use crate::{
     descriptor::{
-        ClassDescriptor, ConfigurationDescriptor, Descriptor, DescriptorType, DescriptorWalker,
-        DeviceDescriptor, EndpointAddress, EndpointAttributes, EndpointDescriptor, HidDescriptor,
-        InterfaceDescriptor, KnownDescriptor, MaxPacketSize, StringDescriptor, TransferType,
-        WalkError, WalkOutcome,
+        ClassDescriptor, Completeness, ConfigError, ConfigTree, ConfigurationDescriptor,
+        Descriptor, DescriptorType, DescriptorWalker, DeviceDescriptor, EndpointAddress,
+        EndpointAttributes, EndpointDescriptor, HID_CLASS, Hid, HidDescriptor, Interface,
+        InterfaceDescriptor, Interfaces, Interval, KnownDescriptor, MaxPacketSize, Speed,
+        StringDescriptor, TransferType, WalkError, WalkOutcome,
     },
     request::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request},
     setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket},
