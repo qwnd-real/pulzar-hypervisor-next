@@ -16,6 +16,7 @@
 
 mod command;
 mod cursor;
+mod event;
 #[cfg(test)]
 mod model;
 
@@ -27,6 +28,7 @@ pub use self::{
         StopKind,
     },
     cursor::Cursor,
+    event::{EventError, GuestEventRing, Pushed, Room, SHADOW_SEGMENTS, ShadowEventRing},
 };
 use crate::{DmaError, DmaSpace, Iova, arena::HostDma};
 

@@ -56,6 +56,14 @@ impl<const LOW: u32> Aligned<LOW> {
         }
     }
 
+    /// The pointer to the aligned structure the byte at `iova` lies in:
+    /// `iova` rounded down to the alignment, so for an aligned `iova` the
+    /// pointer to it.
+    #[must_use]
+    pub const fn containing(iova: Iova) -> Self {
+        Self::from_bits(iova.as_u64() >> LOW)
+    }
+
     /// The address pointed to.
     #[must_use]
     pub const fn iova(self) -> Iova {
@@ -232,6 +240,22 @@ mod tests {
         assert_eq!(Ptr16::from_bits(1).iova(), Iova::new(0x10));
         assert_eq!(Ptr64::from_bits(1).iova(), Iova::new(0x40));
         assert_eq!(PtrPage::from_bits(1).iova(), Iova::new(0x1000));
+    }
+
+    #[test]
+    fn a_pointer_to_what_holds_a_byte_is_the_byte_rounded_down() {
+        assert_eq!(
+            Ptr16::containing(Iova::new(0x1_2348)).iova(),
+            Iova::new(0x1_2340)
+        );
+        assert_eq!(
+            Ptr16::containing(Iova::new(0x1_2340)).iova(),
+            Iova::new(0x1_2340)
+        );
+        assert_eq!(
+            Ptr64::containing(Iova::new(0x1_237F)).iova(),
+            Iova::new(0x1_2340)
+        );
     }
 
     #[test]

@@ -10,7 +10,10 @@ use super::{Cursor, RingError, RingMemory, StopKind, TRB_BYTES};
 use crate::{
     DmaError, DmaSpace, Iova,
     iova::TestMemory,
-    layout::{CommandCompletionEventTrb, CompletionCode, LinkTrb, NormalTrb, Ptr16, Trb, TrbView},
+    layout::{
+        CommandCompletionEventTrb, CompletionCode, EventRingSegmentTableEntry,
+        HostControllerEventTrb, LinkTrb, NormalTrb, Ptr16, Ptr64, TransferEventTrb, Trb, TrbView,
+    },
 };
 
 /// Bytes in a page of test memory.
@@ -700,5 +703,329 @@ impl CommandController {
             .with_command_trb_pointer(Ptr16::new(at).expect("a TRB address"))
             .with_completion_code(code.into());
         self.events.push_back(event);
+    }
+}
+
+/// The Event Ring Segment Table entry `index` of a table at `table`: the base
+/// of its segment and its length in TRBs.
+fn segment_entry(memory: &impl DmaSpace, table: Iova, index: u16) -> (Iova, u16) {
+    let mut bytes = [0; 16];
+    memory
+        .read(
+            Iova::new(table.as_u64() + 16 * u64::from(index)),
+            &mut bytes,
+        )
+        .expect("table memory");
+    let entry: EventRingSegmentTableEntry = zerocopy::transmute!(bytes);
+    (
+        entry.ring_segment_base_address().iova(),
+        entry.ring_segment_size(),
+    )
+}
+
+/// A controller writing an Event Ring, as xHCI §4.9.4 and Figure 4-12
+/// describe it. Events it is to write wait in a queue until it may.
+pub(super) struct EventController {
+    /// ERSTBA.
+    table: Iova,
+    /// ERSTSZ.
+    size: u16,
+    /// ERST Count.
+    count: u16,
+    /// The Event Ring Enqueue Pointer.
+    erep: Iova,
+    /// TRB Count.
+    trb_count: u16,
+    /// The Producer Cycle State.
+    pcs: bool,
+    /// ERDP.
+    erdp: Iova,
+    /// Whether it reported the ring full and waits for software to write
+    /// ERDP.
+    waiting: bool,
+    /// Events not written yet.
+    queue: VecDeque<Trb>,
+}
+
+impl EventController {
+    /// A controller whose ERSTBA was just written with `table`, its ERSTSZ
+    /// being `size` and its ERDP `erdp`.
+    pub(super) fn new(memory: &impl DmaSpace, table: Iova, size: u16, erdp: Iova) -> Self {
+        let (first, trbs) = segment_entry(memory, table, 0);
+        Self {
+            table,
+            size,
+            count: 0,
+            erep: first,
+            trb_count: trbs,
+            pcs: true,
+            erdp,
+            waiting: false,
+            queue: VecDeque::new(),
+        }
+    }
+
+    /// Queues an event to write.
+    pub(super) fn queue(&mut self, event: Trb) {
+        self.queue.push_back(event);
+    }
+
+    /// Events not written yet.
+    pub(super) fn queued(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// The table entry of the segment it writes: ERST Count.
+    pub(super) fn segment(&self) -> u16 {
+        self.count
+    }
+
+    /// Software wrote ERSTSZ.
+    pub(super) fn set_size(&mut self, size: u16) {
+        self.size = size;
+    }
+
+    /// Software wrote ERDP.
+    pub(super) fn set_erdp(&mut self, erdp: Iova) {
+        self.erdp = erdp;
+        self.waiting = false;
+    }
+
+    /// Writes queued events for as long as the ring has room, and the Event
+    /// Ring Full Error event when it runs out.
+    pub(super) fn run(&mut self, memory: &impl DmaSpace) {
+        while let Some(&event) = self.queue.front() {
+            if self.waiting {
+                return;
+            }
+            let full = if self.trb_count > 1 {
+                self.erep.as_u64() + 16 == self.erdp.as_u64()
+            } else {
+                let next = if self.count + 1 >= self.size {
+                    0
+                } else {
+                    self.count + 1
+                };
+                segment_entry(memory, self.table, next).0 == self.erdp
+            };
+            if full {
+                let error = HostControllerEventTrb::typed()
+                    .with_completion_code(CompletionCode::EventRingFullError.into());
+                self.write(memory, error.into_trb());
+                self.waiting = true;
+                return;
+            }
+            self.write(memory, event);
+            self.queue.pop_front();
+        }
+    }
+
+    /// Writes `event` at the Enqueue Pointer and advances it.
+    fn write(&mut self, memory: &impl DmaSpace, event: Trb) {
+        memory
+            .publish_trb(self.erep, event.with_cycle_bit(self.pcs))
+            .expect("event ring memory");
+        self.erep = Iova::new(self.erep.as_u64() + 16);
+        self.trb_count -= 1;
+        if self.trb_count == 0 {
+            self.count += 1;
+            if self.count >= self.size {
+                self.count = 0;
+                self.pcs = !self.pcs;
+            }
+            (self.erep, self.trb_count) = segment_entry(memory, self.table, self.count);
+        }
+    }
+}
+
+/// Whether `event` was written on the pass of cycle state `cycle`: its
+/// Completion Code is valid, and its Cycle bit that pass's.
+fn of_pass(event: Trb, cycle: bool) -> bool {
+    TransferEventTrb::from_trb(event)
+        .completion_code()
+        .into_bits()
+        != 0
+        && event.cycle_bit() == cycle
+}
+
+/// A segment of an Event Ring software keeps.
+#[derive(Clone, Copy, Debug)]
+struct EventSegment {
+    /// Its first TRB.
+    base: Iova,
+    /// Its TRBs.
+    trbs: u16,
+    /// Whether it was added while the ring ran and not read through yet.
+    first_pass: bool,
+}
+
+/// Software consuming an Event Ring it set up, as xHCI §4.9.4 describes it:
+/// it reads events by their Cycle bits, adds segments and removes them as
+/// §4.9.4.1 and §4.9.4.2 describe, and reads a ring whose size changed by
+/// the rules those give.
+pub(super) struct EventConsumer {
+    /// The Event Ring Segment Table.
+    table: Iova,
+    /// The segments the table describes, by entry, and past `size` the ones
+    /// removed that the controller may not be done with.
+    segments: Vec<EventSegment>,
+    /// ERSTSZ as software last wrote it.
+    size: usize,
+    /// The segment being read.
+    segment: usize,
+    /// The TRB to read next in it; its length at its end.
+    index: u16,
+    /// The Consumer Cycle State.
+    ccs: bool,
+    /// Where the next segment's page goes.
+    next_page: u64,
+}
+
+impl EventConsumer {
+    /// A ring of segments of `sizes` TRBs set up in `memory`, its table at
+    /// `table` and its segments in pages of their own from `pages` on, as
+    /// software sets one up before writing ERSTBA: segments zeroed, table
+    /// written.
+    pub(super) fn new(memory: &TestMemory, table: Iova, pages: u64, sizes: &[u16]) -> Self {
+        memory.ram(table, PAGE);
+        let mut consumer = Self {
+            table,
+            segments: Vec::new(),
+            size: 0,
+            segment: 0,
+            index: 0,
+            ccs: true,
+            next_page: pages,
+        };
+        for &trbs in sizes {
+            consumer.add(memory, trbs, false);
+        }
+        consumer
+    }
+
+    /// ERSTBA.
+    pub(super) fn table(&self) -> Iova {
+        self.table
+    }
+
+    /// ERSTSZ.
+    pub(super) fn size(&self) -> u16 {
+        u16::try_from(self.size).expect("a small table")
+    }
+
+    /// The ERDP software writes: the next event it reads, or at the end of a
+    /// segment whose successor it cannot tell yet, the next segment the ring
+    /// has now, or the first: never a segment removed, which the controller's
+    /// Event Ring Full check would not see it in.
+    pub(super) fn erdp(&self) -> Iova {
+        let here = self.segments[self.segment];
+        if self.index < here.trbs {
+            Iova::new(here.base.as_u64() + 16 * u64::from(self.index))
+        } else if self.segment + 1 < self.size {
+            self.segments[self.segment + 1].base
+        } else {
+            self.segments[0].base
+        }
+    }
+
+    /// Reads at most `most` events.
+    pub(super) fn consume(&mut self, memory: &impl DmaSpace, most: usize) -> Vec<Trb> {
+        let mut read = Vec::new();
+        while read.len() < most {
+            if self.index == self.segments[self.segment].trbs && !self.cross(memory) {
+                break;
+            }
+            let event = self.trb(memory, self.segment, self.index);
+            if !of_pass(event, self.ccs) {
+                break;
+            }
+            read.push(event);
+            self.index += 1;
+        }
+        read
+    }
+
+    /// Adds a segment of `trbs` TRBs to the ring (xHCI §4.9.4.1) and returns
+    /// the new ERSTSZ, unless segments removed are not done with yet.
+    pub(super) fn grow(&mut self, memory: &TestMemory, trbs: u16) -> Option<u16> {
+        (self.segments.len() == self.size).then(|| {
+            self.add(memory, trbs, true);
+            self.size()
+        })
+    }
+
+    /// Removes the last segment from the ring (xHCI §4.9.4.2) and returns the
+    /// new ERSTSZ, unless it is the only one, segments removed before are not
+    /// done with yet, or it was added and is not read through yet.
+    pub(super) fn shrink(&mut self) -> Option<u16> {
+        let last = self.segments.last()?;
+        if self.size < 2 || self.segments.len() != self.size || last.first_pass {
+            return None;
+        }
+        self.size -= 1;
+        Some(self.size())
+    }
+
+    /// From the end of a segment, moves on to the segment the controller
+    /// wrote next, if that can be told, and returns whether it moved.
+    ///
+    /// A segment added or removed since the controller last passed may have
+    /// been taken or not: it was once its first event is of this pass, and
+    /// was not once the first segment's first event is of the next.
+    fn cross(&mut self, memory: &impl DmaSpace) -> bool {
+        let next = self.segment + 1;
+        if next >= self.segments.len() {
+            self.segments.truncate(self.size);
+            self.go(0, true);
+            return true;
+        }
+        let settled = next < self.size && !self.segments[next].first_pass;
+        if settled || of_pass(self.trb(memory, next, 0), self.ccs) {
+            self.go(next, false);
+            return true;
+        }
+        if of_pass(self.trb(memory, 0, 0), !self.ccs) {
+            self.segments.truncate(self.size);
+            self.go(0, true);
+            return true;
+        }
+        false
+    }
+
+    /// Moves to the start of segment `next`, the segment left read through,
+    /// toggling the Consumer Cycle State if `wraps`.
+    fn go(&mut self, next: usize, wraps: bool) {
+        if let Some(left) = self.segments.get_mut(self.segment) {
+            left.first_pass = false;
+        }
+        self.segment = next;
+        self.index = 0;
+        self.ccs ^= wraps;
+    }
+
+    /// TRB `index` of `segment`.
+    fn trb(&self, memory: &impl DmaSpace, segment: usize, index: u16) -> Trb {
+        let at = self.segments[segment].base.as_u64() + 16 * u64::from(index);
+        memory.read_trb(Iova::new(at)).expect("event ring memory")
+    }
+
+    /// Adds a zeroed segment of `trbs` TRBs in a page of its own, and its
+    /// table entry.
+    fn add(&mut self, memory: &TestMemory, trbs: u16, first_pass: bool) {
+        let base = Iova::new(self.next_page);
+        self.next_page += PAGE;
+        memory.ram(base, PAGE);
+        let entry = EventRingSegmentTableEntry::new()
+            .with_ring_segment_base_address(Ptr64::new(base).expect("a page"))
+            .with_ring_segment_size(trbs);
+        let bytes: [u8; 16] = zerocopy::transmute!(entry);
+        let at = Iova::new(self.table.as_u64() + 16 * self.segments.len() as u64);
+        memory.write(at, &bytes).expect("table memory");
+        self.segments.push(EventSegment {
+            base,
+            trbs,
+            first_pass,
+        });
+        self.size = self.segments.len();
     }
 }
