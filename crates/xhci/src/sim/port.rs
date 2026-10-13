@@ -182,6 +182,11 @@ impl Port {
         Some(device)
     }
 
+    /// The device attached, if there is one.
+    pub(super) fn device_mut(&mut self) -> Option<&mut (dyn Device + 'static)> {
+        self.device.as_deref_mut()
+    }
+
     /// Takes the port back to what a host controller reset leaves: powered,
     /// with nothing changed, and the device, if there is one, detected again.
     pub(super) fn reinitialize(&mut self) {

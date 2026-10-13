@@ -1,23 +1,35 @@
 //! A controller on a bench, driven through its registers as a driver drives
 //! one, for the tests of the simulator.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use std::{
     cell::RefCell,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
-use usb::Speed;
+use usb::{SetupPacket, Speed};
 
-use super::{Device, EventReader, Mmio, SimConfig, Width, hc::SimHc};
+use super::{
+    Device, EventReader, Mmio, SimConfig, Width,
+    context::load,
+    device::Response,
+    guest::{self, Input},
+    hc::SimHc,
+    producer::Producer,
+};
 use crate::{
     DmaSpace, Iova,
     iova::TestMemory,
     layout::{
-        CompletionCode, InterrupterModeration, PortStatusChangeEventTrb, PortStatusControl, Trb,
+        CommandCompletionEventTrb, CompletionCode, DeviceContext, EndpointContext, EndpointType,
+        InterrupterModeration, PortStatusChangeEventTrb, PortStatusControl, SlotContext, Trb,
         TrbType, TrbView, UsbStatus,
     },
 };
@@ -75,6 +87,58 @@ impl Device for Stub {
     fn reset(&mut self) {
         self.resets.fetch_add(1, Ordering::SeqCst);
     }
+
+    fn control(&mut self, _setup: SetupPacket, _data: &[u8]) -> Response {
+        Response::Data(Vec::new())
+    }
+}
+
+/// What a test sees of a device it hands to the controller.
+#[derive(Clone, Default)]
+pub(super) struct Probe {
+    /// The resets so far.
+    pub(super) resets: Arc<AtomicUsize>,
+    /// The control requests so far, as bRequest and wValue.
+    pub(super) requests: Arc<Mutex<Vec<(u8, u16)>>>,
+    /// The answers to the next control requests; once they are spent, every
+    /// request succeeds with no data.
+    pub(super) script: Arc<Mutex<VecDeque<Response>>>,
+}
+
+/// A device that records the control requests it gets and answers as a
+/// [`Probe`] says.
+struct Scripted {
+    /// Its speed.
+    speed: Speed,
+    /// What the test sees.
+    probe: Probe,
+}
+
+impl Device for Scripted {
+    fn speed(&self) -> Speed {
+        self.speed
+    }
+
+    fn reset(&mut self) {
+        self.probe.resets.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn control(&mut self, setup: SetupPacket, _data: &[u8]) -> Response {
+        let request = (setup.b_request, setup.w_value.get());
+        self.probe.requests.lock().expect("the probe").push(request);
+        let answer = self.probe.script.lock().expect("the probe").pop_front();
+        answer.unwrap_or(Response::Data(Vec::new()))
+    }
+}
+
+/// A device of `speed` that answers control requests as its [`Probe`] says.
+pub(super) fn scripted(speed: Speed) -> (Box<dyn Device>, Probe) {
+    let probe = Probe::default();
+    let device = Scripted {
+        speed,
+        probe: probe.clone(),
+    };
+    (Box::new(device), probe)
 }
 
 /// A stub of `speed`, and the count of its resets.
@@ -101,7 +165,26 @@ pub(super) struct Bench {
     pub(super) memory: Arc<TestMemory>,
     /// The Event Rings set up, by interrupter.
     pub(super) readers: RefCell<Vec<Option<EventReader>>>,
+    /// The Command Ring, once set up.
+    pub(super) commands: RefCell<Option<Producer>>,
+    /// The Transfer Rings set up, by slot and Device Context Index.
+    pub(super) rings: RefCell<BTreeMap<(u8, u8), Producer>>,
+    /// Where the next Input Context goes.
+    pub(super) inputs: RefCell<u64>,
+    /// How the controller lays out its contexts.
+    pub(super) stride: crate::layout::ContextStride,
 }
+
+/// Where the Device Context Base Address Array is.
+const DCBAA: u64 = 0x20_0000;
+/// Where the Input Contexts are, a page each.
+const INPUTS: u64 = 0x28_0000;
+/// Where the Output Device Contexts are, a page each.
+const OUTPUTS: u64 = 0x40_0000;
+/// Where the Command Ring is.
+const COMMANDS: u64 = 0x50_0000;
+/// Where the Transfer Rings are, 128 KiB each.
+const RINGS: u64 = 0x100_0000;
 
 impl Bench {
     /// A controller with `config`, advanced until it is ready.
@@ -114,6 +197,10 @@ impl Bench {
             hc: SimHc::new(config.clone(), Arc::clone(&memory)),
             memory,
             readers: RefCell::new(Vec::new()),
+            commands: RefCell::new(None),
+            rings: RefCell::new(BTreeMap::new()),
+            inputs: RefCell::new(INPUTS),
+            stride: config.context_stride,
         };
         bench.hc.advance(config.power_on);
         bench
@@ -245,6 +332,164 @@ impl Bench {
     /// Sets Run/Stop and INTE: the controller runs and may interrupt.
     pub(super) fn run_with_interrupts(&self) {
         self.set_op(USBCMD, RUN + INTE);
+    }
+
+    /// Programs the controller for commands as a driver does (xHCI §4.2), and
+    /// starts it: an Event Ring of 64 TRBs, the Device Context Base Address
+    /// Array, every slot, and a Command Ring of 64 TRBs.
+    pub(super) fn start(&self) {
+        self.prepare();
+        self.run();
+    }
+
+    /// Programs the controller as [`Bench::start`] does, without running it.
+    pub(super) fn prepare(&self) {
+        self.ring_up(0, &[64]);
+        self.memory.ram(Iova::new(DCBAA), 0x1000);
+        self.hc
+            .write(self.operational + DCBAAP, Width::Qword, DCBAA);
+        self.set_op(CONFIG, u32::from(self.hc.config().max_slots));
+        let ring = Producer::new(&self.memory, Iova::new(COMMANDS), &[64]);
+        let (start, cycle) = ring.start();
+        self.hc.write(
+            self.operational + CRCR,
+            Width::Qword,
+            start.as_u64() + u64::from(cycle),
+        );
+        *self.commands.borrow_mut() = Some(ring);
+    }
+
+    /// Puts `command` on the Command Ring and rings the doorbell. Returns
+    /// where it went.
+    pub(super) fn submit(&self, command: Trb) -> Iova {
+        let at = self
+            .commands
+            .borrow_mut()
+            .as_mut()
+            .expect("a Command Ring")
+            .push(&*self.memory, command);
+        self.hc.write(self.doorbells, Width::Dword, 0);
+        at
+    }
+
+    /// Lets 5 ms pass, long enough for any command the bench submits, and
+    /// returns the events that arrived.
+    pub(super) fn settle(&self) -> Vec<Trb> {
+        self.hc.advance(5_000_000);
+        self.drain(0)
+    }
+
+    /// Runs `command` and returns the one Command Completion Event it
+    /// produced, checking that it is for this command.
+    pub(super) fn command(&self, command: Trb) -> CommandCompletionEventTrb {
+        let at = self.submit(command);
+        let events = self.settle();
+        let [event] = events.as_slice() else {
+            panic!("one event for a command, not {events:?}");
+        };
+        let event = event
+            .view::<CommandCompletionEventTrb>()
+            .expect("a Command Completion Event");
+        assert_eq!(event.command_trb_pointer().iova(), at);
+        event
+    }
+
+    /// Where the Output Device Context of slot `slot` is.
+    pub(super) fn output(slot: u8) -> Iova {
+        Iova::new(OUTPUTS + u64::from(slot) * 0x1000)
+    }
+
+    /// Runs an Enable Slot Command, gives the slot an Output Device Context
+    /// and returns its number.
+    pub(super) fn enable_slot(&self) -> u8 {
+        let event = self.command(guest::enable_slot());
+        assert_eq!(
+            event.completion_code().known(),
+            Some(CompletionCode::Success)
+        );
+        let slot = event.slot_id();
+        self.give_output(slot);
+        slot
+    }
+
+    /// Points the Device Context Base Address Array entry of `slot` at a new
+    /// Output Device Context.
+    pub(super) fn give_output(&self, slot: u8) {
+        let output = Self::output(slot);
+        self.memory.ram(output, 32 * self.stride.bytes());
+        let entry = Iova::new(DCBAA + 8 * u64::from(slot));
+        self.memory
+            .write(entry, &output.as_u64().to_le_bytes())
+            .expect("test memory");
+    }
+
+    /// The transfer ring of `slot`'s endpoint `index`, made when first asked
+    /// for, with 64 TRBs.
+    pub(super) fn ring(&self, slot: u8, index: u8) -> (Iova, bool) {
+        let mut rings = self.rings.borrow_mut();
+        let base = RINGS + (u64::from(slot) * 32 + u64::from(index)) * 0x2_0000;
+        rings
+            .entry((slot, index))
+            .or_insert_with(|| Producer::new(&self.memory, Iova::new(base), &[64]))
+            .start()
+    }
+
+    /// The Output Slot Context of slot `slot`.
+    pub(super) fn slot_context(&self, slot: u8) -> SlotContext {
+        let output = DeviceContext::new(Self::output(slot), self.stride).expect("a Device Context");
+        load(&*self.memory, output.slot()).expect("test memory")
+    }
+
+    /// The Output Endpoint Context of slot `slot`'s endpoint `index`.
+    pub(super) fn endpoint_context(&self, slot: u8, index: u8) -> EndpointContext {
+        let output = DeviceContext::new(Self::output(slot), self.stride).expect("a Device Context");
+        load(&*self.memory, output.endpoint(guest::dci(index))).expect("test memory")
+    }
+
+    /// Writes an Input Context and returns where.
+    pub(super) fn input(&self, input: &Input) -> Iova {
+        let at = Iova::new(*self.inputs.borrow());
+        *self.inputs.borrow_mut() += 0x1000;
+        input.write(&self.memory, self.stride, at);
+        at
+    }
+
+    /// Runs `command` and returns every event it produced.
+    pub(super) fn command_all(&self, command: Trb) -> Vec<Trb> {
+        self.submit(command);
+        self.settle()
+    }
+
+    /// Submits an Address Device Command as [`Bench::address`] does, without
+    /// waiting for it.
+    pub(super) fn submit_address(&self, slot: u8, port: u8, route: u32, packet: u16, block: bool) {
+        let (ring, cycle) = self.ring(slot, 1);
+        let input = Input::address(
+            guest::slot_context(port, route, 1, 0),
+            guest::endpoint_context(EndpointType::Control, ring, cycle, packet, 0),
+        );
+        let at = self.input(&input);
+        self.submit(guest::address_device(slot, at, block));
+    }
+
+    /// Addresses slot `slot` as a device on root hub port `port` along
+    /// `route`, with a control endpoint of packet size `packet`, and returns
+    /// the event.
+    pub(super) fn address(
+        &self,
+        slot: u8,
+        port: u8,
+        route: u32,
+        packet: u16,
+        block: bool,
+    ) -> CommandCompletionEventTrb {
+        let (ring, cycle) = self.ring(slot, 1);
+        let input = Input::address(
+            guest::slot_context(port, route, 1, 0),
+            guest::endpoint_context(EndpointType::Control, ring, cycle, packet, 0),
+        );
+        let at = self.input(&input);
+        self.command(guest::address_device(slot, at, block))
     }
 
     /// The ports that Port Status Change Events on the Primary Event Ring

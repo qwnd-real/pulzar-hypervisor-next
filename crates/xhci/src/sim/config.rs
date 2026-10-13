@@ -55,6 +55,18 @@ pub(crate) struct SimConfig {
     pub(crate) save_restore: Nanos,
     /// How long a root hub port takes to reset a device.
     pub(crate) port_reset: Nanos,
+    /// How long a command that touches no device takes to execute.
+    pub(crate) command: Nanos,
+    /// How long a command that sends a request to a device waits before it
+    /// does.
+    pub(crate) device_command: Nanos,
+    /// Endpoints the controller can have enabled at once (xHCI §4.6.6, the
+    /// Resources Available variable, one unit for each).
+    pub(crate) resources: u32,
+    /// Bandwidth the periodic endpoints may reserve in all (xHCI §4.6.6, the
+    /// Bandwidth Available variable): each one costs its maximum packet size
+    /// times its bursts.
+    pub(crate) bandwidth: u32,
 }
 
 impl Default for SimConfig {
@@ -78,6 +90,10 @@ impl Default for SimConfig {
             halt: 125_000,
             save_restore: 250_000,
             port_reset: 10_000_000,
+            command: 20_000,
+            device_command: 100_000,
+            resources: 64,
+            bandwidth: 10_000,
         }
     }
 }

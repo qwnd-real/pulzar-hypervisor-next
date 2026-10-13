@@ -9,6 +9,8 @@
 //! clock a microframe at a time, or less, and after each step does whatever has
 //! fallen due.
 
+mod command;
+
 use alloc::{boxed::Box, vec::Vec};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,6 +25,7 @@ use super::{
     mmio::{Mmio, Width},
     port::{AttachError, Port},
     signal::{Delivery, Msi, Signals},
+    slot::{EpState, Slot},
 };
 use crate::{
     iova::TestMemory,
@@ -87,6 +90,25 @@ pub(crate) enum Violation {
         /// The interrupter.
         interrupter: u16,
     },
+    /// The Host Controller doorbell was rung after Command Stop or Command
+    /// Abort and before the ring stopped (xHCI §5.4.5).
+    DoorbellBeforeStopped,
+    /// An endpoint that is not disabled was added without being dropped (xHCI
+    /// §4.6.6).
+    AddWithoutDrop {
+        /// The slot.
+        slot: u8,
+        /// The Device Context Index.
+        dci: u8,
+    },
+    /// A doorbell was rung for a slot or an endpoint that is disabled (xHCI
+    /// §5.6).
+    DoorbellDisabled {
+        /// The doorbell.
+        slot: u8,
+        /// Its DB Target.
+        target: u8,
+    },
     /// The controller could not reach the memory software gave it: an Event
     /// Ring or its table. It sets HSE and halts (xHCI Table 5-21).
     Unreachable {
@@ -121,15 +143,26 @@ pub(crate) struct SimHc {
     state: Mutex<State>,
 }
 
-/// What the Command Ring Control Register holds (xHCI §5.4.5).
+/// What the Command Ring Control Register holds (xHCI §5.4.5), and the
+/// Command Ring the controller walks.
 #[derive(Clone, Copy, Debug, Default)]
 struct CommandRingRegister {
     /// RCS and the pointer, as software last wrote them.
     written: u64,
+    /// Whether CRCR was written since the ring stopped, so that the ring
+    /// restarts where it says (xHCI §4.6.1.1).
+    dirty: bool,
     /// Whether the command ring is running (CRR).
     running: bool,
     /// A stop or abort asked for and not yet carried out.
     stop: Option<StopRequest>,
+    /// The Command Ring Dequeue Pointer: the TRB being executed, or the next
+    /// to execute.
+    dequeue: u64,
+    /// The Consumer Cycle State for the TRB at the Dequeue Pointer.
+    cycle: bool,
+    /// The command in execution.
+    executing: Option<command::Executing>,
 }
 
 /// A reset in progress.
@@ -188,7 +221,9 @@ struct State {
     signals: Signals,
     /// The root hub ports.
     ports: Vec<Port>,
-    /// Doorbells rung and not yet answered.
+    /// The Device Slots, numbered from 1 as the index plus one.
+    slots: Vec<Slot>,
+    /// The doorbells rung, in order, for a test to look at.
     rung: Vec<Ring>,
     /// Rules software broke.
     violations: Vec<Violation>,
@@ -263,11 +298,6 @@ impl SimHc {
     /// Takes the doorbells rung since this was last called.
     pub(crate) fn take_rung(&self) -> Vec<Ring> {
         core::mem::take(&mut self.lock().rung)
-    }
-
-    /// Takes the stop or abort software has asked the command ring for.
-    pub(crate) fn take_stop_request(&self) -> Option<StopRequest> {
-        self.lock().command_ring.stop.take()
     }
 
     /// Fails the controller as a serious error would (xHCI Table 5-21, HSE):
@@ -358,6 +388,22 @@ impl SimHc {
         self.lock().signals.take()
     }
 
+    /// Forces the state of slot `slot`'s endpoint `dci`, as an error the
+    /// controller found on the bus would.
+    pub(crate) fn inject_endpoint_state(&self, slot: u8, dci: u8, state: EpState) {
+        self.with(|controller| {
+            if let Some(endpoint) = controller
+                .slot_mut(slot)
+                .and_then(|slot| slot.endpoint(dci))
+            {
+                endpoint.state = state;
+            }
+            if let Err(Fault(at)) = controller.write_endpoint_state(slot, dci) {
+                controller.fail(at);
+            }
+        });
+    }
+
     /// Runs `change` on the state, and lets the controller react to it.
     fn with<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
         let mut state = self.lock();
@@ -409,6 +455,7 @@ impl State {
             notification: 0,
             context_base: 0,
             command_ring: CommandRingRegister::default(),
+            slots: (0..config.max_slots).map(|_| Slot::new()).collect(),
             memory,
             interrupters,
             signals,
@@ -437,6 +484,7 @@ impl State {
             self.resetting.map(|resetting| resetting.ends),
             self.saving.map(|saving| saving.ends),
             self.ready_at,
+            self.command_ring.executing.map(|executing| executing.ends),
         ]
         .into_iter()
         .chain(self.ports.iter().map(Port::next_deadline))
@@ -502,6 +550,7 @@ impl State {
     /// asserts the interrupts that are due.
     fn react(&mut self) {
         self.report_ports();
+        self.step_commands();
         self.write_events();
         // Writing events may have halted the controller.
         self.report_ports();
@@ -552,9 +601,7 @@ impl State {
             match interrupter.ring().run(&*memory, size, dequeue) {
                 Ok(written) => interrupter.written(written),
                 Err(Fault(at)) => {
-                    self.violate(Violation::Unreachable { at });
-                    self.status.set_host_system_error(true);
-                    self.stop_running();
+                    self.fail(at);
                     return;
                 }
             }
@@ -587,6 +634,14 @@ impl State {
         }
         let level = self.interrupters.first().is_some_and(Interrupter::pending);
         self.signals.follow_pin(level, now);
+    }
+
+    /// Fails the controller because the memory at `at` cannot be reached: HSE
+    /// is set and it halts (xHCI Table 5-21).
+    fn fail(&mut self, at: u64) {
+        self.violate(Violation::Unreachable { at });
+        self.status.set_host_system_error(true);
+        self.stop_running();
     }
 
     /// Clears Run/Stop and halts at once: the controller itself stopped.
@@ -849,6 +904,7 @@ impl State {
         self.microframe_rest = 0;
         self.interrupters.fill_with(Interrupter::new);
         self.signals.forget();
+        self.slots.fill_with(Slot::new);
         self.rung.clear();
         if full {
             self.microframe = 0;
@@ -877,6 +933,7 @@ impl State {
             }
         }
         if !running {
+            self.command_ring.dirty = true;
             let kept = if flags {
                 write
                     .with_command_stop(false)
@@ -960,10 +1017,14 @@ impl State {
     /// ring if the controller runs.
     fn ring(&mut self, index: u8, value: u32) {
         let value = Doorbell::from_bits(value);
-        if index == 0 && value.db_target() == 0 && self.command.run_stop() {
-            self.command_ring.running = true;
-        }
         self.rung.push(Ring { index, value });
+        if index == 0 {
+            if value.db_target() == 0 {
+                self.ring_commands();
+            }
+        } else if self.command.run_stop() {
+            self.ring_endpoint(index, value.db_target());
+        }
     }
 }
 
@@ -983,13 +1044,13 @@ mod tests {
 
     use usb::Speed;
 
-    use super::{SimHc, StopRequest, Violation};
+    use super::{SimHc, Violation};
     use crate::{
         iova::TestMemory,
         layout::{
-            CapabilityLength, CapabilityParameters1, CommandRingControl, DoorbellOffset,
-            InterrupterManagement, InterrupterModeration, RuntimeRegisterSpaceOffset,
-            StructuralParameters1, UsbCommand, UsbStatus,
+            CapabilityLength, CapabilityParameters1, CommandCompletionEventTrb, CommandRingControl,
+            CompletionCode, DoorbellOffset, InterrupterManagement, InterrupterModeration,
+            RuntimeRegisterSpaceOffset, StructuralParameters1, UsbCommand, UsbStatus,
         },
         sim::{
             MICROFRAME, Mmio, SimConfig, Width,
@@ -1169,23 +1230,27 @@ mod tests {
     #[test]
     fn the_command_ring_runs_from_the_first_doorbell_and_stops_when_asked() {
         let bench = Bench::standard();
+        bench.prepare();
         let crr = |bench: &Bench| {
             CommandRingControl::from_bits(u64::from(bench.op(CRCR))).command_ring_running()
         };
-        let doorbell = |bench: &Bench, index: u64, value: u32| {
-            bench
-                .hc
-                .write(bench.doorbells + index * 4, Width::Dword, u64::from(value));
-        };
-        // Stop and Abort are ignored while the ring is stopped.
-        bench.set_op(CRCR, 0b10);
-        bench.set_op(CRCR, 0b100);
-        assert_eq!(bench.hc.take_stop_request(), None);
+        let doorbell = |bench: &Bench| bench.hc.write(bench.doorbells, Width::Dword, 0);
+        let start = bench.commands.borrow().as_ref().expect("a ring").start().0;
+        // Stop and Abort are ignored while the ring is stopped; the pointer is
+        // kept.
+        for flags in [0b10, 0b100] {
+            bench.hc.write(
+                bench.operational + CRCR,
+                Width::Qword,
+                start.as_u64() + 1 + flags,
+            );
+        }
         // A doorbell does not start the ring of a controller that is halted.
-        doorbell(&bench, 0, 0);
+        doorbell(&bench);
         assert!(!crr(&bench));
         bench.run();
-        doorbell(&bench, 0, 0);
+        assert_eq!(bench.hc.events_waiting(0), 0);
+        doorbell(&bench);
         assert!(crr(&bench));
         // The pointer is ignored while the ring runs.
         let before = bench.hc.written_command_ring();
@@ -1193,11 +1258,33 @@ mod tests {
             .hc
             .write(bench.operational + CRCR, Width::Qword, 0x9000);
         assert_eq!(bench.hc.written_command_ring(), before);
+        // Command Stop stops the idle ring at once, and says so with the
+        // Dequeue Pointer.
         bench.set_op(CRCR, 0b10);
-        assert_eq!(bench.hc.take_stop_request(), Some(StopRequest::Stop));
-        // Stop and Abort together are an abort.
+        assert!(!crr(&bench));
+        let stopped = |bench: &Bench| {
+            let events = bench.drain(0);
+            let [event] = events.as_slice() else {
+                panic!("one event, not {events:?}");
+            };
+            let event = event
+                .view::<CommandCompletionEventTrb>()
+                .expect("a completion");
+            assert_eq!(
+                event.completion_code().known(),
+                Some(CompletionCode::CommandRingStopped)
+            );
+            event.command_trb_pointer().iova()
+        };
+        assert_eq!(stopped(&bench), start);
+        // The doorbell restarts it, and Stop and Abort together are an abort.
+        doorbell(&bench);
+        assert!(crr(&bench));
         bench.set_op(CRCR, 0b110);
-        assert_eq!(bench.hc.take_stop_request(), Some(StopRequest::Abort));
+        assert!(!crr(&bench));
+        assert_eq!(stopped(&bench), start);
+        doorbell(&bench);
+        assert!(crr(&bench));
         bench.set_op(USBCMD, 0);
         assert!(!crr(&bench));
         assert!(bench.hc.violations().is_empty());

@@ -206,6 +206,13 @@ impl EventReader {
         let base = Iova::new(self.next_page);
         self.next_page += PAGE;
         memory.ram(base, PAGE);
+        // The segment is zeroed before the controller uses it.
+        memory
+            .write(
+                base,
+                &alloc::vec![0; usize::try_from(PAGE).expect("a page")],
+            )
+            .expect("segment memory");
         let entry = EventRingSegmentTableEntry::new()
             .with_ring_segment_base_address(Ptr64::new(base).expect("a page"))
             .with_ring_segment_size(trbs);

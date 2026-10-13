@@ -30,16 +30,20 @@
 #[cfg(test)]
 mod bench;
 mod config;
+mod context;
 mod device;
 mod events;
+mod guest;
 mod hc;
 mod image;
 mod interrupter;
 mod map;
 mod mmio;
 mod port;
+mod producer;
 mod reader;
 mod signal;
+mod slot;
 
 pub(crate) use self::{
     config::SimConfig,
