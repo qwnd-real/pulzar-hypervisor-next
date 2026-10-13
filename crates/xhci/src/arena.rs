@@ -58,12 +58,6 @@ const EVENT_PAGES_EACH: u64 = 4;
 /// Event ring pages any interrupter may take beyond its share.
 const EVENT_PAGES_SPARE: u64 = 32;
 
-/// Control ring pages for each device slot.
-const CONTROL_PAGES_EACH: u64 = 2;
-
-/// Control ring pages any slot may take beyond its share.
-const CONTROL_PAGES_SPARE: u64 = 32;
-
 /// Input contexts copied for commands in flight at once.
 const INPUT_COPIES: u64 = 4;
 
@@ -78,6 +72,10 @@ const PRIVATE_PAGES_EACH: u64 = 2;
 static ZEROES: [u8; as_usize(PAGE)] = [0; as_usize(PAGE)];
 
 /// What a run of arena memory is for. Each class has a pool of its own.
+///
+/// No class holds rings for a guest's Default Control Endpoints: the
+/// controller runs the guest's own, which the layer reads in place, so they
+/// need no memory of the hypervisor's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     /// The command ring a controller is given in place of the guest's: one
@@ -92,9 +90,6 @@ pub enum Class {
     /// Event Ring segments and Event Ring Segment Tables a controller is
     /// given in place of the guest's (xHCI §6.5).
     EventRing,
-    /// Segments of the rings that stand in for the guest's Default Control
-    /// Endpoint rings.
-    ControlRing,
     /// Input Contexts a command is given in place of the guest's (xHCI
     /// §6.2.5).
     InputCopy,
@@ -106,12 +101,11 @@ pub enum Class {
 
 impl Class {
     /// Every class, in the order of the arena's pools.
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 7] = [
         Self::CommandRing,
         Self::DeviceContextArray,
         Self::OutputContext,
         Self::EventRing,
-        Self::ControlRing,
         Self::InputCopy,
         Self::PrivateRing,
         Self::Scratch,
@@ -135,7 +129,6 @@ impl Class {
                     + EVENT_PAGES_EACH * u64::from(geometry.max_interrupters.saturating_sub(1))
                     + EVENT_PAGES_SPARE,
             ),
-            Self::ControlRing => (PAGE, CONTROL_PAGES_EACH * slots + CONTROL_PAGES_SPARE),
             Self::InputCopy => (PAGE, INPUT_COPIES),
             Self::PrivateRing => (PAGE, PRIVATE_ENDPOINTS * PRIVATE_PAGES_EACH),
         }
@@ -642,7 +635,6 @@ mod tests {
             (Class::DeviceContextArray, 2048, 2),
             (Class::OutputContext, 2048, 64),
             (Class::EventRing, page, 16 + 4 * 7 + 32),
-            (Class::ControlRing, page, 2 * 64 + 32),
             (Class::InputCopy, page, 4),
             (Class::PrivateRing, page, 16),
             (Class::Scratch, page, 1),
