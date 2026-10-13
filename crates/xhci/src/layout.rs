@@ -11,6 +11,7 @@ mod aligned;
 mod codes;
 mod context;
 mod enums;
+mod regs;
 mod tables;
 mod trb;
 
@@ -29,6 +30,15 @@ pub use self::{
     },
     enums::{
         CompletionCode, DefaultSpeed, EndpointState, EndpointType, SlotState, TransferType, TrbType,
+    },
+    regs::{
+        CapabilityLength, CapabilityParameters1, CapabilityParameters2, CommandRingControl,
+        CommandRingControlWrite, Config, DeviceContextBaseAddressArrayPointer,
+        DeviceNotificationControl, Doorbell, DoorbellOffset, EventRingDequeuePointer,
+        EventRingDequeuePointerWrite, EventRingSegmentTableBaseAddress, EventRingSegmentTableSize,
+        InterrupterManagement, InterrupterManagementWrite, InterrupterModeration, MicroframeIndex,
+        PageSize, PortStatusControl, RuntimeRegisterSpaceOffset, StructuralParameters1,
+        StructuralParameters2, StructuralParameters3, UsbCommand, UsbStatus, UsbStatusClear,
     },
     tables::{DcbaaEntry, DcbaaScratchpadEntry, EventRingSegmentTableEntry, ScratchpadBufferEntry},
     trb::{
