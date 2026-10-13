@@ -22,6 +22,72 @@ use core::iter::FusedIterator;
 use bitfield_struct::bitfield;
 use thiserror::Error;
 
+/// Tags of the main items (HID 1.11 §6.2.2.4).
+pub(crate) mod main {
+    /// `Input`.
+    pub(crate) const INPUT: u8 = 0x8;
+    /// `Output`.
+    pub(crate) const OUTPUT: u8 = 0x9;
+    /// `Collection`.
+    pub(crate) const COLLECTION: u8 = 0xA;
+    /// `Feature`.
+    pub(crate) const FEATURE: u8 = 0xB;
+    /// `End Collection`.
+    pub(crate) const END_COLLECTION: u8 = 0xC;
+}
+
+/// Tags of the global items (HID 1.11 §6.2.2.7).
+pub(crate) mod global {
+    /// `Usage Page`.
+    pub(crate) const USAGE_PAGE: u8 = 0x0;
+    /// `Logical Minimum`.
+    pub(crate) const LOGICAL_MINIMUM: u8 = 0x1;
+    /// `Logical Maximum`.
+    pub(crate) const LOGICAL_MAXIMUM: u8 = 0x2;
+    /// `Physical Minimum`.
+    pub(crate) const PHYSICAL_MINIMUM: u8 = 0x3;
+    /// `Physical Maximum`.
+    pub(crate) const PHYSICAL_MAXIMUM: u8 = 0x4;
+    /// `Unit Exponent`.
+    pub(crate) const UNIT_EXPONENT: u8 = 0x5;
+    /// `Unit`.
+    pub(crate) const UNIT: u8 = 0x6;
+    /// `Report Size`.
+    pub(crate) const REPORT_SIZE: u8 = 0x7;
+    /// `Report ID`.
+    pub(crate) const REPORT_ID: u8 = 0x8;
+    /// `Report Count`.
+    pub(crate) const REPORT_COUNT: u8 = 0x9;
+    /// `Push`.
+    pub(crate) const PUSH: u8 = 0xA;
+    /// `Pop`.
+    pub(crate) const POP: u8 = 0xB;
+}
+
+/// Tags of the local items (HID 1.11 §6.2.2.8).
+pub(crate) mod local {
+    /// `Usage`.
+    pub(crate) const USAGE: u8 = 0x0;
+    /// `Usage Minimum`.
+    pub(crate) const USAGE_MINIMUM: u8 = 0x1;
+    /// `Usage Maximum`.
+    pub(crate) const USAGE_MAXIMUM: u8 = 0x2;
+    /// `Designator Index`.
+    pub(crate) const DESIGNATOR_INDEX: u8 = 0x3;
+    /// `Designator Minimum`.
+    pub(crate) const DESIGNATOR_MINIMUM: u8 = 0x4;
+    /// `Designator Maximum`.
+    pub(crate) const DESIGNATOR_MAXIMUM: u8 = 0x5;
+    /// `String Index`.
+    pub(crate) const STRING_INDEX: u8 = 0x7;
+    /// `String Minimum`.
+    pub(crate) const STRING_MINIMUM: u8 = 0x8;
+    /// `String Maximum`.
+    pub(crate) const STRING_MAXIMUM: u8 = 0x9;
+    /// `Delimiter`.
+    pub(crate) const DELIMITER: u8 = 0xA;
+}
+
 /// The prefix byte of a long item (HID 1.11 §6.2.2.3): tag `0xF`, type
 /// reserved, size code 2.
 const LONG_ITEM_PREFIX: u8 = 0xFE;
