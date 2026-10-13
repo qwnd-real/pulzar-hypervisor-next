@@ -29,7 +29,7 @@ pub use crate::{
         Descriptor, DescriptorType, DescriptorWalker, DeviceDescriptor, EndpointAddress,
         EndpointAttributes, EndpointDescriptor, HID_CLASS, Hid, HidDescriptor, Interface,
         InterfaceDescriptor, Interfaces, Interval, KnownDescriptor, MaxPacketSize, Speed,
-        StringDescriptor, TransferType, WalkError, WalkOutcome,
+        StringDescriptor, StringError, TransferType, WalkError, WalkOutcome,
     },
     request::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request},
     setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket},

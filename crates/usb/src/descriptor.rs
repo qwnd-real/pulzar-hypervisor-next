@@ -13,6 +13,7 @@
 //! the layer reads and never writes.
 
 use bitfield_struct::bitfield;
+use thiserror::Error;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
 
 pub use self::{
@@ -398,14 +399,85 @@ pub struct StringDescriptor {
     pub b_string: [U16],
 }
 
+impl StringDescriptor {
+    /// The string descriptor at the start of `bytes`.
+    ///
+    /// A buffer cut short of `bLength` gives the code units it holds, so that
+    /// a prefix reads as a prefix of the string; `b_length` still says what
+    /// the device gave. Half a code unit at the end is dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`StringError::Truncated`] for a buffer shorter than the header,
+    /// [`StringError::NotString`] for another descriptor, and
+    /// [`StringError::Malformed`] for a length shorter than the header.
+    pub fn from_bytes(bytes: &[u8]) -> Result<&Self, StringError> {
+        let [length, kind, ..] = *bytes else {
+            return Err(StringError::Truncated);
+        };
+        let kind = DescriptorType::new(kind);
+        if kind != DescriptorType::STRING {
+            return Err(StringError::NotString { kind });
+        }
+        let length = usize::from(length).min(bytes.len());
+        if length < size_of::<U16>() {
+            return Err(StringError::Malformed);
+        }
+        let whole = length - length % size_of::<U16>();
+        Self::ref_from_bytes(&bytes[..whole]).map_err(|_| StringError::Malformed)
+    }
+
+    /// The string as text, in at most `N` bytes of UTF-8.
+    ///
+    /// The code units are UTF-16LE: a surrogate pair is one character, and a
+    /// surrogate without its other half is U+FFFD. Text longer than `N` bytes
+    /// ends at the last character that fits.
+    #[must_use]
+    pub fn text<const N: usize>(&self) -> heapless::String<N> {
+        let mut text = heapless::String::new();
+        let units = self.b_string.iter().map(|unit| unit.get());
+        for character in char::decode_utf16(units) {
+            if text
+                .push(character.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .is_err()
+            {
+                break;
+            }
+        }
+        text
+    }
+}
+
+/// Why a buffer does not start with a string descriptor.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum StringError {
+    /// The buffer is shorter than a descriptor's header.
+    #[error("the buffer is shorter than a descriptor header")]
+    Truncated,
+    /// The descriptor is not a string descriptor.
+    #[error("the descriptor is of type {kind:?}, not a string")]
+    NotString {
+        /// The type it is.
+        kind: DescriptorType,
+    },
+    /// The descriptor gives a length shorter than its own header.
+    #[error("the string descriptor is shorter than its header")]
+    Malformed,
+}
+
 #[cfg(test)]
 mod tests {
+    extern crate std;
+
+    use std::vec::Vec;
+
     use zerocopy::FromBytes;
 
     use super::{
         ClassDescriptor, ConfigurationDescriptor, DescriptorType, DeviceDescriptor,
         EndpointAddress, EndpointAttributes, EndpointDescriptor, HidDescriptor,
-        InterfaceDescriptor, Interval, MaxPacketSize, Speed, StringDescriptor, TransferType,
+        InterfaceDescriptor, Interval, MaxPacketSize, Speed, StringDescriptor, StringError,
+        TransferType,
     };
     use crate::{Direction, fixtures};
 
@@ -625,6 +697,84 @@ mod tests {
         assert_eq!(languages.b_string[0].get(), 0x0009);
         // Half a code unit is not a string descriptor.
         assert!(StringDescriptor::ref_from_bytes(&[0x03, 0x03, 0x41]).is_err());
+    }
+
+    /// A string descriptor holding `text`, as a device would send it.
+    fn string(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::from([0, 0x03]);
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes[0] = u8::try_from(bytes.len()).expect("a short string");
+        bytes
+    }
+
+    #[test]
+    fn the_appendix_e_strings_decode() {
+        // E.11: the manufacturer, product and serial number.
+        for text in ["ACME", "Locator Keyboard", "ABC123"] {
+            let bytes = string(text);
+            let descriptor = StringDescriptor::from_bytes(&bytes).expect("a string descriptor");
+            assert_eq!(descriptor.text::<64>(), text);
+        }
+        assert_eq!(string("Locator Keyboard")[0], 0x22);
+    }
+
+    #[test]
+    fn surrogates_pair_into_one_character_and_a_lone_one_is_replaced() {
+        // U+1F5B1 is the pair D83D DDB1; D800 alone is half of one.
+        let bytes = [0x0A, 0x03, 0x3D, 0xD8, 0xB1, 0xDD, 0x00, 0xD8, 0x41, 0x00];
+        let descriptor = StringDescriptor::from_bytes(&bytes).expect("a string descriptor");
+        assert_eq!(descriptor.text::<16>(), "\u{1F5B1}\u{FFFD}A");
+    }
+
+    #[test]
+    fn text_longer_than_its_room_ends_at_a_whole_character() {
+        let bytes = string("Locator Keyboard");
+        let descriptor = StringDescriptor::from_bytes(&bytes).expect("a string descriptor");
+        assert_eq!(descriptor.text::<7>(), "Locator");
+        // U+00E9 takes two bytes of UTF-8.
+        let bytes = string("\u{E9}t\u{E9}");
+        let descriptor = StringDescriptor::from_bytes(&bytes).expect("a string descriptor");
+        assert_eq!(descriptor.text::<4>(), "\u{E9}t");
+        assert_eq!(descriptor.text::<1>(), "");
+    }
+
+    #[test]
+    fn a_cut_short_string_reads_as_its_prefix() {
+        let bytes = string("ACME");
+        for length in 2..=bytes.len() {
+            let descriptor =
+                StringDescriptor::from_bytes(&bytes[..length]).expect("a string descriptor");
+            assert_eq!(descriptor.b_length, 10, "{length} bytes");
+            assert_eq!(
+                descriptor.text::<8>(),
+                &"ACME"[..(length - 2) / 2],
+                "{length} bytes"
+            );
+        }
+        // An odd length drops the half code unit.
+        let odd = [0x05, 0x03, 0x41, 0x00, 0x42];
+        let descriptor = StringDescriptor::from_bytes(&odd).expect("a string descriptor");
+        assert_eq!(descriptor.text::<8>(), "A");
+    }
+
+    #[test]
+    fn a_buffer_that_is_not_a_string_descriptor_is_refused() {
+        assert_eq!(
+            StringDescriptor::from_bytes(&[0x04]).err(),
+            Some(StringError::Truncated)
+        );
+        assert_eq!(
+            StringDescriptor::from_bytes(&fixtures::APPENDIX_E_DEVICE).err(),
+            Some(StringError::NotString {
+                kind: DescriptorType::DEVICE
+            })
+        );
+        for length in [0, 1] {
+            assert_eq!(
+                StringDescriptor::from_bytes(&[length, 0x03, 0x41, 0x00]).err(),
+                Some(StringError::Malformed)
+            );
+        }
     }
 
     #[test]
