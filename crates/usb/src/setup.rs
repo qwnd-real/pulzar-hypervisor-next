@@ -67,9 +67,11 @@ pub struct RequestType {
 
 /// Which way data moves on the bus.
 ///
-/// One type for the two places USB encodes it the same way: D7 of
-/// `bmRequestType` (USB 2.0 Table 9-2) and bit 7 of an endpoint's address
-/// (Table 9-13). USB names directions from the host's side.
+/// One type for every place a direction is one bit, 1 meaning IN: D7 of
+/// `bmRequestType` (USB 2.0 Table 9-2), bit 7 of an endpoint's address
+/// (Table 9-13), and the DIR bit a host controller is handed with a control
+/// transfer's data and status stages (xHCI Tables 6-29 and 6-31). USB names
+/// directions from the host's side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     /// Host to device (0).
@@ -80,8 +82,18 @@ pub enum Direction {
 
 impl Direction {
     /// The direction a one-bit field holds.
-    pub(crate) const fn from_bits(bits: u8) -> Self {
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
         if bits == 0 { Self::Out } else { Self::In }
+    }
+
+    /// The one-bit field that holds this direction.
+    #[must_use]
+    pub const fn into_bits(self) -> u8 {
+        match self {
+            Self::Out => 0,
+            Self::In => 1,
+        }
     }
 }
 
@@ -181,6 +193,15 @@ mod tests {
             assert_eq!(request_type.direction(), direction, "{byte:#010b}");
             assert_eq!(request_type.kind(), kind, "{byte:#010b}");
             assert_eq!(request_type.recipient(), recipient, "{byte:#010b}");
+        }
+    }
+
+    #[test]
+    fn a_direction_is_written_back_as_the_bit_it_was_read_from() {
+        assert_eq!(Direction::from_bits(0), Direction::Out);
+        assert_eq!(Direction::from_bits(1), Direction::In);
+        for direction in [Direction::Out, Direction::In] {
+            assert_eq!(Direction::from_bits(direction.into_bits()), direction);
         }
     }
 
