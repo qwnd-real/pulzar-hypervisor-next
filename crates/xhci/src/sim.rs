@@ -27,19 +27,25 @@
 //! - Registers are reached only through [`Mmio`], by offset and width, exactly
 //!   as a driver reaches them.
 
+#[cfg(test)]
+mod bench;
 mod config;
 mod device;
+mod events;
 mod hc;
 mod image;
 mod interrupter;
 mod map;
 mod mmio;
 mod port;
+mod reader;
+mod signal;
 
 pub(crate) use self::{
     config::SimConfig,
     device::Device,
     mmio::{Mmio, Width},
+    reader::EventReader,
 };
 
 /// Nanoseconds of virtual time.

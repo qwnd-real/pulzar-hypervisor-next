@@ -9,20 +9,28 @@
 //! clock a microframe at a time, or less, and after each step does whatever has
 //! fallen due.
 
-use alloc::{boxed::Box, vec, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
     MICROFRAME, Nanos,
     config::SimConfig,
     device::Device,
+    events::Fault,
     image::{self, StatusImage},
     interrupter::Interrupter,
     map::{self, Half, InterrupterRegister, Part, PortRegister, Register, high, low, merge},
     mmio::{Mmio, Width},
     port::{AttachError, Port},
+    signal::{Delivery, Msi, Signals},
 };
-use crate::layout::{CommandRingControlWrite, Config, Doorbell, UsbCommand, UsbStatusClear};
+use crate::{
+    iova::TestMemory,
+    layout::{
+        CommandRingControlWrite, CompletionCode, Config, Doorbell, PortStatusChangeEventTrb, Trb,
+        TrbView, UsbCommand, UsbStatusClear,
+    },
+};
 
 /// A rule software must keep that the simulator cannot enforce, broken (xHCI
 /// says the behaviour is then undefined).
@@ -69,6 +77,21 @@ pub(crate) enum Violation {
     PortWhileHalted {
         /// The port.
         port: u8,
+    },
+    /// ERSTBA of the Primary Interrupter was written while the controller ran
+    /// (xHCI Table 5-41).
+    TableWhileRunning,
+    /// ERDP was written with the value it was written with before, unless the
+    /// ring went from full to empty (xHCI §5.5.2.3.3).
+    DequeueRepeated {
+        /// The interrupter.
+        interrupter: u16,
+    },
+    /// The controller could not reach the memory software gave it: an Event
+    /// Ring or its table. It sets HSE and halts (xHCI Table 5-21).
+    Unreachable {
+        /// The address of the access.
+        at: u64,
     },
 }
 
@@ -157,8 +180,12 @@ struct State {
     context_base: u64,
     /// CRCR.
     command_ring: CommandRingRegister,
+    /// Guest memory.
+    memory: Arc<TestMemory>,
     /// The interrupters.
     interrupters: Vec<Interrupter>,
+    /// How interrupts reach the host.
+    signals: Signals,
     /// The root hub ports.
     ports: Vec<Port>,
     /// Doorbells rung and not yet answered.
@@ -169,10 +196,11 @@ struct State {
 
 impl SimHc {
     /// A controller as power-on leaves it: halted, and not ready for
-    /// [`SimConfig::power_on`], with nothing attached.
-    pub(crate) fn new(config: SimConfig) -> Self {
+    /// [`SimConfig::power_on`], with nothing attached, reaching guest memory
+    /// as `memory`.
+    pub(crate) fn new(config: SimConfig, memory: Arc<TestMemory>) -> Self {
         let config = Arc::new(config);
-        let state = State::new(Arc::clone(&config));
+        let state = State::new(Arc::clone(&config), memory);
         Self {
             config,
             state: Mutex::new(state),
@@ -208,18 +236,12 @@ impl SimHc {
     /// [`AttachError`] if the port is taken or does not carry the device's
     /// speed. A port that does not exist is [`AttachError::Speed`].
     pub(crate) fn attach(&self, port: u8, device: Box<dyn Device>) -> Result<(), AttachError> {
-        let mut state = self.lock();
-        state.port(port).ok_or(AttachError::Speed)?.attach(device)?;
-        state.after_port_change();
-        Ok(())
+        self.with(|state| state.port(port).ok_or(AttachError::Speed)?.attach(device))
     }
 
     /// Detaches the device from port `port`, if there is one.
     pub(crate) fn detach(&self, port: u8) -> Option<Box<dyn Device>> {
-        let mut state = self.lock();
-        let device = state.port(port)?.detach();
-        state.after_port_change();
-        device
+        self.with(|state| state.port(port)?.detach())
     }
 
     /// The rules software has broken so far.
@@ -248,25 +270,100 @@ impl SimHc {
         self.lock().command_ring.stop.take()
     }
 
-    /// Whether a Port Status Change Event is due for `port`, and is no longer.
-    pub(crate) fn take_port_event(&self, port: u8) -> bool {
-        self.lock().port(port).is_some_and(Port::take_event_due)
-    }
-
     /// Fails the controller as a serious error would (xHCI Table 5-21, HSE):
     /// HSE is set and Run/Stop is cleared by the controller.
     pub(crate) fn inject_host_system_error(&self) {
-        let mut state = self.lock();
-        state.status.set_host_system_error(true);
-        state.stop_running();
+        self.with(|state| {
+            state.status.set_host_system_error(true);
+            state.stop_running();
+        });
     }
 
     /// Fails the controller as an internal error would (xHCI Table 5-21,
     /// HCE): HCE is set and the controller halts.
     pub(crate) fn inject_internal_error(&self) {
+        self.with(|state| {
+            state.status.set_host_controller_error(true);
+            state.stop_running();
+        });
+    }
+
+    /// Posts `event` to interrupter `interrupter`'s Event Ring as if the
+    /// controller had a reason to; `interrupts` if it is a Non-blocking Event.
+    pub(crate) fn inject_event(&self, interrupter: u16, event: Trb, interrupts: bool) {
+        self.with(|state| state.post(interrupter, event, interrupts));
+    }
+
+    /// Events posted to interrupter `interrupter` that wait for room on its
+    /// ring or for the controller to run.
+    pub(crate) fn events_waiting(&self, interrupter: u16) -> usize {
+        self.lock()
+            .interrupters
+            .get(usize::from(interrupter))
+            .map_or(0, |interrupter| interrupter.ring_ref().queued())
+    }
+
+    /// Whether interrupter `interrupter`'s Event Ring was full and the
+    /// controller waits for room, with the Transfer and Command Rings stopped.
+    pub(crate) fn event_ring_full(&self, interrupter: u16) -> bool {
+        self.lock()
+            .interrupters
+            .get(usize::from(interrupter))
+            .is_some_and(|interrupter| interrupter.ring_ref().waiting_for_room())
+    }
+
+    /// Enables the `INTx` pin and no message mechanism, as a function starts.
+    pub(crate) fn use_pin(&self) {
+        self.with(|state| state.signals.use_pin());
+    }
+
+    /// Enables MSI as `msi` says.
+    pub(crate) fn use_msi(&self, msi: Msi) {
+        self.with(|state| state.signals.use_msi(msi));
+    }
+
+    /// Enables MSI-X, whose entries are masked as a reset leaves them.
+    pub(crate) fn use_msix(&self) {
+        self.with(|state| state.signals.use_msix());
+    }
+
+    /// Writes the message address and data of MSI-X table entry `index`.
+    pub(crate) fn set_msix_entry(&self, index: u16, address: u64, data: u32) {
+        self.with(|state| state.signals.set_entry(index, address, data));
+    }
+
+    /// Writes the Mask Bit of MSI-X table entry `index`.
+    pub(crate) fn mask_msix_entry(&self, index: u16, masked: bool) {
+        self.with(|state| state.signals.mask_entry(index, masked));
+    }
+
+    /// Writes the MSI-X Function Mask.
+    pub(crate) fn mask_msix_function(&self, masked: bool) {
+        self.with(|state| state.signals.mask_function(masked));
+    }
+
+    /// Writes the Mask Bit of MSI vector `vector`.
+    pub(crate) fn mask_msi_vector(&self, vector: u16, masked: bool) {
+        self.with(|state| state.signals.mask_vector(vector, masked));
+    }
+
+    /// Whether vector `vector` has its Pending Bit set: a message was held
+    /// back.
+    pub(crate) fn vector_pending(&self, vector: u16) -> bool {
+        self.lock().signals.is_pending(vector)
+    }
+
+    /// Takes what reached the host since this was last called.
+    pub(crate) fn take_deliveries(&self) -> Vec<Delivery> {
+        self.lock().signals.take()
+    }
+
+    /// Runs `change` on the state, and lets the controller react to it.
+    fn with<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
         let mut state = self.lock();
-        state.status.set_host_controller_error(true);
-        state.stop_running();
+        let result = change(&mut state);
+        state.react();
+        result
     }
 
     /// Locks the state.
@@ -281,17 +378,20 @@ impl Mmio for SimHc {
     }
 
     fn write(&self, offset: u64, width: Width, value: u64) {
-        self.lock().write(offset, width, value);
+        self.with(|state| state.write(offset, width, value));
     }
 }
 
 impl State {
     /// A controller as power-on leaves it.
-    fn new(config: Arc<SimConfig>) -> Self {
+    fn new(config: Arc<SimConfig>, memory: Arc<TestMemory>) -> Self {
         let ports = (1..=config.ports())
             .map(|port| Port::new(config.protocol(port).expect("a port the config has")))
             .collect();
-        let interrupters = vec![Interrupter::new(); usize::from(config.max_interrupters)];
+        let interrupters = (0..config.max_interrupters)
+            .map(|_| Interrupter::new())
+            .collect();
+        let signals = Signals::new(config.max_interrupters);
         let ready_at = (config.power_on > 0).then_some(config.power_on);
         Self {
             now: 0,
@@ -309,7 +409,9 @@ impl State {
             notification: 0,
             context_base: 0,
             command_ring: CommandRingRegister::default(),
+            memory,
             interrupters,
+            signals,
             ports,
             rung: Vec::new(),
             violations: Vec::new(),
@@ -338,6 +440,11 @@ impl State {
         ]
         .into_iter()
         .chain(self.ports.iter().map(Port::next_deadline))
+        .chain(
+            self.interrupters
+                .iter()
+                .map(|interrupter| interrupter.deadline(self.now)),
+        )
         .flatten()
         .filter(|due| *due > self.now)
         .min()
@@ -387,19 +494,99 @@ impl State {
         for port in &mut self.ports {
             port.advance(now);
         }
-        self.after_port_change();
+        self.react();
     }
 
-    /// Brings PCD and the ports' event signals up to date after anything that
-    /// may have changed a port or the controller's halt state.
-    fn after_port_change(&mut self) {
+    /// Does what follows from the state as it is, after anything that may have
+    /// changed it: reports the ports' changes, writes the events that wait, and
+    /// asserts the interrupts that are due.
+    fn react(&mut self) {
+        self.report_ports();
+        self.write_events();
+        // Writing events may have halted the controller.
+        self.report_ports();
+        self.interrupt();
+    }
+
+    /// Sets PCD for a port change, and posts the Port Status Change Event a
+    /// port is due (xHCI §4.19.2) on the Primary Event Ring.
+    fn report_ports(&mut self) {
         let halted = self.status.halted();
-        for port in &mut self.ports {
+        for (index, port) in self.ports.iter_mut().enumerate() {
             if port.take_changed() {
                 self.status.set_port_change_detect(true);
             }
             port.refresh(halted);
+            if port.take_event_due() {
+                let number = u8::try_from(index + 1).expect("a port number");
+                let event = PortStatusChangeEventTrb::typed()
+                    .with_port_id(number)
+                    .with_completion_code(CompletionCode::Success.into());
+                if let Some(primary) = self.interrupters.first_mut() {
+                    primary.ring().post(event.into_trb(), true);
+                }
+            }
         }
+    }
+
+    /// Posts `event` to interrupter `interrupter`'s Event Ring; `interrupts`
+    /// if it is a Non-blocking Event.
+    fn post(&mut self, interrupter: u16, event: Trb, interrupts: bool) {
+        if let Some(interrupter) = self.interrupters.get_mut(usize::from(interrupter)) {
+            interrupter.ring().post(event, interrupts);
+        }
+    }
+
+    /// Writes the events that wait on each Event Ring, as long as the
+    /// controller is not halted (xHCI §4.9.4, Figure 4-12).
+    fn write_events(&mut self) {
+        if self.status.halted() {
+            return;
+        }
+        let memory = Arc::clone(&self.memory);
+        for interrupter in &mut self.interrupters {
+            if interrupter.ring_ref().queued() == 0 {
+                continue;
+            }
+            let (size, dequeue) = (interrupter.segments(), interrupter.dequeue_pointer());
+            match interrupter.ring().run(&*memory, size, dequeue) {
+                Ok(written) => interrupter.written(written),
+                Err(Fault(at)) => {
+                    self.violate(Violation::Unreachable { at });
+                    self.status.set_host_system_error(true);
+                    self.stop_running();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Asserts the interrupt of each interrupter that is due to, and writes the
+    /// messages that a mask held back and no longer does (xHCI §4.17.2).
+    fn interrupt(&mut self) {
+        let now = self.now;
+        if self.command.interrupter_enable() {
+            for (index, interrupter) in self.interrupters.iter_mut().enumerate() {
+                let index = u16::try_from(index).expect("an interrupter");
+                // Only Interrupter 0 may use the pin (xHCI §4.17.4).
+                if (self.signals.is_pin() && index != 0) || !interrupter.asserts(now) {
+                    continue;
+                }
+                if interrupter.assert(now) {
+                    self.status.set_event_interrupt(true);
+                }
+                if self.signals.raise(index, now) {
+                    interrupter.clear_pending();
+                }
+            }
+        }
+        for index in self.signals.release(now) {
+            if let Some(interrupter) = self.interrupters.get_mut(usize::from(index)) {
+                interrupter.clear_pending();
+            }
+        }
+        let level = self.interrupters.first().is_some_and(Interrupter::pending);
+        self.signals.follow_pin(level, now);
     }
 
     /// Clears Run/Stop and halts at once: the controller itself stopped.
@@ -408,7 +595,6 @@ impl State {
         self.command_ring.running = false;
         self.halts = None;
         self.status.set_halted(true);
-        self.after_port_change();
     }
 
     /// Reads `width` bytes at `offset`.
@@ -485,7 +671,7 @@ impl State {
         };
         match register {
             InterrupterRegister::Management => interrupter.management(),
-            InterrupterRegister::Moderation => interrupter.moderation(),
+            InterrupterRegister::Moderation => interrupter.moderation(self.now),
             InterrupterRegister::TableSize => interrupter.table_size(),
             InterrupterRegister::TableBase(half) => self.half_of(interrupter.table_base(), half),
             InterrupterRegister::Dequeue(half) => self.half_of(interrupter.dequeue(), half),
@@ -627,7 +813,6 @@ impl State {
         if self.status.halted() && !running && written.controller_restore_state() {
             self.begin_saving(true);
         }
-        self.after_port_change();
     }
 
     /// Starts saving or restoring the controller's state (xHCI §4.23.2).
@@ -662,7 +847,8 @@ impl State {
         self.context_base = 0;
         self.command_ring = CommandRingRegister::default();
         self.microframe_rest = 0;
-        self.interrupters.fill(Interrupter::new());
+        self.interrupters.fill_with(Interrupter::new);
+        self.signals.forget();
         self.rung.clear();
         if full {
             self.microframe = 0;
@@ -674,7 +860,6 @@ impl State {
             full,
             ends: self.now + duration,
         });
-        self.after_port_change();
     }
 
     /// Applies a write of `part` of CRCR (xHCI §5.4.5). The pointer and RCS
@@ -730,7 +915,6 @@ impl State {
         if let Some(port) = self.port(port) {
             port.write(value, now, duration);
         }
-        self.after_port_change();
     }
 
     /// Applies a write of `part` of an interrupter's register.
@@ -741,20 +925,34 @@ impl State {
         value: u64,
         part: Part,
     ) {
-        let addressing_64 = self.config.addressing_64;
+        let (addressing_64, now) = (self.config.addressing_64, self.now);
+        let running = !self.status.halted();
         let Some(interrupter) = self.interrupters.get_mut(usize::from(index)) else {
             return;
         };
-        match register {
-            InterrupterRegister::Management => interrupter.write_management(low(value)),
-            InterrupterRegister::Moderation => interrupter.write_moderation(low(value)),
-            InterrupterRegister::TableSize => interrupter.write_table_size(low(value)),
+        let violation = match register {
+            InterrupterRegister::Management => {
+                interrupter.write_management(low(value), now);
+                None
+            }
+            InterrupterRegister::Moderation => {
+                interrupter.write_moderation(low(value), now);
+                None
+            }
+            InterrupterRegister::TableSize => {
+                interrupter.write_table_size(low(value));
+                None
+            }
             InterrupterRegister::TableBase(_) => {
                 interrupter.write_table_base(value, part, addressing_64);
+                (index == 0 && running).then_some(Violation::TableWhileRunning)
             }
-            InterrupterRegister::Dequeue(_) => {
-                interrupter.write_dequeue(value, part, addressing_64);
-            }
+            InterrupterRegister::Dequeue(_) => interrupter
+                .write_dequeue(value, part, addressing_64)
+                .then_some(Violation::DequeueRepeated { interrupter: index }),
+        };
+        if let Some(violation) = violation {
+            self.violate(violation);
         }
     }
 
@@ -780,149 +978,28 @@ mod tests {
     //! The registers as a driver reaches them, one rule of the specification
     //! each.
 
-    use alloc::{boxed::Box, vec::Vec};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use alloc::vec::Vec;
+    use std::sync::{Arc, atomic::Ordering};
 
     use usb::Speed;
 
     use super::{SimHc, StopRequest, Violation};
     use crate::{
+        iova::TestMemory,
         layout::{
             CapabilityLength, CapabilityParameters1, CommandRingControl, DoorbellOffset,
-            InterrupterManagement, InterrupterModeration, PortStatusControl,
-            RuntimeRegisterSpaceOffset, StructuralParameters1, UsbCommand, UsbStatus,
+            InterrupterManagement, InterrupterModeration, RuntimeRegisterSpaceOffset,
+            StructuralParameters1, UsbCommand, UsbStatus,
         },
-        sim::{Device, MICROFRAME, Mmio, SimConfig, Width, port::AttachError},
+        sim::{
+            MICROFRAME, Mmio, SimConfig, Width,
+            bench::{
+                Bench, CONFIG, CRCR, CRS, CSC, CSS, DCBAAP, HCRST, LHCRST, PED, PR, PRC, RUN,
+                USBCMD, USBSTS, stub,
+            },
+            port::AttachError,
+        },
     };
-
-    /// USBCMD.
-    const USBCMD: u64 = 0x00;
-    /// USBSTS.
-    const USBSTS: u64 = 0x04;
-    /// CRCR.
-    const CRCR: u64 = 0x18;
-    /// DCBAAP.
-    const DCBAAP: u64 = 0x30;
-    /// CONFIG.
-    const CONFIG: u64 = 0x38;
-    /// PORTSC of port 1.
-    const PORTSC: u64 = 0x400;
-    /// PORTSC's Port Reset bit.
-    const PR: u32 = 0b1_0000;
-    /// PORTSC's Connect Status Change bit.
-    const CSC: u32 = 0x2_0000;
-    /// PORTSC's Port Reset Change bit.
-    const PRC: u32 = 0x20_0000;
-    /// PORTSC's Port Enabled/Disabled bit.
-    const PED: u32 = 0b10;
-    /// USBCMD's Run/Stop bit.
-    const RUN: u32 = 1;
-    /// USBCMD's Host Controller Reset bit.
-    const HCRST: u32 = 0b10;
-    /// USBCMD's Light Host Controller Reset bit.
-    const LHCRST: u32 = 0x80;
-    /// USBCMD's Controller Save State bit.
-    const CSS: u32 = 0x100;
-    /// USBCMD's Controller Restore State bit.
-    const CRS: u32 = 0x200;
-
-    /// A device that counts the resets it is given.
-    struct Stub {
-        /// Its speed.
-        speed: Speed,
-        /// The resets so far.
-        resets: Arc<AtomicUsize>,
-    }
-
-    impl Device for Stub {
-        fn speed(&self) -> Speed {
-            self.speed
-        }
-
-        fn reset(&mut self) {
-            self.resets.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    /// A stub of `speed`, and the count of its resets.
-    fn stub(speed: Speed) -> (Box<dyn Device>, Arc<AtomicUsize>) {
-        let resets = Arc::new(AtomicUsize::new(0));
-        let device = Stub {
-            speed,
-            resets: Arc::clone(&resets),
-        };
-        (Box::new(device), resets)
-    }
-
-    /// A controller that is ready, and the offsets of its register sets.
-    struct Bench {
-        /// The controller.
-        hc: SimHc,
-        /// Where the operational registers are.
-        operational: u64,
-        /// Where the runtime registers are.
-        runtime: u64,
-        /// Where the doorbells are.
-        doorbells: u64,
-    }
-
-    impl Bench {
-        /// A controller with `config`, advanced until it is ready.
-        fn new(config: &SimConfig) -> Self {
-            let bench = Self {
-                operational: u64::from(config.capability_length),
-                runtime: u64::from(config.runtime_offset),
-                doorbells: u64::from(config.doorbell_offset),
-                hc: SimHc::new(config.clone()),
-            };
-            bench.hc.advance(config.power_on);
-            bench
-        }
-
-        /// A ready controller with the default configuration.
-        fn standard() -> Self {
-            Self::new(&SimConfig::default())
-        }
-
-        /// The operational register at `offset`.
-        fn op(&self, offset: u64) -> u32 {
-            u32::try_from(self.hc.read(self.operational + offset, Width::Dword)).expect("a Dword")
-        }
-
-        /// Writes the operational register at `offset`.
-        fn set_op(&self, offset: u64, value: u32) {
-            self.hc
-                .write(self.operational + offset, Width::Dword, u64::from(value));
-        }
-
-        /// USBSTS.
-        fn status(&self) -> UsbStatus {
-            UsbStatus::from_bits(self.op(USBSTS))
-        }
-
-        /// Sets Run/Stop and waits for nothing: the controller runs at once.
-        fn run(&self) {
-            self.set_op(USBCMD, RUN);
-        }
-
-        /// PORTSC of `port`.
-        fn portsc(&self, port: u64) -> PortStatusControl {
-            PortStatusControl::from_bits(self.op(PORTSC + (port - 1) * 0x10))
-        }
-
-        /// Writes PORTSC of `port`.
-        fn set_portsc(&self, port: u64, value: u32) {
-            self.set_op(PORTSC + (port - 1) * 0x10, value);
-        }
-
-        /// A runtime register.
-        fn rt(&self, offset: u64) -> u32 {
-            u32::try_from(self.hc.read(self.runtime + offset, Width::Dword)).expect("a Dword")
-        }
-    }
 
     #[test]
     fn the_capability_registers_describe_the_controller() {
@@ -985,7 +1062,7 @@ mod tests {
 
     #[test]
     fn the_controller_is_halted_and_not_ready_until_it_has_powered_up() {
-        let hc = SimHc::new(SimConfig::default());
+        let hc = SimHc::new(SimConfig::default(), Arc::new(TestMemory::new()));
         let status = |hc: &SimHc| {
             UsbStatus::from_bits(u32::try_from(hc.read(0x24, Width::Dword)).expect("a Dword"))
         };
@@ -1251,7 +1328,7 @@ mod tests {
 
     #[test]
     fn a_usb_2_device_is_attached_disabled_and_enabled_by_a_port_reset() {
-        let bench = Bench::standard();
+        let bench = Bench::with_events();
         let (device, resets) = stub(Speed::High);
         bench.run();
         bench.hc.attach(2, device).expect("a free USB 2 port");
@@ -1261,8 +1338,8 @@ mod tests {
         assert!(!port.port_enabled() && port.port_link_state() == 7);
         assert_eq!(port.port_speed().into_bits(), 0);
         assert!(bench.status().port_change_detect());
-        assert!(bench.hc.take_port_event(2));
-        assert!(!bench.hc.take_port_event(2));
+        assert_eq!(bench.ports_reported(), [2]);
+        assert!(bench.ports_reported().is_empty());
         // Acknowledging the change leaves the connection.
         bench.set_portsc(2, CSC);
         assert!(
@@ -1280,7 +1357,7 @@ mod tests {
             (0, 3)
         );
         assert_eq!(resets.load(Ordering::SeqCst), 1);
-        assert!(bench.hc.take_port_event(2));
+        assert_eq!(bench.ports_reported(), [2]);
         assert!(bench.hc.violations().is_empty());
         // Software disables the port: it must be reset to be enabled again.
         bench.set_portsc(2, PRC | PED);
@@ -1315,34 +1392,34 @@ mod tests {
 
     #[test]
     fn detaching_a_device_leaves_a_connect_change() {
-        let bench = Bench::standard();
+        let bench = Bench::with_events();
         bench.run();
         bench
             .hc
             .attach(1, stub(Speed::Full).0)
             .expect("a free port");
         bench.set_portsc(1, CSC);
-        assert!(bench.hc.take_port_event(1));
+        assert_eq!(bench.ports_reported(), [1]);
         assert!(bench.hc.detach(1).is_some());
         let port = bench.portsc(1);
         assert!(!port.current_connect_status() && port.connect_status_change());
         assert_eq!(port.port_link_state(), 5);
-        assert!(bench.hc.take_port_event(1));
+        assert_eq!(bench.ports_reported(), [1]);
         assert!(bench.hc.detach(1).is_none());
     }
 
     #[test]
     fn a_port_change_is_reported_once_the_controller_runs() {
-        let bench = Bench::standard();
+        let bench = Bench::with_events();
         bench
             .hc
             .attach(1, stub(Speed::Full).0)
             .expect("a free port");
         assert!(bench.status().port_change_detect());
-        assert!(!bench.hc.take_port_event(1));
+        assert!(bench.ports_reported().is_empty());
         bench.run();
         bench.hc.advance(0);
-        assert!(bench.hc.take_port_event(1));
+        assert_eq!(bench.ports_reported(), [1]);
         // A port is written only while the controller runs.
         bench.set_op(USBCMD, 0);
         bench.hc.advance(bench.hc.config().halt);
@@ -1415,5 +1492,55 @@ mod tests {
         // An interrupter the controller lacks reads as zero.
         assert_eq!(bench.rt(0x20 + 4 * 0x20), 0);
         assert!(bench.hc.violations().is_empty());
+    }
+    #[test]
+    fn the_primary_table_is_not_written_while_the_controller_runs() {
+        let bench = Bench::with_events();
+        bench.ring_up(1, &[16]);
+        bench.run();
+        // A Secondary Interrupter may be set up at any time.
+        bench.ring_up(2, &[16]);
+        assert!(bench.hc.violations().is_empty());
+        bench.ring_up(0, &[16]);
+        assert_eq!(bench.hc.violations(), [Violation::TableWhileRunning]);
+    }
+
+    #[test]
+    fn the_dequeue_pointer_is_not_written_twice_with_the_same_value() {
+        let bench = Bench::with_events();
+        bench.run();
+        bench
+            .hc
+            .inject_event(0, crate::sim::bench::port_event(1), false);
+        bench
+            .hc
+            .inject_event(0, crate::sim::bench::port_event(2), false);
+        assert_eq!(bench.read(0, 1).len(), 1);
+        bench.acknowledge(0);
+        assert!(bench.hc.violations().is_empty());
+        bench.acknowledge(0);
+        assert_eq!(
+            bench.hc.violations(),
+            [Violation::DequeueRepeated { interrupter: 0 }]
+        );
+    }
+
+    #[test]
+    fn memory_the_controller_cannot_reach_fails_it() {
+        let bench = Bench::standard();
+        // A table where there is no memory.
+        bench.set_rt(0, 0x08, 1);
+        bench.set_rt64(0, 0x18, 0x4000_0000);
+        bench.set_rt64(0, 0x10, 0x4000_0000);
+        bench.run();
+        bench
+            .hc
+            .inject_event(0, crate::sim::bench::port_event(1), false);
+        assert_eq!(
+            bench.hc.violations(),
+            [Violation::Unreachable { at: 0x4000_0000 }]
+        );
+        assert!(bench.status().host_system_error() && bench.status().hc_halted());
+        assert_eq!(bench.hc.events_waiting(0), 1);
     }
 }
