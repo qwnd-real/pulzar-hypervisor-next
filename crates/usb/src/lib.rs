@@ -16,3 +16,7 @@
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+mod setup;
+
+pub use crate::setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket};
