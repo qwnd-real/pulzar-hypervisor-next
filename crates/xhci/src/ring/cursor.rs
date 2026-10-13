@@ -83,7 +83,10 @@ impl Cursor {
         }
     }
 
-    /// Moves past the TRB at the cursor, which [`Self::peek`] returned.
+    /// Moves past the TRB at the cursor, which [`Self::peek`] returned, onto
+    /// the TRB after it in memory. If that is a Link TRB handed to the
+    /// consumer, a controller's Dequeue Pointer would be past it already
+    /// (xHCI §4.9.2.2); the cursor is once it is peeked.
     ///
     /// # Errors
     ///
@@ -317,7 +320,7 @@ mod tests {
     proptest! {
         #[test]
         fn a_cursor_reads_exactly_what_a_producer_published(
-            shape in model::shape(),
+            shape in model::shape(1),
             ops in prop::collection::vec(model::op(), 1..120),
         ) {
             let memory = TestMemory::new();

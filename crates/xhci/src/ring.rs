@@ -14,17 +14,44 @@
 //! - Every walk of a ring a guest built is bounded: a ring that is malformed,
 //!   or that changes under the walk, ends it with an error, never a hang.
 
+mod command;
 mod cursor;
 #[cfg(test)]
 mod model;
 
 use thiserror::Error;
 
-pub use self::cursor::Cursor;
-use crate::{DmaError, Iova};
+pub use self::{
+    command::{
+        Before, CommandError, CommandRing, Completion, Placement, QUEUED_COMMANDS, StopAction,
+        StopKind,
+    },
+    cursor::Cursor,
+};
+use crate::{DmaError, DmaSpace, Iova, arena::HostDma};
 
 /// Bytes in a TRB (xHCI §4.9).
 const TRB_BYTES: u64 = 16;
+
+/// Memory of the hypervisor's own that a ring is in: one run a controller
+/// reaches, from [`iova`](Self::iova) on for [`bytes`](Self::bytes) bytes.
+pub trait RingMemory: DmaSpace {
+    /// Where a controller reaches the run's first byte.
+    fn iova(&self) -> Iova;
+
+    /// How long the run is.
+    fn bytes(&self) -> u64;
+}
+
+impl RingMemory for HostDma {
+    fn iova(&self) -> Iova {
+        Self::iova(self)
+    }
+
+    fn bytes(&self) -> u64 {
+        Self::bytes(self)
+    }
+}
 
 /// Why a ring could not be followed.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
