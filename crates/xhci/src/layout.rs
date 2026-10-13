@@ -11,6 +11,7 @@ mod aligned;
 mod codes;
 mod context;
 mod enums;
+mod tables;
 mod trb;
 
 pub use self::{
@@ -29,6 +30,7 @@ pub use self::{
     enums::{
         CompletionCode, DefaultSpeed, EndpointState, EndpointType, SlotState, TransferType, TrbType,
     },
+    tables::{DcbaaEntry, DcbaaScratchpadEntry, EventRingSegmentTableEntry, ScratchpadBufferEntry},
     trb::{
         AddressDeviceCommandTrb, BandwidthRequestEventTrb, CommandCompletionEventTrb,
         ConfigureEndpointCommandTrb, DataStageTrb, DeviceNotificationEventTrb,
