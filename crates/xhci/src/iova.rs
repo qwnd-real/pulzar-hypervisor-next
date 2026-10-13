@@ -20,6 +20,9 @@
 //! - A TRB is read in the order its producer is required to write it in reverse
 //!   (xHCI §4.9.2): the half holding its Cycle bit first, the other after. A
 //!   TRB whose Cycle bit was seen is therefore seen whole.
+//! - A TRB is published in exactly that order, and a run of TRBs with the Cycle
+//!   bit of its first written last, so a consumer sees a TD whole or not at
+//!   all.
 
 use core::{
     fmt,
@@ -148,6 +151,60 @@ pub trait DmaSpace {
         fence(Ordering::Acquire);
         self.read(at, low)?;
         Ok(Trb::from_le_bytes(bytes))
+    }
+
+    /// Publishes `trb` at `at` as a producer must (xHCI §4.9.2): the lower
+    /// half first, and the upper half, holding Dword 3 and so the Cycle bit,
+    /// after it.
+    ///
+    /// A consumer that reads the upper half first, as [`DmaSpace::read_trb`]
+    /// and a controller do, sees either the TRB that was there before or the
+    /// whole of this one.
+    ///
+    /// # Errors
+    ///
+    /// As [`DmaSpace::write`], and [`DmaError::Unaligned`] unless `at` is a
+    /// multiple of sixteen. Nothing is written for a misaligned `at`.
+    fn publish_trb(&self, at: Iova, trb: Trb) -> Result<(), DmaError> {
+        let upper = upper_half(aligned(at, TRB_BYTES)?)?;
+        let bytes = trb.to_le_bytes();
+        let (low, high) = bytes.split_at(QWORD);
+        self.write(at, low)?;
+        // x86 keeps stores in order; this keeps them in order through the
+        // compiler as well.
+        fence(Ordering::Release);
+        self.write(upper, high)
+    }
+
+    /// Publishes TRBs that a consumer must see all of or none of, such as the
+    /// TRBs of one TD, each at its own address.
+    ///
+    /// The first TRB's lower half is written first, every other TRB is
+    /// published in turn, and the first TRB's upper half, with its Cycle bit,
+    /// is written last: until then a consumer stops at the first TRB, and
+    /// after it finds every other one already whole.
+    ///
+    /// # Errors
+    ///
+    /// As [`DmaSpace::publish_trb`]. Every address is checked for alignment
+    /// before anything is written, and the first TRB's Cycle bit is written
+    /// only once everything else has been, so a batch that fails is never
+    /// visible to a consumer.
+    fn publish_batch(&self, trbs: &[(Iova, Trb)]) -> Result<(), DmaError> {
+        let Some(&(first, head)) = trbs.first() else {
+            return Ok(());
+        };
+        for &(at, _) in trbs {
+            upper_half(aligned(at, TRB_BYTES)?)?;
+        }
+        let bytes = head.to_le_bytes();
+        let (low, high) = bytes.split_at(QWORD);
+        self.write(first, low)?;
+        for &(at, trb) in trbs.iter().skip(1) {
+            self.publish_trb(at, trb)?;
+        }
+        fence(Ordering::Release);
+        self.write(upper_half(first)?, high)
     }
 }
 
@@ -350,8 +407,51 @@ mod testing {
 mod tests {
     //! The accessors every [`DmaSpace`] has, over [`TestMemory`].
 
+    extern crate std;
+
+    use alloc::vec::Vec;
+    use std::sync::Mutex;
+
     use super::{DmaError, DmaSpace, Iova, TestMemory};
     use crate::layout::{Trb, TrbType};
+
+    /// Test memory that records where and how much every write wrote, in
+    /// order.
+    struct Recorder {
+        /// The memory written to.
+        memory: TestMemory,
+        /// Each write's address and length.
+        writes: Mutex<Vec<(u64, usize)>>,
+    }
+
+    impl Recorder {
+        /// A recorder over [`memory`].
+        fn new() -> Self {
+            Self {
+                memory: memory(),
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The writes made so far.
+        fn writes(&self) -> Vec<(u64, usize)> {
+            self.writes.lock().expect("writes").clone()
+        }
+    }
+
+    impl DmaSpace for Recorder {
+        fn read(&self, at: Iova, into: &mut [u8]) -> Result<(), DmaError> {
+            self.memory.read(at, into)
+        }
+
+        fn write(&self, at: Iova, from: &[u8]) -> Result<(), DmaError> {
+            self.writes
+                .lock()
+                .expect("writes")
+                .push((at.as_u64(), from.len()));
+            self.memory.write(at, from)
+        }
+    }
 
     /// A page of test memory, at 10000h.
     fn memory() -> TestMemory {
@@ -428,6 +528,94 @@ mod tests {
                 iova: Iova::new(0x2_1008)
             })
         );
+    }
+
+    #[test]
+    fn a_published_trb_is_written_lower_half_first() {
+        let memory = Recorder::new();
+        let at = Iova::new(0x1_0020);
+        memory.publish_trb(at, trb()).expect("publish");
+        assert_eq!(memory.writes(), [(0x1_0020, 8), (0x1_0028, 8)]);
+        assert_eq!(memory.memory.read_trb(at), Ok(trb()));
+    }
+
+    #[test]
+    fn a_batch_writes_the_cycle_bit_of_its_first_trb_last() {
+        let memory = Recorder::new();
+        let batch: Vec<_> = [0x1_0040_u32, 0x1_0050, 0x1_0FF0]
+            .into_iter()
+            .map(|at| (Iova::new(at.into()), trb().with_status(at)))
+            .collect();
+        memory.publish_batch(&batch).expect("publish");
+        assert_eq!(
+            memory.writes(),
+            [
+                (0x1_0040, 8),
+                (0x1_0050, 8),
+                (0x1_0058, 8),
+                (0x1_0FF0, 8),
+                (0x1_0FF8, 8),
+                (0x1_0048, 8),
+            ]
+        );
+        for (at, trb) in batch {
+            assert_eq!(memory.memory.read_trb(at), Ok(trb));
+        }
+    }
+
+    #[test]
+    fn a_batch_with_a_misaligned_trb_writes_nothing() {
+        let memory = Recorder::new();
+        let batch = [(Iova::new(0x1_0040), trb()), (Iova::new(0x1_0058), trb())];
+        assert_eq!(
+            memory.publish_batch(&batch),
+            Err(DmaError::Unaligned {
+                iova: Iova::new(0x1_0058),
+                bytes: 16
+            })
+        );
+        assert_eq!(memory.writes(), []);
+    }
+
+    #[test]
+    fn a_reader_never_sees_part_of_a_published_batch() {
+        const TRBS: u64 = 8;
+        const ROUNDS: u32 = 20_000;
+        let memory = memory();
+        let ring = |index: u64| Iova::new(0x1_0000 + index * 16);
+        let round = |round: u32| -> Vec<(Iova, Trb)> {
+            (0..TRBS)
+                .map(|index| {
+                    let trb = Trb::new()
+                        .with_parameter(u64::from(round))
+                        .with_status(round)
+                        .with_cycle_bit(round % 2 == 1);
+                    (ring(index), trb)
+                })
+                .collect()
+        };
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                for number in 1..=ROUNDS {
+                    memory.publish_batch(&round(number)).expect("publish");
+                }
+            });
+            loop {
+                let first = memory.read_trb(ring(0)).expect("read");
+                let seen = first.status();
+                // The upper half was read first, so the rest is no older.
+                assert!(first.parameter() >= u64::from(seen));
+                assert_eq!(first.cycle_bit(), seen % 2 == 1);
+                for index in 1..TRBS {
+                    let trb = memory.read_trb(ring(index)).expect("read");
+                    assert!(trb.status() >= seen, "TRB {index} is older than the first");
+                    assert!(trb.parameter() >= u64::from(seen));
+                }
+                if seen == ROUNDS {
+                    break;
+                }
+            }
+        });
     }
 
     #[test]
