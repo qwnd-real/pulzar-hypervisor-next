@@ -10,6 +10,7 @@
 mod aligned;
 mod codes;
 mod enums;
+mod trb;
 
 pub use self::{
     aligned::{
@@ -19,5 +20,14 @@ pub use self::{
     codes::{CompletionCodeRaw, EndpointStateRaw, PortSpeedId, SlotStateRaw, TrbTypeCode},
     enums::{
         CompletionCode, DefaultSpeed, EndpointState, EndpointType, SlotState, TransferType, TrbType,
+    },
+    trb::{
+        AddressDeviceCommandTrb, BandwidthRequestEventTrb, CommandCompletionEventTrb,
+        ConfigureEndpointCommandTrb, DataStageTrb, DeviceNotificationEventTrb,
+        DisableSlotCommandTrb, DoorbellEventTrb, EnableSlotCommandTrb, EvaluateContextCommandTrb,
+        EventDataTrb, HostControllerEventTrb, IsochTrb, LinkTrb, MfindexWrapEventTrb,
+        NoOpCommandTrb, NoOpTrb, NormalTrb, PortStatusChangeEventTrb, ResetDeviceCommandTrb,
+        ResetEndpointCommandTrb, SetTrDequeuePointerCommandTrb, SetupStageTrb, StatusStageTrb,
+        StopEndpointCommandTrb, TransferEventTrb, Trb, TrbView,
     },
 };

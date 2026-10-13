@@ -129,6 +129,10 @@ tpm-guest = { path = "crates/tpm-guest" }
 # tables through it, and `hv-core` defines the callbacks it needs from a host,
 # because those are the only part that has to know what machine this is.
 uacpi-sys = { path = "crates/uacpi-sys" }
+# What a USB device says and sends, decoded without reference to the host
+# controller it is behind: the xHCI layer reads requests and descriptors out of
+# the transfers it observes through it.
+usb = { path = "crates/usb" }
 vcpu = { path = "crates/vcpu" }
 vlapic = { path = "crates/vlapic" }
 # The TPM 2.0 the guest is given: the hypervisor's side of running the guest
