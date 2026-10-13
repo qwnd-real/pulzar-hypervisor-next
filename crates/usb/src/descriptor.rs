@@ -15,7 +15,10 @@
 use bitfield_struct::bitfield;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
 
+pub use self::walker::{Descriptor, DescriptorWalker, KnownDescriptor, WalkError, WalkOutcome};
 use crate::setup::Direction;
+
+mod walker;
 
 /// The type of a descriptor: its second byte, and the high byte of `wValue`
 /// in a request for it.
