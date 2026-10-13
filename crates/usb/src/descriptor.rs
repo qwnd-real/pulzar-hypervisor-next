@@ -2,6 +2,20 @@
 //!
 //! Every descriptor starts with its own length and its type (USB 2.0 §9.5),
 //! which is what lets a host step over the ones it does not understand.
+//!
+//! Each standard descriptor is declared as the bytes its table lays out, with
+//! the table's field names: `zerocopy` refuses a layout with padding or an
+//! unaligned field, the little-endian field types carry the byte order USB
+//! fixes (USB 2.0 §8.1), and the bit fields inside a byte are `bitfield`
+//! types. A descriptor that is not the size its table says does not compile.
+//!
+//! The bit fields are read-only: these are descriptors a device sent, which
+//! the layer reads and never writes.
+
+use bitfield_struct::bitfield;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, little_endian::U16};
+
+use crate::setup::Direction;
 
 /// The type of a descriptor: its second byte, and the high byte of `wValue`
 /// in a request for it.
@@ -9,7 +23,10 @@
 /// A newtype rather than an enum, so that a type nothing here knows —
 /// class-specific, vendor-defined, from a later specification — keeps its
 /// value and compares unequal to every known one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(transparent)]
 pub struct DescriptorType(u8);
 
 impl DescriptorType {
@@ -46,5 +63,464 @@ impl DescriptorType {
     #[must_use]
     pub const fn code(self) -> u8 {
         self.0
+    }
+}
+
+/// The device descriptor: USB 2.0 §9.6.1, Table 9-8.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct DeviceDescriptor {
+    /// Size of this descriptor in bytes.
+    pub b_length: u8,
+    /// [`DescriptorType::DEVICE`].
+    pub b_descriptor_type: DescriptorType,
+    /// The USB specification release the device complies with, in BCD.
+    pub bcd_usb: U16,
+    /// Class code; zero when each interface names its own class.
+    pub b_device_class: u8,
+    /// Subclass code, qualified by the class.
+    pub b_device_sub_class: u8,
+    /// Protocol code, qualified by the class and subclass.
+    pub b_device_protocol: u8,
+    /// Maximum packet size of endpoint zero.
+    pub b_max_packet_size0: u8,
+    /// Vendor ID.
+    pub id_vendor: U16,
+    /// Product ID.
+    pub id_product: U16,
+    /// Device release number, in BCD.
+    pub bcd_device: U16,
+    /// Index of the string describing the manufacturer.
+    pub i_manufacturer: u8,
+    /// Index of the string describing the product.
+    pub i_product: u8,
+    /// Index of the string holding the serial number.
+    pub i_serial_number: u8,
+    /// Number of possible configurations.
+    pub b_num_configurations: u8,
+}
+
+const _: () = assert!(size_of::<DeviceDescriptor>() == 18);
+
+/// The configuration descriptor: USB 2.0 §9.6.3, Table 9-10. An
+/// other-speed configuration descriptor has the same layout (Table 9-11).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct ConfigurationDescriptor {
+    /// Size of this descriptor in bytes.
+    pub b_length: u8,
+    /// [`DescriptorType::CONFIGURATION`].
+    pub b_descriptor_type: DescriptorType,
+    /// Total length of the configuration: this descriptor and every interface,
+    /// endpoint, class and vendor descriptor returned with it.
+    pub w_total_length: U16,
+    /// Number of interfaces.
+    pub b_num_interfaces: u8,
+    /// The value `SET_CONFIGURATION` selects this configuration with.
+    pub b_configuration_value: u8,
+    /// Index of the string describing this configuration.
+    pub i_configuration: u8,
+    /// Self-powered and remote-wakeup bits.
+    pub bm_attributes: u8,
+    /// Maximum power drawn from the bus, in units of 2 mA.
+    pub b_max_power: u8,
+}
+
+const _: () = assert!(size_of::<ConfigurationDescriptor>() == 9);
+
+/// The interface descriptor: USB 2.0 §9.6.5, Table 9-12.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct InterfaceDescriptor {
+    /// Size of this descriptor in bytes.
+    pub b_length: u8,
+    /// [`DescriptorType::INTERFACE`].
+    pub b_descriptor_type: DescriptorType,
+    /// Number of this interface within the configuration.
+    pub b_interface_number: u8,
+    /// The value `SET_INTERFACE` selects this alternate setting with.
+    pub b_alternate_setting: u8,
+    /// Number of endpoints, not counting endpoint zero.
+    pub b_num_endpoints: u8,
+    /// Class code; 3 is HID (HID 1.11 §4.1).
+    pub b_interface_class: u8,
+    /// Subclass code; for HID, 1 is the boot interface subclass (§4.2).
+    pub b_interface_sub_class: u8,
+    /// Protocol code; for a HID boot interface, 1 is a keyboard and 2 a
+    /// mouse (§4.3).
+    pub b_interface_protocol: u8,
+    /// Index of the string describing this interface.
+    pub i_interface: u8,
+}
+
+const _: () = assert!(size_of::<InterfaceDescriptor>() == 9);
+
+/// The endpoint descriptor: USB 2.0 §9.6.6, Table 9-13.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct EndpointDescriptor {
+    /// Size of this descriptor in bytes.
+    pub b_length: u8,
+    /// [`DescriptorType::ENDPOINT`].
+    pub b_descriptor_type: DescriptorType,
+    /// The endpoint's number and direction.
+    pub b_endpoint_address: EndpointAddress,
+    /// How the endpoint transfers data.
+    pub bm_attributes: EndpointAttributes,
+    /// The largest packet the endpoint sends or receives, and for high speed
+    /// how many it may move per microframe.
+    pub w_max_packet_size: MaxPacketSize,
+    /// The polling interval, in frames or microframes depending on speed and
+    /// transfer type.
+    pub b_interval: u8,
+}
+
+const _: () = assert!(size_of::<EndpointDescriptor>() == 7);
+
+/// `bEndpointAddress` (USB 2.0 Table 9-13).
+#[bitfield(u8, new = false, default = false)]
+#[derive(PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct EndpointAddress {
+    /// Bits 3..0: the endpoint number.
+    #[bits(4, access = RO)]
+    pub endpoint_number: u8,
+    /// Bits 6..4: reserved, reset to zero.
+    #[bits(3)]
+    __: u8,
+    /// Bit 7: the direction, ignored for control endpoints.
+    #[bits(1, access = RO)]
+    pub direction: Direction,
+}
+
+/// `bmAttributes` of an endpoint (USB 2.0 Table 9-13).
+#[bitfield(u8, new = false, default = false)]
+#[derive(PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct EndpointAttributes {
+    /// Bits 1..0: the transfer type.
+    #[bits(2, access = RO)]
+    pub transfer_type: TransferType,
+    /// Bits 3..2: the synchronization type of an isochronous endpoint;
+    /// reserved otherwise. Nothing here interprets it.
+    #[bits(2, access = RO)]
+    pub synchronization_type: u8,
+    /// Bits 5..4: the usage type of an isochronous endpoint; reserved
+    /// otherwise. Nothing here interprets it.
+    #[bits(2, access = RO)]
+    pub usage_type: u8,
+    /// Bits 7..6: reserved, reset to zero.
+    #[bits(2)]
+    __: u8,
+}
+
+/// `wMaxPacketSize` (USB 2.0 Table 9-13), little-endian like every USB word.
+#[bitfield(u16, repr = U16, from = U16::new, into = U16::get, new = false, default = false)]
+#[derive(PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+pub struct MaxPacketSize {
+    /// Bits 10..0: the maximum packet size, in bytes.
+    #[bits(11, access = RO)]
+    pub max_packet_size: u16,
+    /// Bits 12..11: for high-speed isochronous and interrupt endpoints, the
+    /// number of additional transactions per microframe; 3 is reserved.
+    #[bits(2, access = RO)]
+    pub additional_transactions: u8,
+    /// Bits 15..13: reserved, reset to zero.
+    #[bits(3)]
+    __: u8,
+}
+
+/// How an endpoint transfers data: bits 1..0 of its `bmAttributes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferType {
+    /// Control (0).
+    Control,
+    /// Isochronous (1).
+    Isochronous,
+    /// Bulk (2).
+    Bulk,
+    /// Interrupt (3).
+    Interrupt,
+}
+
+impl TransferType {
+    /// The transfer type a two-bit field holds.
+    const fn from_bits(bits: u8) -> Self {
+        match bits {
+            0 => Self::Control,
+            1 => Self::Isochronous,
+            2 => Self::Bulk,
+            _ => Self::Interrupt,
+        }
+    }
+}
+
+/// The fixed part of the HID descriptor: HID 1.11 §6.2.1.
+///
+/// It is followed by `b_num_descriptors` [`ClassDescriptor`]s, the first of
+/// which is always the report descriptor.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct HidDescriptor {
+    /// Size of this descriptor in bytes, the class descriptors included.
+    pub b_length: u8,
+    /// [`DescriptorType::HID`].
+    pub b_descriptor_type: DescriptorType,
+    /// The HID specification release the device complies with, in BCD.
+    pub bcd_hid: U16,
+    /// The country the hardware is localized for; zero for none.
+    pub b_country_code: u8,
+    /// Number of class descriptors that follow; at least one.
+    pub b_num_descriptors: u8,
+}
+
+const _: () = assert!(size_of::<HidDescriptor>() == 6);
+
+/// One class descriptor a HID descriptor lists: HID 1.11 §6.2.1, from
+/// offset 6 in steps of three bytes.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned,
+)]
+#[repr(C)]
+pub struct ClassDescriptor {
+    /// The class descriptor's type: [`DescriptorType::REPORT`] or
+    /// [`DescriptorType::PHYSICAL`].
+    pub b_descriptor_type: DescriptorType,
+    /// Its total length in bytes.
+    pub w_descriptor_length: U16,
+}
+
+const _: () = assert!(size_of::<ClassDescriptor>() == 3);
+
+/// A string descriptor: USB 2.0 §9.6.7, Tables 9-15 and 9-16.
+///
+/// String zero holds the languages the device supports, one `LANGID` per
+/// code unit; every other string is UTF-16LE text. Neither is terminated:
+/// the length is `bLength` less the two header bytes.
+#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct StringDescriptor {
+    /// Size of this descriptor in bytes.
+    pub b_length: u8,
+    /// [`DescriptorType::STRING`].
+    pub b_descriptor_type: DescriptorType,
+    /// The code units.
+    pub b_string: [U16],
+}
+
+#[cfg(test)]
+mod tests {
+    use zerocopy::FromBytes;
+
+    use super::{
+        ClassDescriptor, ConfigurationDescriptor, DescriptorType, DeviceDescriptor,
+        EndpointAddress, EndpointAttributes, EndpointDescriptor, HidDescriptor,
+        InterfaceDescriptor, MaxPacketSize, StringDescriptor, TransferType,
+    };
+    use crate::{Direction, fixtures};
+
+    #[test]
+    fn endpoint_address_bits_sit_where_table_9_13_puts_them() {
+        let number = (
+            EndpointAddress::ENDPOINT_NUMBER_OFFSET,
+            EndpointAddress::ENDPOINT_NUMBER_BITS,
+        );
+        let direction = (
+            EndpointAddress::DIRECTION_OFFSET,
+            EndpointAddress::DIRECTION_BITS,
+        );
+        assert_eq!(number, (0, 4));
+        assert_eq!(direction, (7, 1));
+    }
+
+    #[test]
+    fn endpoint_attribute_bits_sit_where_table_9_13_puts_them() {
+        let transfer = (
+            EndpointAttributes::TRANSFER_TYPE_OFFSET,
+            EndpointAttributes::TRANSFER_TYPE_BITS,
+        );
+        let synchronization = (
+            EndpointAttributes::SYNCHRONIZATION_TYPE_OFFSET,
+            EndpointAttributes::SYNCHRONIZATION_TYPE_BITS,
+        );
+        let usage = (
+            EndpointAttributes::USAGE_TYPE_OFFSET,
+            EndpointAttributes::USAGE_TYPE_BITS,
+        );
+        assert_eq!(transfer, (0, 2));
+        assert_eq!(synchronization, (2, 2));
+        assert_eq!(usage, (4, 2));
+    }
+
+    #[test]
+    fn packet_size_bits_sit_where_table_9_13_puts_them() {
+        let size = (
+            MaxPacketSize::MAX_PACKET_SIZE_OFFSET,
+            MaxPacketSize::MAX_PACKET_SIZE_BITS,
+        );
+        let additional = (
+            MaxPacketSize::ADDITIONAL_TRANSACTIONS_OFFSET,
+            MaxPacketSize::ADDITIONAL_TRANSACTIONS_BITS,
+        );
+        assert_eq!(size, (0, 11));
+        assert_eq!(additional, (11, 2));
+    }
+
+    #[test]
+    fn the_appendix_e_device_descriptor_reads_field_by_field() {
+        let device = DeviceDescriptor::read_from_bytes(&fixtures::APPENDIX_E_DEVICE)
+            .expect("a device descriptor is 18 bytes");
+        assert_eq!(device.b_length, 18);
+        assert_eq!(device.b_descriptor_type, DescriptorType::DEVICE);
+        assert_eq!(device.bcd_usb.get(), 0x0100);
+        assert_eq!(device.b_device_class, 0);
+        assert_eq!(device.b_max_packet_size0, 8);
+        assert_eq!(device.id_vendor.get(), 0xFFFF);
+        assert_eq!(device.id_product.get(), 0x0001);
+        assert_eq!(device.bcd_device.get(), 0x0100);
+        assert_eq!(device.i_manufacturer, 0x04);
+        assert_eq!(device.i_product, 0x0E);
+        assert_eq!(device.i_serial_number, 0x30);
+        assert_eq!(device.b_num_configurations, 1);
+    }
+
+    #[test]
+    fn the_appendix_e_configuration_reads_descriptor_by_descriptor() {
+        let bytes = &fixtures::APPENDIX_E_CONFIGURATION;
+        let (configuration, mut rest) =
+            ConfigurationDescriptor::read_from_prefix(bytes).expect("the header is 9 bytes");
+        assert_eq!(
+            configuration.b_descriptor_type,
+            DescriptorType::CONFIGURATION
+        );
+        assert_eq!(usize::from(configuration.w_total_length.get()), bytes.len());
+        assert_eq!(configuration.b_num_interfaces, 2);
+        assert_eq!(configuration.b_configuration_value, 1);
+        assert_eq!(configuration.bm_attributes, 0b1010_0000);
+        assert_eq!(configuration.b_max_power, 0x32);
+
+        // E.3 to E.5, the keyboard, then E.7 to E.9, the mouse.
+        for (number, protocol, report_length, endpoint) in [(0, 1, 0x3F, 1), (1, 2, 0x32, 2)] {
+            let (interface, after) =
+                InterfaceDescriptor::read_from_prefix(rest).expect("an interface is 9 bytes");
+            assert_eq!(interface.b_descriptor_type, DescriptorType::INTERFACE);
+            assert_eq!(interface.b_interface_number, number);
+            assert_eq!(interface.b_alternate_setting, 0);
+            assert_eq!(interface.b_num_endpoints, 1);
+            assert_eq!(interface.b_interface_class, 3);
+            assert_eq!(interface.b_interface_sub_class, 1);
+            assert_eq!(interface.b_interface_protocol, protocol);
+
+            let (hid, after) =
+                HidDescriptor::read_from_prefix(after).expect("a HID header is 6 bytes");
+            assert_eq!(hid.b_length, 9);
+            assert_eq!(hid.b_descriptor_type, DescriptorType::HID);
+            assert_eq!(hid.bcd_hid.get(), 0x0101);
+            assert_eq!(hid.b_num_descriptors, 1);
+            let (class, after) =
+                ClassDescriptor::read_from_prefix(after).expect("a class descriptor is 3 bytes");
+            assert_eq!(class.b_descriptor_type, DescriptorType::REPORT);
+            assert_eq!(class.w_descriptor_length.get(), report_length);
+
+            let (descriptor, after) =
+                EndpointDescriptor::read_from_prefix(after).expect("an endpoint is 7 bytes");
+            assert_eq!(descriptor.b_descriptor_type, DescriptorType::ENDPOINT);
+            assert_eq!(descriptor.b_endpoint_address.endpoint_number(), endpoint);
+            assert_eq!(descriptor.b_endpoint_address.direction(), Direction::In);
+            assert_eq!(
+                descriptor.bm_attributes.transfer_type(),
+                TransferType::Interrupt
+            );
+            assert_eq!(descriptor.w_max_packet_size.max_packet_size(), 8);
+            assert_eq!(descriptor.w_max_packet_size.additional_transactions(), 0);
+            assert_eq!(descriptor.b_interval, 0x0A);
+            rest = after;
+        }
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn every_endpoint_attribute_byte_decodes() {
+        for byte in 0..=u8::MAX {
+            let attributes = EndpointAttributes::from_bits(byte);
+            let transfer = match byte % 4 {
+                0 => TransferType::Control,
+                1 => TransferType::Isochronous,
+                2 => TransferType::Bulk,
+                _ => TransferType::Interrupt,
+            };
+            assert_eq!(attributes.transfer_type(), transfer, "{byte:#010b}");
+            assert_eq!(
+                attributes.synchronization_type(),
+                (byte / 4) % 4,
+                "{byte:#010b}"
+            );
+            assert_eq!(attributes.usage_type(), (byte / 16) % 4, "{byte:#010b}");
+        }
+    }
+
+    #[test]
+    fn a_high_speed_packet_size_carries_its_extra_transactions_in_bits_12_and_11() {
+        // 1024 bytes and two additional transactions: 0001 0100 0000 0000.
+        let size = MaxPacketSize::read_from_bytes(&[0x00, 0x14]).expect("two bytes");
+        assert_eq!(size.max_packet_size(), 1024);
+        assert_eq!(size.additional_transactions(), 2);
+        // The reserved bits 15..13 are ignored.
+        let size = MaxPacketSize::read_from_bytes(&[0x40, 0xE0]).expect("two bytes");
+        assert_eq!(size.max_packet_size(), 64);
+        assert_eq!(size.additional_transactions(), 0);
+    }
+
+    #[test]
+    fn an_endpoint_address_ignores_its_reserved_bits() {
+        let address = EndpointAddress::from_bits(0b1111_0011);
+        assert_eq!(address.endpoint_number(), 3);
+        assert_eq!(address.direction(), Direction::In);
+        let address = EndpointAddress::from_bits(0b0111_1111);
+        assert_eq!(address.endpoint_number(), 15);
+        assert_eq!(address.direction(), Direction::Out);
+    }
+
+    #[test]
+    fn a_string_descriptor_is_its_header_and_code_units() {
+        // E.11: string zero, holding the one LANGID 0x0009.
+        let languages =
+            StringDescriptor::ref_from_bytes(&[0x04, 0x03, 0x09, 0x00]).expect("whole code units");
+        assert_eq!(languages.b_length, 4);
+        assert_eq!(languages.b_descriptor_type, DescriptorType::STRING);
+        assert_eq!(languages.b_string.len(), 1);
+        assert_eq!(languages.b_string[0].get(), 0x0009);
+        // Half a code unit is not a string descriptor.
+        assert!(StringDescriptor::ref_from_bytes(&[0x03, 0x03, 0x41]).is_err());
+    }
+
+    #[test]
+    fn a_descriptor_type_keeps_a_value_nothing_here_knows() {
+        let companion = DescriptorType::new(0x30);
+        assert_eq!(companion.code(), 0x30);
+        for known in [
+            DescriptorType::DEVICE,
+            DescriptorType::CONFIGURATION,
+            DescriptorType::STRING,
+            DescriptorType::INTERFACE,
+            DescriptorType::ENDPOINT,
+            DescriptorType::DEVICE_QUALIFIER,
+            DescriptorType::OTHER_SPEED_CONFIGURATION,
+            DescriptorType::INTERFACE_POWER,
+            DescriptorType::HID,
+            DescriptorType::REPORT,
+            DescriptorType::PHYSICAL,
+        ] {
+            assert_ne!(companion, known);
+            assert_eq!(DescriptorType::new(known.code()), known);
+        }
     }
 }

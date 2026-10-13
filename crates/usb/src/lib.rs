@@ -18,11 +18,17 @@
 #![forbid(unsafe_code)]
 
 mod descriptor;
+#[cfg(test)]
+mod fixtures;
 mod request;
 mod setup;
 
 pub use crate::{
-    descriptor::DescriptorType,
+    descriptor::{
+        ClassDescriptor, ConfigurationDescriptor, DescriptorType, DeviceDescriptor,
+        EndpointAddress, EndpointAttributes, EndpointDescriptor, HidDescriptor,
+        InterfaceDescriptor, MaxPacketSize, StringDescriptor, TransferType,
+    },
     request::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request},
     setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket},
 };
