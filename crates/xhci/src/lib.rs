@@ -22,4 +22,4 @@ pub mod hc;
 mod iova;
 pub mod layout;
 
-pub use crate::iova::{DmaError, DmaSpace, Iova};
+pub use crate::iova::{DmaError, DmaSpace, Identity, Iova};

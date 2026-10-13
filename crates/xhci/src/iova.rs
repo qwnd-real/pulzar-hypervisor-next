@@ -10,7 +10,9 @@
 //! What the hypervisor reads or writes on a controller's behalf — a ring the
 //! guest built for it, an event it is owed — it reaches through a
 //! [`DmaSpace`]: memory as the controller would reach it, addressed by
-//! [`Iova`].
+//! [`Iova`]. [`Identity`] is the one for a machine with nothing between its
+//! controllers and memory, which is every machine the hypervisor runs on
+//! today.
 //!
 //! # Invariants
 //!
@@ -29,7 +31,9 @@ use core::{
     sync::atomic::{Ordering, fence},
 };
 
+use memory::{MemoryError, Physical, Written};
 use thiserror::Error;
+use x86_64::PhysAddr;
 
 use crate::layout::Trb;
 
@@ -208,6 +212,90 @@ pub trait DmaSpace {
     }
 }
 
+/// A guest's memory as a controller reaches it with nothing in between, so
+/// that an [`Iova`] is the guest physical address of the same value.
+///
+/// A controller is not confined by the nested tables: given the address of
+/// the hypervisor's own memory, it would reach it. So this reaches only what
+/// is the guest's own memory at that very address — never a device, nor the
+/// hypervisor's memory that the guest is shown as zeroes — and writes only
+/// what the guest may write itself.
+#[derive(Clone, Copy, Debug)]
+pub struct Identity<'a> {
+    /// The guest's physical memory.
+    physical: Physical<'a>,
+}
+
+impl<'a> Identity<'a> {
+    /// The memory `physical` describes, as a controller reaches it.
+    #[must_use]
+    pub const fn new(physical: Physical<'a>) -> Self {
+        Self { physical }
+    }
+
+    /// Checks that every page a range of `bytes` from `at` touches is the
+    /// guest's own memory, describing to the nested tables any page they do
+    /// not describe yet, as a guest access would, and returns the first
+    /// address of the range the guest may not write, if there is one.
+    ///
+    /// The first page that is not the guest's own is [`DmaError::NotRam`].
+    fn unwritable(&self, at: Iova, bytes: usize) -> Result<Option<Iova>, DmaError> {
+        let end = at.checked_add(bytes as u64).ok_or(DmaError::Range {
+            iova: at,
+            bytes: bytes as u64,
+        })?;
+        let page_bytes = PAGE as u64;
+        let first = at.as_u64() / page_bytes * page_bytes;
+        let mut unwritable = None;
+        for page in (first..end.as_u64()).step_by(PAGE) {
+            let first = Iova::new(page.max(at.as_u64()));
+            let own = self
+                .physical
+                .own(guest_physical(Iova::new(page), page_bytes)?)
+                .map_err(|error| DmaError::from_memory(error, first))?;
+            if !own.ok_or(DmaError::NotRam { iova: first })? {
+                unwritable = unwritable.or(Some(first));
+            }
+        }
+        Ok(unwritable)
+    }
+}
+
+impl DmaSpace for Identity<'_> {
+    fn read(&self, at: Iova, into: &mut [u8]) -> Result<(), DmaError> {
+        self.unwritable(at, into.len())?;
+        self.physical
+            .read(guest_physical(at, into.len() as u64)?, into)
+            .map_err(|error| DmaError::from_memory(error, at))
+    }
+
+    fn write(&self, at: Iova, from: &[u8]) -> Result<(), DmaError> {
+        if let Some(iova) = self.unwritable(at, from.len())? {
+            return Err(DmaError::Unwritable { iova });
+        }
+        match self
+            .physical
+            .write(guest_physical(at, from.len() as u64)?, from)
+            .map_err(|error| DmaError::from_memory(error, at))?
+        {
+            Written::Committed => Ok(()),
+            Written::Discarded => Err(DmaError::Unwritable { iova: at }),
+        }
+    }
+}
+
+/// Bytes in the pages whose ownership [`Identity`] checks.
+const PAGE: usize = 4096;
+
+/// The guest physical address a controller's address names, for an access of
+/// `bytes` from it.
+///
+/// The one place an [`Iova`] becomes another kind of address: with nothing
+/// between a controller and memory, the two have the same value.
+fn guest_physical(at: Iova, bytes: u64) -> Result<PhysAddr, DmaError> {
+    PhysAddr::try_new(at.as_u64()).map_err(|_| DmaError::Range { iova: at, bytes })
+}
+
 /// Why memory could not be reached as a controller reaches it.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum DmaError {
@@ -241,6 +329,31 @@ pub enum DmaError {
         /// The alignment the access needs.
         bytes: u64,
     },
+    /// What describes the memory could not be consulted, or changed while it
+    /// was being written, so that a write may have stored part of its bytes.
+    #[error("{iova:#x} could not be reached: {error}")]
+    Unreachable {
+        /// Where the access began.
+        iova: Iova,
+        /// Why.
+        error: MemoryError,
+    },
+}
+
+impl DmaError {
+    /// What `error`, from an access beginning at `at`, means to a controller.
+    fn from_memory(error: MemoryError, at: Iova) -> Self {
+        match error {
+            MemoryError::NonRam { gpa } | MemoryError::Undescribed { gpa } => Self::NotRam {
+                iova: Iova::new(gpa),
+            },
+            MemoryError::Range { gpa, bytes } => Self::Range {
+                iova: Iova::new(gpa),
+                bytes,
+            },
+            error => Self::Unreachable { iova: at, error },
+        }
+    }
 }
 
 /// `at`, if it is a multiple of `bytes`.
@@ -412,7 +525,9 @@ mod tests {
     use alloc::vec::Vec;
     use std::sync::Mutex;
 
-    use super::{DmaError, DmaSpace, Iova, TestMemory};
+    use x86_64::PhysAddr;
+
+    use super::{DmaError, DmaSpace, Iova, TestMemory, guest_physical};
     use crate::layout::{Trb, TrbType};
 
     /// Test memory that records where and how much every write wrote, in
@@ -642,6 +757,22 @@ mod tests {
             })
         );
         assert_eq!(memory.read_u64(Iova::new(0x1_0FF8)), Ok(0));
+    }
+
+    #[test]
+    fn an_address_beyond_physical_memory_names_no_guest_memory() {
+        let at = Iova::new(1 << 52);
+        assert_eq!(
+            guest_physical(at, 16),
+            Err(DmaError::Range {
+                iova: at,
+                bytes: 16
+            })
+        );
+        assert_eq!(
+            guest_physical(Iova::new(0x1_0000), 16).map(PhysAddr::as_u64),
+            Ok(0x1_0000)
+        );
     }
 
     #[test]
