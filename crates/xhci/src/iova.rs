@@ -32,4 +32,14 @@ impl Iova {
     pub const fn as_u64(self) -> u64 {
         self.0
     }
+
+    /// The address `bytes` further on, unless that is past the end of the
+    /// address space.
+    #[must_use]
+    pub const fn checked_add(self, bytes: u64) -> Option<Self> {
+        match self.0.checked_add(bytes) {
+            Some(address) => Some(Self(address)),
+            None => None,
+        }
+    }
 }

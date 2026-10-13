@@ -1,10 +1,12 @@
-//! Field types that own an alignment or a width.
+//! Field types that own an alignment, a width or a bit position.
 //!
 //! A pointer in an xHCI register or data structure keeps only the high-order
 //! bits of an address whose alignment makes the low-order ones zero: bits 63:4
 //! of a TRB pointer, 63:6 of a ring segment's base (xHCI §6.1, §6.4, §6.5). The
 //! type of such a field makes the shift between the field and the [`Iova`] it
-//! holds, here and nowhere else, so no structure declares one.
+//! holds, here and nowhere else, so no structure declares one. The flags of an
+//! Input Control Context are a set indexed by bit position, and their type is
+//! the one place that turns an index into a bit.
 //!
 //! A numeric field narrower than every integer type, such as the 17-bit TRB
 //! Transfer Length, gets a type whose constructor refuses a value that does
@@ -14,6 +16,7 @@
 //! # Invariants
 //!
 //! - An [`Aligned`] holds an address whose low `LOW` bits are zero.
+//! - A [`ContextFlags`] holds no flag below `FIRST`.
 //! - A width-exact field type holds a value that fits its width.
 
 use crate::Iova;
@@ -70,6 +73,57 @@ impl<const LOW: u32> Aligned<LOW> {
     #[must_use]
     pub const fn into_bits(self) -> u64 {
         self.0.as_u64() >> LOW
+    }
+}
+
+/// A set of contexts by index, as an Input Control Context's flags hold it:
+/// the flag of the context at index `n` is bit `n` of its Dword (xHCI
+/// Figure 6-6). Indices below `FIRST` have no flag, and the field holds bits
+/// 31:`FIRST`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct ContextFlags<const FIRST: u32>(u32);
+
+/// The Drop Context flags D2 to D31: contexts 0 and 1, the slot and the
+/// default control endpoint, cannot be dropped (xHCI Table 6-15).
+pub type DropContextFlags = ContextFlags<2>;
+
+/// The Add Context flags A0 to A31 (xHCI Table 6-16).
+pub type AddContextFlags = ContextFlags<0>;
+
+impl<const FIRST: u32> ContextFlags<FIRST> {
+    /// No context.
+    pub const NONE: Self = Self(0);
+
+    /// Whether the context at `index` is in the set.
+    #[must_use]
+    pub const fn contains(self, index: EndpointId) -> bool {
+        let index = index.get() as u32;
+        index >= FIRST && (self.0 >> index) & 1 == 1
+    }
+
+    /// The set with the context at `index` added, if it has a flag.
+    #[must_use]
+    pub const fn with(self, index: EndpointId) -> Option<Self> {
+        let index = index.get() as u32;
+        if index >= FIRST {
+            Some(Self(self.0 | (1 << index)))
+        } else {
+            None
+        }
+    }
+
+    /// The set a field's bits hold. Bits above the field's width, which a
+    /// field never holds, are dropped.
+    #[must_use]
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits << FIRST)
+    }
+
+    /// The bits the field holds for this set.
+    #[must_use]
+    pub const fn into_bits(self) -> u32 {
+        self.0 >> FIRST
     }
 }
 
@@ -167,8 +221,8 @@ mod tests {
     use proptest::prelude::*;
 
     use super::{
-        CompletionParameter, EndpointId, InterrupterTarget, Ptr16, Ptr64, PtrPage, ResidualLength,
-        TdSize, TransferLength,
+        AddContextFlags, CompletionParameter, DropContextFlags, EndpointId, InterrupterTarget,
+        Ptr16, Ptr64, PtrPage, ResidualLength, TdSize, TransferLength,
     };
     use crate::Iova;
 
@@ -186,6 +240,25 @@ mod tests {
         assert_eq!(Ptr64::new(Iova::new(0x20)), None);
         assert_eq!(PtrPage::new(Iova::new(0x800)), None);
         assert_eq!(Ptr16::new(Iova::new(0)), Some(Ptr16::NULL));
+    }
+
+    #[test]
+    fn a_context_flag_is_the_bit_its_index_names() {
+        let index = |n| EndpointId::new(n).expect("below 32");
+        // D2 is bit 2 of the Dword, the lowest bit of the 30-bit field.
+        let drop = DropContextFlags::from_bits(1);
+        assert!(drop.contains(index(2)));
+        assert!(!drop.contains(index(3)));
+        assert_eq!(drop.into_bits(), 1);
+        assert_eq!(DropContextFlags::NONE.with(index(1)), None);
+        assert_eq!(DropContextFlags::NONE.with(index(2)), Some(drop));
+        let add = AddContextFlags::NONE
+            .with(index(0))
+            .and_then(|flags| flags.with(index(31)))
+            .expect("A0 and A31 exist");
+        assert_eq!(add.into_bits(), 0x8000_0001);
+        assert!(add.contains(index(0)) && add.contains(index(31)));
+        assert!(!add.contains(index(1)));
     }
 
     #[test]

@@ -9,15 +9,23 @@
 
 mod aligned;
 mod codes;
+mod context;
 mod enums;
 mod trb;
 
 pub use self::{
     aligned::{
-        Aligned, CompletionParameter, EndpointId, InterrupterTarget, Ptr16, Ptr64, PtrPage,
-        ResidualLength, TdSize, TransferLength,
+        AddContextFlags, Aligned, CompletionParameter, ContextFlags, DropContextFlags, EndpointId,
+        InterrupterTarget, Ptr16, Ptr64, PtrPage, ResidualLength, TdSize, TransferLength,
     },
     codes::{CompletionCodeRaw, EndpointStateRaw, PortSpeedId, SlotStateRaw, TrbTypeCode},
+    context::{
+        ContextStride, DeviceContext, EndpointContext, EndpointContextDword0,
+        EndpointContextDword1, EndpointContextDword4, InputContext, InputControlContext,
+        InputControlContextDword0, InputControlContextDword1, InputControlContextDword7,
+        SlotContext, SlotContextDword0, SlotContextDword1, SlotContextDword2, SlotContextDword3,
+        TrDequeuePointer,
+    },
     enums::{
         CompletionCode, DefaultSpeed, EndpointState, EndpointType, SlotState, TransferType, TrbType,
     },
