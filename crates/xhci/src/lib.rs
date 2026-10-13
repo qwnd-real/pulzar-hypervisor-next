@@ -17,11 +17,15 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod arena;
 pub mod hc;
 mod iova;
 pub mod layout;
 pub mod ring;
+#[cfg(test)]
+mod sim;
 
 pub use crate::iova::{DmaError, DmaSpace, Identity, Iova};

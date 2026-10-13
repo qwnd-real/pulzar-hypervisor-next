@@ -1,0 +1,1419 @@
+//! The controller: its registers, its run state and its clock.
+//!
+//! Every register is decoded from an offset, as a driver reaches it, and has
+//! the access and side effects the specification gives it. The 64-bit
+//! registers are reached as two Dwords or as one Qword; what a write of one
+//! does, it does with the half or the whole it was given.
+//!
+//! The controller's work is done as time passes. [`SimHc::advance`] moves the
+//! clock a microframe at a time, or less, and after each step does whatever has
+//! fallen due.
+
+use alloc::{boxed::Box, vec, vec::Vec};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use super::{
+    MICROFRAME, Nanos,
+    config::SimConfig,
+    device::Device,
+    image::{self, StatusImage},
+    interrupter::Interrupter,
+    map::{self, Half, InterrupterRegister, Part, PortRegister, Register, high, low, merge},
+    mmio::{Mmio, Width},
+    port::{AttachError, Port},
+};
+use crate::layout::{CommandRingControlWrite, Config, Doorbell, UsbCommand, UsbStatusClear};
+
+/// A rule software must keep that the simulator cannot enforce, broken (xHCI
+/// says the behaviour is then undefined).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Violation {
+    /// A register was accessed at an offset not aligned to the access.
+    Misaligned {
+        /// The offset into the BAR.
+        offset: u64,
+    },
+    /// A register was written with a byte or a Word, where software is to read
+    /// and modify a whole Dword (xHCI §5.5).
+    Partial {
+        /// The offset into the BAR.
+        offset: u64,
+    },
+    /// A Qword was written to registers that are not one 64-bit register.
+    QwordToDwords {
+        /// The offset into the BAR.
+        offset: u64,
+    },
+    /// A register other than USBSTS or a runtime register was written while
+    /// the controller was not ready (xHCI Table 5-21, CNR).
+    NotReady {
+        /// The offset into the BAR.
+        offset: u64,
+    },
+    /// An operational or runtime register was written during a host
+    /// controller reset (xHCI Table 5-20, HCRST).
+    DuringReset {
+        /// The offset into the BAR.
+        offset: u64,
+    },
+    /// Host controller reset was asserted while the controller ran (xHCI
+    /// Table 5-20, HCRST).
+    ResetWhileRunning,
+    /// Run/Stop was set before the controller halted (xHCI Table 5-20, R/S).
+    RunBeforeHalted,
+    /// The number of device slots enabled was changed while the controller ran
+    /// (xHCI Table 5-26, `MaxSlotsEn`).
+    SlotsWhileRunning,
+    /// A port register was written while the controller was halted (xHCI
+    /// §5.4.8).
+    PortWhileHalted {
+        /// The port.
+        port: u8,
+    },
+}
+
+/// A doorbell, rung.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ring {
+    /// The doorbell's index: 0 for the command ring, a slot otherwise.
+    pub(crate) index: u8,
+    /// What was written to it.
+    pub(crate) value: Doorbell,
+}
+
+/// How software asked the command ring to stop (xHCI §5.4.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopRequest {
+    /// Command Stop: after the command in progress.
+    Stop,
+    /// Command Abort: the command in progress is abandoned.
+    Abort,
+}
+
+/// The controller's registers and run state.
+pub(crate) struct SimHc {
+    /// What the controller is like.
+    config: Arc<SimConfig>,
+    /// Everything that changes.
+    state: Mutex<State>,
+}
+
+/// What the Command Ring Control Register holds (xHCI §5.4.5).
+#[derive(Clone, Copy, Debug, Default)]
+struct CommandRingRegister {
+    /// RCS and the pointer, as software last wrote them.
+    written: u64,
+    /// Whether the command ring is running (CRR).
+    running: bool,
+    /// A stop or abort asked for and not yet carried out.
+    stop: Option<StopRequest>,
+}
+
+/// A reset in progress.
+#[derive(Clone, Copy, Debug)]
+struct Resetting {
+    /// Whether ports are reset too.
+    full: bool,
+    /// When it ends.
+    ends: Nanos,
+}
+
+/// A save or a restore of the controller's state in progress.
+#[derive(Clone, Copy, Debug)]
+struct Saving {
+    /// Whether the state is being restored rather than saved.
+    restoring: bool,
+    /// When it ends.
+    ends: Nanos,
+}
+
+/// The controller's changing state.
+struct State {
+    /// What the controller is like.
+    config: Arc<SimConfig>,
+    /// The virtual clock.
+    now: Nanos,
+    /// Time since the last microframe boundary while the controller ran.
+    microframe_rest: Nanos,
+    /// MFINDEX.
+    microframe: u16,
+    /// USBCMD, as software wrote it.
+    command: UsbCommand,
+    /// USBSTS.
+    status: StatusImage,
+    /// When the controller halts, once Run/Stop is cleared.
+    halts: Option<Nanos>,
+    /// A host controller reset in progress.
+    resetting: Option<Resetting>,
+    /// A save or restore in progress.
+    saving: Option<Saving>,
+    /// When the controller is ready after power was applied.
+    ready_at: Option<Nanos>,
+    /// CONFIG.
+    configuration: Config,
+    /// DNCTRL.
+    notification: u32,
+    /// DCBAAP.
+    context_base: u64,
+    /// CRCR.
+    command_ring: CommandRingRegister,
+    /// The interrupters.
+    interrupters: Vec<Interrupter>,
+    /// The root hub ports.
+    ports: Vec<Port>,
+    /// Doorbells rung and not yet answered.
+    rung: Vec<Ring>,
+    /// Rules software broke.
+    violations: Vec<Violation>,
+}
+
+impl SimHc {
+    /// A controller as power-on leaves it: halted, and not ready for
+    /// [`SimConfig::power_on`], with nothing attached.
+    pub(crate) fn new(config: SimConfig) -> Self {
+        let config = Arc::new(config);
+        let state = State::new(Arc::clone(&config));
+        Self {
+            config,
+            state: Mutex::new(state),
+        }
+    }
+
+    /// What the controller is like.
+    pub(crate) fn config(&self) -> &SimConfig {
+        &self.config
+    }
+
+    /// Moves the clock forward by `nanos`, doing what falls due on the way and
+    /// at the end.
+    pub(crate) fn advance(&self, nanos: Nanos) {
+        let mut state = self.lock();
+        let target = state.now + nanos;
+        loop {
+            let boundary = (state.now / MICROFRAME + 1) * MICROFRAME;
+            let next = state
+                .next_deadline()
+                .map_or(boundary, |due| due.min(boundary));
+            state.run_to(next.min(target));
+            if state.now >= target {
+                return;
+            }
+        }
+    }
+
+    /// Attaches `device` to port `port`, numbered from 1.
+    ///
+    /// # Errors
+    ///
+    /// [`AttachError`] if the port is taken or does not carry the device's
+    /// speed. A port that does not exist is [`AttachError::Speed`].
+    pub(crate) fn attach(&self, port: u8, device: Box<dyn Device>) -> Result<(), AttachError> {
+        let mut state = self.lock();
+        state.port(port).ok_or(AttachError::Speed)?.attach(device)?;
+        state.after_port_change();
+        Ok(())
+    }
+
+    /// Detaches the device from port `port`, if there is one.
+    pub(crate) fn detach(&self, port: u8) -> Option<Box<dyn Device>> {
+        let mut state = self.lock();
+        let device = state.port(port)?.detach();
+        state.after_port_change();
+        device
+    }
+
+    /// The rules software has broken so far.
+    pub(crate) fn violations(&self) -> Vec<Violation> {
+        self.lock().violations.clone()
+    }
+
+    /// CRCR as software wrote it: the command ring pointer and RCS, which the
+    /// register reads back as zero.
+    pub(crate) fn written_command_ring(&self) -> u64 {
+        self.lock().command_ring.written
+    }
+
+    /// DCBAAP as software wrote it.
+    pub(crate) fn device_context_base(&self) -> u64 {
+        self.lock().context_base
+    }
+
+    /// Takes the doorbells rung since this was last called.
+    pub(crate) fn take_rung(&self) -> Vec<Ring> {
+        core::mem::take(&mut self.lock().rung)
+    }
+
+    /// Takes the stop or abort software has asked the command ring for.
+    pub(crate) fn take_stop_request(&self) -> Option<StopRequest> {
+        self.lock().command_ring.stop.take()
+    }
+
+    /// Whether a Port Status Change Event is due for `port`, and is no longer.
+    pub(crate) fn take_port_event(&self, port: u8) -> bool {
+        self.lock().port(port).is_some_and(Port::take_event_due)
+    }
+
+    /// Fails the controller as a serious error would (xHCI Table 5-21, HSE):
+    /// HSE is set and Run/Stop is cleared by the controller.
+    pub(crate) fn inject_host_system_error(&self) {
+        let mut state = self.lock();
+        state.status.set_host_system_error(true);
+        state.stop_running();
+    }
+
+    /// Fails the controller as an internal error would (xHCI Table 5-21,
+    /// HCE): HCE is set and the controller halts.
+    pub(crate) fn inject_internal_error(&self) {
+        let mut state = self.lock();
+        state.status.set_host_controller_error(true);
+        state.stop_running();
+    }
+
+    /// Locks the state.
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("the simulated controller's lock")
+    }
+}
+
+impl Mmio for SimHc {
+    fn read(&self, offset: u64, width: Width) -> u64 {
+        self.lock().read(offset, width)
+    }
+
+    fn write(&self, offset: u64, width: Width, value: u64) {
+        self.lock().write(offset, width, value);
+    }
+}
+
+impl State {
+    /// A controller as power-on leaves it.
+    fn new(config: Arc<SimConfig>) -> Self {
+        let ports = (1..=config.ports())
+            .map(|port| Port::new(config.protocol(port).expect("a port the config has")))
+            .collect();
+        let interrupters = vec![Interrupter::new(); usize::from(config.max_interrupters)];
+        let ready_at = (config.power_on > 0).then_some(config.power_on);
+        Self {
+            now: 0,
+            microframe_rest: 0,
+            microframe: 0,
+            command: UsbCommand::new(),
+            status: StatusImage::new()
+                .with_halted(true)
+                .with_not_ready(ready_at.is_some()),
+            halts: None,
+            resetting: None,
+            saving: None,
+            ready_at,
+            configuration: Config::new(),
+            notification: 0,
+            context_base: 0,
+            command_ring: CommandRingRegister::default(),
+            interrupters,
+            ports,
+            rung: Vec::new(),
+            violations: Vec::new(),
+            config,
+        }
+    }
+
+    /// Port `number`, numbered from 1.
+    fn port(&mut self, number: u8) -> Option<&mut Port> {
+        let index = usize::from(number.checked_sub(1)?);
+        self.ports.get_mut(index)
+    }
+
+    /// Records that software broke a rule.
+    fn violate(&mut self, violation: Violation) {
+        self.violations.push(violation);
+    }
+
+    /// When the next thing the controller does is due.
+    fn next_deadline(&self) -> Option<Nanos> {
+        [
+            self.halts,
+            self.resetting.map(|resetting| resetting.ends),
+            self.saving.map(|saving| saving.ends),
+            self.ready_at,
+        ]
+        .into_iter()
+        .chain(self.ports.iter().map(Port::next_deadline))
+        .flatten()
+        .filter(|due| *due > self.now)
+        .min()
+    }
+
+    /// Moves the clock to `to`, counting microframes while the controller runs,
+    /// and does what is due.
+    fn run_to(&mut self, to: Nanos) {
+        let elapsed = to - self.now;
+        self.now = to;
+        if self.command.run_stop() {
+            let total = self.microframe_rest + elapsed;
+            self.microframe_rest = total % MICROFRAME;
+            // MFINDEX is 14 bits wide and wraps (xHCI Table 5-36).
+            let frames = (u64::from(self.microframe) + total / MICROFRAME) % MICROFRAME_COUNT;
+            self.microframe = u16::try_from(frames).expect("below 2^14");
+        }
+        self.settle();
+    }
+
+    /// Does what is due at `self.now`.
+    fn settle(&mut self) {
+        let now = self.now;
+        if self.ready_at.is_some_and(|ready| ready <= now) {
+            self.ready_at = None;
+            self.status.set_not_ready(false);
+        }
+        if self.halts.is_some_and(|halts| halts <= now) {
+            self.halts = None;
+            self.status.set_halted(true);
+        }
+        if self
+            .resetting
+            .is_some_and(|resetting| resetting.ends <= now)
+        {
+            self.resetting = None;
+            self.status.set_not_ready(false);
+        }
+        if let Some(saving) = self.saving.filter(|saving| saving.ends <= now) {
+            self.saving = None;
+            if saving.restoring {
+                self.status.set_restore_state_status(false);
+            } else {
+                self.status.set_save_state_status(false);
+            }
+        }
+        for port in &mut self.ports {
+            port.advance(now);
+        }
+        self.after_port_change();
+    }
+
+    /// Brings PCD and the ports' event signals up to date after anything that
+    /// may have changed a port or the controller's halt state.
+    fn after_port_change(&mut self) {
+        let halted = self.status.halted();
+        for port in &mut self.ports {
+            if port.take_changed() {
+                self.status.set_port_change_detect(true);
+            }
+            port.refresh(halted);
+        }
+    }
+
+    /// Clears Run/Stop and halts at once: the controller itself stopped.
+    fn stop_running(&mut self) {
+        self.command.set_run_stop(false);
+        self.command_ring.running = false;
+        self.halts = None;
+        self.status.set_halted(true);
+        self.after_port_change();
+    }
+
+    /// Reads `width` bytes at `offset`.
+    fn read(&mut self, offset: u64, width: Width) -> u64 {
+        if !offset.is_multiple_of(width.bytes()) {
+            self.violate(Violation::Misaligned { offset });
+            return 0;
+        }
+        let dword = offset - offset % 4;
+        let first = u64::from(self.read_dword(dword));
+        let value = match width {
+            Width::Qword => first + u64::from(self.read_dword(dword + 4)) * 0x1_0000_0000,
+            _ => first / 0x100_u64.pow(u32::try_from(offset % 4).unwrap_or(0)),
+        };
+        value & width.mask()
+    }
+
+    /// The Dword at the aligned `offset`.
+    fn read_dword(&self, offset: u64) -> u32 {
+        match map::decode(&self.config, offset) {
+            Register::ReadOnly(offset) => self.read_only(offset),
+            Register::UsbCommand => self.read_usbcmd(),
+            Register::UsbStatus => self.status.into_bits(),
+            Register::PageSize => 1,
+            Register::DeviceNotification => self.notification,
+            Register::CommandRing(Half::Low) => u32::from(self.command_ring.running) * CRR,
+            Register::DeviceContextBase(half) => self.half_of(self.context_base, half),
+            Register::Config => self.configuration.into_bits(),
+            Register::Port(port, PortRegister::Status) => usize::from(port)
+                .checked_sub(1)
+                .and_then(|index| self.ports.get(index))
+                .map_or(0, Port::read),
+            Register::MicroframeIndex => u32::from(self.microframe),
+            Register::Interrupter(index, register) => self.read_interrupter(index, register),
+            Register::CommandRing(Half::High)
+            | Register::Port(_, PortRegister::Other)
+            | Register::Doorbell(_)
+            | Register::Reserved => 0,
+        }
+    }
+
+    /// The capability or extended capability Dword at `offset`.
+    fn read_only(&self, offset: u64) -> u32 {
+        let extended = u64::from(self.config.extended_offset());
+        let (registers, base) = if offset < extended {
+            (image::capabilities(&self.config).to_vec(), 0)
+        } else {
+            let capabilities = image::extended_capabilities(&self.config);
+            (capabilities.as_flattened().to_vec(), extended)
+        };
+        usize::try_from((offset - base) / 4)
+            .ok()
+            .and_then(|index| registers.get(index).copied())
+            .unwrap_or(0)
+    }
+
+    /// USBCMD: what software wrote, with the bits that read as progress.
+    fn read_usbcmd(&self) -> u32 {
+        self.command
+            .with_host_controller_reset(self.resetting.is_some_and(|resetting| resetting.full))
+            .with_light_host_controller_reset(
+                self.resetting.is_some_and(|resetting| !resetting.full),
+            )
+            .with_controller_save_state(false)
+            .with_controller_restore_state(false)
+            .into_bits()
+    }
+
+    /// A Dword of an interrupter's register set; zero for an interrupter the
+    /// controller does not have.
+    fn read_interrupter(&self, index: u16, register: InterrupterRegister) -> u32 {
+        let Some(interrupter) = self.interrupters.get(usize::from(index)) else {
+            return 0;
+        };
+        match register {
+            InterrupterRegister::Management => interrupter.management(),
+            InterrupterRegister::Moderation => interrupter.moderation(),
+            InterrupterRegister::TableSize => interrupter.table_size(),
+            InterrupterRegister::TableBase(half) => self.half_of(interrupter.table_base(), half),
+            InterrupterRegister::Dequeue(half) => self.half_of(interrupter.dequeue(), half),
+        }
+    }
+
+    /// A half of a 64-bit register; the high half of a controller that
+    /// addresses 32 bits reads as zero (xHCI §5.1.1).
+    fn half_of(&self, register: u64, half: Half) -> u32 {
+        match half {
+            Half::Low => low(register),
+            Half::High if self.config.addressing_64 => high(register),
+            Half::High => 0,
+        }
+    }
+
+    /// Writes the low `width` bytes of `value` at `offset`.
+    fn write(&mut self, offset: u64, width: Width, value: u64) {
+        if !offset.is_multiple_of(width.bytes()) {
+            self.violate(Violation::Misaligned { offset });
+            return;
+        }
+        let register = map::decode(&self.config, offset - offset % 4);
+        let part = register.half().map_or(Part::Whole, Part::Half);
+        match width {
+            Width::Byte | Width::Word => self.violate(Violation::Partial { offset }),
+            Width::Dword => self.write_register(register, u64::from(low(value)), part, offset),
+            Width::Qword if register.half() == Some(Half::Low) => {
+                self.write_register(register, value, Part::Whole, offset);
+            }
+            Width::Qword => {
+                self.violate(Violation::QwordToDwords { offset });
+                self.write_register(register, u64::from(low(value)), part, offset);
+                let next = map::decode(&self.config, offset + 4);
+                let part = next.half().map_or(Part::Whole, Part::Half);
+                self.write_register(next, u64::from(high(value)), part, offset + 4);
+            }
+        }
+    }
+
+    /// Writes `value` to `part` of `register`, which is at `offset`.
+    fn write_register(&mut self, register: Register, value: u64, part: Part, offset: u64) {
+        if !self.accepts(offset, register) {
+            return;
+        }
+        let dword = low(value);
+        let addressing_64 = self.config.addressing_64;
+        match register {
+            Register::UsbCommand => self.write_usbcmd(dword),
+            Register::UsbStatus => self.write_usbsts(dword),
+            Register::DeviceNotification => self.notification = dword,
+            Register::CommandRing(_) => self.write_command_ring(value, part),
+            Register::DeviceContextBase(_) => {
+                self.context_base = merge(self.context_base, value, part, addressing_64);
+            }
+            Register::Config => self.write_config(dword),
+            Register::Port(number, PortRegister::Status) => self.write_port(number, dword),
+            Register::Interrupter(index, register) => {
+                self.write_interrupter(index, register, value, part);
+            }
+            Register::Doorbell(index) => self.ring(index, dword),
+            Register::ReadOnly(_)
+            | Register::PageSize
+            | Register::MicroframeIndex
+            | Register::Port(_, PortRegister::Other)
+            | Register::Reserved => {}
+        }
+    }
+
+    /// Whether a write to `register` is accepted at all: it is not, with a
+    /// violation noted, during a host controller reset, or while the
+    /// controller is not ready unless it is USBSTS or a runtime register.
+    fn accepts(&mut self, offset: u64, register: Register) -> bool {
+        let writable = !matches!(register, Register::ReadOnly(_) | Register::Reserved);
+        let runtime = matches!(register, Register::Interrupter(..));
+        if self.resetting.is_some() && writable && (register.is_operational() || runtime) {
+            self.violate(Violation::DuringReset { offset });
+            return false;
+        }
+        let gated = (register.is_operational() && register != Register::UsbStatus)
+            || matches!(register, Register::Doorbell(_));
+        if self.status.not_ready() && gated {
+            self.violate(Violation::NotReady { offset });
+            return false;
+        }
+        true
+    }
+
+    /// Applies a write of USBSTS: a `1` clears HSE, EINT, PCD and SRE (xHCI
+    /// Table 5-21).
+    fn write_usbsts(&mut self, value: u32) {
+        let clear = UsbStatusClear::from_bits(value);
+        if clear.host_system_error() {
+            self.status.set_host_system_error(false);
+        }
+        if clear.event_interrupt() {
+            self.status.set_event_interrupt(false);
+        }
+        if clear.port_change_detect() {
+            self.status.set_port_change_detect(false);
+        }
+        if clear.save_restore_error() {
+            self.status.set_save_restore_error(false);
+        }
+    }
+
+    /// Applies a write of USBCMD (xHCI §5.4.1).
+    fn write_usbcmd(&mut self, value: u32) {
+        let written = UsbCommand::from_bits(value);
+        if written.host_controller_reset() || written.light_host_controller_reset() {
+            if !self.status.halted() {
+                self.violate(Violation::ResetWhileRunning);
+            }
+            self.begin_reset(written.host_controller_reset());
+            return;
+        }
+        let running = self.command.run_stop();
+        if written.run_stop() && !running {
+            if self.status.halted() {
+                self.command.set_run_stop(true);
+                self.status.set_halted(false);
+            } else {
+                self.violate(Violation::RunBeforeHalted);
+            }
+        } else if !written.run_stop() && running {
+            self.command.set_run_stop(false);
+            self.command_ring.running = false;
+            self.halts = Some(self.now + self.config.halt);
+        }
+        self.command = written
+            .with_run_stop(self.command.run_stop())
+            .with_host_controller_reset(false)
+            .with_light_host_controller_reset(false)
+            .with_controller_save_state(false)
+            .with_controller_restore_state(false);
+        if self.status.halted() && written.controller_save_state() {
+            self.begin_saving(false);
+        }
+        if self.status.halted() && !running && written.controller_restore_state() {
+            self.begin_saving(true);
+        }
+        self.after_port_change();
+    }
+
+    /// Starts saving or restoring the controller's state (xHCI §4.23.2).
+    fn begin_saving(&mut self, restoring: bool) {
+        if restoring {
+            self.status.set_restore_state_status(true);
+        } else {
+            self.status.set_save_state_status(true);
+        }
+        self.status.set_save_restore_error(false);
+        self.saving = Some(Saving {
+            restoring,
+            ends: self.now + self.config.save_restore,
+        });
+    }
+
+    /// Resets the controller (xHCI §5.4.1, HCRST and LHCRST): every
+    /// operational and runtime register returns to its initial value, and so
+    /// do the ports of a full reset.
+    fn begin_reset(&mut self, full: bool) {
+        let duration = if full {
+            self.config.reset
+        } else {
+            self.config.light_reset
+        };
+        self.command = UsbCommand::new();
+        self.status = StatusImage::new().with_halted(true).with_not_ready(true);
+        self.halts = None;
+        self.saving = None;
+        self.configuration = Config::new();
+        self.notification = 0;
+        self.context_base = 0;
+        self.command_ring = CommandRingRegister::default();
+        self.microframe_rest = 0;
+        self.interrupters.fill(Interrupter::new());
+        self.rung.clear();
+        if full {
+            self.microframe = 0;
+            for port in &mut self.ports {
+                port.reinitialize();
+            }
+        }
+        self.resetting = Some(Resetting {
+            full,
+            ends: self.now + duration,
+        });
+        self.after_port_change();
+    }
+
+    /// Applies a write of `part` of CRCR (xHCI §5.4.5). The pointer and RCS
+    /// are ignored while the ring runs, and Command Stop and Command Abort
+    /// while it does not; both together are an abort.
+    fn write_command_ring(&mut self, value: u64, part: Part) {
+        let running = self.command_ring.running;
+        let flags = !matches!(part, Part::Half(Half::High));
+        let write = CommandRingControlWrite::from_bits(value);
+        if flags && running {
+            if write.command_abort() {
+                self.command_ring.stop = Some(StopRequest::Abort);
+            } else if write.command_stop() {
+                self.command_ring.stop.get_or_insert(StopRequest::Stop);
+            }
+        }
+        if !running {
+            let kept = if flags {
+                write
+                    .with_command_stop(false)
+                    .with_command_abort(false)
+                    .with_rsvdp(0)
+                    .into_bits()
+            } else {
+                value
+            };
+            self.command_ring.written = merge(
+                self.command_ring.written,
+                kept,
+                part,
+                self.config.addressing_64,
+            );
+        }
+    }
+
+    /// Applies a write of CONFIG (xHCI §5.4.7).
+    fn write_config(&mut self, value: u32) {
+        let written = Config::from_bits(value);
+        if self.command.run_stop()
+            && written.max_device_slots_enabled() != self.configuration.max_device_slots_enabled()
+        {
+            self.violate(Violation::SlotsWhileRunning);
+        }
+        self.configuration = written;
+    }
+
+    /// Applies a write of a port's PORTSC (xHCI §5.4.8).
+    fn write_port(&mut self, port: u8, value: u32) {
+        if self.status.halted() {
+            self.violate(Violation::PortWhileHalted { port });
+        }
+        let (now, duration) = (self.now, self.config.port_reset);
+        if let Some(port) = self.port(port) {
+            port.write(value, now, duration);
+        }
+        self.after_port_change();
+    }
+
+    /// Applies a write of `part` of an interrupter's register.
+    fn write_interrupter(
+        &mut self,
+        index: u16,
+        register: InterrupterRegister,
+        value: u64,
+        part: Part,
+    ) {
+        let addressing_64 = self.config.addressing_64;
+        let Some(interrupter) = self.interrupters.get_mut(usize::from(index)) else {
+            return;
+        };
+        match register {
+            InterrupterRegister::Management => interrupter.write_management(low(value)),
+            InterrupterRegister::Moderation => interrupter.write_moderation(low(value)),
+            InterrupterRegister::TableSize => interrupter.write_table_size(low(value)),
+            InterrupterRegister::TableBase(_) => {
+                interrupter.write_table_base(value, part, addressing_64);
+            }
+            InterrupterRegister::Dequeue(_) => {
+                interrupter.write_dequeue(value, part, addressing_64);
+            }
+        }
+    }
+
+    /// Records a doorbell rung (xHCI §5.6). Doorbell 0 starts the command
+    /// ring if the controller runs.
+    fn ring(&mut self, index: u8, value: u32) {
+        let value = Doorbell::from_bits(value);
+        if index == 0 && value.db_target() == 0 && self.command.run_stop() {
+            self.command_ring.running = true;
+        }
+        self.rung.push(Ring { index, value });
+    }
+}
+
+/// The values MFINDEX takes before it wraps (xHCI Table 5-36).
+const MICROFRAME_COUNT: u64 = 0x4000;
+
+/// CRR, the one bit of CRCR that reads as anything (xHCI Table 5-24).
+const CRR: u32 = 0b1000;
+
+#[cfg(test)]
+mod tests {
+    //! The registers as a driver reaches them, one rule of the specification
+    //! each.
+
+    use alloc::{boxed::Box, vec::Vec};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use usb::Speed;
+
+    use super::{SimHc, StopRequest, Violation};
+    use crate::{
+        layout::{
+            CapabilityLength, CapabilityParameters1, CommandRingControl, DoorbellOffset,
+            InterrupterManagement, InterrupterModeration, PortStatusControl,
+            RuntimeRegisterSpaceOffset, StructuralParameters1, UsbCommand, UsbStatus,
+        },
+        sim::{Device, MICROFRAME, Mmio, SimConfig, Width, port::AttachError},
+    };
+
+    /// USBCMD.
+    const USBCMD: u64 = 0x00;
+    /// USBSTS.
+    const USBSTS: u64 = 0x04;
+    /// CRCR.
+    const CRCR: u64 = 0x18;
+    /// DCBAAP.
+    const DCBAAP: u64 = 0x30;
+    /// CONFIG.
+    const CONFIG: u64 = 0x38;
+    /// PORTSC of port 1.
+    const PORTSC: u64 = 0x400;
+    /// PORTSC's Port Reset bit.
+    const PR: u32 = 0b1_0000;
+    /// PORTSC's Connect Status Change bit.
+    const CSC: u32 = 0x2_0000;
+    /// PORTSC's Port Reset Change bit.
+    const PRC: u32 = 0x20_0000;
+    /// PORTSC's Port Enabled/Disabled bit.
+    const PED: u32 = 0b10;
+    /// USBCMD's Run/Stop bit.
+    const RUN: u32 = 1;
+    /// USBCMD's Host Controller Reset bit.
+    const HCRST: u32 = 0b10;
+    /// USBCMD's Light Host Controller Reset bit.
+    const LHCRST: u32 = 0x80;
+    /// USBCMD's Controller Save State bit.
+    const CSS: u32 = 0x100;
+    /// USBCMD's Controller Restore State bit.
+    const CRS: u32 = 0x200;
+
+    /// A device that counts the resets it is given.
+    struct Stub {
+        /// Its speed.
+        speed: Speed,
+        /// The resets so far.
+        resets: Arc<AtomicUsize>,
+    }
+
+    impl Device for Stub {
+        fn speed(&self) -> Speed {
+            self.speed
+        }
+
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A stub of `speed`, and the count of its resets.
+    fn stub(speed: Speed) -> (Box<dyn Device>, Arc<AtomicUsize>) {
+        let resets = Arc::new(AtomicUsize::new(0));
+        let device = Stub {
+            speed,
+            resets: Arc::clone(&resets),
+        };
+        (Box::new(device), resets)
+    }
+
+    /// A controller that is ready, and the offsets of its register sets.
+    struct Bench {
+        /// The controller.
+        hc: SimHc,
+        /// Where the operational registers are.
+        operational: u64,
+        /// Where the runtime registers are.
+        runtime: u64,
+        /// Where the doorbells are.
+        doorbells: u64,
+    }
+
+    impl Bench {
+        /// A controller with `config`, advanced until it is ready.
+        fn new(config: &SimConfig) -> Self {
+            let bench = Self {
+                operational: u64::from(config.capability_length),
+                runtime: u64::from(config.runtime_offset),
+                doorbells: u64::from(config.doorbell_offset),
+                hc: SimHc::new(config.clone()),
+            };
+            bench.hc.advance(config.power_on);
+            bench
+        }
+
+        /// A ready controller with the default configuration.
+        fn standard() -> Self {
+            Self::new(&SimConfig::default())
+        }
+
+        /// The operational register at `offset`.
+        fn op(&self, offset: u64) -> u32 {
+            u32::try_from(self.hc.read(self.operational + offset, Width::Dword)).expect("a Dword")
+        }
+
+        /// Writes the operational register at `offset`.
+        fn set_op(&self, offset: u64, value: u32) {
+            self.hc
+                .write(self.operational + offset, Width::Dword, u64::from(value));
+        }
+
+        /// USBSTS.
+        fn status(&self) -> UsbStatus {
+            UsbStatus::from_bits(self.op(USBSTS))
+        }
+
+        /// Sets Run/Stop and waits for nothing: the controller runs at once.
+        fn run(&self) {
+            self.set_op(USBCMD, RUN);
+        }
+
+        /// PORTSC of `port`.
+        fn portsc(&self, port: u64) -> PortStatusControl {
+            PortStatusControl::from_bits(self.op(PORTSC + (port - 1) * 0x10))
+        }
+
+        /// Writes PORTSC of `port`.
+        fn set_portsc(&self, port: u64, value: u32) {
+            self.set_op(PORTSC + (port - 1) * 0x10, value);
+        }
+
+        /// A runtime register.
+        fn rt(&self, offset: u64) -> u32 {
+            u32::try_from(self.hc.read(self.runtime + offset, Width::Dword)).expect("a Dword")
+        }
+    }
+
+    #[test]
+    fn the_capability_registers_describe_the_controller() {
+        let bench = Bench::standard();
+        let read = |offset| u32::try_from(bench.hc.read(offset, Width::Dword)).expect("a Dword");
+        let length = CapabilityLength::from_bits(read(0x00));
+        assert_eq!(length.capability_registers_length(), 0x20);
+        assert_eq!(length.interface_version_number(), 0x0120);
+        let structural = StructuralParameters1::from_bits(read(0x04));
+        assert_eq!(
+            (
+                structural.max_device_slots(),
+                structural.max_interrupters(),
+                structural.max_ports()
+            ),
+            (16, 4, 6)
+        );
+        let parameters = CapabilityParameters1::from_bits(read(0x10));
+        assert!(parameters.addressing_64() && parameters.stopped_short_packet());
+        assert_eq!(
+            u64::from(DoorbellOffset::from_bits(read(0x14)).doorbell_array_offset()) * 4,
+            0x800
+        );
+        assert_eq!(
+            u64::from(
+                RuntimeRegisterSpaceOffset::from_bits(read(0x18)).runtime_register_space_offset()
+            ) * 32,
+            0x600
+        );
+    }
+
+    #[test]
+    fn the_extended_capabilities_say_which_ports_speak_which_protocol() {
+        let bench = Bench::standard();
+        let read = |offset| u32::try_from(bench.hc.read(offset, Width::Dword)).expect("a Dword");
+        let mut at =
+            u64::from(CapabilityParameters1::from_bits(read(0x10)).extended_capabilities_pointer())
+                * 4;
+        let mut found = Vec::new();
+        loop {
+            let header = read(at);
+            // Capability ID 2, an xHCI Supported Protocol Capability.
+            assert_eq!(header % 0x100, 2);
+            let ports = read(at + 8);
+            found.push((header / 0x100_0000, ports % 0x100, ports / 0x100 % 0x100));
+            assert_eq!(read(at + 4), u32::from_le_bytes(*b"USB "));
+            let next = header / 0x100 % 0x100;
+            if next == 0 {
+                break;
+            }
+            at += u64::from(next) * 4;
+        }
+        assert_eq!(found, [(2, 1, 4), (3, 5, 2)]);
+        // The BAR ends with the last of them.
+        assert_eq!(
+            read(bench.hc.config().bar_bytes() - 12),
+            u32::from_le_bytes(*b"USB ")
+        );
+    }
+
+    #[test]
+    fn the_controller_is_halted_and_not_ready_until_it_has_powered_up() {
+        let hc = SimHc::new(SimConfig::default());
+        let status = |hc: &SimHc| {
+            UsbStatus::from_bits(u32::try_from(hc.read(0x24, Width::Dword)).expect("a Dword"))
+        };
+        assert!(status(&hc).hc_halted() && status(&hc).controller_not_ready());
+        // A write other than to USBSTS is refused while the controller is not
+        // ready.
+        hc.write(0x58, Width::Dword, 4);
+        assert_eq!(hc.violations(), [Violation::NotReady { offset: 0x58 }]);
+        assert_eq!(hc.read(0x58, Width::Dword), 0);
+        hc.advance(hc.config().power_on);
+        assert!(status(&hc).hc_halted() && !status(&hc).controller_not_ready());
+    }
+
+    #[test]
+    fn run_stop_runs_the_controller_and_halting_takes_time() {
+        let bench = Bench::standard();
+        bench.run();
+        assert!(!bench.status().hc_halted());
+        bench.set_op(USBCMD, 0);
+        assert!(!bench.status().hc_halted());
+        // Setting Run/Stop before the controller has halted is not allowed.
+        bench.run();
+        assert_eq!(bench.hc.violations(), [Violation::RunBeforeHalted]);
+        bench.hc.advance(bench.hc.config().halt);
+        assert!(bench.status().hc_halted());
+        bench.run();
+        assert!(!bench.status().hc_halted());
+        assert!(UsbCommand::from_bits(bench.op(USBCMD)).run_stop());
+    }
+
+    #[test]
+    fn a_host_controller_reset_returns_the_registers_to_their_initial_values() {
+        let bench = Bench::standard();
+        bench.set_op(CONFIG, 8);
+        bench.set_op(DCBAAP, 0x4000);
+        bench.set_op(USBCMD, 4);
+        bench.set_op(USBCMD, 4 | HCRST);
+        let command = UsbCommand::from_bits(bench.op(USBCMD));
+        assert!(command.host_controller_reset());
+        assert!(bench.status().controller_not_ready() && bench.status().hc_halted());
+        // Nothing may be written while the reset goes on.
+        bench.set_op(CONFIG, 4);
+        assert_eq!(
+            bench.hc.violations(),
+            [Violation::DuringReset {
+                offset: 0x20 + CONFIG
+            }]
+        );
+        bench.hc.advance(bench.hc.config().reset);
+        assert!(!UsbCommand::from_bits(bench.op(USBCMD)).host_controller_reset());
+        assert!(!bench.status().controller_not_ready());
+        assert_eq!(
+            (bench.op(CONFIG), bench.op(DCBAAP), bench.op(USBCMD)),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn resetting_a_controller_that_runs_is_noted_but_done() {
+        let bench = Bench::standard();
+        bench.run();
+        bench.set_op(USBCMD, HCRST);
+        assert_eq!(bench.hc.violations(), [Violation::ResetWhileRunning]);
+        assert!(bench.status().hc_halted());
+    }
+
+    #[test]
+    fn a_light_reset_leaves_the_ports_alone() {
+        let bench = Bench::standard();
+        let (device, _) = stub(Speed::Full);
+        bench.hc.attach(1, device).expect("a free USB 2 port");
+        bench.set_op(CONFIG, 8);
+        bench.set_op(USBCMD, LHCRST);
+        assert!(UsbCommand::from_bits(bench.op(USBCMD)).light_host_controller_reset());
+        bench.hc.advance(bench.hc.config().light_reset);
+        assert_eq!(bench.op(CONFIG), 0);
+        assert!(!UsbCommand::from_bits(bench.op(USBCMD)).light_host_controller_reset());
+        assert!(
+            bench.portsc(1).current_connect_status() && bench.portsc(1).connect_status_change()
+        );
+    }
+
+    #[test]
+    fn the_command_ring_pointer_is_written_and_never_read_back() {
+        let bench = Bench::standard();
+        bench
+            .hc
+            .write(bench.operational + CRCR, Width::Qword, 0x1_2345_6741);
+        assert_eq!(bench.hc.read(bench.operational + CRCR, Width::Qword), 0);
+        assert_eq!(bench.hc.written_command_ring(), 0x1_2345_6741);
+        // The two Dwords of an address are written low first, and the
+        // Command Stop and Command Abort bits are not kept.
+        bench
+            .hc
+            .write(bench.operational + CRCR, Width::Dword, 0x2000_0007);
+        bench
+            .hc
+            .write(bench.operational + CRCR + 4, Width::Dword, 0x7);
+        assert_eq!(bench.hc.read(bench.operational + CRCR + 4, Width::Dword), 0);
+        assert_eq!(bench.hc.written_command_ring(), 0x7_2000_0001);
+        assert!(bench.hc.violations().is_empty());
+    }
+
+    #[test]
+    fn the_command_ring_runs_from_the_first_doorbell_and_stops_when_asked() {
+        let bench = Bench::standard();
+        let crr = |bench: &Bench| {
+            CommandRingControl::from_bits(u64::from(bench.op(CRCR))).command_ring_running()
+        };
+        let doorbell = |bench: &Bench, index: u64, value: u32| {
+            bench
+                .hc
+                .write(bench.doorbells + index * 4, Width::Dword, u64::from(value));
+        };
+        // Stop and Abort are ignored while the ring is stopped.
+        bench.set_op(CRCR, 0b10);
+        bench.set_op(CRCR, 0b100);
+        assert_eq!(bench.hc.take_stop_request(), None);
+        // A doorbell does not start the ring of a controller that is halted.
+        doorbell(&bench, 0, 0);
+        assert!(!crr(&bench));
+        bench.run();
+        doorbell(&bench, 0, 0);
+        assert!(crr(&bench));
+        // The pointer is ignored while the ring runs.
+        let before = bench.hc.written_command_ring();
+        bench
+            .hc
+            .write(bench.operational + CRCR, Width::Qword, 0x9000);
+        assert_eq!(bench.hc.written_command_ring(), before);
+        bench.set_op(CRCR, 0b10);
+        assert_eq!(bench.hc.take_stop_request(), Some(StopRequest::Stop));
+        // Stop and Abort together are an abort.
+        bench.set_op(CRCR, 0b110);
+        assert_eq!(bench.hc.take_stop_request(), Some(StopRequest::Abort));
+        bench.set_op(USBCMD, 0);
+        assert!(!crr(&bench));
+        assert!(bench.hc.violations().is_empty());
+    }
+
+    #[test]
+    fn a_32_bit_controller_has_the_low_dword_of_each_address_alone() {
+        let bench = Bench::new(&SimConfig {
+            addressing_64: false,
+            ..SimConfig::default()
+        });
+        bench
+            .hc
+            .write(bench.operational + DCBAAP, Width::Qword, 0x1_0000_4000);
+        assert_eq!(
+            bench.hc.read(bench.operational + DCBAAP, Width::Qword),
+            0x4000
+        );
+        assert_eq!(bench.hc.device_context_base(), 0x4000);
+        bench
+            .hc
+            .write(bench.operational + DCBAAP + 4, Width::Dword, 0x5);
+        assert_eq!(
+            bench.hc.read(bench.operational + DCBAAP + 4, Width::Dword),
+            0
+        );
+    }
+
+    #[test]
+    fn a_64_bit_controller_keeps_both_halves_of_an_address() {
+        let bench = Bench::standard();
+        bench
+            .hc
+            .write(bench.operational + DCBAAP, Width::Dword, 0x4000);
+        bench
+            .hc
+            .write(bench.operational + DCBAAP + 4, Width::Dword, 0x3);
+        assert_eq!(
+            bench.hc.read(bench.operational + DCBAAP, Width::Qword),
+            0x3_0000_4000
+        );
+        bench
+            .hc
+            .write(bench.operational + DCBAAP, Width::Qword, 0x1_0000_8000);
+        assert_eq!(
+            bench.hc.read(bench.operational + DCBAAP, Width::Qword),
+            0x1_0000_8000
+        );
+    }
+
+    #[test]
+    fn accesses_the_specification_does_not_allow_are_noted_and_ignored() {
+        let bench = Bench::standard();
+        bench.set_op(CONFIG, 4);
+        let at = bench.operational + CONFIG;
+        bench.hc.write(at, Width::Byte, 9);
+        bench.hc.write(at + 2, Width::Word, 9);
+        bench.hc.write(at + 2, Width::Dword, 9);
+        assert_eq!(bench.op(CONFIG), 4);
+        // A Qword that spans CONFIG and the register after it is two Dwords.
+        bench.hc.write(at, Width::Qword, 6);
+        assert_eq!(
+            bench.hc.violations(),
+            [
+                Violation::Partial { offset: at },
+                Violation::Partial { offset: at + 2 },
+                Violation::Misaligned { offset: at + 2 },
+                Violation::QwordToDwords { offset: at },
+            ]
+        );
+        assert_eq!(bench.hc.read(at + 1, Width::Dword), 0);
+        // Bytes and Words may be read.
+        assert_eq!(bench.hc.read(at, Width::Byte), 6);
+    }
+
+    #[test]
+    fn the_slots_enabled_are_not_changed_while_the_controller_runs() {
+        let bench = Bench::standard();
+        bench.set_op(CONFIG, 8);
+        bench.run();
+        bench.set_op(CONFIG, 8);
+        assert!(bench.hc.violations().is_empty());
+        bench.set_op(CONFIG, 9);
+        assert_eq!(bench.hc.violations(), [Violation::SlotsWhileRunning]);
+    }
+
+    #[test]
+    fn the_microframe_index_counts_while_the_controller_runs_and_wraps() {
+        let bench = Bench::standard();
+        let index = || bench.rt(0) % 0x4000;
+        bench.hc.advance(10 * MICROFRAME);
+        assert_eq!(index(), 0);
+        bench.run();
+        bench.hc.advance(10 * MICROFRAME + 1);
+        assert_eq!(index(), 10);
+        bench.hc.advance(0x4000 * MICROFRAME);
+        assert_eq!(index(), 10);
+    }
+
+    #[test]
+    fn doorbells_are_recorded_in_the_order_they_are_rung() {
+        let bench = Bench::standard();
+        bench.run();
+        let ring = |index: u64, value: u64| {
+            bench
+                .hc
+                .write(bench.doorbells + index * 4, Width::Dword, value);
+        };
+        ring(3, 0x0002_0004);
+        ring(0, 0);
+        // A doorbell the controller does not have is not rung.
+        ring(17, 1);
+        let rings = bench.hc.take_rung();
+        assert_eq!(
+            rings
+                .iter()
+                .map(|ring| (
+                    ring.index,
+                    ring.value.db_target(),
+                    ring.value.db_stream_id()
+                ))
+                .collect::<Vec<_>>(),
+            [(3, 4, 2), (0, 0, 0)]
+        );
+        assert!(bench.hc.take_rung().is_empty());
+        assert_eq!(bench.hc.read(bench.doorbells + 12, Width::Dword), 0);
+    }
+
+    #[test]
+    fn a_usb_2_device_is_attached_disabled_and_enabled_by_a_port_reset() {
+        let bench = Bench::standard();
+        let (device, resets) = stub(Speed::High);
+        bench.run();
+        bench.hc.attach(2, device).expect("a free USB 2 port");
+        let port = bench.portsc(2);
+        assert!(port.current_connect_status() && port.connect_status_change());
+        // Disabled, and polling, with no speed until it is reset.
+        assert!(!port.port_enabled() && port.port_link_state() == 7);
+        assert_eq!(port.port_speed().into_bits(), 0);
+        assert!(bench.status().port_change_detect());
+        assert!(bench.hc.take_port_event(2));
+        assert!(!bench.hc.take_port_event(2));
+        // Acknowledging the change leaves the connection.
+        bench.set_portsc(2, CSC);
+        assert!(
+            !bench.portsc(2).connect_status_change() && bench.portsc(2).current_connect_status()
+        );
+        bench.set_portsc(2, PR);
+        assert!(bench.portsc(2).port_reset() && !bench.portsc(2).port_enabled());
+        // A second request while the reset goes on changes nothing.
+        bench.set_portsc(2, PR);
+        bench.hc.advance(bench.hc.config().port_reset);
+        let port = bench.portsc(2);
+        assert!(!port.port_reset() && port.port_enabled() && port.port_reset_change());
+        assert_eq!(
+            (port.port_link_state(), port.port_speed().into_bits()),
+            (0, 3)
+        );
+        assert_eq!(resets.load(Ordering::SeqCst), 1);
+        assert!(bench.hc.take_port_event(2));
+        assert!(bench.hc.violations().is_empty());
+        // Software disables the port: it must be reset to be enabled again.
+        bench.set_portsc(2, PRC | PED);
+        assert!(!bench.portsc(2).port_enabled() && !bench.portsc(2).port_reset_change());
+        assert!(bench.portsc(2).current_connect_status());
+    }
+
+    #[test]
+    fn a_usb_3_device_is_enabled_as_it_is_attached() {
+        let bench = Bench::standard();
+        let (device, resets) = stub(Speed::Super);
+        bench.hc.attach(5, device).expect("a free USB 3 port");
+        let port = bench.portsc(5);
+        assert!(port.current_connect_status() && port.port_enabled());
+        assert_eq!(
+            (port.port_link_state(), port.port_speed().into_bits()),
+            (0, 4)
+        );
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_port_takes_one_device_of_a_speed_it_carries() {
+        let bench = Bench::standard();
+        let attach = |port, speed| bench.hc.attach(port, stub(speed).0);
+        assert_eq!(attach(1, Speed::Super), Err(AttachError::Speed));
+        assert_eq!(attach(5, Speed::Full), Err(AttachError::Speed));
+        assert_eq!(attach(7, Speed::Full), Err(AttachError::Speed));
+        assert_eq!(attach(1, Speed::Low), Ok(()));
+        assert_eq!(attach(1, Speed::Low), Err(AttachError::Occupied));
+    }
+
+    #[test]
+    fn detaching_a_device_leaves_a_connect_change() {
+        let bench = Bench::standard();
+        bench.run();
+        bench
+            .hc
+            .attach(1, stub(Speed::Full).0)
+            .expect("a free port");
+        bench.set_portsc(1, CSC);
+        assert!(bench.hc.take_port_event(1));
+        assert!(bench.hc.detach(1).is_some());
+        let port = bench.portsc(1);
+        assert!(!port.current_connect_status() && port.connect_status_change());
+        assert_eq!(port.port_link_state(), 5);
+        assert!(bench.hc.take_port_event(1));
+        assert!(bench.hc.detach(1).is_none());
+    }
+
+    #[test]
+    fn a_port_change_is_reported_once_the_controller_runs() {
+        let bench = Bench::standard();
+        bench
+            .hc
+            .attach(1, stub(Speed::Full).0)
+            .expect("a free port");
+        assert!(bench.status().port_change_detect());
+        assert!(!bench.hc.take_port_event(1));
+        bench.run();
+        bench.hc.advance(0);
+        assert!(bench.hc.take_port_event(1));
+        // A port is written only while the controller runs.
+        bench.set_op(USBCMD, 0);
+        bench.hc.advance(bench.hc.config().halt);
+        bench.set_portsc(1, CSC);
+        assert_eq!(
+            bench.hc.violations(),
+            [Violation::PortWhileHalted { port: 1 }]
+        );
+    }
+
+    #[test]
+    fn the_status_change_bits_are_cleared_by_writing_ones() {
+        let bench = Bench::standard();
+        bench
+            .hc
+            .attach(1, stub(Speed::Full).0)
+            .expect("a free port");
+        assert!(bench.status().port_change_detect());
+        bench.set_op(USBSTS, 0b1_0000);
+        assert!(!bench.status().port_change_detect());
+        // Event Interrupt and Host System Error are cleared the same way.
+        bench.hc.inject_host_system_error();
+        assert!(bench.status().host_system_error() && bench.status().hc_halted());
+        bench.set_op(USBSTS, 0b100);
+        assert!(!bench.status().host_system_error());
+        bench.hc.inject_internal_error();
+        assert!(bench.status().host_controller_error());
+    }
+
+    #[test]
+    fn saving_and_restoring_the_state_takes_time_and_needs_a_halted_controller() {
+        let bench = Bench::standard();
+        bench.set_op(USBCMD, CSS);
+        assert!(bench.status().save_state_status());
+        bench.hc.advance(bench.hc.config().save_restore);
+        assert!(!bench.status().save_state_status());
+        bench.set_op(USBCMD, CRS);
+        assert!(bench.status().restore_state_status());
+        bench.hc.advance(bench.hc.config().save_restore);
+        assert!(!bench.status().restore_state_status());
+        bench.run();
+        bench.set_op(USBCMD, RUN | CSS);
+        assert!(!bench.status().save_state_status());
+    }
+
+    #[test]
+    fn an_interrupter_has_the_register_set_the_specification_gives_it() {
+        let bench = Bench::standard();
+        let write = |offset: u64, value: u64, width| {
+            bench.hc.write(bench.runtime + 0x20 + offset, width, value);
+        };
+        // IMODI is 4000 after a reset.
+        let moderation = InterrupterModeration::from_bits(bench.rt(0x24));
+        assert_eq!(moderation.interrupt_moderation_interval(), 4000);
+        // IE is writable; IP is cleared by a 1 and never set by software.
+        write(0x00, 0b11, Width::Dword);
+        let management = InterrupterManagement::from_bits(bench.rt(0x20));
+        assert!(management.interrupt_enable() && !management.interrupt_pending());
+        write(0x08, 3, Width::Dword);
+        assert_eq!(bench.rt(0x28), 3);
+        write(0x10, 0x1000, Width::Qword);
+        assert_eq!(bench.hc.read(bench.runtime + 0x30, Width::Qword), 0x1000);
+        // The dequeue pointer is whole when its halves are written apart.
+        write(0x18, 0x2000, Width::Dword);
+        write(0x1C, 0x1, Width::Dword);
+        assert_eq!(
+            bench.hc.read(bench.runtime + 0x38, Width::Qword),
+            0x1_0000_2000
+        );
+        // An interrupter the controller lacks reads as zero.
+        assert_eq!(bench.rt(0x20 + 4 * 0x20), 0);
+        assert!(bench.hc.violations().is_empty());
+    }
+}
