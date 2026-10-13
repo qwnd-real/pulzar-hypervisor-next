@@ -10,6 +10,8 @@
 use bitflags::bitflags;
 
 pub mod bits;
+mod boot;
+mod codec;
 #[cfg(test)]
 mod corpus;
 mod item;
@@ -19,6 +21,7 @@ mod parser;
 mod usage;
 
 pub use self::{
+    codec::{EncodeError, Encoded, decode, encode},
     item::{Item, ItemData, ItemKind, ItemPrefix, Items, LongItem, ShortItem, Truncated},
     model::{
         COLLECTIONS, Collection, CollectionKind, DESCRIPTOR_BYTES, Extent, FIELDS, Field,

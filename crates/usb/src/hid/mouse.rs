@@ -131,9 +131,9 @@ impl ReportDescriptor {
 /// One control of a report: where it is and what it may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Control {
-    range: BitRange,
-    signed: bool,
-    logical: Extent,
+    pub(crate) range: BitRange,
+    pub(crate) signed: bool,
+    pub(crate) logical: Extent,
 }
 
 impl Control {
@@ -181,6 +181,17 @@ impl Control {
             i64::from(raw)
         };
         Ok(self.logical.contains(value).then_some(value))
+    }
+
+    /// The control `index` places after this one in a field of controls
+    /// as wide.
+    pub(crate) fn nth(self, index: u16) -> Option<Self> {
+        let size = self.range.size();
+        let offset = self.range.offset() + u32::from(index) * u32::from(size);
+        Some(Self {
+            range: BitRange::new(offset, size)?,
+            ..self
+        })
     }
 
     /// Writes `value` into the control in `report`, in the control's width.
@@ -280,6 +291,19 @@ pub(crate) struct ButtonArray {
 }
 
 impl ButtonArray {
+    /// The button a slot's value selects, if it is one that is tracked.
+    pub(crate) fn button(&self, value: i64) -> Option<Buttons> {
+        let mut index = value.checked_sub(i64::from(self.first.logical.min))?;
+        for &(first, last) in &self.ranges {
+            let length = i64::from(last - first) + 1;
+            if index < length {
+                return Buttons::button(u16::try_from(i64::from(first) + index).ok()?);
+            }
+            index -= length;
+        }
+        None
+    }
+
     /// The value that selects button `number`.
     pub(crate) fn value(&self, number: u16) -> Option<i64> {
         let mut index = i64::from(self.first.logical.min);
