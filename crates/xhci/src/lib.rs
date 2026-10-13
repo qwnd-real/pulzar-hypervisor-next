@@ -22,5 +22,6 @@ pub mod arena;
 pub mod hc;
 mod iova;
 pub mod layout;
+pub mod ring;
 
 pub use crate::iova::{DmaError, DmaSpace, Identity, Iova};
