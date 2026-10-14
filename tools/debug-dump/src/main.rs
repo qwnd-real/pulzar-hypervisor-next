@@ -492,6 +492,7 @@ fn status_name(status: Status) -> &'static str {
         Status::Unreachable => "refused: unreachable",
         Status::Unwritable => "refused: unwritable",
         Status::Faulted => "refused: faulted",
+        Status::BadArgument => "refused: bad argument",
     }
 }
 

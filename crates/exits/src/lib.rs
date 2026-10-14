@@ -81,6 +81,7 @@ mod hidden_svm;
 mod hypercall;
 mod inner;
 mod instruction;
+mod mice;
 mod msr;
 pub mod mtrr;
 mod npf;

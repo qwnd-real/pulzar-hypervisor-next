@@ -49,13 +49,14 @@ use core::{
 use apic::{LocalApic, Source};
 use descriptors::Vector;
 use hypercall::{
-    ABSENT, ApicDump, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command, DebtKind, Decoded, Dump,
-    DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header, Hypercalls, LOGICAL_ENTRIES,
-    LVT_ENTRIES, MACHINE_CODES, MachineDump, MachinePresent, Memory, Mode, NESTED_CODES,
-    NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent,
-    NestedSlot, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES,
-    SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags,
-    TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire,
+    ABSENT, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command, DebtKind,
+    Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header, Hypercalls,
+    InjectBlock, InjectEvent, InjectResult, LOGICAL_ENTRIES, LVT_ENTRIES, MACHINE_CODES,
+    MAX_EVENTS, MachineDump, MachinePresent, Memory, Mode, NESTED_CODES, NestedBlock, NestedCounts,
+    NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent, NestedSlot, PAGE_BYTES,
+    PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SPARSE_CODES, STATUSES,
+    SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags, TimerMode, UNKNOWN,
+    VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -71,7 +72,7 @@ use crate::{
     census::{Census, DENSE, SPARSE},
     deliver::Deliver,
     instruction::Completion,
-    tpm,
+    mice, tpm,
 };
 
 /// Answers an intercepted `VMMCALL` that is one of this hypervisor's own
@@ -95,7 +96,13 @@ pub(crate) fn exit(
     completed: Completion,
 ) -> Option<Flow> {
     let (command, first, second) = (vcpu.save().rax, vcpu.registers().rdi, vcpu.registers().rsi);
-    let status = match hypercall::decode(command, first, second) {
+    let arguments = Arguments {
+        first,
+        second,
+        third: vcpu.registers().rdx,
+        fourth: vcpu.registers().r8,
+    };
+    let status = match hypercall::decode(command, arguments) {
         Decoded::Foreign => return None,
         Decoded::Refused(status) => status,
         Decoded::Request(request) => serve(vcpu, partition, tables, sources, request),
@@ -154,6 +161,9 @@ fn serve(
         Command::NESTED_DUMP => nested_dump(vcpu, partition, tables, sources.nested, request),
         Command::MACHINE_DUMP => machine_dump(vcpu, partition, tables, sources, request),
         Command::VTPM_DUMP => vtpm_dump(vcpu, partition, tables, request),
+        Command::XHCI_ENUMERATE => xhci_enumerate(vcpu, partition, tables, request),
+        Command::XHCI_INJECT => xhci_inject(vcpu, partition, tables, request),
+        Command::XHCI_DUMP => xhci_dump(vcpu, partition, tables, request),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than
@@ -299,6 +309,29 @@ impl Buffer<'_> {
             Ok(false) => Err(Status::Unwritable),
             Err(_) => Err(Status::Unreachable),
         }
+    }
+
+    /// Reads `into.len()` bytes of the guest's memory at `at`.
+    ///
+    /// # Errors
+    ///
+    /// [`Status::Unreachable`] where the guest's own tables do not translate
+    /// the range, or the memory it lands in has not been described yet.
+    fn fetch(&self, at: u64, into: &mut [u8]) -> Result<(), Status> {
+        self.guest.read(at, into).map_err(|_| Status::Unreachable)
+    }
+
+    /// Writes a dump whole: everything after its header, and then the header,
+    /// so that a reader that finds the header knows the rest is there.
+    ///
+    /// # Errors
+    ///
+    /// As [`Buffer::section`].
+    fn dump<D: Dump + Wire>(&self, dump: &D) -> Result<(), Status> {
+        let bytes = dump.wire();
+        let header = size_of::<DumpHeader<D::Present>>();
+        self.section(header, &bytes[header..])?;
+        self.section(0, &bytes[..header])
     }
 
     /// Writes one section at its own offset in the dump.
@@ -934,6 +967,123 @@ fn vtpm_dump(
                 }
             }
             buffer.section(offset_of!(VtpmDump, header), header.wire())
+        },
+    )
+}
+
+/// Writes the mice the hypervisor speaks for into the buffer the guest named.
+///
+/// Read before the guest's memory is reached, as for every dump. An image
+/// without the layer writes the header alone, naming no section.
+fn xhci_enumerate(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let mut list = XhciList::zeroed();
+    let present = mice::report(&mut list);
+    list.header = dump_header::<XhciList>(vcpu, present);
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<XhciList>(),
+        |buffer| buffer.dump(&list),
+    )
+}
+
+/// Writes the numbers of the layer that speaks for the mice into the buffer
+/// the guest named.
+fn xhci_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let mut dump = XhciDump::zeroed();
+    let present = mice::tally(&mut dump);
+    dump.header = dump_header::<XhciDump>(vcpu, present);
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<XhciDump>(),
+        |buffer| buffer.dump(&dump),
+    )
+}
+
+/// How many events are read out of the guest's block at a time, so that no
+/// allocation stands between a batch and the mice.
+const EVENT_CHUNK: usize = 16;
+
+/// Injects the events of the block the guest named, and writes what became of
+/// each into the buffer it named.
+///
+/// The block is checked whole before an event is applied: a count the block
+/// cannot hold, or a flag word that is not zero, is refused with nothing done.
+/// Past that an event that cannot be applied does not stop the ones after it;
+/// its own status says why. The answer is written last, so a call that fails
+/// while writing it has still applied the events it read.
+fn xhci_inject(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    // Decoding gives a command that takes input one; a request without it is
+    // a disagreement inside this hypervisor, answered as the caller's mistake.
+    let Some(input) = request.input else {
+        return Status::BadArgument;
+    };
+    let mut result = InjectResult::zeroed();
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<InjectResult>(),
+        |buffer| {
+            let mut header = [0; InjectBlock::HEADER_BYTES];
+            buffer.fetch(input.address, &mut header)?;
+            let [count, flags] = [0, 4].map(|at| {
+                u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+            });
+            let events = usize::try_from(count).unwrap_or(usize::MAX);
+            let wanted = events
+                .checked_mul(size_of::<InjectEvent>())
+                .and_then(|bytes| bytes.checked_add(InjectBlock::HEADER_BYTES))
+                .and_then(|bytes| u64::try_from(bytes).ok());
+            if flags != 0
+                || events > MAX_EVENTS
+                || wanted.is_none_or(|wanted| wanted > input.length)
+            {
+                return Err(Status::BadArgument);
+            }
+            let mut queued = 0_u32;
+            let mut chunk = [0; EVENT_CHUNK * size_of::<InjectEvent>()];
+            let mut first = 0;
+            while first < events {
+                let take = (events - first).min(EVENT_CHUNK);
+                let bytes = &mut chunk[..take * size_of::<InjectEvent>()];
+                let at = input.address.wrapping_add(
+                    (InjectBlock::HEADER_BYTES + first * size_of::<InjectEvent>()) as u64,
+                );
+                buffer.fetch(at, bytes)?;
+                let read = bytes.as_chunks::<{ size_of::<InjectEvent>() }>().0;
+                for (index, event) in read.iter().enumerate() {
+                    let (status, taken) = mice::inject(&InjectEvent::from_wire(event));
+                    queued = queued.saturating_add(taken);
+                    result.statuses[first + index] = status.byte();
+                }
+                first += take;
+            }
+            result.count = count;
+            result.queued = queued;
+            result.header = dump_header::<InjectResult>(vcpu, mice::PRESENT);
+            buffer.dump(&result)
         },
     )
 }

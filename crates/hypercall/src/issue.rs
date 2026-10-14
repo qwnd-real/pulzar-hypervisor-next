@@ -24,7 +24,10 @@
 
 use core::arch::asm;
 
-use crate::{ApicDump, Arguments, Command, Dump, MachineDump, NestedDump, Status, VtpmDump};
+use crate::{
+    ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, MachineDump, NestedDump, Status,
+    VtpmDump, XhciDump, XhciList,
+};
 
 /// Asks for everything the calling processor's interrupt controllers hold.
 ///
@@ -74,6 +77,45 @@ pub fn vtpm_dump(into: &mut VtpmDump) -> Answer {
     copy_out(Command::VTPM_DUMP, into)
 }
 
+/// Asks for the USB mice the hypervisor speaks for.
+///
+/// Safe for the reasons [`apic_dump`] is; [`Dump::validate`] is what says the
+/// buffer holds a list this build reads.
+pub fn xhci_enumerate(into: &mut XhciList) -> Answer {
+    copy_out(Command::XHCI_ENUMERATE, into)
+}
+
+/// Asks for the numbers of the layer that speaks for the USB mice.
+///
+/// Safe for the reasons [`apic_dump`] is; [`Dump::validate`] is what says the
+/// buffer holds a dump this build reads.
+pub fn xhci_dump(into: &mut XhciDump) -> Answer {
+    copy_out(Command::XHCI_DUMP, into)
+}
+
+/// Injects the events of `block` into the mice they name, and writes what
+/// became of each into `into`.
+///
+/// Safe for the reasons [`apic_dump`] is, and the block is borrowed for the
+/// whole of the call as well: only the bytes its count says carry events are
+/// read. [`Dump::validate`] is what says `into` holds a result this build
+/// reads.
+pub fn xhci_inject(block: &InjectBlock, into: &mut InjectResult) -> Answer {
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<InjectResult>() as u64,
+        core::ptr::from_ref(block) as u64,
+        block.bytes(),
+    );
+    // SAFETY: the arguments name the two borrowed structures themselves. The
+    // buffer is memory the caller owns for exactly the capacity given and is
+    // borrowed mutably for the whole of the call; the input is memory the
+    // caller owns for the length given, which is within the block. Every
+    // result is a padding-free run of unsigned integers, so whatever the host
+    // leaves behind is a value of it the caller may go on to read.
+    unsafe { issue(Command::XHCI_INJECT, arguments) }
+}
+
 /// Issues `command`, whose answer is a `D`, into the borrowed `into`.
 fn copy_out<D: Dump>(command: Command, into: &mut D) -> Answer {
     let arguments = Arguments::buffer(core::ptr::from_mut(into) as u64, size_of::<D>() as u64);
@@ -87,12 +129,12 @@ fn copy_out<D: Dump>(command: Command, into: &mut D) -> Answer {
 
 /// Issues `command` with `arguments`, and answers with what came back.
 ///
-/// The register convention in one place: the command word in `RAX`, the two
-/// argument words in `RDI` and `RSI`, the status back in `RAX`. Nothing else is
-/// read and nothing else is written, and the assembly claims no more than that
-/// — in particular it does not promise to leave the stack alone, because the
-/// exception a machine with no hypervisor raises for this instruction is
-/// delivered on the caller's own stack.
+/// The register convention in one place: the command word in `RAX`, the four
+/// argument words in `RDI`, `RSI`, `RDX` and `R8`, the status back in `RAX`.
+/// Nothing else is read and nothing else is written, and the assembly claims no
+/// more than that — in particular it does not promise to leave the stack alone,
+/// because the exception a machine with no hypervisor raises for this
+/// instruction is delivered on the caller's own stack.
 ///
 /// `RBX` would be the conventional third register of such a convention and is
 /// deliberately not used: Rust's inline assembly reserves it, so no operand can
@@ -100,14 +142,18 @@ fn copy_out<D: Dump>(command: Command, into: &mut D) -> Answer {
 ///
 /// # Safety
 ///
-/// Both argument words describe a buffer the host will write: the first is its
-/// address, in the caller's own linear addresses, and the second is how many
-/// bytes of it the host may write. The address must name memory the caller owns
-/// for at least that many bytes, and nothing else may be reading it for the
-/// duration of the call — the host writes it while the caller is stopped inside
-/// the instruction. The bytes written are the command's own structure, every
-/// bit pattern of which must be a valid value of whatever the caller holds
-/// there.
+/// The first two argument words describe a buffer the host will write: the
+/// first is its address, in the caller's own linear addresses, and the second
+/// is how many bytes of it the host may write. The address must name memory the
+/// caller owns for at least that many bytes, and nothing else may be reading it
+/// for the duration of the call — the host writes it while the caller is
+/// stopped inside the instruction. The bytes written are the command's own
+/// structure, every bit pattern of which must be a valid value of whatever the
+/// caller holds there.
+///
+/// The last two describe an input block the host will read, where the command
+/// takes one, in the same terms, and are zero otherwise. The block must not be
+/// written by anything else for the duration of the call.
 #[must_use]
 pub unsafe fn issue(command: Command, arguments: Arguments) -> Answer {
     let answered: u64;
@@ -121,6 +167,8 @@ pub unsafe fn issue(command: Command, arguments: Arguments) -> Answer {
             inlateout("rax") command.word() => answered,
             in("rdi") arguments.first,
             in("rsi") arguments.second,
+            in("rdx") arguments.third,
+            in("r8") arguments.fourth,
         );
     }
     Answer::of(answered)

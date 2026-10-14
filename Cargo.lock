@@ -565,10 +565,12 @@ dependencies = [
  "processor",
  "svm",
  "thiserror",
+ "usb",
  "vcpu",
  "vlapic",
  "vtpm",
  "x86_64",
+ "xhci",
 ]
 
 [[package]]

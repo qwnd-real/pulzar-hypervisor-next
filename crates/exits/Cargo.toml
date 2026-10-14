@@ -51,12 +51,19 @@ vlapic = { workspace = true }
 # services end. Only in the image that has one: building it compiles the TPM
 # and its cryptography.
 vtpm = { workspace = true, optional = true }
+# The USB mice the hypercalls list and inject into, and what their reports
+# are made of. Only in the image that takes the host controllers over.
+usb = { workspace = true, optional = true }
+xhci = { workspace = true, optional = true }
 x86_64 = { workspace = true }
 
 [features]
 # Gives the TPM of the hypervisor's own the guest's halts and waits, and the
 # slices of its time the TPM's scheduler asks for at the end of an exit.
 vtpm = ["dep:vtpm"]
+
+# Lets the hypercalls list the USB mice and inject into them.
+xhci = ["dep:xhci", "dep:usb"]
 
 [lints]
 workspace = true

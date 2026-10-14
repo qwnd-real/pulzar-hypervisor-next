@@ -21,6 +21,8 @@
 //!   learn where its memory is in physical terms without asking its operating
 //!   system, and the point of this interface is that it need not ask anything.
 //! - `RSI` carries how many bytes of that buffer the host may write.
+//! - `RDX` and `R8` carry the address and the length of an input block, for the
+//!   commands that take one, and are zero for every other command.
 //! - `RAX` carries the [`Status`] back.
 //!
 //! Nothing else is read and nothing else is written. Every other register the
@@ -51,6 +53,7 @@ mod issue;
 mod machine;
 mod nested;
 mod vtpm;
+mod xhci;
 
 use core::{
     fmt::{self, Display, Formatter},
@@ -64,7 +67,10 @@ pub use crate::{
         RealFlags, SOURCES, SourceState, Startup, TimerMode,
     },
     dump::{Dump, DumpHeader, UNKNOWN},
-    issue::{Answer, apic_dump, issue, machine_dump, nested_dump, vtpm_dump},
+    issue::{
+        Answer, apic_dump, issue, machine_dump, nested_dump, vtpm_dump, xhci_dump, xhci_enumerate,
+        xhci_inject,
+    },
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
         NestedExits, SPARSE_CODES, SparseCount, Time, TimeFlags,
@@ -77,6 +83,11 @@ pub use crate::{
         ERROR_BYTES, EnclaveFlags, Generation, InterfaceFlags, Outcome, SLICE_ENDINGS, SLICE_KINDS,
         Stage, VtpmCommands, VtpmDump, VtpmEnclave, VtpmInterface, VtpmPresent, VtpmSchedule,
         VtpmTakeover,
+    },
+    xhci::{
+        AXES, AxisExtent, EventFlags, Fraction, INJECT_STATUSES, InjectBlock, InjectEvent,
+        InjectResult, InjectStatus, MAX_EVENTS, MAX_TARGETS, MouseFlags, MouseRecord, XhciDump,
+        XhciList, XhciPresent,
     },
 };
 
@@ -94,7 +105,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 6;
+pub const VERSION: u16 = 7;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -155,6 +166,22 @@ impl Command {
     /// to, and how the TPM was given time.
     pub const VTPM_DUMP: Self = Self(4);
 
+    /// The USB mice the hypervisor speaks for, written into the caller's
+    /// buffer.
+    ///
+    /// Each mouse's name, where its reports come from, and what its reports
+    /// can say: its buttons, its axes' extents and its wheels' multipliers.
+    pub const XHCI_ENUMERATE: Self = Self(5);
+
+    /// Movement and button changes to inject into those mice, read from the
+    /// caller's input block; what became of each is written into the caller's
+    /// buffer.
+    pub const XHCI_INJECT: Self = Self(6);
+
+    /// The numbers of the layer that speaks for the mice, written into the
+    /// caller's buffer.
+    pub const XHCI_DUMP: Self = Self(7);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -164,7 +191,26 @@ impl Command {
             code if code == Self::NESTED_DUMP.0 => Some(Self::NESTED_DUMP),
             code if code == Self::MACHINE_DUMP.0 => Some(Self::MACHINE_DUMP),
             code if code == Self::VTPM_DUMP.0 => Some(Self::VTPM_DUMP),
+            code if code == Self::XHCI_ENUMERATE.0 => Some(Self::XHCI_ENUMERATE),
+            code if code == Self::XHCI_INJECT.0 => Some(Self::XHCI_INJECT),
+            code if code == Self::XHCI_DUMP.0 => Some(Self::XHCI_DUMP),
             _ => None,
+        }
+    }
+
+    /// Whether this command reads an input block.
+    #[must_use]
+    pub const fn takes_input(self) -> bool {
+        matches!(self, Self::XHCI_INJECT)
+    }
+
+    /// How many bytes of input block this command needs before it will be
+    /// served: none for a command that takes no input.
+    #[must_use]
+    pub const fn input_bytes(self) -> u64 {
+        match self {
+            Self::XHCI_INJECT => InjectBlock::HEADER_BYTES as u64,
+            _ => 0,
         }
     }
 
@@ -184,6 +230,9 @@ impl Command {
     #[must_use]
     pub const fn bytes(self) -> u64 {
         match self {
+            Self::XHCI_ENUMERATE => size_of::<XhciList>() as u64,
+            Self::XHCI_INJECT => size_of::<InjectResult>() as u64,
+            Self::XHCI_DUMP => size_of::<XhciDump>() as u64,
             Self::APIC_DUMP => size_of::<ApicDump>() as u64,
             Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
             Self::MACHINE_DUMP => size_of::<MachineDump>() as u64,
@@ -196,29 +245,47 @@ impl Command {
     }
 }
 
-/// The two argument words a command carries.
+/// The argument words a command carries.
 ///
-/// Both of them describe the buffer the answer goes in, for every command this
-/// interface has: where it is, and how much of it the host may write. They are
-/// carried as a pair rather than as two parameters so that the register
-/// convention is stated in one place and the issuer cannot put them in the
-/// wrong order.
+/// The first two describe the buffer the answer goes in, for every command
+/// this interface has: where it is, and how much of it the host may write. The
+/// last two describe the input block of a command that takes one, and are zero
+/// for every other. They are carried together so that the register convention
+/// is stated in one place and the issuer cannot put them in the wrong order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arguments {
     /// The word in `RDI`.
     pub first: u64,
     /// The word in `RSI`.
     pub second: u64,
+    /// The word in `RDX`.
+    pub third: u64,
+    /// The word in `R8`.
+    pub fourth: u64,
 }
 
 impl Arguments {
     /// The arguments naming a copy-out buffer at `address`, of `capacity`
-    /// bytes.
+    /// bytes, and no input.
     #[must_use]
     pub const fn buffer(address: u64, capacity: u64) -> Self {
         Self {
             first: address,
             second: capacity,
+            third: 0,
+            fourth: 0,
+        }
+    }
+
+    /// The arguments naming a copy-out buffer as [`Arguments::buffer`] does,
+    /// and an input block at `input` of `length` bytes.
+    #[must_use]
+    pub const fn with_input(address: u64, capacity: u64, input: u64, length: u64) -> Self {
+        Self {
+            first: address,
+            second: capacity,
+            third: input,
+            fourth: length,
         }
     }
 }
@@ -251,6 +318,18 @@ pub struct Request {
     /// How many bytes of it the host may write, which is at least
     /// [`Command::bytes`].
     pub capacity: u64,
+    /// The input block, for a command that takes one.
+    pub input: Option<InputBlock>,
+}
+
+/// Where a command's input is, and how long.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputBlock {
+    /// The block's address, as the calling guest's own linear address.
+    pub address: u64,
+    /// How many bytes of it the host may read, which is at least
+    /// [`Command::input_bytes`].
+    pub length: u64,
 }
 
 /// Whether a command word belongs to this interface at all.
@@ -270,12 +349,13 @@ pub const fn claims(command: u64) -> bool {
 /// What the three registers of an intercepted `VMMCALL` say.
 ///
 /// Pure, and the whole of the request-side validation: the selector, the
-/// version, the command code, and the two properties of a buffer that can be
-/// judged without touching the guest's memory. What cannot be judged here is
+/// version, the command code, the two properties of a buffer that can be
+/// judged without touching the guest's memory, and the same two of an input
+/// block. What cannot be judged here is
 /// whether the buffer is really the guest's to write, which needs the guest's
 /// own page tables and is the host's to answer.
 #[must_use]
-pub const fn decode(command: u64, first: u64, second: u64) -> Decoded {
+pub const fn decode(command: u64, arguments: Arguments) -> Decoded {
     if !claims(command) {
         return Decoded::Foreign;
     }
@@ -290,16 +370,33 @@ pub const fn decode(command: u64, first: u64, second: u64) -> Decoded {
     let Some(command) = Command::from_code(code) else {
         return Decoded::Refused(Status::UnknownCommand);
     };
-    if !first.is_multiple_of(ALIGNMENT) {
+    if !arguments.first.is_multiple_of(ALIGNMENT) {
         return Decoded::Refused(Status::Misaligned);
     }
-    if second < command.bytes() {
+    if arguments.second < command.bytes() {
         return Decoded::Refused(Status::TooSmall);
     }
+    let input = if command.takes_input() {
+        if !arguments.third.is_multiple_of(ALIGNMENT) {
+            return Decoded::Refused(Status::Misaligned);
+        }
+        if arguments.fourth < command.input_bytes() {
+            return Decoded::Refused(Status::TooSmall);
+        }
+        Some(InputBlock {
+            address: arguments.third,
+            length: arguments.fourth,
+        })
+    } else if arguments.third != 0 || arguments.fourth != 0 {
+        return Decoded::Refused(Status::BadArgument);
+    } else {
+        None
+    };
     Decoded::Request(Request {
         command,
-        buffer: first,
-        capacity: second,
+        buffer: arguments.first,
+        capacity: arguments.second,
+        input,
     })
 }
 
@@ -343,6 +440,9 @@ pub enum Status {
     /// part of an answer, and its header is not written, so nothing can be read
     /// out of it.
     Faulted = 7,
+    /// A register the command does not use was not zero, or the input block
+    /// holds something the command does not define.
+    BadArgument = 8,
 }
 
 /// How many statuses this interface defines.
@@ -350,7 +450,7 @@ pub const STATUSES: usize = Status::ALL.len();
 
 impl Status {
     /// Every status, in the order of the words they travel as.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Ok,
         Self::Version,
         Self::UnknownCommand,
@@ -359,6 +459,7 @@ impl Status {
         Self::Unreachable,
         Self::Unwritable,
         Self::Faulted,
+        Self::BadArgument,
     ];
 
     /// The status a word names, or `None` for one this interface does not
@@ -375,6 +476,7 @@ impl Status {
             5 => Self::Unreachable,
             6 => Self::Unwritable,
             7 => Self::Faulted,
+            8 => Self::BadArgument,
             _ => return None,
         })
     }
@@ -400,6 +502,9 @@ impl Display for Status {
             }
             Self::Unwritable => "the buffer is not the guest's own memory to write",
             Self::Faulted => "the buffer stopped being writable while it was being written",
+            Self::BadArgument => {
+                "a register the command does not use was not zero, or its input is not valid"
+            }
         };
         formatter.write_str(said)
     }
@@ -434,9 +539,17 @@ mod tests {
     //! that is somebody else's left alone.
 
     use super::{
-        ALIGNMENT, Arguments, Command, Decoded, Request, SELECTOR, Status, VERSION, claims, decode,
+        ALIGNMENT, Arguments, Command, Decoded, InputBlock, Request, SELECTOR, Status, VERSION,
+        claims, decode,
     };
-    use crate::{ApicDump, MachineDump, NestedDump, VtpmDump};
+    use crate::{
+        ApicDump, InjectBlock, InjectResult, MachineDump, NestedDump, VtpmDump, XhciDump, XhciList,
+    };
+
+    /// The arguments of a command that takes no input.
+    fn buffer(address: u64, capacity: u64) -> Arguments {
+        Arguments::buffer(address, capacity)
+    }
 
     /// A command word with the parts of it this suite varies spelled out, so
     /// that a test naming a wrong version or a wrong code is not building one
@@ -452,6 +565,9 @@ mod tests {
             (Command::NESTED_DUMP, size_of::<NestedDump>()),
             (Command::MACHINE_DUMP, size_of::<MachineDump>()),
             (Command::VTPM_DUMP, size_of::<VtpmDump>()),
+            (Command::XHCI_ENUMERATE, size_of::<XhciList>()),
+            (Command::XHCI_INJECT, size_of::<InjectResult>()),
+            (Command::XHCI_DUMP, size_of::<XhciDump>()),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -463,13 +579,100 @@ mod tests {
     fn a_request_decodes_to_the_command_and_the_buffer_it_named() {
         let arguments = Arguments::buffer(0x1_0000, size_of::<ApicDump>() as u64);
         assert_eq!(
-            decode(Command::APIC_DUMP.word(), arguments.first, arguments.second),
+            decode(Command::APIC_DUMP.word(), arguments),
             Decoded::Request(Request {
                 command: Command::APIC_DUMP,
                 buffer: arguments.first,
                 capacity: arguments.second,
+                input: None,
             })
         );
+    }
+
+    #[test]
+    fn a_command_with_input_decodes_to_the_block_it_named() {
+        let arguments = Arguments::with_input(
+            0x1_0000,
+            size_of::<InjectResult>() as u64,
+            0x2_0000,
+            InjectBlock::HEADER_BYTES as u64,
+        );
+        assert_eq!(
+            decode(Command::XHCI_INJECT.word(), arguments),
+            Decoded::Request(Request {
+                command: Command::XHCI_INJECT,
+                buffer: 0x1_0000,
+                capacity: size_of::<InjectResult>() as u64,
+                input: Some(InputBlock {
+                    address: 0x2_0000,
+                    length: InjectBlock::HEADER_BYTES as u64,
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn an_input_block_that_could_not_be_read_is_refused() {
+        let capacity = size_of::<InjectResult>() as u64;
+        let header = InjectBlock::HEADER_BYTES as u64;
+        for misaligned in 1..ALIGNMENT {
+            assert_eq!(
+                decode(
+                    Command::XHCI_INJECT.word(),
+                    Arguments::with_input(0x1_0000, capacity, 0x2_0000 + misaligned, header)
+                ),
+                Decoded::Refused(Status::Misaligned),
+                "{misaligned} past a quadword"
+            );
+        }
+        for length in [0, 1, header - 1] {
+            assert_eq!(
+                decode(
+                    Command::XHCI_INJECT.word(),
+                    Arguments::with_input(0x1_0000, capacity, 0x2_0000, length)
+                ),
+                Decoded::Refused(Status::TooSmall),
+                "{length} bytes"
+            );
+        }
+        // The answer's buffer is judged first, as for every command.
+        assert_eq!(
+            decode(
+                Command::XHCI_INJECT.word(),
+                Arguments::with_input(0x1_0001, capacity, 0x2_0000, header)
+            ),
+            Decoded::Refused(Status::Misaligned)
+        );
+    }
+
+    #[test]
+    fn a_command_without_input_refuses_one() {
+        for command in [
+            Command::APIC_DUMP,
+            Command::NESTED_DUMP,
+            Command::MACHINE_DUMP,
+            Command::VTPM_DUMP,
+            Command::XHCI_ENUMERATE,
+            Command::XHCI_DUMP,
+        ] {
+            assert!(!command.takes_input());
+            assert_eq!(command.input_bytes(), 0);
+            let capacity = command.bytes();
+            for (input, length) in [(8, 0), (0, 8), (u64::MAX, u64::MAX)] {
+                assert_eq!(
+                    decode(
+                        command.word(),
+                        Arguments::with_input(0x1_0000, capacity, input, length)
+                    ),
+                    Decoded::Refused(Status::BadArgument),
+                    "{command:?} with {input:#x} and {length}"
+                );
+            }
+            assert!(matches!(
+                decode(command.word(), buffer(0x1_0000, capacity)),
+                Decoded::Request(_)
+            ));
+        }
     }
 
     #[test]
@@ -484,7 +687,7 @@ mod tests {
             word(SELECTOR.wrapping_add(1), VERSION, Command::APIC_DUMP.code()),
         ] {
             assert_eq!(
-                decode(foreign, 0x1_0000, u64::MAX),
+                decode(foreign, buffer(0x1_0000, u64::MAX)),
                 Decoded::Foreign,
                 "{foreign:#x}"
             );
@@ -508,7 +711,7 @@ mod tests {
         // has to be judged first.
         for version in [VERSION.wrapping_sub(1), VERSION.wrapping_add(1), u16::MAX] {
             assert_eq!(
-                decode(word(SELECTOR, version, 0xFFFF), 0x1_0000, u64::MAX),
+                decode(word(SELECTOR, version, 0xFFFF), buffer(0x1_0000, u64::MAX)),
                 Decoded::Refused(Status::Version),
                 "version {version}"
             );
@@ -517,9 +720,9 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::VTPM_DUMP.code() + 1, u16::MAX] {
+        for code in [0, Command::XHCI_DUMP.code() + 1, u16::MAX] {
             assert_eq!(
-                decode(word(SELECTOR, VERSION, code), 0x1_0000, u64::MAX),
+                decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),
                 Decoded::Refused(Status::UnknownCommand),
                 "code {code}"
             );
@@ -530,7 +733,10 @@ mod tests {
     fn a_buffer_that_could_not_be_read_at_its_own_offsets_is_refused() {
         for misaligned in 1..ALIGNMENT {
             assert_eq!(
-                decode(Command::APIC_DUMP.word(), 0x1_0000 + misaligned, u64::MAX),
+                decode(
+                    Command::APIC_DUMP.word(),
+                    buffer(0x1_0000 + misaligned, u64::MAX)
+                ),
                 Decoded::Refused(Status::Misaligned),
                 "{misaligned} past a quadword"
             );
@@ -543,13 +749,13 @@ mod tests {
         assert_eq!(needed, size_of::<ApicDump>() as u64);
         for capacity in [0, 1, needed - 1] {
             assert_eq!(
-                decode(Command::APIC_DUMP.word(), 0x1_0000, capacity),
+                decode(Command::APIC_DUMP.word(), buffer(0x1_0000, capacity)),
                 Decoded::Refused(Status::TooSmall),
                 "{capacity} bytes"
             );
         }
         assert!(matches!(
-            decode(Command::APIC_DUMP.word(), 0x1_0000, needed),
+            decode(Command::APIC_DUMP.word(), buffer(0x1_0000, needed)),
             Decoded::Request(_)
         ));
     }
