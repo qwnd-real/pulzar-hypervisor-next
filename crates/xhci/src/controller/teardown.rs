@@ -37,6 +37,7 @@ impl<A: Arena> State<A> {
     pub(super) fn reset<G>(&mut self, cx: &Cx<'_, G>) {
         self.tear_down(Quiescence::Reset);
         self.reset_interrupters();
+        cx.shared.held.clear();
         self.virt = Virtual::default();
         cx.shared.watch_none();
         self.set_phase(cx, Phase::Resetting);

@@ -23,9 +23,10 @@ pub(crate) mod control;
 pub(crate) mod events;
 mod teardown;
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
+use spin::Once;
 use usb::hid::ReportDescriptor;
 
 use self::{commands::CommandShadow, events::Interrupter};
@@ -35,6 +36,7 @@ use crate::{
     config::{ConfigAccess, ConfigSnapshot, Signalling},
     device::{MouseCandidate, Slot},
     hc::Geometry,
+    interrupt::{Arrival, Candidate, Held, Message, MsixTable, Routes},
     layout::{Config, Doorbell, InterrupterTarget, UsbCommand, UsbStatusClear, UsbStatusImage},
     lock::{Handoff, IrqLock},
     mmio::{Commit, Pair, Register, Width, low, part},
@@ -84,10 +86,13 @@ impl Phase {
     ];
 }
 
-/// Where the interrupts go that the layer decides the guest is due.
+/// Where the interrupts go that the layer decides the guest is due and the
+/// controller did not raise.
 pub trait Deliver {
-    /// Interrupter `interrupter`'s interrupt is due at `now`.
-    fn deliver(&self, interrupter: InterrupterTarget, now: Nanos);
+    /// Interrupter `interrupter`'s interrupt is due at `now`: `message` is
+    /// what the guest programmed its MSI-X entry with, to be written as the
+    /// function would write it.
+    fn message(&self, interrupter: InterrupterTarget, message: Message, now: Nanos);
 }
 
 /// What happened to a controller, counted.
@@ -119,6 +124,13 @@ pub struct Census {
     /// Times the guest started the controller without programming it
     /// through the layer.
     pub legacy: AtomicU64,
+    /// Interrupts the layer made itself, as messages.
+    pub messages: AtomicU64,
+    /// Interrupts the layer could not make yet: a mask holds the message back.
+    pub held: AtomicU64,
+    /// Interrupts the layer could not make because the function does not
+    /// signal by MSI-X, which is all it supports.
+    pub unsupported: AtomicU64,
 }
 
 impl Census {
@@ -141,15 +153,40 @@ pub(crate) struct Shared {
     fast: [AtomicU32; SLOTS],
     /// What happened.
     census: Census,
+    /// The guest's MSI-X table.
+    table: MsixTable,
+    /// The interrupters whose message waits for a mask to lift.
+    held: Held,
+    /// The routes the table's messages are entered in, once there are any.
+    routes: Once<Binding>,
+}
+
+/// The routes a controller's messages are entered in, and the number it is
+/// known by there. Withdrawn when the controller goes.
+#[derive(Debug)]
+struct Binding {
+    /// The routes.
+    routes: Arc<Routes>,
+    /// The controller's number.
+    controller: u16,
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        self.routes.withdraw_controller(self.controller);
+    }
 }
 
 impl Shared {
-    /// A controller just taken over.
-    fn new() -> Self {
+    /// A controller of `interrupters` interrupters just taken over.
+    fn new(interrupters: usize) -> Self {
         Self {
             phase: AtomicU8::new(Phase::Attached as u8),
             fast: [const { AtomicU32::new(0) }; SLOTS],
             census: Census::default(),
+            table: MsixTable::new(interrupters),
+            held: Held::default(),
+            routes: Once::new(),
         }
     }
 
@@ -231,6 +268,34 @@ impl Owed {
         let (word, bit) = (usize::from(index / 64), u32::from(index % 64));
         if let Some(word) = self.bits.get_mut(word) {
             *word |= 1_u64.checked_shl(bit).unwrap_or(0);
+        }
+    }
+
+    /// What the interrupters owe whose bits `words` hold.
+    pub(crate) const fn from_words(bits: [u64; 16]) -> Self {
+        Self { bits }
+    }
+
+    /// Whether nothing is owed.
+    fn is_empty(&self) -> bool {
+        self.bits.iter().all(|word| *word == 0)
+    }
+
+    /// Whether interrupter `index`'s interrupt is due.
+    fn contains(&self, index: u16) -> bool {
+        let (word, bit) = (usize::from(index / 64), u32::from(index % 64));
+        self.bits
+            .get(word)
+            .is_some_and(|word| word / 1_u64.checked_shl(bit).unwrap_or(1) % 2 == 1)
+    }
+
+    /// Interrupter `index`'s interrupt is no longer due.
+    fn clear(&mut self, index: u16) {
+        if self.contains(index) {
+            let (word, bit) = (usize::from(index / 64), u32::from(index % 64));
+            if let Some(word) = self.bits.get_mut(word) {
+                *word -= 1_u64.checked_shl(bit).unwrap_or(0);
+            }
         }
     }
 
@@ -544,6 +609,12 @@ impl<A: Arena> State<A> {
         for index in 0..self.interrupters.len() {
             self.maybe_interrupt(cx, index);
         }
+        // Messages a mask held back are made once nothing masks the function:
+        // that mask is in configuration space, where nothing tells the layer
+        // when it lifts.
+        if cx.shared.held.any() && cx.config.snapshot().message_open() {
+            self.owed.merge(Owed::from_words(cx.shared.held.take_all()));
+        }
     }
 
     /// When [`Self::tick`] next has something to do.
@@ -585,6 +656,11 @@ impl<A: Arena> State<A> {
             // The function lost its state: everything the layer held of it is
             // gone with it.
             Change::PowerLost => self.reset(cx),
+            Change::Signalling if now.signalling != Signalling::MsiX => log::warn!(
+                "xhci: the controller signals by {:?}, which is not supported: the guest is \
+                 given the interrupts the controller raises, and no others",
+                now.signalling
+            ),
             Change::Unchanged | Change::Signalling | Change::Moved | Change::Unreachable => {}
         }
     }
@@ -607,6 +683,38 @@ pub(crate) struct Snapshot {
 /// Interrupters whose registers a snapshot holds; any further ones read as
 /// they do after a reset.
 pub(crate) const SNAPSHOT_INTERRUPTERS: usize = 32;
+
+/// How long a message that a mask holds back waits before the layer looks
+/// again whether the mask is lifted.
+const HELD_POLL: Nanos = 1_000_000;
+
+/// A controller taken over, as an interrupt that arrived asks about it.
+pub struct Bound<'a, R, A: Arena, C, D, G> {
+    /// The controller.
+    controller: &'a Controller<R, A, C, D>,
+    /// The guest's memory.
+    guest: &'a G,
+}
+
+impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver, G: DmaSpace> Candidate
+    for Bound<'_, R, A, C, D, G>
+{
+    fn asserted(&self, interrupter: u16) -> bool {
+        InterrupterTarget::new(interrupter)
+            .and_then(|index| self.controller.registers.erdp(index).ok())
+            .is_some_and(|erdp| erdp.event_handler_busy())
+    }
+
+    fn arrive(&self, interrupter: u16, now: Nanos) -> Arrival {
+        InterrupterTarget::new(interrupter).map_or_else(Arrival::default, |index| {
+            self.controller.arrived(self.guest, index, now)
+        })
+    }
+
+    fn gate_open(&self) -> bool {
+        self.controller.config.snapshot().message_open()
+    }
+}
 
 /// A controller taken over.
 ///
@@ -635,7 +743,7 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
             registers,
             config,
             deliver,
-            shared: Shared::new(),
+            shared: Shared::new(usize::from(state.geometry.max_interrupters)),
             handoff: Handoff::new(),
             state: IrqLock::new(state),
         }
@@ -705,17 +813,80 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
     /// The controller raised interrupter `interrupter`'s interrupt: its
     /// shadow ring is to be read, from a context that must not wait.
-    pub fn arrived(&self, guest: &impl DmaSpace, interrupter: InterrupterTarget, now: Nanos) {
+    pub fn arrived(
+        &self,
+        guest: &impl DmaSpace,
+        interrupter: InterrupterTarget,
+        now: Nanos,
+    ) -> Arrival {
         let bit = 1_u64
             .checked_shl(u32::from(interrupter.get().min(63)))
             .unwrap_or(0);
         let cx = self.cx(guest, now);
         let mut owed = Owed::default();
+        let mut ran = false;
         self.state.signal(&self.handoff, bit, |state, bits| {
+            ran = true;
             state.pump_signalled(&cx, bits);
             owed.merge(core::mem::take(&mut state.owed));
         });
+        // The arrival is the interrupt the interrupter's events are due, if
+        // they are: the guest is given it, and no other is made.
+        let carried = ran && owed.contains(interrupter.get());
+        owed.clear(interrupter.get());
         self.deliver_owed(owed, now);
+        Arrival {
+            carried,
+            contended: !ran,
+            shadowed: matches!(self.phase(), Phase::Running | Phase::Halting),
+        }
+    }
+
+    /// The guest writes the `width` bytes of `value` at `offset` into the
+    /// MSI-X table. The write reaches the function as it is.
+    pub fn msix_write(&self, offset: u64, width: Width, value: u64, now: Nanos) -> Commit {
+        let Some(written) = self.shared.table.write(offset, width, value) else {
+            return Commit::Hardware;
+        };
+        self.program_route(written.interrupter);
+        if written.unmasked && self.shared.held.take(written.interrupter) {
+            let mut owed = Owed::default();
+            owed.set(written.interrupter);
+            self.deliver_owed(owed, now);
+        }
+        Commit::Hardware
+    }
+
+    /// Enters the controller's messages in `routes` as controller `controller`,
+    /// and keeps them there as the guest changes its table.
+    pub fn bind_routes(&self, routes: Arc<Routes>, controller: u16) {
+        self.shared
+            .routes
+            .call_once(|| Binding { routes, controller });
+        for index in 0..self.shared.table.len() {
+            self.program_route(index);
+        }
+    }
+
+    /// Makes interrupter `index`'s route what its table entry says.
+    fn program_route(&self, index: u16) {
+        if let Some(binding) = self.shared.routes.get() {
+            let message = self
+                .shared
+                .table
+                .message(index)
+                .and_then(|(message, masked)| (!masked).then_some(message));
+            binding.routes.program(binding.controller, index, message);
+        }
+    }
+
+    /// This controller as an interrupt that arrived asks about it, its events
+    /// being in `guest`'s memory.
+    pub const fn bound<'a, G: DmaSpace>(&'a self, guest: &'a G) -> Bound<'a, R, A, C, D, G> {
+        Bound {
+            controller: self,
+            guest,
+        }
     }
 
     /// Time passes: what is due at `now` is done.
@@ -725,7 +896,13 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
     /// When [`Self::tick`] next has something to do, after `now`.
     pub fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
-        self.state.lock().next_deadline(now)
+        let held = self.shared.held.any().then_some(now + HELD_POLL);
+        self.state
+            .lock()
+            .next_deadline(now)
+            .into_iter()
+            .chain(held)
+            .min()
     }
 
     /// Whether every run of the layer's memory is free: once the controller
@@ -784,11 +961,34 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         }
     }
 
-    /// Delivers what `owed` says is due.
+    /// Makes the interrupts `owed` says are due: the guest's message for each,
+    /// unless the function is not signalling by MSI-X, which is not supported,
+    /// or a mask holds the message back, in which case it waits for the mask
+    /// to lift.
     fn deliver_owed(&self, owed: Owed, now: Nanos) {
+        if owed.is_empty() {
+            return;
+        }
+        // Read fresh: nothing tells the layer when the guest changes it.
+        let function = self.config.snapshot();
         for index in owed.each() {
-            if let Some(target) = InterrupterTarget::new(index) {
-                self.deliver.deliver(target, now);
+            let Some(target) = InterrupterTarget::new(index) else {
+                continue;
+            };
+            if function.signalling != Signalling::MsiX {
+                Census::count(&self.shared.census.unsupported);
+                continue;
+            }
+            match self.shared.table.message(index) {
+                Some((message, false)) if function.message_open() => {
+                    Census::count(&self.shared.census.messages);
+                    self.deliver.message(target, message, now);
+                }
+                Some(_) => {
+                    Census::count(&self.shared.census.held);
+                    self.shared.held.hold(index);
+                }
+                None => Census::count(&self.shared.census.unsupported),
             }
         }
     }

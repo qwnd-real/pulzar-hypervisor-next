@@ -26,6 +26,7 @@ pub mod config;
 pub mod controller;
 pub mod device;
 pub mod hc;
+pub mod interrupt;
 mod iova;
 pub mod layout;
 pub mod lock;

@@ -30,6 +30,7 @@ use crate::{
     config::{ConfigAccess, ConfigSnapshot, Signalling},
     controller::{Controller, Deliver},
     hc::{Capabilities, Geometry, HcError},
+    interrupt::Message,
     iova::TestMemory,
     layout::{
         CapabilityLength, CapabilityParameters1, CapabilityParameters2, CommandRingControl,
@@ -433,14 +434,14 @@ impl ConfigAccess for Space {
 pub(crate) struct Sink(Rc<RefCell<Vec<Delivery>>>);
 
 impl Deliver for Sink {
-    fn deliver(&self, interrupter: InterrupterTarget, now: Nanos) {
+    fn message(&self, interrupter: InterrupterTarget, message: Message, now: Nanos) {
         self.0.borrow_mut().push(Delivery {
             at: now,
             signal: Signal::Message {
                 interrupter: interrupter.get(),
                 vector: interrupter.get(),
-                address: MESSAGE.0,
-                data: MESSAGE.1,
+                address: message.address,
+                data: message.data,
             },
         });
     }
@@ -521,6 +522,10 @@ impl Shadowed {
             |_| {},
         )
         .unwrap_or_else(|refused| panic!("a controller left alone: {}", refused.reason));
+        // The guest's driver programs entry 0 of the table and unmasks it.
+        for (offset, value) in [(0, MESSAGE.0), (8, u64::from(MESSAGE.1)), (12, 0)] {
+            let _ = layer.msix_write(offset, Width::Dword, value, 0);
+        }
         Self {
             layer,
             memory,
