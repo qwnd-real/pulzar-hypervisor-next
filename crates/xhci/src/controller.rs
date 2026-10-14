@@ -40,6 +40,7 @@ use crate::{
     layout::{Config, Doorbell, InterrupterTarget, UsbCommand, UsbStatusClear, UsbStatusImage},
     lock::{Handoff, IrqLock},
     mmio::{Commit, Pair, Register, Width, low, part},
+    tick::{Duties, Outcome, Standing},
 };
 
 /// Nanoseconds, on the clock the caller keeps.
@@ -134,6 +135,11 @@ pub struct Census {
 }
 
 impl Census {
+    /// How many events were moved between the rings, forwarded or hidden.
+    fn moved(&self) -> u64 {
+        self.forwarded.load(Ordering::Relaxed) + self.hidden.load(Ordering::Relaxed)
+    }
+
     /// Counts one more of `counter`.
     fn count(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
@@ -601,13 +607,22 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// Lets the time pass: events the shadow rings hold are taken, interrupts
-    /// whose moderation expired delivered, copies waiting for the controller
-    /// made, and the commands of the layer's own that take too long aborted.
-    fn tick<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
-        self.check_config(cx);
-        self.observe_halt(cx);
-        self.pump_all(cx);
+    /// Lets the time pass as `duties` say: the configuration space looked at
+    /// again and a controller that halted noticed, events the shadow rings
+    /// hold taken, and what falls due at a moment done — interrupts whose
+    /// moderation expired delivered, copies waiting for the controller made,
+    /// and the commands of the layer's own that take too long aborted.
+    fn tick<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, duties: Duties) {
+        if duties.contains(Duties::WATCHDOG) {
+            self.check_config(cx);
+            self.observe_halt(cx);
+        }
+        if duties.contains(Duties::SWEEP) {
+            self.pump_all(cx);
+        }
+        if !duties.contains(Duties::TIMERS) {
+            return;
+        }
         self.copy_deferred(cx, true);
         self.time_commands(cx);
         for index in 0..self.interrupters.len() {
@@ -624,14 +639,46 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// When [`Self::tick`] next has something to do.
-    fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
-        self.interrupters
-            .iter()
-            .filter_map(|interrupter| interrupter.deadline(&self.virt, now))
-            .chain(self.command_deadline())
-            .chain(self.deferred_deadline())
-            .min()
+    /// What the controller stands in need of from the passing of time at
+    /// `now`.
+    fn standing(&self, shared: &Shared, now: Nanos) -> Standing {
+        let held = shared
+            .held
+            .any()
+            .then(|| shared.held_check.load(Ordering::Acquire));
+        Standing {
+            sweep: matches!(self.phase, Phase::Running | Phase::Halting)
+                && (0..self.interrupters.len()).any(|index| self.unserved(shared, index)),
+            watch: matches!(
+                self.phase,
+                Phase::Configuring | Phase::Running | Phase::Halting | Phase::Resetting
+            ),
+            timers: self
+                .interrupters
+                .iter()
+                .filter_map(|interrupter| interrupter.deadline(&self.virt, now))
+                .chain(self.command_deadline())
+                .chain(self.deferred_deadline())
+                .chain(held)
+                .min(),
+        }
+    }
+
+    /// Whether interrupter `index` has a ring of events that no interrupt of
+    /// the guest's will fetch: it is not enabled, the function does not signal
+    /// by MSI-X, or its message is masked.
+    fn unserved(&self, shared: &Shared, index: usize) -> bool {
+        let Some(interrupter) = self.interrupters.get(index) else {
+            return false;
+        };
+        let message = u16::try_from(index)
+            .ok()
+            .and_then(|index| shared.table.message(index));
+        interrupter.has_shadow()
+            && !(interrupter.interrupts_enabled()
+                && self.virt.usbcmd.interrupter_enable()
+                && self.signalling == Signalling::MsiX
+                && message.is_some_and(|(_, masked)| !masked))
     }
 
     /// Stops the controller because what the layer knows of it is lost: the
@@ -896,24 +943,27 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         }
     }
 
-    /// Time passes: what is due at `now` is done.
-    pub fn tick(&self, guest: &impl DmaSpace, now: Nanos) {
-        self.locked(guest, now, State::tick);
+    /// Time passes: what `duties` say is due at `now` is done. Answers
+    /// whether events moved between the rings, and what the controller stands
+    /// in need of now.
+    pub fn tick(&self, guest: &impl DmaSpace, now: Nanos, duties: Duties) -> Outcome {
+        let before = self.shared.census.moved();
+        self.locked(guest, now, |state, cx| state.tick(cx, duties));
+        Outcome {
+            moved: self.shared.census.moved() != before,
+            standing: self.standing(now),
+        }
     }
 
-    /// When [`Self::tick`] next has something to do, after `now`.
+    /// What the controller stands in need of from the passing of time at
+    /// `now`.
+    pub fn standing(&self, now: Nanos) -> Standing {
+        self.state.lock().standing(&self.shared, now)
+    }
+
+    /// When [`Self::tick`] next has something to do by itself, after `now`.
     pub fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
-        let held = self
-            .shared
-            .held
-            .any()
-            .then(|| self.shared.held_check.load(Ordering::Acquire));
-        self.state
-            .lock()
-            .next_deadline(now)
-            .into_iter()
-            .chain(held)
-            .min()
+        self.standing(now).timers
     }
 
     /// Whether every run of the layer's memory is free: once the controller

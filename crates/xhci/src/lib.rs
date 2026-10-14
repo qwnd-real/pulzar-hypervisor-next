@@ -36,5 +36,6 @@ pub mod ring;
 #[cfg(test)]
 mod sim;
 pub mod takeover;
+pub mod tick;
 
 pub use crate::iova::{DmaError, DmaSpace, Identity, Iova};

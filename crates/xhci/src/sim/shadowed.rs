@@ -47,6 +47,7 @@ use crate::{
     mmio::{Commit, join, low},
     ring::RingMemory,
     takeover::take_over,
+    tick::Duties,
 };
 
 /// The simulated controller's registers, reached by name as the layer
@@ -683,7 +684,7 @@ impl Shadowed {
     fn settle(&self) {
         let now = self.hc().now();
         let Some(routes) = &self.routes else {
-            self.layer.tick(&*self.memory, now);
+            self.layer.tick(&*self.memory, now, Duties::all());
             let _ = self.hc().take_deliveries();
             return;
         };
@@ -710,7 +711,7 @@ impl Shadowed {
             }
         }
         // Then time, as a tick that has no latency would keep it.
-        self.layer.tick(&*self.memory, now);
+        self.layer.tick(&*self.memory, now, Duties::all());
     }
 }
 

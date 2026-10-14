@@ -186,6 +186,17 @@ impl<M> Interrupter<M> {
         self.shadow.take()
     }
 
+    /// Whether the controller writes events to a ring of the layer's for this
+    /// interrupter.
+    pub(crate) const fn has_shadow(&self) -> bool {
+        self.shadow.is_some()
+    }
+
+    /// IMAN.IE as the guest sees it.
+    pub(crate) fn interrupts_enabled(&self) -> bool {
+        self.flags.contains(Flags::IE)
+    }
+
     /// Whether the guest gave this interrupter a ring: ERSTSZ is not 0 and
     /// ERSTBA is set.
     fn programmed(&self) -> bool {
