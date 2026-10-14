@@ -114,12 +114,17 @@ pub use crate::{
         unaccelerated_trap as avic_unaccelerated_trap, unpublish_running as avic_unpublish_running,
         wake_targets as avic_wake_targets, wider_face as avic_wider_face, x2apic_offered,
     },
+    delivery::message::deliver_message,
     face::{
         mmio::region,
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
     hardware::timer::{adjust_deadline, host_deadline_due, set_host_deadline},
-    lifecycle::{arrival::arrived, hold, redirect_init, running, settle, settle::Resumption},
+    lifecycle::{
+        arrival::{arrived, suppressed},
+        hold, redirect_init, running, settle,
+        settle::Resumption,
+    },
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
@@ -169,6 +174,16 @@ pub enum VlapicError {
     /// The guest should take a general protection fault for what it asked.
     #[error("the guest's access to its controller is not one the architecture allows")]
     Fault,
+    /// A device's message is in a format no processor is given an interrupt
+    /// through: not the compatibility format, a delivery mode a device may not
+    /// send, or a vector no controller may deliver.
+    #[error("the message {data:#x} to {address:#x} cannot be delivered")]
+    UnsupportedMessage {
+        /// The message address.
+        address: u64,
+        /// The message data.
+        data: u32,
+    },
     /// The real controller refused something.
     #[error(transparent)]
     Apic(#[from] apic::ApicError),

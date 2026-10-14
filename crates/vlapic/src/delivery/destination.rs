@@ -68,6 +68,22 @@ pub(crate) fn targets<'a>(
     })
 }
 
+/// Which processors a message's destination names.
+///
+/// The destination of a message is the eight-bit field of the compatibility
+/// format, whichever face a processor is in, and all-ones in it names every
+/// processor. A message has no sender whose face would decide the width.
+pub(super) fn message_targets(
+    lapics: &[Vlapic],
+    destination: u8,
+    mode: DestinationMode,
+) -> impl Iterator<Item = &Vlapic> + Clone {
+    let broadcast = destination == u8::MAX;
+    lapics.iter().filter(move |target| {
+        Addressee::of(target).addresses(u32::from(destination), broadcast, mode)
+    })
+}
+
 /// Everything about one controller that deciding whether a destination names it
 /// depends on, read as one snapshot.
 ///
@@ -364,6 +380,25 @@ mod tests {
         // The right members of the wrong cluster.
         assert!(!logical(target, Mode::X2Apic, 0x0002_0002));
         assert!(!logical(target, Mode::X2Apic, 0x0001_0001));
+    }
+
+    #[test]
+    fn a_message_destination_is_eight_bits_whatever_face_the_target_is_in() {
+        // The same rule `message_targets` applies, over values: all-ones names
+        // every processor, and anything else is compared as the target's face
+        // compares it.
+        let named = |target: Addressee, destination: u8, mode| {
+            target.addresses(u32::from(destination), destination == u8::MAX, mode)
+        };
+        for target in [flat(0x05, 0x01), cluster(0x05, 0x11), wide(0x05)] {
+            for mode in [DestinationMode::Physical, DestinationMode::Logical] {
+                assert!(named(target, 0xFF, mode), "{target:?} under a broadcast");
+            }
+        }
+        assert!(named(wide(0x05), 0x05, DestinationMode::Physical));
+        assert!(!named(wide(0x05), 0x06, DestinationMode::Physical));
+        assert!(named(flat(0x05, 0x04), 0x04, DestinationMode::Logical));
+        assert!(!named(flat(0x05, 0x04), 0x02, DestinationMode::Logical));
     }
 
     #[test]

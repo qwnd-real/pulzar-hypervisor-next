@@ -40,11 +40,13 @@
 pub(crate) mod avic;
 pub(crate) mod doorbell;
 pub(crate) mod error;
+pub(crate) mod message;
 
 mod arbitration;
 mod destination;
 mod startup;
 
+use descriptors::Vector;
 use log::{trace, warn};
 
 use crate::{
@@ -59,7 +61,7 @@ use crate::{
     registers::{
         Accepted, StartupPage, Vlapic,
         error::Errors,
-        icr::{Command, Delivery},
+        icr::{Command, Delivery, Trigger},
     },
 };
 
@@ -134,7 +136,7 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
         Delivery::LowestPriority => {
             let named = targets(from, lapics, command);
             if !candidates(named, command.vector())
-                .any(|target| accept(from, target, delivery, command))
+                .any(|target| accept(from, target, delivery, command.vector(), command.trigger()))
             {
                 // Every processor the command named refused it, or it named none
                 // that was accepting. Nothing has it, and the architecture's
@@ -147,7 +149,7 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
             // is nothing the others or the sender depend on: a fixed interrupt
             // names the processors it names, and one that refuses has refused.
             for target in targets(from, lapics, command) {
-                accept(from, target, delivery, command);
+                accept(from, target, delivery, command.vector(), command.trigger());
             }
         }
         // A non-maskable interrupt is delivered to the processor rather than to
@@ -210,13 +212,18 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
 /// Whether a controller is accepting is checked at the target rather than
 /// filtered here, because it is the target's own state and may change between
 /// the two.
-fn accept(from: &Vlapic, target: &Vlapic, delivery: Delivery, command: Command) -> bool {
+fn accept(
+    from: &Vlapic,
+    target: &Vlapic,
+    delivery: Delivery,
+    vector: Vector,
+    trigger: Trigger,
+) -> bool {
     if !ownership::owns(target) {
         refused(from, target, delivery);
         return false;
     }
-    let vector = command.vector();
-    match target.accept(vector, command.trigger()) {
+    match target.accept(vector, trigger) {
         // It is in the target's register file now, and the target may not be
         // looking at it. The host interrupt is what tells it whether or not the
         // hardware is driving that controller: the vector is in the model, which

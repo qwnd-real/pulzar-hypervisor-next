@@ -105,6 +105,30 @@ pub fn arrived(vector: Vector) -> Result<(), VlapicError> {
     Ok(())
 }
 
+/// Consumes an interrupt that arrived on real hardware without giving it to the
+/// guest.
+///
+/// For an arrival something in the hypervisor has found to be nobody's but the
+/// hypervisor's: the real controller accepted it and holds its vector in
+/// service, and the one thing owed is the acknowledgement that retires it.
+/// Nothing is injected, and the guest's controller is not touched.
+///
+/// An arrival the real controller is not holding — one that came in through the
+/// pin that bypasses it — has nothing to retire, and an acknowledgement would
+/// retire whatever else the controller was holding.
+///
+/// # Errors
+///
+/// [`VlapicError::Apic`] if the real controller could not be asked or
+/// acknowledged.
+pub fn suppressed(vector: Vector) -> Result<(), VlapicError> {
+    let local = apic::local()?;
+    if local.in_service(vector) {
+        local.end_of_interrupt();
+    }
+    Ok(())
+}
+
 /// Which authority an arrival is given to the guest through, and what real
 /// hardware is owed for it.
 ///
