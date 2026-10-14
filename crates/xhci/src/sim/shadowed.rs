@@ -423,6 +423,7 @@ impl ConfigAccess for Space {
             bus_master: true,
             powered: true,
             signalling: Signalling::MsiX,
+            function_masked: false,
         }
     }
 }
