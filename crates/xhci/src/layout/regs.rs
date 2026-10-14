@@ -291,6 +291,39 @@ pub struct UsbStatus {
     __: u32,
 }
 
+/// USBSTS as a controller composes it, every bit settable: xHCI §5.4.2,
+/// Table 5-21. Software reads it as [`UsbStatus`].
+#[bitfield(u32)]
+#[derive(PartialEq, Eq)]
+pub struct UsbStatusImage {
+    /// `HCHalted` (HCH).
+    pub halted: bool,
+    /// RsvdZ.
+    __: bool,
+    /// Host System Error (HSE).
+    pub host_system_error: bool,
+    /// Event Interrupt (EINT).
+    pub event_interrupt: bool,
+    /// Port Change Detect (PCD).
+    pub port_change_detect: bool,
+    /// RsvdZ.
+    #[bits(3)]
+    __: u8,
+    /// Save State Status (SSS).
+    pub save_state_status: bool,
+    /// Restore State Status (RSS).
+    pub restore_state_status: bool,
+    /// Save/Restore Error (SRE).
+    pub save_restore_error: bool,
+    /// Controller Not Ready (CNR).
+    pub not_ready: bool,
+    /// Host Controller Error (HCE).
+    pub host_controller_error: bool,
+    /// RsvdZ.
+    #[bits(19)]
+    __: u32,
+}
+
 /// USBSTS as written: the bits a write clears (xHCI Table 5-21). Every other
 /// bit is read-only or `RsvdZ`, and written as 0.
 #[bitfield(u32)]

@@ -46,10 +46,12 @@ mod port;
 mod producer;
 mod reader;
 mod recorder;
+mod shadowed;
 mod signal;
 mod slot;
 mod smoke;
 mod td;
+mod transparency;
 
 pub(crate) use self::{
     config::{SimConfig, SimKnobs},

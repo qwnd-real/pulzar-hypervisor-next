@@ -161,7 +161,7 @@ pub enum Quiescence {
 
 impl Quiescence {
     /// Whether `observed` having happened means that this has.
-    fn satisfied_by(self, observed: Self) -> bool {
+    pub(crate) fn satisfied_by(self, observed: Self) -> bool {
         match (self, observed) {
             (_, Self::Reset) | (Self::Halted | Self::Switched(_), Self::Halted) => true,
             (Self::Completed(waited), Self::Completed(seen)) => waited == seen,

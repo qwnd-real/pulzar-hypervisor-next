@@ -2039,11 +2039,13 @@ name = "xhci"
 version = "0.1.0"
 dependencies = [
  "bitfield-struct",
+ "bitflags",
  "heapless",
  "log",
  "memory",
  "paging",
  "proptest",
+ "spin 0.12.2",
  "thiserror",
  "usb",
  "volatile 0.6.1",

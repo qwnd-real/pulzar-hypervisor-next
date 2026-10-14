@@ -39,6 +39,7 @@ pub use self::{
         InterrupterManagement, InterrupterManagementWrite, InterrupterModeration, MicroframeIndex,
         PageSize, PortStatusControl, RuntimeRegisterSpaceOffset, StructuralParameters1,
         StructuralParameters2, StructuralParameters3, UsbCommand, UsbStatus, UsbStatusClear,
+        UsbStatusImage,
     },
     tables::{DcbaaEntry, DcbaaScratchpadEntry, EventRingSegmentTableEntry, ScratchpadBufferEntry},
     trb::{

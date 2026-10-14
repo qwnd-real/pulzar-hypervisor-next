@@ -282,6 +282,20 @@ impl SimHc {
         self.lock().now
     }
 
+    /// Moves the clock forward to the next moment the controller does
+    /// something, or by `limit` if that comes first, doing what falls due:
+    /// one step of [`Self::advance`], after which a host can look at what the
+    /// controller wrote before time goes on.
+    pub(crate) fn step(&self, limit: Nanos) {
+        let mut state = self.lock();
+        let target = state.now + limit;
+        let boundary = (state.now / MICROFRAME + 1) * MICROFRAME;
+        let next = state
+            .next_deadline()
+            .map_or(boundary, |due| due.min(boundary));
+        state.run_to(next.min(target));
+    }
+
     /// Moves the clock forward by `nanos`, doing what falls due on the way and
     /// at the end.
     pub(crate) fn advance(&self, nanos: Nanos) {

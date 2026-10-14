@@ -21,11 +21,19 @@ extern crate alloc;
 extern crate std;
 
 pub mod arena;
+pub mod backend;
+pub mod config;
+pub mod controller;
+pub mod device;
 pub mod hc;
 mod iova;
 pub mod layout;
+pub mod lock;
+pub mod mmio;
+pub mod plan;
 pub mod ring;
 #[cfg(test)]
 mod sim;
+pub mod takeover;
 
 pub use crate::iova::{DmaError, DmaSpace, Identity, Iova};

@@ -355,6 +355,13 @@ impl<M: RingMemory, T> CommandRing<M, T> {
         self.guest_running
     }
 
+    /// Whether the oldest command the controller has not completed is one of
+    /// the layer's own: the one it executes, or executes next.
+    #[must_use]
+    pub fn executing_hidden(&self) -> bool {
+        self.used != 0 && matches!(self.entries[self.dequeue], Entry::Hidden { .. })
+    }
+
     /// The controller started running (USBSTS.HCH cleared): its ring is
     /// stopped until a doorbell.
     pub fn started(&mut self) {

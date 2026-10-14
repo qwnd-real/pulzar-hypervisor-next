@@ -1,0 +1,109 @@
+//! A controller's PCI configuration space, as the layer reads it again.
+//!
+//! The guest's accesses to configuration space are not intercepted: what it
+//! changes there is found by reading the space again at the moments that
+//! matter — the guest's slow register writes and the watchdog — and comparing
+//! with what was read last.
+
+/// How a function signals its interrupts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signalling {
+    /// The `INTx` pin: neither message mechanism is enabled.
+    Pin,
+    /// MSI.
+    Msi,
+    /// MSI-X.
+    MsiX,
+}
+
+/// What the layer needs of a function's configuration space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfigSnapshot {
+    /// Where BAR0 places the registers.
+    pub bar: u64,
+    /// Whether the command register enables memory space.
+    pub memory_space: bool,
+    /// Whether it enables bus mastering: the function's reach into memory.
+    pub bus_master: bool,
+    /// Whether the function is in D0.
+    pub powered: bool,
+    /// How it signals its interrupts.
+    pub signalling: Signalling,
+}
+
+/// What changed between two reads of the configuration space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing that matters.
+    Unchanged,
+    /// How the function signals its interrupts.
+    Signalling,
+    /// The registers are no longer where the layer intercepts them: BAR0
+    /// moved, or memory space was disabled.
+    Moved,
+    /// The function can no longer reach memory: bus mastering was disabled.
+    Unreachable,
+    /// The function left D0, losing its state.
+    PowerLost,
+}
+
+impl ConfigSnapshot {
+    /// What changed from this read to `now`, the most consequential change
+    /// first.
+    #[must_use]
+    pub fn change(&self, now: &Self) -> Change {
+        if self.powered && !now.powered {
+            Change::PowerLost
+        } else if self.bar != now.bar || (self.memory_space && !now.memory_space) {
+            Change::Moved
+        } else if self.bus_master && !now.bus_master {
+            Change::Unreachable
+        } else if self.signalling != now.signalling {
+            Change::Signalling
+        } else {
+            Change::Unchanged
+        }
+    }
+}
+
+/// A function's configuration space, read on demand.
+pub trait ConfigAccess {
+    /// What the configuration space holds now.
+    fn snapshot(&self) -> ConfigSnapshot;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Change, ConfigSnapshot, Signalling};
+
+    #[test]
+    fn the_change_that_matters_most_is_the_one_reported() {
+        let baseline = ConfigSnapshot {
+            bar: 0xF000_0000,
+            memory_space: true,
+            bus_master: true,
+            powered: true,
+            signalling: Signalling::MsiX,
+        };
+        let changed = |change: fn(&mut ConfigSnapshot)| {
+            let mut now = baseline;
+            change(&mut now);
+            baseline.change(&now)
+        };
+        assert_eq!(changed(|_| {}), Change::Unchanged);
+        assert_eq!(
+            changed(|now| now.signalling = Signalling::Msi),
+            Change::Signalling
+        );
+        assert_eq!(changed(|now| now.bus_master = false), Change::Unreachable);
+        assert_eq!(changed(|now| now.memory_space = false), Change::Moved);
+        assert_eq!(changed(|now| now.bar = 0xE000_0000), Change::Moved);
+        assert_eq!(
+            changed(|now| {
+                now.powered = false;
+                now.bar = 0;
+            }),
+            Change::PowerLost
+        );
+    }
+}

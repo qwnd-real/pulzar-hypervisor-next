@@ -9,38 +9,7 @@
 use bitfield_struct::bitfield;
 
 use super::config::SimConfig;
-
-/// USBSTS: xHCI §5.4.2, Table 5-21.
-#[bitfield(u32)]
-#[derive(PartialEq, Eq)]
-pub(super) struct StatusImage {
-    /// `HCHalted` (HCH).
-    pub(super) halted: bool,
-    /// RsvdZ.
-    __: bool,
-    /// Host System Error (HSE).
-    pub(super) host_system_error: bool,
-    /// Event Interrupt (EINT).
-    pub(super) event_interrupt: bool,
-    /// Port Change Detect (PCD).
-    pub(super) port_change_detect: bool,
-    /// RsvdZ.
-    #[bits(3)]
-    __: u8,
-    /// Save State Status (SSS).
-    pub(super) save_state_status: bool,
-    /// Restore State Status (RSS).
-    pub(super) restore_state_status: bool,
-    /// Save/Restore Error (SRE).
-    pub(super) save_restore_error: bool,
-    /// Controller Not Ready (CNR).
-    pub(super) not_ready: bool,
-    /// Host Controller Error (HCE).
-    pub(super) host_controller_error: bool,
-    /// RsvdZ.
-    #[bits(19)]
-    __: u32,
-}
+pub(super) use crate::layout::UsbStatusImage as StatusImage;
 
 /// PORTSC: xHCI §5.4.8, Table 5-27, with every field the controller can set.
 #[bitfield(u32)]

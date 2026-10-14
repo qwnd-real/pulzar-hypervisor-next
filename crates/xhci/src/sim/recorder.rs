@@ -400,6 +400,11 @@ impl<A: DriverApi> Recorded<A> {
         &self.inner
     }
 
+    /// The host underneath, no longer recorded.
+    pub(crate) fn into_inner(self) -> A {
+        self.inner
+    }
+
     /// Notes the Output Device Contexts that changed.
     fn snapshot(&mut self) {
         if self.dcbaa == 0 {

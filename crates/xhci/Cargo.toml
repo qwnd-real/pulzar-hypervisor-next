@@ -7,10 +7,12 @@ publish.workspace = true
 
 [dependencies]
 bitfield-struct = { workspace = true }
+bitflags = { workspace = true }
 heapless = { workspace = true }
 log = { workspace = true }
 memory = { workspace = true }
 paging = { workspace = true }
+spin = { workspace = true }
 thiserror = { workspace = true }
 usb = { workspace = true }
 volatile = { workspace = true }

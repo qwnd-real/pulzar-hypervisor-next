@@ -1,0 +1,809 @@
+//! One controller taken over: where it is in its life, its shadow state
+//! behind one lock, and what the guest's accesses to its registers do.
+//!
+//! The guest sees a controller that behaves as the specification says one
+//! does; the machine's controller runs rings, tables and contexts of the
+//! layer's own, which the layer keeps consistent with the guest's. The
+//! guest's accesses reach [`Controller::read`] and [`Controller::write`]; the
+//! controller's interrupts reach [`Controller::arrived`]; time reaches
+//! [`Controller::tick`].
+//!
+//! # Invariants
+//!
+//! - All mutable shadow state sits behind one [`IrqLock`]; the lock-free tables
+//!   beside it (phase, doorbell fast path, census) are published with release
+//!   and read with acquire ordering.
+//! - Nothing is delivered to the guest while the lock is held: interrupts due
+//!   are collected under it and delivered once it is released.
+//! - No address of the layer's own memory reaches anything the guest reads.
+
+mod commands;
+mod contexts;
+pub(crate) mod control;
+pub(crate) mod events;
+mod teardown;
+
+use alloc::{boxed::Box, vec::Vec};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+use usb::hid::ReportDescriptor;
+
+use self::{commands::CommandShadow, events::Interrupter};
+use crate::{
+    DmaSpace,
+    backend::{Arena, Registers},
+    config::{ConfigAccess, ConfigSnapshot, Signalling},
+    device::{MouseCandidate, Slot},
+    hc::Geometry,
+    layout::{Config, Doorbell, InterrupterTarget, UsbCommand, UsbStatusClear, UsbStatusImage},
+    lock::{Handoff, IrqLock},
+    mmio::{Commit, Pair, Register, Width, low, part},
+};
+
+/// Nanoseconds, on the clock the caller keeps.
+pub type Nanos = u64;
+
+/// Where a controller is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Phase {
+    /// Taken over: traps installed, the virtual registers what the controller
+    /// held, no shadow yet.
+    Attached,
+    /// Halted and being programmed.
+    Configuring,
+    /// Running, its rings shadowed.
+    Running,
+    /// Run/Stop cleared, by the guest or the controller itself, and not
+    /// halted yet.
+    Halting,
+    /// Halted.
+    Halted,
+    /// Being reset: its shadow state is gone, and comes back as the guest
+    /// programs it again.
+    Resetting,
+    /// Stopped by the layer, which found its state inconsistent: the guest
+    /// sees Host Controller Error, and only a reset leaves this.
+    FailStopped,
+    /// Started by the guest without having been programmed through the layer:
+    /// passed through untouched until the guest resets it.
+    Legacy,
+}
+
+impl Phase {
+    /// Every phase, by its discriminant.
+    const ALL: [Self; 8] = [
+        Self::Attached,
+        Self::Configuring,
+        Self::Running,
+        Self::Halting,
+        Self::Halted,
+        Self::Resetting,
+        Self::FailStopped,
+        Self::Legacy,
+    ];
+}
+
+/// Where the interrupts go that the layer decides the guest is due.
+pub trait Deliver {
+    /// Interrupter `interrupter`'s interrupt is due at `now`.
+    fn deliver(&self, interrupter: InterrupterTarget, now: Nanos);
+}
+
+/// What happened to a controller, counted.
+#[derive(Debug, Default)]
+pub struct Census {
+    /// Guest commands copied to the controller's ring.
+    pub commands: AtomicU64,
+    /// Events forwarded to the guest's rings.
+    pub forwarded: AtomicU64,
+    /// Events the guest is not shown: those of the layer's own commands and
+    /// of the shadow rings' own conditions.
+    pub hidden: AtomicU64,
+    /// Times a guest's Event Ring was full when an event was due on it.
+    pub full: AtomicU64,
+    /// Guest writes the specification leaves undefined that the layer
+    /// ignored.
+    pub ignored: AtomicU64,
+    /// Slots whose control transfers could not be observed.
+    pub unobserved: AtomicU64,
+    /// Output contexts whose copy waited for the controller to write EP State.
+    pub deferred: AtomicU64,
+    /// Commands of the layer's own that did not complete in time and were
+    /// aborted.
+    pub timeouts: AtomicU64,
+    /// Changes found in the controller's configuration space.
+    pub config_changes: AtomicU64,
+    /// Times the controller was stopped for an inconsistency.
+    pub fail_stops: AtomicU64,
+    /// Times the guest started the controller without programming it
+    /// through the layer.
+    pub legacy: AtomicU64,
+}
+
+impl Census {
+    /// Counts one more of `counter`.
+    fn count(counter: &AtomicU64) {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Slots a controller can have, the doorbells of which the fast path knows.
+const SLOTS: usize = 256;
+
+/// What every processor reads of a controller without its lock.
+#[derive(Debug)]
+pub(crate) struct Shared {
+    /// The phase.
+    phase: AtomicU8,
+    /// For each slot, the Device Context Indices whose doorbell the layer
+    /// must see: bit `n` for DCI `n`.
+    fast: [AtomicU32; SLOTS],
+    /// What happened.
+    census: Census,
+}
+
+impl Shared {
+    /// A controller just taken over.
+    fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(Phase::Attached as u8),
+            fast: [const { AtomicU32::new(0) }; SLOTS],
+            census: Census::default(),
+        }
+    }
+
+    /// The phase.
+    pub(crate) fn phase(&self) -> Phase {
+        let value = usize::from(self.phase.load(Ordering::Acquire));
+        Phase::ALL.get(value).copied().unwrap_or(Phase::FailStopped)
+    }
+
+    /// Publishes `phase`.
+    pub(crate) fn set_phase(&self, phase: Phase) {
+        self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    /// Whether the layer must see a ring of doorbell `slot` for `target`.
+    fn slow(&self, slot: u8, target: u8) -> bool {
+        let bit = 1_u32.checked_shl(u32::from(target)).unwrap_or(0);
+        self.fast
+            .get(usize::from(slot))
+            .is_some_and(|dcis| dcis.load(Ordering::Acquire) / bit.max(1) % 2 == 1 && bit != 0)
+    }
+
+    /// Makes the layer see, or not, the rings of doorbell `slot` for `dci`.
+    pub(crate) fn watch(&self, slot: u8, dci: u8, watched: bool) {
+        let bit = 1_u32.checked_shl(u32::from(dci)).unwrap_or(0);
+        if let Some(dcis) = self.fast.get(usize::from(slot)) {
+            if watched {
+                dcis.fetch_or(bit, Ordering::Release);
+            } else {
+                dcis.fetch_and(!bit, Ordering::Release);
+            }
+        }
+    }
+
+    /// Lets every doorbell through.
+    pub(crate) fn watch_none(&self) {
+        for dcis in &self.fast {
+            dcis.store(0, Ordering::Release);
+        }
+    }
+
+    /// Whether no doorbell is watched.
+    pub(crate) fn watches_none(&self) -> bool {
+        self.fast
+            .iter()
+            .all(|dcis| dcis.load(Ordering::Acquire) == 0)
+    }
+
+    /// What happened.
+    pub(crate) const fn census(&self) -> &Census {
+        &self.census
+    }
+}
+
+/// What one entry into the layer works with besides the shadow state.
+pub(crate) struct Cx<'a, G> {
+    /// The controller's registers.
+    pub(crate) hc: &'a dyn Registers,
+    /// Its configuration space.
+    pub(crate) config: &'a dyn ConfigAccess,
+    /// Guest memory, as the controller reaches it.
+    pub(crate) guest: &'a G,
+    /// The time.
+    pub(crate) now: Nanos,
+    /// What every processor reads of the controller.
+    pub(crate) shared: &'a Shared,
+}
+
+/// The interrupters whose interrupt is due once the lock is released.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Owed {
+    /// One bit per interrupter, 64 to an element.
+    bits: [u64; 16],
+}
+
+impl Owed {
+    /// Interrupter `index`'s interrupt is due.
+    pub(crate) fn set(&mut self, index: u16) {
+        let (word, bit) = (usize::from(index / 64), u32::from(index % 64));
+        if let Some(word) = self.bits.get_mut(word) {
+            *word |= 1_u64.checked_shl(bit).unwrap_or(0);
+        }
+    }
+
+    /// Adds what `other` owes.
+    fn merge(&mut self, other: Self) {
+        for (mine, theirs) in self.bits.iter_mut().zip(other.bits) {
+            *mine |= theirs;
+        }
+    }
+
+    /// Every interrupter owed, in order.
+    fn each(self) -> impl Iterator<Item = u16> {
+        (0..1024_u16).filter(move |index| {
+            let (word, bit) = (usize::from(index / 64), u32::from(index % 64));
+            self.bits[word] / 1_u64.checked_shl(bit).unwrap_or(1) % 2 == 1
+        })
+    }
+}
+
+/// The registers the guest has written that the controller does not hold as
+/// the guest wrote them, or that the layer must remember.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Virtual {
+    /// USBCMD as the guest last wrote it.
+    pub(crate) usbcmd: UsbCommand,
+    /// USBSTS.EINT as the guest sees it.
+    pub(crate) eint: bool,
+    /// Whether the guest sees Host Controller Error, the layer having stopped
+    /// the controller.
+    pub(crate) failed: bool,
+    /// CRCR as the guest last wrote it.
+    pub(crate) crcr: u64,
+    /// CRCR's halves.
+    pub(crate) crcr_pair: Pair,
+    /// Whether the guest wrote CRCR's pointer since the controller was taken
+    /// over or reset.
+    pub(crate) crcr_written: bool,
+    /// DCBAAP as the guest last wrote it.
+    pub(crate) dcbaap: u64,
+    /// DCBAAP's halves.
+    pub(crate) dcbaap_pair: Pair,
+    /// CONFIG's Max Device Slots Enabled.
+    pub(crate) slots_enabled: u8,
+}
+
+/// The shadow state of one controller, behind its lock.
+pub(crate) struct State<A: Arena> {
+    /// The phase, as published in [`Shared`].
+    pub(crate) phase: Phase,
+    /// Where the register sets lie and how many there are.
+    pub(crate) geometry: Geometry,
+    /// The log base 2 of the largest Event Ring Segment Table the controller
+    /// takes (HCSPARAMS2 ERST Max).
+    pub(crate) erst_max: u8,
+    /// Memory of the layer's own.
+    pub(crate) arena: A,
+    /// The virtual registers.
+    pub(crate) virt: Virtual,
+    /// The command ring the controller runs, once the guest gave one.
+    pub(crate) commands: Option<CommandShadow<A::Memory>>,
+    /// The Device Context Base Address Array the controller reads, once the
+    /// guest gave one.
+    pub(crate) dcbaa: Option<A::Memory>,
+    /// The device slots, slot `n` at index `n - 1`.
+    pub(crate) slots: Box<[Slot<A::Memory>]>,
+    /// The interrupters.
+    pub(crate) interrupters: Box<[Interrupter<A::Memory>]>,
+    /// How the controller signals its interrupts.
+    pub(crate) signalling: Signalling,
+    /// The configuration space as last read.
+    pub(crate) baseline: ConfigSnapshot,
+    /// Interrupts due once the lock is released.
+    pub(crate) owed: Owed,
+    /// Where report descriptors are parsed.
+    pub(crate) scratch: Box<ReportDescriptor>,
+    /// Where the data of control transfers is read to.
+    pub(crate) data: Box<[u8]>,
+    /// Commands placed, by number, for the memory their completion frees.
+    pub(crate) next_command: u64,
+}
+
+/// Bytes of the data of a control transfer the layer reads at most.
+pub(crate) const CONTROL_DATA: usize = 4096;
+
+impl<A: Arena> State<A> {
+    /// The shadow state of a controller of `geometry` just taken over, whose
+    /// halted registers read as `snapshot`.
+    pub(crate) fn new(
+        geometry: Geometry,
+        erst_max: u8,
+        arena: A,
+        snapshot: &Snapshot,
+        baseline: ConfigSnapshot,
+    ) -> Self {
+        let interrupters = (0..geometry.max_interrupters)
+            .map(|index| {
+                Interrupter::new(
+                    snapshot
+                        .interrupters
+                        .get(usize::from(index))
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let slots = (0..geometry.max_slots)
+            .map(|_| Slot::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            phase: Phase::Attached,
+            geometry,
+            erst_max,
+            arena,
+            virt: Virtual {
+                usbcmd: snapshot.usbcmd,
+                dcbaap: snapshot.dcbaap,
+                slots_enabled: snapshot.config.max_device_slots_enabled(),
+                ..Virtual::default()
+            },
+            commands: None,
+            dcbaa: None,
+            slots,
+            interrupters,
+            signalling: baseline.signalling,
+            baseline,
+            owed: Owed::default(),
+            scratch: Box::new(ReportDescriptor::new()),
+            data: alloc::vec![0; CONTROL_DATA].into_boxed_slice(),
+            next_command: 0,
+        }
+    }
+
+    /// Moves the controller to `phase`.
+    pub(crate) fn set_phase<G>(&mut self, cx: &Cx<'_, G>, phase: Phase) {
+        self.phase = phase;
+        cx.shared.set_phase(phase);
+    }
+
+    /// Whether the controller's rings are the layer's: what it does is
+    /// shadowed.
+    pub(crate) const fn shadowing(&self) -> bool {
+        !matches!(self.phase, Phase::Legacy | Phase::FailStopped)
+    }
+
+    /// The guest reads `register`; `None` if the read is the controller's.
+    fn read<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, register: Register) -> Option<u64> {
+        if self.phase == Phase::Legacy {
+            return None;
+        }
+        match register {
+            Register::UsbStatus => Some(u64::from(self.read_usbsts(cx))),
+            Register::CommandRing(half) => Some(part(self.read_crcr(), half)),
+            Register::DeviceContextBase(half) => Some(part(self.virt.dcbaap, half)),
+            Register::Interrupter(index, register) => {
+                Some(self.read_interrupter(cx, index, register))
+            }
+            Register::Doorbell(_) => Some(0),
+            Register::UsbCommand | Register::Config | Register::Forwarded => None,
+        }
+    }
+
+    /// The guest writes `value` to `register`.
+    fn write<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, register: Register, value: u64) -> Commit {
+        if let Register::UsbCommand = register {
+            return self.write_usbcmd(cx, UsbCommand::from_bits(low(value)));
+        }
+        match self.phase {
+            Phase::Legacy => return Commit::Hardware,
+            // The controller is stopped, and the guest is to reset it.
+            Phase::FailStopped => return Commit::Done,
+            Phase::Attached => self.set_phase(cx, Phase::Configuring),
+            _ => {}
+        }
+        match register {
+            Register::UsbStatus => {
+                let written = UsbStatusClear::from_bits(low(value));
+                if written.event_interrupt() {
+                    self.virt.eint = false;
+                }
+                // The controller's EINT is the layer's business alone.
+                cx.hc.clear_usbsts(written.with_event_interrupt(false));
+                Commit::Done
+            }
+            Register::CommandRing(half) => {
+                self.write_crcr(cx, half, value);
+                Commit::Done
+            }
+            Register::DeviceContextBase(half) => {
+                self.write_dcbaap(cx, half, value);
+                Commit::Done
+            }
+            Register::Config => {
+                self.virt.slots_enabled = Config::from_bits(low(value)).max_device_slots_enabled();
+                Commit::Hardware
+            }
+            Register::Interrupter(index, register) => {
+                self.write_interrupter(cx, index, register, value);
+                Commit::Done
+            }
+            Register::Doorbell(0) => {
+                // Targets other than the command ring are reserved (xHCI
+                // §5.6) and reach the controller as they are.
+                if Doorbell::from_bits(low(value)).db_target() == 0 {
+                    self.ring_commands(cx);
+                    Commit::Done
+                } else {
+                    Commit::Hardware
+                }
+            }
+            Register::Doorbell(slot) => {
+                self.ring_endpoint(cx, slot, Doorbell::from_bits(low(value)));
+                Commit::Hardware
+            }
+            Register::UsbCommand | Register::Forwarded => Commit::Hardware,
+        }
+    }
+
+    /// USBSTS as the guest reads it: the controller's, but for EINT, which is
+    /// the guest's own, and HCE and HCH, which a fail-stop sets. Events the
+    /// shadow rings hold are taken first, so that EINT is current.
+    fn read_usbsts<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) -> u32 {
+        self.pump_all(cx);
+        self.observe_halt(cx);
+        let mut image = UsbStatusImage::from_bits(cx.hc.usbsts().into_bits())
+            .with_event_interrupt(self.virt.eint);
+        if self.virt.failed {
+            image = image.with_halted(true).with_host_controller_error(true);
+        }
+        image.into_bits()
+    }
+
+    /// The guest writes USBCMD.
+    fn write_usbcmd<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, written: UsbCommand) -> Commit {
+        let before = self.virt.usbcmd;
+        self.virt.usbcmd = written;
+        self.check_config(cx);
+        if written.host_controller_reset() || written.light_host_controller_reset() {
+            cx.hc.set_usbcmd(written);
+            self.reset(cx);
+            return Commit::Done;
+        }
+        match self.phase {
+            Phase::Legacy => return Commit::Hardware,
+            Phase::FailStopped => return Commit::Done,
+            _ => {}
+        }
+        if written.run_stop() && !before.run_stop() {
+            return self.start(cx, written);
+        }
+        if !written.run_stop() && before.run_stop() && self.phase == Phase::Running {
+            self.set_phase(cx, Phase::Halting);
+        }
+        if written.interrupter_enable() && !before.interrupter_enable() {
+            for index in 0..self.interrupters.len() {
+                self.maybe_interrupt(cx, index);
+            }
+        }
+        Commit::Hardware
+    }
+
+    /// The guest sets Run/Stop: the shadow is made complete and the
+    /// controller started, or, if the guest never gave the layer its command
+    /// ring, the controller is handed back to it as it is.
+    fn start<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, written: UsbCommand) -> Commit {
+        if !self.virt.crcr_written {
+            self.enter_legacy(cx);
+            return Commit::Hardware;
+        }
+        self.reconcile(cx);
+        if let Some(commands) = &mut self.commands {
+            commands.ring.started();
+        }
+        cx.hc.set_usbcmd(written);
+        self.set_phase(cx, Phase::Running);
+        // Commands the guest queued before it started the controller wait for
+        // its doorbell, as the controller's own would.
+        Commit::Done
+    }
+
+    /// Notices that a halting controller halted, from its registers.
+    pub(crate) fn observe_halt<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        match self.phase {
+            Phase::Running if !cx.hc.usbcmd().run_stop() => {
+                // The controller cleared Run/Stop itself: a Host System Error
+                // (xHCI §5.4.2).
+                self.set_phase(cx, Phase::Halting);
+                self.observe_halt(cx);
+            }
+            Phase::Halting if cx.hc.usbsts().hc_halted() => self.halted(cx),
+            Phase::Resetting if !cx.hc.usbsts().controller_not_ready() => {
+                let command = cx.hc.usbcmd();
+                if !command.host_controller_reset() && !command.light_host_controller_reset() {
+                    self.reset_done(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Lets the time pass: events the shadow rings hold are taken, interrupts
+    /// whose moderation expired delivered, copies waiting for the controller
+    /// made, and the commands of the layer's own that take too long aborted.
+    fn tick<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        self.check_config(cx);
+        self.observe_halt(cx);
+        self.pump_all(cx);
+        self.copy_deferred(cx, true);
+        self.time_commands(cx);
+        for index in 0..self.interrupters.len() {
+            self.maybe_interrupt(cx, index);
+        }
+    }
+
+    /// When [`Self::tick`] next has something to do.
+    fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
+        self.interrupters
+            .iter()
+            .filter_map(|interrupter| interrupter.deadline(&self.virt, now))
+            .chain(self.command_deadline())
+            .chain(self.deferred_deadline())
+            .min()
+    }
+
+    /// Stops the controller because what the layer knows of it is lost: the
+    /// guest sees Host Controller Error and is to reset it (xHCI §4.24.1).
+    pub(crate) fn fail_stop<G>(&mut self, cx: &Cx<'_, G>) {
+        Census::count(&cx.shared.census.fail_stops);
+        log::warn!("xhci: the controller is stopped, its state being inconsistent");
+        cx.hc.set_usbcmd(cx.hc.usbcmd().with_run_stop(false));
+        self.virt.failed = true;
+        cx.shared.watch_none();
+        self.set_phase(cx, Phase::FailStopped);
+    }
+
+    /// Reads the configuration space again and acts on what changed.
+    fn check_config<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        use crate::config::Change;
+        let now = cx.config.snapshot();
+        let change = self.baseline.change(&now);
+        if change == Change::Unchanged {
+            return;
+        }
+        Census::count(&cx.shared.census.config_changes);
+        self.baseline = now;
+        self.signalling = now.signalling;
+        match change {
+            // The registers moved, so accesses no longer reach the layer; or
+            // the controller can no longer reach memory.
+            Change::Moved | Change::Unreachable if self.shadowing() => self.fail_stop(cx),
+            // The function lost its state: everything the layer held of it is
+            // gone with it.
+            Change::PowerLost => self.reset(cx),
+            Change::Unchanged | Change::Signalling | Change::Moved | Change::Unreachable => {}
+        }
+    }
+}
+
+/// What a halted controller's registers hold when it is taken over: what a
+/// guest reading them before it programs anything would see.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Snapshot {
+    /// USBCMD.
+    pub(crate) usbcmd: UsbCommand,
+    /// DCBAAP.
+    pub(crate) dcbaap: u64,
+    /// CONFIG.
+    pub(crate) config: Config,
+    /// Each interrupter's registers, as far as the controller has them.
+    pub(crate) interrupters: [events::Registers; SNAPSHOT_INTERRUPTERS],
+}
+
+/// Interrupters whose registers a snapshot holds; any further ones read as
+/// they do after a reset.
+pub(crate) const SNAPSHOT_INTERRUPTERS: usize = 32;
+
+/// A controller taken over.
+///
+/// `R` reaches its registers, `A` is memory of the layer's own it reaches, `C`
+/// its configuration space, and `D` where the guest's interrupts go.
+pub struct Controller<R, A: Arena, C, D> {
+    /// The controller's registers.
+    registers: R,
+    /// Its configuration space.
+    config: C,
+    /// Where the guest's interrupts go.
+    deliver: D,
+    /// What every processor reads of it without its lock.
+    shared: Shared,
+    /// Work an interrupt left for the holder of the lock: interrupters whose
+    /// shadow ring to take events from, bit 63 standing for all from 63 on.
+    handoff: Handoff,
+    /// The shadow state.
+    state: IrqLock<State<A>>,
+}
+
+impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D> {
+    /// A controller of `registers` with the shadow state `state`.
+    pub(crate) fn assemble(registers: R, config: C, deliver: D, state: State<A>) -> Self {
+        Self {
+            registers,
+            config,
+            deliver,
+            shared: Shared::new(),
+            handoff: Handoff::new(),
+            state: IrqLock::new(state),
+        }
+    }
+
+    /// The controller's registers.
+    pub const fn registers(&self) -> &R {
+        &self.registers
+    }
+
+    /// Where the controller is in its life.
+    pub fn phase(&self) -> Phase {
+        self.shared.phase()
+    }
+
+    /// What happened to it.
+    pub const fn census(&self) -> &Census {
+        &self.shared.census
+    }
+
+    /// The guest reads `width` bytes at `offset` into the BAR, its memory
+    /// being `guest`, at `now`. Returns what it reads, or `None` if the read
+    /// is the controller's own.
+    pub fn read(
+        &self,
+        guest: &impl DmaSpace,
+        offset: u64,
+        width: Width,
+        now: Nanos,
+    ) -> Option<u64> {
+        let register = Register::decode(self.registers.geometry(), offset, width);
+        if register == Register::Forwarded || self.phase() == Phase::Legacy {
+            return None;
+        }
+        self.locked(guest, now, |state, cx| state.read(cx, register))
+    }
+
+    /// The guest writes the low `width` bytes of `value` at `offset` into the
+    /// BAR, its memory being `guest`, at `now`. Returns whether the write is
+    /// then made to the controller as it is.
+    pub fn write(
+        &self,
+        guest: &impl DmaSpace,
+        offset: u64,
+        width: Width,
+        value: u64,
+        now: Nanos,
+    ) -> Commit {
+        let register = Register::decode(self.registers.geometry(), offset, width);
+        match register {
+            Register::Forwarded => return Commit::Hardware,
+            // A doorbell the layer need not see goes straight through.
+            Register::Doorbell(slot)
+                if slot != 0
+                    && !self
+                        .shared
+                        .slow(slot, Doorbell::from_bits(low(value)).db_target()) =>
+            {
+                return Commit::Hardware;
+            }
+            Register::UsbCommand => {}
+            _ if self.phase() == Phase::Legacy => return Commit::Hardware,
+            _ => {}
+        }
+        self.locked(guest, now, |state, cx| state.write(cx, register, value))
+    }
+
+    /// The controller raised interrupter `interrupter`'s interrupt: its
+    /// shadow ring is to be read, from a context that must not wait.
+    pub fn arrived(&self, guest: &impl DmaSpace, interrupter: InterrupterTarget, now: Nanos) {
+        let bit = 1_u64
+            .checked_shl(u32::from(interrupter.get().min(63)))
+            .unwrap_or(0);
+        let cx = self.cx(guest, now);
+        let mut owed = Owed::default();
+        self.state.signal(&self.handoff, bit, |state, bits| {
+            state.pump_signalled(&cx, bits);
+            owed.merge(core::mem::take(&mut state.owed));
+        });
+        self.deliver_owed(owed, now);
+    }
+
+    /// Time passes: what is due at `now` is done.
+    pub fn tick(&self, guest: &impl DmaSpace, now: Nanos) {
+        self.locked(guest, now, State::tick);
+    }
+
+    /// When [`Self::tick`] next has something to do, after `now`.
+    pub fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
+        self.state.lock().next_deadline(now)
+    }
+
+    /// Whether every run of the layer's memory is free: once the controller
+    /// was reset, nothing of it is still held.
+    pub fn arena_idle(&self) -> bool {
+        self.state.lock().arena.is_idle()
+    }
+
+    /// The interfaces of the device in slot `slot` that could be mice the
+    /// layer takes over, from what the device said about itself.
+    pub fn mouse_candidates(&self, slot: u8) -> heapless::Vec<MouseCandidate, 8> {
+        self.state.lock().candidates(slot)
+    }
+
+    /// Whether no doorbell is watched.
+    pub fn watches_no_doorbell(&self) -> bool {
+        self.shared.watches_none()
+    }
+
+    /// Runs `work` on the shadow state, then the work interrupts left
+    /// meanwhile, and delivers what is due.
+    fn locked<T, G: DmaSpace>(
+        &self,
+        guest: &G,
+        now: Nanos,
+        work: impl FnOnce(&mut State<A>, &Cx<'_, G>) -> T,
+    ) -> T {
+        let cx = self.cx(guest, now);
+        let mut first = Owed::default();
+        let mut later = Owed::default();
+        let result = self.state.run(
+            &self.handoff,
+            |state| {
+                let result = work(state, &cx);
+                first = core::mem::take(&mut state.owed);
+                result
+            },
+            |state, bits| {
+                state.pump_signalled(&cx, bits);
+                later.merge(core::mem::take(&mut state.owed));
+            },
+        );
+        first.merge(later);
+        self.deliver_owed(first, now);
+        result
+    }
+
+    /// What an entry into the layer works with.
+    fn cx<'a, G>(&'a self, guest: &'a G, now: Nanos) -> Cx<'a, G> {
+        Cx {
+            hc: &self.registers,
+            config: &self.config,
+            guest,
+            now,
+            shared: &self.shared,
+        }
+    }
+
+    /// Delivers what `owed` says is due.
+    fn deliver_owed(&self, owed: Owed, now: Nanos) {
+        for index in owed.each() {
+            if let Some(target) = InterrupterTarget::new(index) {
+                self.deliver.deliver(target, now);
+            }
+        }
+    }
+
+    /// Test hook: what `look` sees of the layer's memory.
+    #[cfg(test)]
+    pub(crate) fn with_arena<T>(&self, look: impl FnOnce(&A) -> T) -> T {
+        look(&self.state.lock().arena)
+    }
+
+    /// Test hook: places `probes` commands of the layer's own, No Ops the
+    /// guest never sees, among the guest's, and aborts the controller's ring
+    /// for the layer's own reasons if `abort`.
+    #[cfg(test)]
+    pub(crate) fn inject(&self, guest: &impl DmaSpace, now: Nanos, probes: usize, abort: bool) {
+        self.locked(guest, now, |state, cx| state.inject(cx, probes, abort));
+    }
+}
