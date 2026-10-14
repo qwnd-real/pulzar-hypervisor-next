@@ -40,6 +40,7 @@ mod guest;
 mod hc;
 mod image;
 mod interrupter;
+mod interrupts;
 mod map;
 mod mmio;
 mod port;

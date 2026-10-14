@@ -159,6 +159,9 @@ pub(crate) struct Shared {
     held: Held,
     /// The routes the table's messages are entered in, once there are any.
     routes: Once<Binding>,
+    /// When the layer next looks whether a mask holding a message back is
+    /// lifted.
+    held_check: AtomicU64,
 }
 
 /// The routes a controller's messages are entered in, and the number it is
@@ -187,6 +190,7 @@ impl Shared {
             table: MsixTable::new(interrupters),
             held: Held::default(),
             routes: Once::new(),
+            held_check: AtomicU64::new(0),
         }
     }
 
@@ -612,7 +616,10 @@ impl<A: Arena> State<A> {
         // Messages a mask held back are made once nothing masks the function:
         // that mask is in configuration space, where nothing tells the layer
         // when it lifts.
-        if cx.shared.held.any() && cx.config.snapshot().message_open() {
+        if cx.shared.held.any()
+            && cx.now >= cx.shared.held_check.load(Ordering::Acquire)
+            && cx.config.snapshot().message_open()
+        {
             self.owed.merge(Owed::from_words(cx.shared.held.take_all()));
         }
     }
@@ -896,7 +903,11 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
     /// When [`Self::tick`] next has something to do, after `now`.
     pub fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
-        let held = self.shared.held.any().then_some(now + HELD_POLL);
+        let held = self
+            .shared
+            .held
+            .any()
+            .then(|| self.shared.held_check.load(Ordering::Acquire));
         self.state
             .lock()
             .next_deadline(now)
@@ -986,11 +997,22 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
                 }
                 Some(_) => {
                     Census::count(&self.shared.census.held);
+                    self.shared
+                        .held_check
+                        .store(now + HELD_POLL, Ordering::Release);
                     self.shared.held.hold(index);
                 }
                 None => Census::count(&self.shared.census.unsupported),
             }
         }
+    }
+
+    /// Test hook: interrupter `interrupter`'s interrupt is due.
+    #[cfg(test)]
+    pub(crate) fn owe(&self, interrupter: u16, now: Nanos) {
+        let mut owed = Owed::default();
+        owed.set(interrupter);
+        self.deliver_owed(owed, now);
     }
 
     /// Test hook: what `look` sees of the layer's memory.

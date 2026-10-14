@@ -197,9 +197,14 @@ fn run<H: Host>(host: H, scenario: Scenario) -> (Recording, H) {
 /// `config`, and checks that the driver saw the same, the layer leaked none
 /// of its addresses, and no rule was broken.
 fn transparent(config: &SimConfig, scenario: Scenario) {
+    transparent_with(config, scenario, Shadowed::create);
+}
+
+/// As [`transparent`], the layer being made by `make`.
+fn transparent_with(config: &SimConfig, scenario: Scenario, make: fn(&SimConfig) -> Shadowed) {
     let (bare, controller) = run(Bare::create(config), scenario);
     assert!(controller.broken().is_empty(), "{:?}", controller.broken());
-    let (shadowed, layered) = run(Shadowed::create(config), scenario);
+    let (shadowed, layered) = run(make(config), scenario);
     assert!(layered.broken().is_empty(), "{:?}", layered.broken());
     if let Err(difference) = equivalent(&bare, &shadowed, &[]) {
         panic!(
@@ -339,4 +344,71 @@ fn a_controller_started_without_its_command_ring_is_passed_through() {
     host.write(layout.operational, Width::Dword, 0);
     host.wait(1_000_000);
     released(host);
+}
+
+#[test]
+fn classified_interrupts_reach_the_driver_as_the_controllers_own_would_under_every_knob() {
+    for knobs in SimKnobs::all().step_by(9) {
+        let config = SimConfig {
+            knobs,
+            ..SimConfig::default()
+        };
+        for scenario in [Scenario::Reports, Scenario::Commands] {
+            transparent_with(&config, scenario, Shadowed::classified);
+        }
+    }
+}
+
+#[test]
+fn classified_interrupts_survive_ring_growth_resets_and_32_bit_addressing() {
+    transparent_with(
+        &SimConfig::default(),
+        Scenario::Unlink,
+        Shadowed::classified,
+    );
+    transparent_with(&SimConfig::default(), Scenario::Reset, Shadowed::classified);
+    let config = SimConfig {
+        addressing_64: false,
+        ..SimConfig::default()
+    };
+    transparent_with(&config, Scenario::Reports, Shadowed::classified);
+}
+
+/// With commands of the layer's own among the guest's, their completions raise
+/// interrupts the guest is not due: some are consumed, and what the driver
+/// sees is what it would see without them.
+#[test]
+fn interrupts_for_events_the_guest_is_not_shown_are_consumed() {
+    let mut consumed = 0;
+    for seed in 1..=4 {
+        let config = SimConfig::default();
+        for scenario in [Scenario::Reports, Scenario::Unlink, Scenario::Reset] {
+            let (bare, _) = run(Bare::create(&config), scenario);
+            let host = Shadowed::classified(&config).with_injection(Injection::new(seed));
+            let (shadowed, layered) = run(host, scenario);
+            assert!(layered.broken().is_empty(), "{:?}", layered.broken());
+            let timing = [
+                Relaxation::CommandsWaitBehindHidden,
+                Relaxation::HiddenEventModeration,
+            ];
+            if let Err(difference) = equivalent(&bare, &shadowed, &timing) {
+                panic!("{scenario:?}, seed {seed}: {}", describe(&difference));
+            }
+            consumed += layered.suppressed();
+            released(layered);
+        }
+    }
+    assert!(consumed > 0);
+}
+
+/// A guest that masks the function in configuration space, which nothing tells
+/// the layer of, may have handed the vector to another device: an interrupt on
+/// it is forwarded however little the layer thinks the guest is due.
+#[test]
+fn nothing_is_consumed_while_the_function_may_be_masked() {
+    let config = SimConfig::default();
+    let host = Shadowed::classified(&config).with_injection(Injection::new(3));
+    host.mask_function_in_config(true);
+    let (_, layered) = run(host, Scenario::Reports);
+    assert_eq!(layered.suppressed(), 0);
 }
