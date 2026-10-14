@@ -27,8 +27,11 @@
 //! - A duty that fell due while the clock was not looked at runs once, not once
 //!   for every period missed: the next is a period after it ran.
 
+mod scheduler;
+
 use bitflags::bitflags;
 
+pub use self::scheduler::{Host, Scheduler, Ticked};
 use crate::controller::Nanos;
 
 /// How often events are swept while the last few sweeps found some.
