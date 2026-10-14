@@ -24,6 +24,7 @@ use super::{
     driver::{DriverApi, Layout, MESSAGE},
     hc::{SimHc, Violation},
     port::AttachError,
+    scheduled::{Clock, Scheduled},
     signal::{Delivery, Signal},
 };
 use crate::{
@@ -517,7 +518,7 @@ impl Injection {
 /// A simulated controller behind the layer, for a driver model.
 pub(crate) struct Shadowed {
     /// The layer, and the controller behind it.
-    layer: Layered,
+    layer: Rc<Layered>,
     /// Guest memory, which the controller reaches too.
     memory: Arc<TestMemory>,
     /// Where the register sets are.
@@ -535,6 +536,9 @@ pub(crate) struct Shadowed {
     routes: Option<Arc<Routes>>,
     /// Interrupts of the controller that were consumed.
     suppressed: Cell<usize>,
+    /// The scheduler that keeps the layer's time, if it is not an ideal
+    /// clock.
+    scheduled: Option<Scheduled>,
 }
 
 /// Where the guest's allocations begin, as a [`Bare`](super::driver::Bare)
@@ -573,7 +577,7 @@ impl Shadowed {
             let _ = layer.msix_write(offset, Width::Dword, value, 0);
         }
         Self {
-            layer,
+            layer: Rc::new(layer),
             memory,
             layout,
             next: HEAP,
@@ -582,6 +586,7 @@ impl Shadowed {
             space,
             routes: None,
             suppressed: Cell::new(0),
+            scheduled: None,
         }
     }
 
@@ -593,6 +598,23 @@ impl Shadowed {
         host.layer.bind_routes(Arc::clone(&routes), 0);
         host.routes = Some(routes);
         host
+    }
+
+    /// The same, the layer's time kept as the hypervisor keeps it: one
+    /// deadline, served when the guest touches the controller or the time
+    /// comes, instead of a clock that looks after every step.
+    pub(crate) fn scheduled(config: &SimConfig) -> Self {
+        let mut host = Self::classified(config);
+        host.scheduled = Some(Scheduled::new(
+            Rc::clone(&host.layer),
+            Arc::clone(&host.memory),
+        ));
+        host
+    }
+
+    /// The scheduler's timer, if the time is scheduled.
+    pub(crate) fn clock(&self) -> Option<&Rc<Clock>> {
+        self.scheduled.as_ref().map(|scheduled| &scheduled.clock)
     }
 
     /// The same, placing commands of the layer's own among the guest's as
@@ -655,7 +677,7 @@ impl Shadowed {
     }
 
     /// The layer.
-    pub(crate) const fn layer(&self) -> &Layered {
+    pub(crate) fn layer(&self) -> &Layered {
         &self.layer
     }
 
@@ -710,8 +732,29 @@ impl Shadowed {
                 self.deliveries.borrow_mut().push(arrival);
             }
         }
-        // Then time, as a tick that has no latency would keep it.
-        self.layer.tick(&*self.memory, now, Duties::all());
+        self.keep_time(now);
+    }
+
+    /// Time reaches the layer: as it falls due on an ideal clock, or as the
+    /// scheduler serves it.
+    fn keep_time(&self, now: Nanos) {
+        match &self.scheduled {
+            Some(scheduled) => {
+                scheduled.scheduler.activity();
+                scheduled.scheduler.safe_point();
+            }
+            None => {
+                self.layer.tick(&*self.memory, now, Duties::all());
+            }
+        }
+    }
+
+    /// When the layer next wants the time.
+    fn wake(&self, now: Nanos) -> Option<Nanos> {
+        match &self.scheduled {
+            Some(scheduled) => scheduled.clock.deadline(),
+            None => self.layer.next_deadline(now),
+        }
     }
 }
 
@@ -768,8 +811,7 @@ impl DriverApi for Shadowed {
                 break;
             }
             let until = self
-                .layer
-                .next_deadline(now)
+                .wake(now)
                 .filter(|due| *due > now)
                 .map_or(end, |due| due.min(end));
             self.hc().step(until - now);

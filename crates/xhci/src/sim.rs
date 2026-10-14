@@ -47,6 +47,7 @@ mod port;
 mod producer;
 mod reader;
 mod recorder;
+mod scheduled;
 mod shadowed;
 mod signal;
 mod slot;
