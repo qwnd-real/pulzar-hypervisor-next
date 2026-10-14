@@ -9,6 +9,7 @@
 //! controller would have completed them.
 
 pub mod complete;
+pub mod emulate;
 pub mod queue;
 pub mod registry;
 pub mod target;
