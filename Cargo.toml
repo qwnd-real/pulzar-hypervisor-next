@@ -39,6 +39,7 @@ members = [
     "crates/xtask",
     "tools/apic-dump",
     "tools/debug-dump",
+    "tools/mouse",
 ]
 
 [workspace.package]

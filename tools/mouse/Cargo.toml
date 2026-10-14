@@ -1,0 +1,16 @@
+[package]
+name = "mouse"
+description = "Lists the USB mice the pulzar hypervisor underneath speaks for, and moves them, clicks them and scrolls them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The interface this tool exists to call: the ABI both sides agree on, and the
+# instruction that carries it.
+hypercall = { workspace = true }
+# The error type of a line that is not a command.
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

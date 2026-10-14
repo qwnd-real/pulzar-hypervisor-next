@@ -141,6 +141,7 @@ Nothing in them is part of the project; never cite them from the repository.
 | `xtask` | Host task runner: stages boot media, provisions guest disks, runs QEMU |
 | `tools/apic-dump` | Prints a guest's interrupt controllers, via hypercall |
 | `tools/debug-dump` | Prints the nested and machine dumps, via hypercall |
+| `tools/mouse` | Lists the USB mice the hypervisor speaks for and injects movement into them, via hypercall |
 
 ### How the targets fit together
 

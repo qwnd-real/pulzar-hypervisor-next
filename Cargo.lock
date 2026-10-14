@@ -950,6 +950,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mouse"
+version = "0.1.0"
+dependencies = [
+ "hypercall",
+ "thiserror",
+]
+
+[[package]]
 name = "nested"
 version = "0.1.0"
 dependencies = [
