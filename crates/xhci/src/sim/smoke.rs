@@ -5,18 +5,20 @@
 //! Four scenarios stand in for the full corpus, which is still to be written:
 //! enumeration and the report flow; unlinking and ring growth; stopping and
 //! aborting the command ring and recovering a halted endpoint; and a host
-//! controller reset.
+//! controller reset. A fifth runs a halt and its recovery under each way the
+//! controller may write endpoint state, which the equivalence must accept.
 
 use alloc::vec::Vec;
 
 use usb::Request;
 
 use super::{
-    SimConfig,
+    SimConfig, SimKnobs,
+    config::{DequeueWrite, StateWrite},
     devices::{self, Fault, Handle, MOUSE_REPORT, ReportMouse},
     driver::{Bare, DriverApi},
-    drivers::linux::{Hid, Linux},
-    recorder::{Difference, Recorded, Recording, Relaxation, Rule, describe, equivalent},
+    drivers::linux::{Hid, INTERRUPT, Linux},
+    recorder::{Difference, Read, Recorded, Recording, Relaxation, Rule, describe, equivalent},
 };
 use crate::layout::{CompletionCode, TrbType};
 
@@ -25,7 +27,13 @@ type Host = Linux<Recorded<Bare>>;
 
 /// A controller with the mouse plugged in, and a driver started on it.
 fn host() -> (Host, Handle) {
-    let bare = Bare::new(&SimConfig::default());
+    host_with(&SimConfig::default())
+}
+
+/// A controller of `config` with the mouse plugged in, and a driver started
+/// on it.
+fn host_with(config: &SimConfig) -> (Host, Handle) {
+    let bare = Bare::new(config);
     let (device, handle) = devices::scripted(ReportMouse::new());
     bare.attach(1, device).expect("a free port");
     (
@@ -129,7 +137,7 @@ fn two_runs_of_a_script_are_equivalent_and_the_first_difference_names_its_rule()
     let (first, ..) = enumerate_and_read();
     let (second, ..) = enumerate_and_read();
     equivalent(&first, &second, &[]).expect("a deterministic run");
-    equivalent(&first, &second, &Relaxation::ALL).expect("relaxations are not applied yet");
+    equivalent(&first, &second, &Relaxation::ALL).expect("and under every deviation");
     let mut other = second.clone();
     other.interrupts.pop();
     let difference = equivalent(&first, &other, &[]).expect_err("a missing interrupt");
@@ -142,7 +150,11 @@ fn two_runs_of_a_script_are_equivalent_and_the_first_difference_names_its_rule()
     assert!(describe(&equivalent(&first, &other, &[]).unwrap_err()).contains("Buffers"));
     // Values that equal an arena address are found wherever they were seen.
     let mut leaked = first.clone();
-    leaked.registers.push((0, 8, 0xDEAD_0000_0010));
+    leaked.registers.push(Read {
+        offset: 0,
+        bytes: 8,
+        value: 0xDEAD_0000_0010,
+    });
     let arena = 0xDEAD_0000_0000..0xDEAD_0001_0000;
     let leaks = leaked.leaks(core::slice::from_ref(&arena));
     assert_eq!(leaks.len(), 1);
@@ -259,4 +271,83 @@ fn a_host_controller_reset_forgets_everything_and_the_driver_starts_again() {
     assert_eq!(hid.slot, 1);
     assert!(handle.observed().resets >= 1);
     assert!(linux.api().inner().hc().violations().is_empty());
+}
+
+/// The mouse's interrupt endpoint stalls and is recovered, on a controller with
+/// `knobs`; what the driver observed.
+fn stall_and_recover(knobs: SimKnobs) -> Recording {
+    let config = SimConfig {
+        knobs,
+        ..SimConfig::default()
+    };
+    let (mut linux, handle) = host_with(&config);
+    let mut hid = linux.enumerate(1).expect("an enumerated device");
+    for _ in 0..3 {
+        linux.submit(&mut hid);
+    }
+    let expected = sent(&handle, 2);
+    assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+    handle.inject(Fault::Stall);
+    let mut steps = 0;
+    while !hid.halted && steps < 100 {
+        linux.api_mut().wait(1_000_000);
+        let _ = linux.reports(&mut hid);
+        steps += 1;
+    }
+    assert!(hid.halted);
+    linux.recover(&mut hid).expect("a recovered endpoint");
+    let expected = sent(&handle, 3);
+    assert_eq!(collect(&mut linux, &mut hid, 3), expected);
+    assert!(linux.api().inner().hc().violations().is_empty());
+    linux.api().recording().clone()
+}
+
+#[test]
+fn runs_that_differ_only_in_when_endpoint_state_is_written_are_equivalent() {
+    let reference = stall_and_recover(SimKnobs::default());
+    let mut contexts_differed = false;
+    for knobs in [
+        SimKnobs {
+            state_write: StateWrite::AfterEvent,
+            ..SimKnobs::default()
+        },
+        SimKnobs {
+            state_write: StateWrite::NextCompletion,
+            ..SimKnobs::default()
+        },
+        SimKnobs {
+            dequeue_write: DequeueWrite::EveryTd,
+            state_write: StateWrite::NextCompletion,
+            ..SimKnobs::default()
+        },
+    ] {
+        let run = stall_and_recover(knobs);
+        contexts_differed |= run.contexts != reference.contexts;
+        for (first, second) in [(&reference, &run), (&run, &reference)] {
+            if let Err(difference) = equivalent(first, second, &[]) {
+                panic!("{knobs:?}: {}", describe(&difference));
+            }
+        }
+    }
+    assert!(contexts_differed, "the knobs changed what the driver saw");
+    // A context a command settled is still compared: the last one the driver
+    // saw the interrupt endpoint settled in, made Disabled.
+    let mut changed = reference.clone();
+    let settled = changed
+        .settled
+        .iter()
+        .rev()
+        .find(|settled| settled.units[usize::from(INTERRUPT)])
+        .expect("a settled interrupt endpoint")
+        .after;
+    let snapshot = changed
+        .contexts
+        .iter_mut()
+        .rev()
+        .find(|snapshot| snapshot.after <= settled)
+        .expect("a context");
+    let stride = snapshot.bytes.len() / 32;
+    snapshot.bytes[stride * usize::from(INTERRUPT)] = 0;
+    let difference = equivalent(&reference, &changed, &[]).expect_err("a changed context");
+    assert_eq!(difference.rule, Rule::Contexts);
 }

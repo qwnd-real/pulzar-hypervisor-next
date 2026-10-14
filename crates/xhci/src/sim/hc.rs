@@ -277,6 +277,11 @@ impl SimHc {
         &self.config
     }
 
+    /// The virtual time.
+    pub(crate) fn now(&self) -> Nanos {
+        self.lock().now
+    }
+
     /// Moves the clock forward by `nanos`, doing what falls due on the way and
     /// at the end.
     pub(crate) fn advance(&self, nanos: Nanos) {

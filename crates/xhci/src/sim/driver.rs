@@ -15,7 +15,7 @@ use super::{
 use crate::{Iova, iova::TestMemory, layout::Trb};
 
 /// Where the register sets are in the controller's BAR.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layout {
     /// The operational registers.
     pub(crate) operational: u64,
@@ -47,6 +47,9 @@ pub(crate) trait DriverApi {
 
     /// Lets `nanos` nanoseconds pass.
     fn wait(&mut self, nanos: Nanos);
+
+    /// The time, which passes only as the driver waits.
+    fn now(&self) -> Nanos;
 
     /// The interrupts that reached the guest since the last call.
     fn interrupts(&mut self) -> Vec<Delivery>;
@@ -140,6 +143,10 @@ impl DriverApi for Bare {
 
     fn wait(&mut self, nanos: Nanos) {
         self.hc.advance(nanos);
+    }
+
+    fn now(&self) -> Nanos {
+        self.hc.now()
     }
 
     fn interrupts(&mut self) -> Vec<Delivery> {
