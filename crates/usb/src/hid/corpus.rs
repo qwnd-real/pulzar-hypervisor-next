@@ -7,7 +7,7 @@
 
 /// Case 1: HID 1.11 Appendix E.10, verbatim. Report (no ID): buttons 1-3 at
 /// bits 0-2, 5 bits of padding, X at 8 and Y at 16, signed bytes.
-pub(crate) const C01_APPENDIX_E10: &[u8] = &[
+pub const C01_APPENDIX_E10: &[u8] = &[
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x02, // Usage (Mouse)
     0xA1, 0x01, // Collection (Application)
@@ -38,7 +38,7 @@ pub(crate) const C01_APPENDIX_E10: &[u8] = &[
 
 /// Case 2: HID 1.11 Appendix B.2, the boot mouse, verbatim: the layout of case
 /// 1 with the globals in another order.
-pub(crate) const C02_APPENDIX_B2: &[u8] = &[
+pub const C02_APPENDIX_B2: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x95, 0x03, // Report Count (3)
     0x75, 0x01, // Report Size (1)
@@ -58,7 +58,7 @@ pub(crate) const C02_APPENDIX_B2: &[u8] = &[
 /// item keeps `Report Count (3)`, so it adds 15 bits rather than 5, and only
 /// one of the two collections is closed. Report 0x0A: X at 0 and Y at 8,
 /// buttons 1-3 at 16, padding at 19 to 34.
-pub(crate) const C03_SECTION_8_5: &[u8] = &[
+pub const C03_SECTION_8_5: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x85, 0x0A, // Report ID (0A)
     0x09, 0x30, 0x09, 0x31, // Usage (X), Usage (Y)
@@ -75,7 +75,7 @@ pub(crate) const C03_SECTION_8_5: &[u8] = &[
 ];
 
 /// Case 4: Three buttons, X, Y and Wheel, signed bytes at 8, 16 and 24.
-pub(crate) const C04_WHEEL: &[u8] = &[
+pub const C04_WHEEL: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, // buttons 1-3 at 0
@@ -88,7 +88,7 @@ pub(crate) const C04_WHEEL: &[u8] = &[
 
 /// Case 5: 16-bit X and Y from -32767 to 32767 at 8 and 24, and an 8-bit wheel
 /// at 40; constant-variable padding.
-pub(crate) const C05_WIDE_AXES: &[u8] = &[
+pub const C05_WIDE_AXES: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, // buttons 1-3 at 0
@@ -103,7 +103,7 @@ pub(crate) const C05_WIDE_AXES: &[u8] = &[
 ];
 
 /// Case 6: Five buttons from a usage range, three bits of padding, X and Y.
-pub(crate) const C06_FIVE_BUTTONS: &[u8] = &[
+pub const C06_FIVE_BUTTONS: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x05, 0x75, 0x01, 0x81, 0x02, // buttons 1-5 at 0
@@ -114,7 +114,7 @@ pub(crate) const C06_FIVE_BUTTONS: &[u8] = &[
 ];
 
 /// Case 7: Sixteen buttons, then X and Y.
-pub(crate) const C07_SIXTEEN_BUTTONS: &[u8] = &[
+pub const C07_SIXTEEN_BUTTONS: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x10, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x10, 0x75, 0x01, 0x81, 0x02, // buttons 1-16 at 0
@@ -125,7 +125,7 @@ pub(crate) const C07_SIXTEEN_BUTTONS: &[u8] = &[
 
 /// Case 8: Buttons as an array: two byte slots whose values 1 to 5 select
 /// buttons 1 to 5, then X and Y.
-pub(crate) const C08_BUTTON_ARRAY: &[u8] = &[
+pub const C08_BUTTON_ARRAY: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x05, // Buttons 1 to 5
     0x15, 0x01, 0x25, 0x05, // Logical 1 to 5
@@ -137,7 +137,7 @@ pub(crate) const C08_BUTTON_ARRAY: &[u8] = &[
 
 /// Case 9: A horizontal wheel, Consumer AC Pan, at 32 beside the vertical Wheel
 /// at 24.
-pub(crate) const C09_AC_PAN: &[u8] = &[
+pub const C09_AC_PAN: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -153,7 +153,7 @@ pub(crate) const C09_AC_PAN: &[u8] = &[
 /// collection without a usage holding a 4-bit multiplier feature (logical 0
 /// to 15, physical 1 to 16) and the wheel it scales, whose input keeps the
 /// physical extents the feature declared.
-pub(crate) const C10_HUT_MULTIPLIER: &[u8] = &[
+pub const C10_HUT_MULTIPLIER: &[u8] = &[
     0xA1, 0x02, // Collection (Logical)
     0x05, 0x01, 0x09, 0x48, // Resolution Multiplier
     0x15, 0x00, 0x25, 0x0F, // Logical 0 to 15
@@ -167,7 +167,7 @@ pub(crate) const C10_HUT_MULTIPLIER: &[u8] = &[
 
 /// Case 10: Case 10's collection inside the mouse of case 1: the wheel follows
 /// X and Y at 24, the multiplier is a feature report of its own.
-pub(crate) const C10_MOUSE_WITH_MULTIPLIER: &[u8] = &[
+pub const C10_MOUSE_WITH_MULTIPLIER: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -182,7 +182,7 @@ pub(crate) const C10_MOUSE_WITH_MULTIPLIER: &[u8] = &[
 
 /// Case 11: A mouse (report 1) and a keyboard (report 2) in two top-level
 /// application collections.
-pub(crate) const C11_MOUSE_AND_KEYBOARD: &[u8] = &[
+pub const C11_MOUSE_AND_KEYBOARD: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x85, 0x01, // Report ID (1)
     0x09, 0x01, 0xA1, 0x00, //
@@ -203,7 +203,7 @@ pub(crate) const C11_MOUSE_AND_KEYBOARD: &[u8] = &[
 
 /// Case 12: A vendor-defined collection (report 2) before a mouse (report 1)
 /// whose X and Y rely on the extents and size the vendor collection set.
-pub(crate) const C12_VENDOR_BEFORE_MOUSE: &[u8] = &[
+pub const C12_VENDOR_BEFORE_MOUSE: &[u8] = &[
     0x06, 0x00, 0xFF, // Usage Page (0xFF00)
     0x0A, 0x01, 0x02, // Usage (0x0201)
     0xA1, 0x01, 0x85, 0x02, //
@@ -217,7 +217,7 @@ pub(crate) const C12_VENDOR_BEFORE_MOUSE: &[u8] = &[
 
 /// Case 13: `Push` and `Pop` around a unit: X and Y in hundredths of an inch
 /// with physical extents, the wheel after `Pop` with none.
-pub(crate) const C13_PUSH_POP: &[u8] = &[
+pub const C13_PUSH_POP: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, //
     0xA4, // Push
@@ -232,7 +232,7 @@ pub(crate) const C13_PUSH_POP: &[u8] = &[
 
 /// Case 14: X and Y declared while the Button page is current, which changes to
 /// Generic Desktop before the main item: they resolve on Generic Desktop.
-pub(crate) const C14_PAGE_AFTER_USAGE: &[u8] = &[
+pub const C14_PAGE_AFTER_USAGE: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x05, 0x09, // Usage Page (Buttons)
     0x09, 0x30, 0x09, 0x31, // Usage (0x30), Usage (0x31)
@@ -243,7 +243,7 @@ pub(crate) const C14_PAGE_AFTER_USAGE: &[u8] = &[
 
 /// Case 15: Extended usages: the collection's, X with its page, a usage on page
 /// 0 that ignores the current page, and an extended button range.
-pub(crate) const C15_EXTENDED_USAGES: &[u8] = &[
+pub const C15_EXTENDED_USAGES: &[u8] = &[
     0x05, 0x09, // Usage Page (Buttons), which none of these use
     0x0B, 0x02, 0x00, 0x01, 0x00, // Usage (Generic Desktop: Mouse)
     0xA1, 0x01, //
@@ -257,7 +257,7 @@ pub(crate) const C15_EXTENDED_USAGES: &[u8] = &[
 ];
 
 /// Case 16: Aliases: X with Rx as its alias in a delimiter set, then Y.
-pub(crate) const C16_DELIMITED_ALIASES: &[u8] = &[
+pub const C16_DELIMITED_ALIASES: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0xA9, 0x01, // Delimiter (Open)
     0x09, 0x30, // Usage (X)
@@ -271,7 +271,7 @@ pub(crate) const C16_DELIMITED_ALIASES: &[u8] = &[
 /// Case 17: Report ID 1 used for an input and a feature, then report 2, then
 /// report 1 again: input 1 is X at 0 and Y at 8, feature 1 one byte, input 2
 /// one byte.
-pub(crate) const C17_REUSED_REPORT_ID: &[u8] = &[
+pub const C17_REUSED_REPORT_ID: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x85, 0x01, 0x09, 0x30, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, //
     0x81, 0x06, // input 1: X at 0
@@ -282,7 +282,7 @@ pub(crate) const C17_REUSED_REPORT_ID: &[u8] = &[
 ];
 
 /// Case 18: Eight buttons, then 12-bit X and Y (-2047 to 2047) at 8 and 20.
-pub(crate) const C18_TWELVE_BIT_AXES: &[u8] = &[
+pub const C18_TWELVE_BIT_AXES: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x08, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x08, 0x75, 0x01, 0x81, 0x02, //
@@ -296,7 +296,7 @@ pub(crate) const C18_TWELVE_BIT_AXES: &[u8] = &[
 /// four-byte Logical Maximum (127), a two-byte Report Size (8), a four-byte
 /// Report Count (2), a two-byte Usage and a two-byte Input. X at 0, Y at 8,
 /// unsigned.
-pub(crate) const C19_EVERY_DATA_SIZE: &[u8] = &[
+pub const C19_EVERY_DATA_SIZE: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x0A, 0x30, 0x00, // Usage (X), two bytes
     0x09, 0x31, // Usage (Y)
@@ -309,7 +309,7 @@ pub(crate) const C19_EVERY_DATA_SIZE: &[u8] = &[
 ];
 
 /// Case 20: Case 1 with a long item inside the physical collection.
-pub(crate) const C20_LONG_ITEM: &[u8] = &[
+pub const C20_LONG_ITEM: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0xFE, 0x03, 0xF0, 0xAA, 0xBB, 0xCC, // long item, vendor tag, 3 bytes
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
@@ -320,7 +320,7 @@ pub(crate) const C20_LONG_ITEM: &[u8] = &[
 
 /// Case 21: An `Input` with no data, which is Data, Array, Absolute: one byte
 /// slot selecting buttons 1 to 3 with values 1 to 3.
-pub(crate) const C21_EMPTY_INPUT: &[u8] = &[
+pub const C21_EMPTY_INPUT: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x01, 0x25, 0x03, //
     0x75, 0x08, 0x95, 0x01, //
@@ -329,10 +329,10 @@ pub(crate) const C21_EMPTY_INPUT: &[u8] = &[
 ];
 
 /// Case 22: An `End Collection` with nothing open.
-pub(crate) const C22_UNBALANCED: &[u8] = &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0xC0, 0xC0];
+pub const C22_UNBALANCED: &[u8] = &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0xC0, 0xC0];
 
 /// Case 23: Case 1 cut inside its `Logical Maximum`, which claims two bytes.
-pub(crate) const C23_TRUNCATED: &[u8] = &[
+pub const C23_TRUNCATED: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, //
     0x26, 0x01, // Logical Maximum, two bytes, one present
@@ -340,7 +340,7 @@ pub(crate) const C23_TRUNCATED: &[u8] = &[
 
 /// Case 24: An `Input` of no controls takes the usage before it, which
 /// therefore does not name the collection after it.
-pub(crate) const C24_COUNT_ZERO: &[u8] = &[
+pub const C24_COUNT_ZERO: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x09, 0x30, 0x75, 0x08, 0x95, 0x00, 0x81, 0x06, // no controls
     0xA1, 0x02, 0xC0, // Collection (Logical), no usage
@@ -348,18 +348,17 @@ pub(crate) const C24_COUNT_ZERO: &[u8] = &[
 ];
 
 /// Case 25: A Logical Minimum (5) above the Logical Maximum (1).
-pub(crate) const C25_INVERTED_LOGICAL: &[u8] = &[
+pub const C25_INVERTED_LOGICAL: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x09, 0x30, 0x15, 0x05, 0x25, 0x01, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, //
     0xC0,
 ];
 
 /// Case 26: Report ID 0, which is reserved.
-pub(crate) const C26_REPORT_ID_ZERO: &[u8] =
-    &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x00, 0xC0];
+pub const C26_REPORT_ID_ZERO: &[u8] = &[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x00, 0xC0];
 
 /// Case 27: A tablet: buttons and absolute X and Y from 0 to 32767 at 8 and 24.
-pub(crate) const C27_ABSOLUTE_POINTER: &[u8] = &[
+pub const C27_ABSOLUTE_POINTER: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -370,7 +369,7 @@ pub(crate) const C27_ABSOLUTE_POINTER: &[u8] = &[
 
 /// Case 28: A digitizer pen: Digitizers page, Pen application collection, a tip
 /// switch and absolute X and Y.
-pub(crate) const C28_DIGITIZER: &[u8] = &[
+pub const C28_DIGITIZER: &[u8] = &[
     0x05, 0x0D, 0x09, 0x02, 0xA1, 0x01, // Digitizers: Pen
     0x09, 0x20, 0xA1, 0x00, // Stylus
     0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // tip
@@ -382,7 +381,7 @@ pub(crate) const C28_DIGITIZER: &[u8] = &[
 
 /// Case 31: A vendor collection inside the mouse, with two vendor bytes between
 /// the buttons and X and Y: X lands at 24, Y at 32.
-pub(crate) const C31_VENDOR_INSIDE_MOUSE: &[u8] = &[
+pub const C31_VENDOR_INSIDE_MOUSE: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -399,7 +398,7 @@ pub(crate) const C31_VENDOR_INSIDE_MOUSE: &[u8] = &[
 /// bits of feature padding. Input: buttons, X, Y, Wheel at 24, AC Pan at 32.
 /// Feature: the wheel's multiplier at 0, AC Pan's at 8; logical 0 to 1,
 /// physical 1 to 4.
-pub(crate) const C32_TWO_MULTIPLIERS: &[u8] = &[
+pub const C32_TWO_MULTIPLIERS: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -423,7 +422,7 @@ pub(crate) const C32_TWO_MULTIPLIERS: &[u8] = &[
 
 /// Case 33: A Resolution Multiplier outside any Logical collection, in report 1
 /// with the mouse: it scales every control of report 1. Physical 1 to 8.
-pub(crate) const C33_REPORT_MULTIPLIER: &[u8] = &[
+pub const C33_REPORT_MULTIPLIER: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x85, 0x01, 0x09, 0x01, 0xA1, 0x00, //
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -435,7 +434,7 @@ pub(crate) const C33_REPORT_MULTIPLIER: &[u8] = &[
 ];
 
 /// Case 34: A `Usage Minimum` without its maximum: the field is padding.
-pub(crate) const C34_UNPAIRED_MINIMUM: &[u8] = &[
+pub const C34_UNPAIRED_MINIMUM: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x05, 0x09, 0x19, 0x01, // Usage Minimum (1) alone
     0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02, //
@@ -445,7 +444,7 @@ pub(crate) const C34_UNPAIRED_MINIMUM: &[u8] = &[
 /// Case 35: Delimiter sets where they are not allowed: before the application
 /// collection (Mouse, alias Pointer) and before an array (Buttons 1-3, no
 /// alias). The first usage of each set is taken.
-pub(crate) const C35_FORBIDDEN_DELIMITERS: &[u8] = &[
+pub const C35_FORBIDDEN_DELIMITERS: &[u8] = &[
     0x05, 0x01, //
     0xA9, 0x01, 0x09, 0x02, 0x09, 0x01, 0xA9, 0x00, // {Mouse, Pointer}
     0xA1, 0x01, //
@@ -457,7 +456,7 @@ pub(crate) const C35_FORBIDDEN_DELIMITERS: &[u8] = &[
 
 /// Case 36: A `Report ID` after the first `Input`: X went to a report without
 /// an ID, which cannot exist beside report 1, where Y goes.
-pub(crate) const C36_LATE_REPORT_ID: &[u8] = &[
+pub const C36_LATE_REPORT_ID: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x09, 0x30, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, //
     0x85, 0x01, 0x09, 0x31, 0x81, 0x06, //
@@ -467,7 +466,7 @@ pub(crate) const C36_LATE_REPORT_ID: &[u8] = &[
 /// Case 37: Buttons by explicit usages: 1, 2, 3 and 5 at 0; then Button 7,
 /// Buttons 8 to 10 and Button 6, in that order, at 4; then 7 bits of
 /// padding at 9.
-pub(crate) const C37_EXPLICIT_BUTTONS: &[u8] = &[
+pub const C37_EXPLICIT_BUTTONS: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x05, 0x09, //
     0x09, 0x01, 0x09, 0x02, 0x09, 0x03, 0x09, 0x05, //
     0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x04, 0x81, 0x02, //
@@ -478,7 +477,7 @@ pub(crate) const C37_EXPLICIT_BUTTONS: &[u8] = &[
 ];
 
 /// Case 38: X and Y with the Null State flag: -128 is no value.
-pub(crate) const C38_NULL_STATE: &[u8] = &[
+pub const C38_NULL_STATE: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, //
     0x81, 0x46, // Input (Data, Variable, Relative, Null State)
@@ -487,7 +486,7 @@ pub(crate) const C38_NULL_STATE: &[u8] = &[
 
 /// Case 39: A 33-bit field at 0, 3 bits of padding, and a 32-bit field at 36,
 /// which spans five bytes.
-pub(crate) const C39_TOO_WIDE: &[u8] = &[
+pub const C39_TOO_WIDE: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x09, 0x30, 0x15, 0x00, 0x27, 0xFF, 0xFF, 0xFF, 0x7F, // 0 to 2^31 - 1
     0x75, 0x21, 0x95, 0x01, 0x81, 0x02, // 33 bits at 0
@@ -498,7 +497,7 @@ pub(crate) const C39_TOO_WIDE: &[u8] = &[
 
 /// Case 40: A Pointer application collection with no Mouse collection: buttons,
 /// X and Y as in case 1.
-pub(crate) const C40_POINTER_ONLY: &[u8] = &[
+pub const C40_POINTER_ONLY: &[u8] = &[
     0x05, 0x01, 0x09, 0x01, 0xA1, 0x01, // Usage (Pointer), Application
     0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, //
     0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x01, //
@@ -508,14 +507,14 @@ pub(crate) const C40_POINTER_ONLY: &[u8] = &[
 ];
 
 /// Case 41: `Logical Maximum (255)` in one byte, which is -1.
-pub(crate) const C41_ONE_BYTE_255: &[u8] = &[
+pub const C41_ONE_BYTE_255: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x09, 0x30, 0x15, 0x00, 0x25, 0xFF, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, //
     0xC0,
 ];
 
 /// Case 42: A Buffered Bytes field at bit 1.
-pub(crate) const C42_MISALIGNED_BUFFER: &[u8] = &[
+pub const C42_MISALIGNED_BUFFER: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x75, 0x01, 0x95, 0x01, 0x81, 0x01, // one bit of padding
     0x09, 0x30, 0x75, 0x08, 0x95, 0x02, //
@@ -524,7 +523,7 @@ pub(crate) const C42_MISALIGNED_BUFFER: &[u8] = &[
 ];
 
 /// Case 43: A collection of the reserved type 0x07 inside the mouse.
-pub(crate) const C43_RESERVED_COLLECTION: &[u8] = &[
+pub const C43_RESERVED_COLLECTION: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, //
     0xA1, 0x07, // Collection (0x07)
     0x09, 0x30, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, //
@@ -533,7 +532,7 @@ pub(crate) const C43_RESERVED_COLLECTION: &[u8] = &[
 
 /// Case 44: Physical extents declared for X, then declared 0 and 0 for Y, which
 /// reverts Y to its logical extents.
-pub(crate) const C44_PHYSICAL_ZERO: &[u8] = &[
+pub const C44_PHYSICAL_ZERO: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, //
     0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, //
     0x35, 0xF6, 0x45, 0x0A, // Physical -10 to 10
@@ -544,7 +543,7 @@ pub(crate) const C44_PHYSICAL_ZERO: &[u8] = &[
 ];
 
 /// Every descriptor above, for the tests that mutate them.
-pub(crate) const CORPUS: &[&[u8]] = &[
+pub const CORPUS: &[&[u8]] = &[
     C01_APPENDIX_E10,
     C02_APPENDIX_B2,
     C03_SECTION_8_5,

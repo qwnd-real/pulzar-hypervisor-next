@@ -12,8 +12,8 @@ use bitflags::bitflags;
 pub mod bits;
 mod boot;
 mod codec;
-#[cfg(test)]
-mod corpus;
+#[cfg(any(test, feature = "test-support"))]
+pub mod corpus;
 mod item;
 mod model;
 mod mouse;

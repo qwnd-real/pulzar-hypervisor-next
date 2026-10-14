@@ -12,6 +12,10 @@ heapless = { workspace = true }
 thiserror = { workspace = true }
 zerocopy = { workspace = true }
 
+[features]
+# Exports the report descriptors the tests share, for other crates' tests.
+test-support = []
+
 [dev-dependencies]
 proptest = { workspace = true }
 
