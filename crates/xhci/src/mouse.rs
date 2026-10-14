@@ -13,4 +13,5 @@ pub mod emulate;
 pub mod physical;
 pub mod queue;
 pub mod registry;
+pub mod takeover;
 pub mod target;
