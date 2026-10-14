@@ -202,11 +202,22 @@ fn transparent(config: &SimConfig, scenario: Scenario) {
 
 /// As [`transparent`], the layer being made by `make`.
 fn transparent_with(config: &SimConfig, scenario: Scenario, make: fn(&SimConfig) -> Shadowed) {
+    transparent_but(config, scenario, make, &[]);
+}
+
+/// As [`transparent_with`], the driver's observations allowed to differ
+/// only as `relaxations` say.
+fn transparent_but(
+    config: &SimConfig,
+    scenario: Scenario,
+    make: fn(&SimConfig) -> Shadowed,
+    relaxations: &[Relaxation],
+) {
     let (bare, controller) = run(Bare::create(config), scenario);
     assert!(controller.broken().is_empty(), "{:?}", controller.broken());
     let (shadowed, layered) = run(make(config), scenario);
     assert!(layered.broken().is_empty(), "{:?}", layered.broken());
-    if let Err(difference) = equivalent(&bare, &shadowed, &[]) {
+    if let Err(difference) = equivalent(&bare, &shadowed, relaxations) {
         panic!(
             "{scenario:?} under {:?}: {}",
             config.knobs,
@@ -270,6 +281,38 @@ fn unlinking_and_ring_growth_are_the_same_behind_the_layer() {
 #[test]
 fn a_reset_and_a_fresh_start_are_the_same_behind_the_layer() {
     transparent(&SimConfig::default(), Scenario::Reset);
+}
+
+/// What an emulated mouse may show differently from the device behind it:
+/// when its reports come, which the layer's own commands and the private
+/// ring's polling shift, and the choices the specification leaves to a
+/// controller and a device that the emulation makes its own way.
+const EMULATED: [Relaxation; 8] = [
+    Relaxation::SyntheticReportGrid,
+    Relaxation::HiddenEventModeration,
+    Relaxation::CommandsWaitBehindHidden,
+    Relaxation::EmulatedCommandTiming,
+    Relaxation::ErrorsWithoutTd,
+    Relaxation::EmulatedStopStyle,
+    Relaxation::ExactMultipleZlp,
+    Relaxation::PollingWithoutTd,
+];
+
+#[test]
+fn a_mouse_taken_over_is_the_same_to_its_driver_as_one_left_alone() {
+    for scenario in [
+        Scenario::Reports,
+        Scenario::Unlink,
+        Scenario::Commands,
+        Scenario::Reset,
+    ] {
+        transparent_but(
+            &SimConfig::default(),
+            scenario,
+            Shadowed::with_mice,
+            &EMULATED,
+        );
+    }
 }
 
 #[test]

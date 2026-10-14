@@ -11,10 +11,14 @@
 
 use zerocopy::FromBytes;
 
-use super::{Census, Cx, Nanos, Phase, State, Virtual, events::Fate};
+use super::{
+    Census, Cx, Nanos, Phase, State, Virtual,
+    events::Fate,
+    mice::{Claim, Hidden, Mice},
+};
 use crate::{
     DmaSpace, Iova,
-    arena::Class,
+    arena::{Class, CommandId, Quiescence},
     backend::Arena,
     device::Slot,
     hc::Geometry,
@@ -59,16 +63,18 @@ pub(crate) fn unit(dci: u8) -> u32 {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GuestCommand {
     /// Its type.
-    kind: Option<TrbType>,
+    pub(super) kind: Option<TrbType>,
     /// The slot it names.
-    slot: u8,
+    pub(super) slot: u8,
     /// The endpoint it names, for the commands that name one.
-    endpoint: u8,
+    pub(super) endpoint: u8,
     /// The contexts it writes, one bit per Device Context Index.
     units: u32,
     /// For Address Device, where the Default Control Endpoint's ring is to
     /// begin; for Set TR Dequeue Pointer, the endpoint's new dequeue pointer.
-    dequeue: Option<(Ptr16, bool)>,
+    pub(super) dequeue: Option<(Ptr16, bool)>,
+    /// For Set TR Dequeue Pointer, the stream it names.
+    pub(super) stream: u16,
     /// Its number among the commands the layer placed.
     number: u64,
 }
@@ -78,6 +84,8 @@ pub(crate) struct GuestCommand {
 pub(crate) enum Tag {
     /// One of the guest's.
     Guest(GuestCommand),
+    /// One of the layer's own, for a mouse's endpoint.
+    Mouse(Hidden),
     /// A No Op of the layer's own that does nothing, which tests place to
     /// show that the layer's commands stay out of sight.
     #[cfg(test)]
@@ -227,6 +235,7 @@ impl<A: Arena> State<A> {
             virt,
             geometry,
             next_command,
+            mice,
             ..
         } = self;
         let Some(shadow) = commands else {
@@ -240,10 +249,13 @@ impl<A: Arena> State<A> {
                 dcbaa: &*dcbaa,
                 virt: &*virt,
                 geometry: &*geometry,
+                mice: &**mice,
             };
             if let Some(placement) = copy(cx, &mut parts, command, *next_command) {
-                *next_command += 1;
-                Census::count(&cx.shared.census().commands);
+                if !matches!(placement, Placement::Hold) {
+                    *next_command += 1;
+                    Census::count(&cx.shared.census().commands);
+                }
                 placement
             } else {
                 lost = true;
@@ -272,13 +284,19 @@ impl<A: Arena> State<A> {
         commands.timeouts = 0;
         commands.hidden_since = None;
         let fate = match completed {
+            Ok(Completion::Placeholder {
+                at,
+                tag: Tag::Guest(command),
+            }) => self.answer(cx, command, at, completion),
             Ok(Completion::Guest { at, tag } | Completion::Placeholder { at, tag }) => {
-                match tag {
-                    Tag::Guest(command) => self.completed(cx, command, completion),
-                    #[cfg(test)]
-                    Tag::Probe => {}
+                if let Tag::Guest(command) = tag {
+                    self.completed(cx, command, completion);
                 }
                 translated(completion, at)
+            }
+            Ok(Completion::Hidden(Tag::Mouse(hidden))) => {
+                self.mouse_completed(cx, hidden, completion);
+                Fate::Hide
             }
             Ok(Completion::Hidden(_) | Completion::Void(_)) => Fate::Hide,
             Ok(Completion::Stopped { report }) => {
@@ -322,7 +340,14 @@ impl<A: Arena> State<A> {
                     self.re_seat(cx, slot, at, dcs);
                 }
             }
-            Some(TrbType::ConfigureEndpointCommand) => self.publish(cx, slot, command.units),
+            Some(TrbType::ConfigureEndpointCommand) => {
+                if success {
+                    // The endpoints it dropped or added are the guest's anew.
+                    let until = Quiescence::Completed(CommandId::new(command.number));
+                    self.release_mice(cx, slot, command.units - unit(0), until);
+                }
+                self.publish(cx, slot, command.units);
+            }
             Some(TrbType::EvaluateContextCommand) => self.publish(cx, slot, SLOT_AND_EP0),
             Some(TrbType::StopEndpointCommand | TrbType::ResetEndpointCommand) => {
                 self.publish(cx, slot, unit(command.endpoint));
@@ -340,6 +365,14 @@ impl<A: Arena> State<A> {
                 }
             }
             Some(TrbType::ResetDeviceCommand) => {
+                if success {
+                    // Every endpoint but the Default Control Endpoint is
+                    // disabled, and the device is no longer configured
+                    // (xHCI §4.6.11).
+                    let until = Quiescence::Completed(CommandId::new(command.number));
+                    self.release_mice(cx, slot, ALL_UNITS - SLOT_AND_EP0, until);
+                    self.forget_mice(cx, slot);
+                }
                 self.publish(cx, slot, ALL_UNITS);
                 if success {
                     self.re_seat_from_shadow(cx, slot);
@@ -437,7 +470,7 @@ impl<A: Arena> State<A> {
 
 /// The completion `completion` with its command pointer translated to `at`,
 /// the guest's address of the command, for the guest to see.
-fn translated(completion: CommandCompletionEventTrb, at: Iova) -> Fate {
+pub(super) fn translated(completion: CommandCompletionEventTrb, at: Iova) -> Fate {
     match Ptr16::new(at) {
         Some(pointer) => Fate::Forward(completion.with_command_trb_pointer(pointer).into_trb()),
         None => Fate::Hide,
@@ -456,6 +489,8 @@ struct Parts<'a, A: Arena> {
     virt: &'a Virtual,
     /// The controller's geometry.
     geometry: &'a Geometry,
+    /// The mice.
+    mice: &'a Mice<A::Memory>,
 }
 
 /// How the guest command `command`, the layer's command number `number`, is
@@ -474,6 +509,7 @@ fn copy<A: Arena, G: DmaSpace>(
         endpoint: 0,
         units: 0,
         dequeue: None,
+        stream: 0,
         number,
     };
     match kind {
@@ -508,6 +544,7 @@ fn copy<A: Arena, G: DmaSpace>(
             let set = SetTrDequeuePointerCommandTrb::from_trb(command);
             (guest.slot, guest.endpoint) = (set.slot_id(), set.endpoint_id().get());
             guest.dequeue = Some((set.new_tr_dequeue_pointer(), set.dequeue_cycle_state()));
+            guest.stream = set.stream_id();
         }
         Some(TrbType::DisableSlotCommand) => {
             guest.slot = DisableSlotCommandTrb::from_trb(command).slot_id();
@@ -520,7 +557,37 @@ fn copy<A: Arena, G: DmaSpace>(
         }
         _ => {}
     }
-    Some(Placement::Command(command, Tag::Guest(guest)))
+    let endpoint_command = matches!(
+        kind,
+        Some(
+            TrbType::StopEndpointCommand
+                | TrbType::ResetEndpointCommand
+                | TrbType::SetTrDequeuePointerCommand
+        )
+    );
+    let slot_command = matches!(
+        kind,
+        Some(
+            TrbType::ConfigureEndpointCommand
+                | TrbType::DisableSlotCommand
+                | TrbType::ResetDeviceCommand
+                | TrbType::EvaluateContextCommand
+        )
+    );
+    // A command for an endpoint the layer is taking over waits until the
+    // takeover is over; one for an endpoint it emulates, the layer answers.
+    let claim = if endpoint_command {
+        parts.mice.claim(guest.slot, guest.endpoint)
+    } else if slot_command && parts.mice.busy(guest.slot) {
+        Claim::Wait
+    } else {
+        Claim::Guest
+    };
+    Some(match claim {
+        Claim::Guest => Placement::Command(command, Tag::Guest(guest)),
+        Claim::Wait => Placement::Hold,
+        Claim::Answer => Placement::Placeholder(Tag::Guest(guest)),
+    })
 }
 
 impl<A: Arena> Parts<'_, A> {

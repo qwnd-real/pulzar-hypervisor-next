@@ -422,6 +422,21 @@ impl<M: RingMemory, T> CommandRing<M, T> {
         self.queued.push_back((command, tag))
     }
 
+    /// The tags of the commands the controller has not completed, then of the
+    /// layer's own queued, oldest first.
+    pub fn pending(&self) -> impl Iterator<Item = &T> {
+        let placed = self
+            .places()
+            .filter_map(|index| match &self.entries[index] {
+                Entry::Free => None,
+                Entry::Guest { tag, .. }
+                | Entry::Placeholder { tag, .. }
+                | Entry::Hidden { tag }
+                | Entry::Void { tag } => Some(tag),
+            });
+        placed.chain(self.queued.iter().map(|(_, tag)| tag))
+    }
+
     /// Stops the controller's ring by aborting the command it executes, for
     /// the layer's own reasons: a command of its own that does not complete.
     ///

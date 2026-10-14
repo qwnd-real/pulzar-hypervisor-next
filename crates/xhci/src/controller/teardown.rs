@@ -12,7 +12,9 @@ use crate::{arena::Quiescence, backend::Arena, device::Slot};
 impl<A: Arena> State<A> {
     /// Retires every run of the layer's memory the shadow holds, to be
     /// handed out again once `until` has happened, and forgets the shadow.
-    pub(super) fn tear_down(&mut self, until: Quiescence) {
+    pub(super) fn tear_down<G>(&mut self, cx: &Cx<'_, G>, until: Quiescence) {
+        self.tear_down_mice(cx, until);
+        self.made.clear();
         if let Some(commands) = self.commands.take() {
             self.arena.retire(commands.ring.into_memory(), until);
         }
@@ -35,7 +37,8 @@ impl<A: Arena> State<A> {
     /// everything comes back as the guest programs the controller again
     /// (xHCI §4.2, §5.4.1).
     pub(super) fn reset<G>(&mut self, cx: &Cx<'_, G>) {
-        self.tear_down(Quiescence::Reset);
+        self.tear_down(cx, Quiescence::Reset);
+
         self.reset_interrupters();
         cx.shared.held.clear();
         self.virt = Virtual::default();

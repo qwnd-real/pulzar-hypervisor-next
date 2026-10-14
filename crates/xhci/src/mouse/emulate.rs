@@ -170,6 +170,22 @@ impl Emulated {
         self.stash.is_some() || !self.forwarded.is_empty()
     }
 
+    /// Whether the device is to be polled for the endpoint: it runs, and no
+    /// error the device answered waits for a TD, which the device would only
+    /// answer again.
+    #[must_use]
+    pub const fn wants_device(&self) -> bool {
+        matches!(self.virt, Virtual::Running) && self.pending.is_none()
+    }
+
+    /// Whether the guest has a whole TD queued at the endpoint's dequeue
+    /// pointer.
+    pub fn has_td(&self, guest: &impl DmaSpace) -> bool {
+        let mut cursor = self.cursor;
+        cursor.peek(guest).is_ok()
+            && Td::read(guest, cursor).is_ok_and(|td| td.is_some_and(|td| td.length() > 0))
+    }
+
     /// How many more reports that are no mouse's it takes.
     #[must_use]
     pub fn room(&self) -> usize {

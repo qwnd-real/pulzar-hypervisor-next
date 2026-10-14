@@ -19,6 +19,7 @@ use crate::{
         CompletionCode, DataStageTrb, Doorbell, EndpointId, EventDataTrb, NormalTrb, Ptr16,
         SetupStageTrb, TrDequeuePointer, TransferEventTrb, Trb, TrbType, TrbView,
     },
+    mmio::Commit,
     ring::{Cursor, Expect, Expected, RingError, RingMemory},
 };
 
@@ -307,17 +308,23 @@ fn push_buffer(
 impl<A: Arena> State<A> {
     /// The guest rings doorbell `slot` with `doorbell`: before the controller
     /// sees it, the observer reads what the guest handed over on the Default
-    /// Control Endpoint.
+    /// Control Endpoint; a mouse's endpoint the layer takes over is the
+    /// layer's to serve. Returns whether the doorbell reaches the controller.
     pub(super) fn ring_endpoint<G: DmaSpace>(
         &mut self,
         cx: &Cx<'_, G>,
         slot: u8,
         doorbell: Doorbell,
-    ) {
-        if doorbell.db_target() != 1 {
-            return;
+    ) -> Commit {
+        match doorbell.db_target() {
+            1 => {
+                self.observe(cx, slot, None);
+                Commit::Hardware
+            }
+            target => self
+                .mouse_doorbell(cx, slot, target)
+                .unwrap_or(Commit::Hardware),
         }
-        self.observe(cx, slot, None);
     }
 
     /// Reads slot `slot`'s Default Control Endpoint up to `until`, giving the
@@ -362,11 +369,13 @@ impl<A: Arena> State<A> {
         let Some(completed) = record.ep0.event(event) else {
             return;
         };
-        if let Some(length) = completed.read(cx.guest, data) {
-            record
-                .device
-                .observe(completed.setup, &data[..length], scratch);
-        }
+        let Some(length) = completed.read(cx.guest, data) else {
+            return;
+        };
+        let seen = record
+            .device
+            .observe(completed.setup, &data[..length], scratch);
+        self.seen(cx, slot, seen);
     }
 
     /// Seats slot `slot`'s observer at `at`, with Consumer Cycle State `dcs`,

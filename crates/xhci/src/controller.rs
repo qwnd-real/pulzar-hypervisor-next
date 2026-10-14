@@ -21,6 +21,7 @@ mod commands;
 mod contexts;
 pub(crate) mod control;
 pub(crate) mod events;
+mod mice;
 mod teardown;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -29,7 +30,11 @@ use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use spin::Once;
 use usb::hid::ReportDescriptor;
 
-use self::{commands::CommandShadow, events::Interrupter};
+use self::{
+    commands::CommandShadow,
+    events::{Interrupter, MADE},
+    mice::{Herd, Mice},
+};
 use crate::{
     DmaSpace,
     backend::{Arena, Registers},
@@ -37,9 +42,12 @@ use crate::{
     device::{MouseCandidate, Slot},
     hc::Geometry,
     interrupt::{Arrival, Candidate, Held, Message, MsixTable, Routes},
-    layout::{Config, Doorbell, InterrupterTarget, UsbCommand, UsbStatusClear, UsbStatusImage},
+    layout::{
+        Config, Doorbell, InterrupterTarget, Trb, UsbCommand, UsbStatusClear, UsbStatusImage,
+    },
     lock::{Handoff, IrqLock},
     mmio::{Commit, Pair, Register, Width, low, part},
+    mouse::registry::Registry,
     tick::{Duties, Outcome, Standing},
 };
 
@@ -168,6 +176,8 @@ pub(crate) struct Shared {
     /// When the layer next looks whether a mask holding a message back is
     /// lifted.
     held_check: AtomicU64,
+    /// The registry the controller's mice are kept in, once there is one.
+    herd: Once<Herd>,
 }
 
 /// The routes a controller's messages are entered in, and the number it is
@@ -197,6 +207,7 @@ impl Shared {
             held: Held::default(),
             routes: Once::new(),
             held_check: AtomicU64::new(0),
+            herd: Once::new(),
         }
     }
 
@@ -385,6 +396,11 @@ pub(crate) struct State<A: Arena> {
     pub(crate) data: Box<[u8]>,
     /// Commands placed, by number, for the memory their completion frees.
     pub(crate) next_command: u64,
+    /// The mice whose endpoints the layer takes over.
+    pub(crate) mice: Box<Mice<A::Memory>>,
+    /// Events the layer made, by interrupter, that wait for room in the
+    /// guest's rings.
+    pub(crate) made: heapless::Vec<(u16, Trb), MADE>,
 }
 
 /// Bytes of the data of a control transfer the layer reads at most.
@@ -437,6 +453,8 @@ impl<A: Arena> State<A> {
             scratch: Box::new(ReportDescriptor::new()),
             data: alloc::vec![0; CONTROL_DATA].into_boxed_slice(),
             next_command: 0,
+            mice: Box::new(Mice::new()),
+            made: heapless::Vec::new(),
         }
     }
 
@@ -518,8 +536,7 @@ impl<A: Arena> State<A> {
                 }
             }
             Register::Doorbell(slot) => {
-                self.ring_endpoint(cx, slot, Doorbell::from_bits(low(value)));
-                Commit::Hardware
+                self.ring_endpoint(cx, slot, Doorbell::from_bits(low(value)))
             }
             Register::UsbCommand | Register::Forwarded => Commit::Hardware,
         }
@@ -582,6 +599,7 @@ impl<A: Arena> State<A> {
         }
         cx.hc.set_usbcmd(written);
         self.set_phase(cx, Phase::Running);
+        self.mice.look();
         // Commands the guest queued before it started the controller wait for
         // its doorbell, as the controller's own would.
         Commit::Done
@@ -620,6 +638,10 @@ impl<A: Arena> State<A> {
         if duties.contains(Duties::SWEEP) {
             self.pump_all(cx);
         }
+        if duties.contains(Duties::EMIT) {
+            self.serve_mice(cx);
+        }
+        self.look_for_mice(cx);
         if !duties.contains(Duties::TIMERS) {
             return;
         }
@@ -664,7 +686,7 @@ impl<A: Arena> State<A> {
                 .chain(self.deferred_deadline())
                 .chain(held)
                 .min(),
-            emit: None,
+            emit: self.mice_moment(shared.herd.get()),
         }
     }
 
@@ -936,6 +958,15 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
                 .and_then(|(message, masked)| (!masked).then_some(message));
             binding.routes.program(binding.controller, index, message);
         }
+    }
+
+    /// Keeps the controller's mice in `registry`, as controller `controller`:
+    /// from now on the layer takes the endpoints of mice over.
+    pub fn bind_mice(&self, registry: Arc<Registry>, controller: u16) {
+        self.shared.herd.call_once(|| Herd {
+            registry,
+            controller,
+        });
     }
 
     /// This controller as an interrupt that arrived asks about it, its events

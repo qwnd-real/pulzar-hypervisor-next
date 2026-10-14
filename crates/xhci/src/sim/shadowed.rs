@@ -46,6 +46,7 @@ use crate::{
         StructuralParameters3, UsbCommand, UsbStatus, UsbStatusClear,
     },
     mmio::{Commit, join, low},
+    mouse::registry::Registry,
     ring::RingMemory,
     takeover::take_over,
     tick::Duties,
@@ -539,6 +540,9 @@ pub(crate) struct Shadowed {
     /// The scheduler that keeps the layer's time, if it is not an ideal
     /// clock.
     scheduled: Option<Scheduled>,
+    /// The registry the layer keeps the controller's mice in, if it takes
+    /// them over.
+    mice: Option<Arc<Registry>>,
 }
 
 /// Where the guest's allocations begin, as a [`Bare`](super::driver::Bare)
@@ -587,7 +591,22 @@ impl Shadowed {
             routes: None,
             suppressed: Cell::new(0),
             scheduled: None,
+            mice: None,
         }
+    }
+
+    /// The same, the layer taking the endpoints of mice over.
+    pub(crate) fn with_mice(config: &SimConfig) -> Self {
+        let mut host = Self::new(config);
+        let registry = Arc::new(Registry::new());
+        host.layer.bind_mice(Arc::clone(&registry), 0);
+        host.mice = Some(registry);
+        host
+    }
+
+    /// The registry of the mice the layer took over, if it takes them over.
+    pub(crate) fn mice(&self) -> Option<&Arc<Registry>> {
+        self.mice.as_ref()
     }
 
     /// The same, the controller's own interrupts classified as they arrive:

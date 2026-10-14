@@ -50,6 +50,10 @@ const TRB_BYTES: u64 = 16;
 /// Bytes of an Event Ring Segment Table entry (xHCI §6.5).
 const ENTRY_BYTES: u64 = 16;
 
+/// Events of the layer's making a controller holds at most before the
+/// guest's rings take them.
+pub(crate) const MADE: usize = 32;
+
 /// An interrupter's registers as a halted controller holds them.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Registers {
@@ -646,12 +650,14 @@ impl<A: Arena> State<A> {
         };
         let mut moved = 0;
         while moved < PUMP_BUDGET {
+            // Events the layer made go before any later one, and a stalled
+            // ring takes none.
+            if !self.flush_made(cx, slot) {
+                break;
+            }
             let Some(interrupter) = self.interrupters.get_mut(slot) else {
                 return;
             };
-            if interrupter.flags.contains(Flags::STALLED) {
-                break;
-            }
             let (Some(shadow), Some(guest)) = (&mut interrupter.shadow, &mut interrupter.guest)
             else {
                 break;
@@ -742,6 +748,7 @@ impl<A: Arena> State<A> {
             }
         }
         self.copy_deferred(cx, false);
+        self.look_for_mice(cx);
     }
 
     /// What becomes of `event`, which interrupter `slot`'s shadow ring holds.
@@ -754,14 +761,110 @@ impl<A: Arena> State<A> {
     }
 
     /// Writes `event` to interrupter `slot`'s guest ring, and lets the
-    /// interrupter see it (xHCI §4.17.5).
+    /// interrupter see it (xHCI §4.17.5): after the events the layer made for
+    /// it that wait for room.
     pub(crate) fn push_guest_event<G: DmaSpace>(
         &mut self,
         cx: &Cx<'_, G>,
         slot: usize,
         event: Trb,
     ) {
+        if self
+            .made
+            .iter()
+            .any(|(target, _)| usize::from(*target) == slot)
+        {
+            self.make_event(cx, slot, event);
+        } else {
+            self.write_guest_event(cx, slot, event);
+        }
+    }
+
+    /// Whether the layer can make `count` more events now.
+    pub(crate) fn can_make(&self, count: usize) -> bool {
+        self.made.len() + count <= MADE
+    }
+
+    /// Makes `event` for interrupter `slot`: it reaches the guest's ring
+    /// after every event made for it before, and before any the shadow ring
+    /// holds, as soon as the guest's ring has room. An interrupter the guest
+    /// gave no ring takes no event, as a controller's does not (xHCI
+    /// §4.17.4).
+    pub(crate) fn make_event<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize, event: Trb) {
+        let ringed = self
+            .interrupters
+            .get(slot)
+            .is_some_and(|interrupter| interrupter.guest.is_some());
+        let Ok(index) = u16::try_from(slot) else {
+            return;
+        };
+        if !ringed {
+            Census::count(&cx.shared.census().hidden);
+            return;
+        }
+        if self.made.push((index, event)).is_err() {
+            // Every maker asks for room first.
+            self.fail_stop(cx);
+            return;
+        }
+        self.flush_made(cx, slot);
+    }
+
+    /// Writes the events made for interrupter `slot` to its guest ring,
+    /// oldest first, for as long as it has room. Returns whether the ring
+    /// takes more: none waits, and it is not stalled.
+    fn flush_made<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) -> bool {
+        loop {
+            let Some(interrupter) = self.interrupters.get_mut(slot) else {
+                return true;
+            };
+            if interrupter.flags.contains(Flags::STALLED) {
+                return false;
+            }
+            let Some(index) = self
+                .made
+                .iter()
+                .position(|(target, _)| usize::from(*target) == slot)
+            else {
+                return true;
+            };
+
+            let Some(guest) = &mut interrupter.guest else {
+                self.made.retain(|(target, _)| usize::from(*target) != slot);
+                return true;
+            };
+            match guest.room(cx.guest) {
+                Ok(Room::Yes) => {
+                    let (_, event) = self.made.remove(index);
+                    self.write_guest_event(cx, slot, event);
+                }
+                Ok(Room::Last) => {
+                    // The guest's ring is full: the error goes in the slot
+                    // kept for it, and the event waits (Figure 4-12).
+                    let waiting = self.made[index].1;
+                    let _ = guest.push(cx.guest, waiting);
+                    interrupter.flags.insert(Flags::STALLED);
+                    interrupter.flags.insert(Flags::IPE);
+                    Census::count(&cx.shared.census().full);
+                    self.maybe_interrupt(cx, slot);
+                    return false;
+                }
+                Ok(Room::No) => {
+                    interrupter.flags.insert(Flags::STALLED);
+                    return false;
+                }
+                Err(_) => {
+                    self.fail_stop(cx);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Writes `event` to interrupter `slot`'s guest ring at once.
+    fn write_guest_event<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize, event: Trb) {
         let blocking = blocks(cx.guest, event);
+
         let Some(interrupter) = self.interrupters.get_mut(slot) else {
             return;
         };

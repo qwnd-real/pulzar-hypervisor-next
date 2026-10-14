@@ -42,6 +42,7 @@ mod image;
 mod interrupter;
 mod interrupts;
 mod map;
+mod mice;
 mod mmio;
 mod port;
 mod producer;

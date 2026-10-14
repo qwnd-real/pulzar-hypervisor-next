@@ -18,7 +18,7 @@
 use heapless::Vec;
 use thiserror::Error;
 use usb::{
-    IdleRate, Protocol,
+    DeviceEvidence, IdleRate, Protocol,
     hid::{
         Axis, Buttons, Encoded, FieldPlan, Motion, MouseState, Multiplier, SYNTHESIZED_BYTES,
         decode, encode,
@@ -221,6 +221,40 @@ impl MouseTarget {
     /// the Wheel and of AC Pan.
     pub const fn set_multipliers(&mut self, wheel: Multiplier, pan: Multiplier) {
         self.multipliers = [wheel, pan];
+    }
+
+    /// Follows what the guest set the target's interface to, as `evidence`,
+    /// what the device's control transfers showed, has it: its protocol, the
+    /// target's idle rate, and the Resolution Multipliers its feature reports
+    /// set, each 1 until the guest has seen one (HID 1.11 §7.2, HUT 1.7
+    /// §4.3.1).
+    pub fn track(&mut self, evidence: &DeviceEvidence) {
+        let interface = self.owner.interface;
+        self.set_protocol(evidence.protocol(interface).unwrap_or(Protocol::Report));
+        let report_id = self.plan().and_then(FieldPlan::report_id).unwrap_or(0);
+        self.set_idle(evidence.idle_rate(interface, report_id));
+        let multiplier = |axis| {
+            self.report
+                .as_ref()?
+                .resolutions()
+                .iter()
+                .find(|resolution| resolution.applies_to(axis))
+                .and_then(|resolution| {
+                    let feature =
+                        evidence.feature_report(interface, resolution.report_id().unwrap_or(0))?;
+                    resolution.effective(feature)
+                })
+        };
+        let wheel = multiplier(Axis::Wheel).unwrap_or(Multiplier::ONE);
+        let pan = multiplier(Axis::Pan).unwrap_or(Multiplier::ONE);
+        self.set_multipliers(wheel, pan);
+    }
+
+    /// How many more changes of buttons the target's queue takes for
+    /// certain.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        self.queue.room()
     }
 
     /// Takes `report`, one the device sent that [`Self::owns`]: what it says
