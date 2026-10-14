@@ -10,3 +10,5 @@
 
 pub mod complete;
 pub mod queue;
+pub mod registry;
+pub mod target;
