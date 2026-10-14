@@ -631,11 +631,14 @@ impl<A: Arena> State<A> {
         // Messages a mask held back are made once nothing masks the function:
         // that mask is in configuration space, where nothing tells the layer
         // when it lifts.
-        if cx.shared.held.any()
-            && cx.now >= cx.shared.held_check.load(Ordering::Acquire)
-            && cx.config.snapshot().message_open()
-        {
-            self.owed.merge(Owed::from_words(cx.shared.held.take_all()));
+        if cx.shared.held.any() && cx.now >= cx.shared.held_check.load(Ordering::Acquire) {
+            if cx.config.snapshot().message_open() {
+                self.owed.merge(Owed::from_words(cx.shared.held.take_all()));
+            } else {
+                cx.shared
+                    .held_check
+                    .store(cx.now + HELD_POLL, Ordering::Release);
+            }
         }
     }
 

@@ -130,6 +130,9 @@ fn a_message_held_by_the_function_mask_is_written_when_the_layer_next_looks() {
     assert!(messages(&mut host).is_empty());
     host.wait(5_000_000);
     assert!(messages(&mut host).is_empty());
+    // Still masked, the next look is a poll away, not already past.
+    let now = host.hc().now();
+    assert!(host.layer().next_deadline(now).is_some_and(|due| due > now));
     host.mask_function(false);
     host.wait(2_000_000);
     assert_eq!(messages(&mut host), [(0, MESSAGE.0, MESSAGE.1)]);
