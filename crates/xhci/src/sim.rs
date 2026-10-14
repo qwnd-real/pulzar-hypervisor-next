@@ -32,6 +32,7 @@ mod bench;
 mod config;
 mod context;
 mod device;
+mod devices;
 mod events;
 mod guest;
 mod hc;
