@@ -34,6 +34,7 @@ mod context;
 mod device;
 mod devices;
 mod driver;
+mod drivers;
 mod events;
 mod guest;
 mod hc;
@@ -47,6 +48,7 @@ mod reader;
 mod recorder;
 mod signal;
 mod slot;
+mod smoke;
 mod td;
 
 pub(crate) use self::{
