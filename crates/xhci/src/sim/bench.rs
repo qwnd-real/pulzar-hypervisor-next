@@ -29,8 +29,8 @@ use crate::{
     iova::TestMemory,
     layout::{
         CommandCompletionEventTrb, CompletionCode, DeviceContext, EndpointContext, EndpointType,
-        InterrupterModeration, PortStatusChangeEventTrb, PortStatusControl, SlotContext, Trb,
-        TrbType, TrbView, UsbStatus,
+        InterrupterModeration, PortStatusChangeEventTrb, PortStatusControl, SlotContext,
+        TransferEventTrb, Trb, TrbType, TrbView, UsbStatus,
     },
 };
 
@@ -71,6 +71,9 @@ pub(super) const CSS: u32 = 0x100;
 /// USBCMD's Controller Restore State bit.
 pub(super) const CRS: u32 = 0x200;
 
+/// An OUT transaction a device got: the endpoint address and the data.
+pub(super) type Sent = (u8, Vec<u8>);
+
 /// A device that counts the resets it is given.
 pub(super) struct Stub {
     /// Its speed.
@@ -103,6 +106,18 @@ pub(super) struct Probe {
     /// The answers to the next control requests; once they are spent, every
     /// request succeeds with no data.
     pub(super) script: Arc<Mutex<VecDeque<Response>>>,
+    /// The data the control requests carried to the device.
+    pub(super) control_data: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// The answers to the next IN transactions; once they are spent the device
+    /// has nothing to send and NAKs.
+    pub(super) inbound: Arc<Mutex<VecDeque<Response>>>,
+    /// The IN transactions so far.
+    pub(super) polls: Arc<AtomicUsize>,
+    /// The OUT transactions so far, as endpoint address and data.
+    pub(super) outbound: Arc<Mutex<Vec<Sent>>>,
+    /// The answers to the next OUT transactions; once they are spent every one
+    /// is acknowledged.
+    pub(super) replies: Arc<Mutex<VecDeque<Response>>>,
 }
 
 /// A device that records the control requests it gets and answers as a
@@ -123,10 +138,33 @@ impl Device for Scripted {
         self.probe.resets.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn control(&mut self, setup: SetupPacket, _data: &[u8]) -> Response {
+    fn control(&mut self, setup: SetupPacket, data: &[u8]) -> Response {
         let request = (setup.b_request, setup.w_value.get());
         self.probe.requests.lock().expect("the probe").push(request);
+        if !data.is_empty() {
+            self.probe
+                .control_data
+                .lock()
+                .expect("the probe")
+                .push(data.to_vec());
+        }
         let answer = self.probe.script.lock().expect("the probe").pop_front();
+        answer.unwrap_or(Response::Data(Vec::new()))
+    }
+
+    fn transfer_in(&mut self, _endpoint: u8, _max: usize) -> Response {
+        self.probe.polls.fetch_add(1, Ordering::SeqCst);
+        let answer = self.probe.inbound.lock().expect("the probe").pop_front();
+        answer.unwrap_or(Response::Nak)
+    }
+
+    fn transfer_out(&mut self, endpoint: u8, data: &[u8]) -> Response {
+        self.probe
+            .outbound
+            .lock()
+            .expect("the probe")
+            .push((endpoint, data.to_vec()));
+        let answer = self.probe.replies.lock().expect("the probe").pop_front();
         answer.unwrap_or(Response::Data(Vec::new()))
     }
 }
@@ -139,6 +177,24 @@ pub(super) fn scripted(speed: Speed) -> (Box<dyn Device>, Probe) {
         probe: probe.clone(),
     };
     (Box::new(device), probe)
+}
+
+/// A TRB of any layout, or a bare one.
+pub(super) trait AsTrb {
+    /// The TRB.
+    fn into_any(self) -> Trb;
+}
+
+impl<T: TrbView> AsTrb for T {
+    fn into_any(self) -> Trb {
+        self.into_trb()
+    }
+}
+
+impl AsTrb for Trb {
+    fn into_any(self) -> Trb {
+        self
+    }
 }
 
 /// A stub of `speed`, and the count of its resets.
@@ -171,6 +227,8 @@ pub(super) struct Bench {
     pub(super) rings: RefCell<BTreeMap<(u8, u8), Producer>>,
     /// Where the next Input Context goes.
     pub(super) inputs: RefCell<u64>,
+    /// Where the next data buffer goes.
+    pub(super) buffers: RefCell<u64>,
     /// How the controller lays out its contexts.
     pub(super) stride: crate::layout::ContextStride,
 }
@@ -179,6 +237,8 @@ pub(super) struct Bench {
 const DCBAA: u64 = 0x20_0000;
 /// Where the Input Contexts are, a page each.
 const INPUTS: u64 = 0x28_0000;
+/// Where the data buffers are, a page each.
+const BUFFERS: u64 = 0x80_0000;
 /// Where the Output Device Contexts are, a page each.
 const OUTPUTS: u64 = 0x40_0000;
 /// Where the Command Ring is.
@@ -200,6 +260,7 @@ impl Bench {
             commands: RefCell::new(None),
             rings: RefCell::new(BTreeMap::new()),
             inputs: RefCell::new(INPUTS),
+            buffers: RefCell::new(BUFFERS),
             stride: config.context_stride,
         };
         bench.hc.advance(config.power_on);
@@ -490,6 +551,105 @@ impl Bench {
         );
         let at = self.input(&input);
         self.command(guest::address_device(slot, at, block))
+    }
+
+    /// A started controller with a device of `speed` on root hub port `port`.
+    pub(super) fn with_device(config: &SimConfig, port: u8, speed: Speed) -> (Self, Probe) {
+        let bench = Self::new(config);
+        bench.start();
+        let (device, probe) = scripted(speed);
+        bench.hc.attach(port, device).expect("a free port");
+        assert_eq!(bench.ports_reported(), [port]);
+        (bench, probe)
+    }
+
+    /// Enables a slot and addresses it as the device on port 1 with an eight
+    /// byte control endpoint; returns the slot.
+    pub(super) fn addressed(&self) -> u8 {
+        let slot = self.enable_slot();
+        let event = self.address(slot, 1, 0, 8, false);
+        assert_eq!(
+            event.completion_code().known(),
+            Some(CompletionCode::Success)
+        );
+        slot
+    }
+
+    /// Configures slot `slot` with the endpoints `(DCI, type, packet size,
+    /// interval)`.
+    pub(super) fn configure(&self, slot: u8, endpoints: &[(u8, EndpointType, u16, u8)]) {
+        let last = endpoints
+            .iter()
+            .map(|endpoint| endpoint.0)
+            .max()
+            .unwrap_or(1);
+        let input = Input {
+            add: core::iter::once(0)
+                .chain(endpoints.iter().map(|endpoint| endpoint.0))
+                .collect(),
+            drop: Vec::new(),
+            slot: guest::slot_context(1, 0, last, 0),
+            endpoints: endpoints
+                .iter()
+                .map(|&(dci, kind, packet, interval)| {
+                    let (ring, cycle) = self.ring(slot, dci);
+                    (
+                        dci,
+                        guest::endpoint_context(kind, ring, cycle, packet, interval),
+                    )
+                })
+                .collect(),
+        };
+        let at = self.input(&input);
+        let event = self.command(guest::configure_endpoint(slot, at, false));
+        assert_eq!(
+            event.completion_code().known(),
+            Some(CompletionCode::Success)
+        );
+    }
+
+    /// Puts `trb` on the Transfer Ring of `slot`'s endpoint `index` and returns
+    /// where it went.
+    pub(super) fn push(&self, slot: u8, index: u8, trb: impl AsTrb) -> Iova {
+        self.ring(slot, index);
+        self.rings
+            .borrow_mut()
+            .get_mut(&(slot, index))
+            .expect("a ring")
+            .push(&*self.memory, trb.into_any())
+    }
+
+    /// Rings the doorbell of `slot` for endpoint `index`.
+    pub(super) fn doorbell(&self, slot: u8, index: u8) {
+        self.hc.write(
+            self.doorbells + 4 * u64::from(slot),
+            Width::Dword,
+            u64::from(index),
+        );
+    }
+
+    /// Guest memory holding `bytes`; returns where.
+    pub(super) fn buffer(&self, bytes: &[u8]) -> Iova {
+        let at = Iova::new(*self.buffers.borrow());
+        *self.buffers.borrow_mut() += 0x1000;
+        self.memory.ram(at, 0x1000);
+        self.memory.write(at, bytes).expect("test memory");
+        at
+    }
+
+    /// `length` bytes of guest memory at `at`.
+    pub(super) fn contents(&self, at: Iova, length: usize) -> Vec<u8> {
+        let mut bytes = alloc::vec![0; length];
+        self.memory.read(at, &mut bytes).expect("test memory");
+        bytes
+    }
+
+    /// The Transfer Events that arrived on the Primary Event Ring.
+    pub(super) fn transfers(&self) -> Vec<TransferEventTrb> {
+        self.drain(0)
+            .into_iter()
+            .map(|event| event.view::<TransferEventTrb>().expect("a Transfer Event"))
+            .collect()
     }
 
     /// The ports that Port Status Change Events on the Primary Event Ring

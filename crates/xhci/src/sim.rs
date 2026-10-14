@@ -44,6 +44,7 @@ mod producer;
 mod reader;
 mod signal;
 mod slot;
+mod td;
 
 pub(crate) use self::{
     config::SimConfig,

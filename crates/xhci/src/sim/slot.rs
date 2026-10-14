@@ -8,7 +8,11 @@ use alloc::vec::Vec;
 
 use zerocopy::FromZeros;
 
-use crate::layout::{EndpointContext, EndpointState, SlotState as ContextSlotState};
+use super::{
+    Nanos,
+    td::{Control, Td},
+};
+use crate::layout::{EndpointContext, EndpointState, SlotState as ContextSlotState, Trb};
 
 /// Device Slots a controller has at most, plus the unused index 0.
 pub(super) const DCIS: usize = 31;
@@ -81,7 +85,7 @@ impl EpState {
 }
 
 /// One endpoint of a slot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Endpoint {
     /// Its state.
     pub(super) state: EpState,
@@ -92,17 +96,47 @@ pub(super) struct Endpoint {
     pub(super) dequeue: u64,
     /// The Consumer Cycle State for the TRB at the Dequeue Pointer.
     pub(super) cycle: bool,
+    /// The TD in progress, if one was started.
+    pub(super) td: Option<Td>,
+    /// The control transfer in progress, between its stages.
+    pub(super) control: Control,
+    /// TRBs read ahead of the Dequeue Pointer.
+    pub(super) cache: Vec<(u64, Trb)>,
+    /// Errors left before the endpoint halts: the Error Count (xHCI §4.10.2.7).
+    pub(super) errors: u8,
+    /// When the endpoint is next given the bus, if it has work.
+    pub(super) next: Option<Nanos>,
 }
 
 impl Endpoint {
     /// An endpoint that is not enabled.
-    fn disabled() -> Self {
+    pub(super) fn disabled() -> Self {
+        Self::new(EpState::Disabled, EndpointContext::new_zeroed(), 0, false)
+    }
+
+    /// An endpoint in state `state` configured by `context`, whose ring begins
+    /// at `dequeue` with cycle state `cycle`.
+    pub(super) fn new(state: EpState, context: EndpointContext, dequeue: u64, cycle: bool) -> Self {
         Self {
-            state: EpState::Disabled,
-            context: EndpointContext::new_zeroed(),
-            dequeue: 0,
-            cycle: false,
+            state,
+            context,
+            dequeue,
+            cycle,
+            td: None,
+            control: Control::default(),
+            cache: Vec::new(),
+            errors: context.dword1.error_count(),
+            next: None,
         }
+    }
+
+    /// Forgets the transfer in progress: the TD, the control transfer and
+    /// what was read ahead (xHCI §4.6.10).
+    pub(super) fn clear_transfer(&mut self) {
+        self.td = None;
+        self.control = Control::default();
+        self.cache.clear();
+        self.errors = self.context.dword1.error_count();
     }
 }
 

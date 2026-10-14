@@ -37,6 +37,21 @@ pub(crate) trait Device: Send {
     /// request that reads or has no data.
     fn control(&mut self, setup: SetupPacket, data: &[u8]) -> Response;
 
+    /// Answers an IN transaction on endpoint `endpoint` (its USB endpoint
+    /// address, direction bit included) that asks for at most `max` bytes:
+    /// [`Response::Data`] carries what the device sends.
+    fn transfer_in(&mut self, endpoint: u8, max: usize) -> Response {
+        let _ = (endpoint, max);
+        Response::Stall
+    }
+
+    /// Answers an OUT transaction on endpoint `endpoint` that sends `data`:
+    /// [`Response::Data`] acknowledges it.
+    fn transfer_out(&mut self, endpoint: u8, data: &[u8]) -> Response {
+        let _ = (endpoint, data);
+        Response::Stall
+    }
+
     /// The device behind port `port` of a hub, numbered from 1, if this is a
     /// hub and has one there.
     fn downstream(&mut self, port: u8) -> Option<&mut dyn Device> {

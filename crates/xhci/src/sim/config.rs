@@ -14,6 +14,26 @@ pub(crate) enum PortProtocol {
     Usb3,
 }
 
+/// Which TRB a Short Packet is attributed to when the data ended exactly where
+/// a TRB of the TD ends and more TRBs follow (xHCI §4.10.1.1 leaves it open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortFill {
+    /// The TRB the data filled.
+    Filled,
+    /// The TRB after it, which got no data.
+    Following,
+}
+
+/// What a Stop Endpoint Command reports for a TD that was fetched and has
+/// moved no data (xHCI §4.6.9, Table 4-2 leave the choice open).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopStyle {
+    /// Stopped, with the TRB's whole length as the residual.
+    Residual,
+    /// Stopped - Length Invalid.
+    LengthInvalid,
+}
+
 /// A simulated controller's parameters. [`SimConfig::default`] is a small
 /// controller with 64-bit addressing and 32-byte contexts.
 #[derive(Clone, Debug)]
@@ -33,6 +53,12 @@ pub(crate) struct SimConfig {
     /// Whether the controller parses every Event Data TRB after a short packet
     /// (PAE).
     pub(crate) parse_all_event_data: bool,
+    /// Where a Short Packet that ends on a TRB boundary is attributed.
+    pub(crate) short_fill: ShortFill,
+    /// What stopping a fetched TD that moved no data reports.
+    pub(crate) stop_untouched: StopStyle,
+    /// TRBs the controller reads ahead of the one it executes.
+    pub(crate) read_ahead: u8,
     /// The log base 2 of the largest Event Ring Segment Table (ERST Max).
     pub(crate) erst_max_log2: u8,
     /// Scratchpad buffers the controller asks for.
@@ -79,6 +105,9 @@ impl Default for SimConfig {
             addressing_64: true,
             context_stride: ContextStride::Bytes32,
             parse_all_event_data: true,
+            short_fill: ShortFill::Filled,
+            stop_untouched: StopStyle::Residual,
+            read_ahead: 0,
             erst_max_log2: 7,
             scratchpad_buffers: 4,
             capability_length: 0x20,

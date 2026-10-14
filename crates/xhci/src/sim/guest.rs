@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use usb::{Direction, RequestType};
 use zerocopy::FromZeros;
 
 use crate::{
@@ -10,11 +11,12 @@ use crate::{
     iova::TestMemory,
     layout::{
         AddContextFlags, AddressDeviceCommandTrb, ConfigureEndpointCommandTrb, ContextStride,
-        DisableSlotCommandTrb, DropContextFlags, EnableSlotCommandTrb, EndpointContext, EndpointId,
-        EndpointType, EvaluateContextCommandTrb, InputContext, InputControlContext,
-        InterrupterTarget, NoOpCommandTrb, Ptr16, ResetDeviceCommandTrb, ResetEndpointCommandTrb,
-        SetTrDequeuePointerCommandTrb, SlotContext, StopEndpointCommandTrb, TrDequeuePointer, Trb,
-        TrbView,
+        DataStageTrb, DisableSlotCommandTrb, DropContextFlags, EnableSlotCommandTrb,
+        EndpointContext, EndpointId, EndpointType, EvaluateContextCommandTrb, EventDataTrb,
+        InputContext, InputControlContext, InterrupterTarget, NoOpCommandTrb, NoOpTrb, NormalTrb,
+        Ptr16, ResetDeviceCommandTrb, ResetEndpointCommandTrb, SetTrDequeuePointerCommandTrb,
+        SetupStageTrb, SlotContext, StatusStageTrb, StopEndpointCommandTrb, TrDequeuePointer,
+        TransferLength, TransferType, Trb, TrbView,
     },
     sim::context::store,
 };
@@ -191,4 +193,55 @@ impl Input {
             store(memory, context.endpoint(dci(*index)), endpoint).expect("test memory");
         }
     }
+}
+
+/// A Normal TRB for `length` bytes at `buffer`.
+pub(super) fn normal(buffer: u64, length: u32) -> NormalTrb {
+    NormalTrb::typed()
+        .with_data_buffer_pointer(buffer)
+        .with_trb_transfer_length(TransferLength::new(length).expect("a TRB length"))
+}
+
+/// A Setup Stage TRB for a request of `kind` (bmRequestType), `request`,
+/// `value`, `index` and `length`, whose Data Stage is `transfer`.
+pub(super) fn setup(
+    kind: u8,
+    request: u8,
+    value: u16,
+    index: u16,
+    length: u16,
+    transfer: TransferType,
+) -> SetupStageTrb {
+    SetupStageTrb::typed()
+        .with_bm_request_type(RequestType::from_bits(kind))
+        .with_b_request(request)
+        .with_w_value(value)
+        .with_w_index(index)
+        .with_w_length(length)
+        .with_trb_transfer_length(TransferLength::new(8).expect("eight bytes"))
+        .with_immediate_data(true)
+        .with_transfer_type(transfer)
+}
+
+/// A Data Stage TRB for `length` bytes at `buffer`.
+pub(super) fn data(buffer: u64, length: u32, direction: Direction) -> DataStageTrb {
+    DataStageTrb::typed()
+        .with_data_buffer_pointer(buffer)
+        .with_trb_transfer_length(TransferLength::new(length).expect("a TRB length"))
+        .with_direction(direction)
+}
+
+/// A Status Stage TRB.
+pub(super) fn status(direction: Direction) -> StatusStageTrb {
+    StatusStageTrb::typed().with_direction(direction)
+}
+
+/// An Event Data TRB carrying `value`.
+pub(super) fn event_data(value: u64) -> EventDataTrb {
+    EventDataTrb::typed().with_event_data(value)
+}
+
+/// A No-Op TRB for a Transfer Ring.
+pub(super) fn transfer_no_op() -> NoOpTrb {
+    NoOpTrb::typed()
 }

@@ -10,6 +10,7 @@
 //! fallen due.
 
 mod command;
+mod transfer;
 
 use alloc::{boxed::Box, vec::Vec};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -485,6 +486,7 @@ impl State {
             self.saving.map(|saving| saving.ends),
             self.ready_at,
             self.command_ring.executing.map(|executing| executing.ends),
+            self.next_service(),
         ]
         .into_iter()
         .chain(self.ports.iter().map(Port::next_deadline))
@@ -551,6 +553,7 @@ impl State {
     fn react(&mut self) {
         self.report_ports();
         self.step_commands();
+        self.step_endpoints();
         self.write_events();
         // Writing events may have halted the controller.
         self.report_ports();

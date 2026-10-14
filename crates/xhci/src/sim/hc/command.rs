@@ -161,13 +161,15 @@ impl State {
             }
             // The controller ignores a doorbell for a halted endpoint or one in
             // error (xHCI §4.8.3).
-            Some(EpState::Halted | EpState::Error | EpState::Running) => {}
+            Some(EpState::Halted | EpState::Error) => {}
+            Some(EpState::Running) => self.kick(id, dci.get()),
             // A doorbell starts a stopped endpoint (xHCI §4.8.3).
             Some(EpState::Stopped) => {
                 if let Some(endpoint) = self.slot_mut(id).and_then(|slot| slot.endpoint(dci.get()))
                 {
                     endpoint.state = EpState::Running;
                 }
+                self.kick(id, dci.get());
                 if let Err(Fault(at)) = self.write_endpoint_state(id, dci.get()) {
                     self.fail(at);
                 }
@@ -585,12 +587,12 @@ impl State {
         };
         let first = EndpointId::new(1).expect("a Device Context Index");
         store(&*self.memory, device.endpoint(first), &out_endpoint)?;
-        let entry = Endpoint {
-            state: EpState::Running,
-            context: out_endpoint,
-            dequeue: endpoint.tr_dequeue.tr_dequeue_pointer().iova().as_u64(),
-            cycle: endpoint.tr_dequeue.dequeue_cycle_state(),
-        };
+        let entry = Endpoint::new(
+            EpState::Running,
+            out_endpoint,
+            endpoint.tr_dequeue.tr_dequeue_pointer().iova().as_u64(),
+            endpoint.tr_dequeue.dequeue_cycle_state(),
+        );
         if let Some(record) = self.slot_mut(id) {
             record.state = state;
             record.output = Some(output.as_u64());
@@ -707,7 +709,7 @@ impl State {
                 .slot(id)
                 .and_then(|slot| slot.endpoints.get(usize::from(dci) - 1))
                 .filter(|endpoint| endpoint.state != EpState::Disabled)
-                .copied()
+                .cloned()
         };
         for &dci in &configuration.drops {
             if let Some(endpoint) = current(self, dci) {
@@ -758,12 +760,12 @@ impl State {
                 store(&*self.memory, output.endpoint(index), &enabled)?;
             }
             if let Some(record) = self.slot_mut(id) {
-                record.endpoints[usize::from(*dci) - 1] = Endpoint {
-                    state: EpState::Running,
-                    context: enabled,
-                    dequeue: endpoint.tr_dequeue.tr_dequeue_pointer().iova().as_u64(),
-                    cycle: endpoint.tr_dequeue.dequeue_cycle_state(),
-                };
+                record.endpoints[usize::from(*dci) - 1] = Endpoint::new(
+                    EpState::Running,
+                    enabled,
+                    endpoint.tr_dequeue.tr_dequeue_pointer().iova().as_u64(),
+                    endpoint.tr_dequeue.dequeue_cycle_state(),
+                );
             }
         }
         // The slot is Configured if any endpoint besides Endpoint 0 is
@@ -839,7 +841,7 @@ impl State {
             return Ok(());
         }
         if let Some(slot) = self.slot_mut(id) {
-            slot.endpoints[usize::from(dci) - 1].state = EpState::Disabled;
+            slot.endpoints[usize::from(dci) - 1] = Endpoint::disabled();
         }
         self.write_endpoint_state(id, dci)
     }
@@ -947,6 +949,12 @@ impl State {
         }
         if let Some(endpoint) = self.slot_mut(id).and_then(|slot| slot.endpoint(dci)) {
             endpoint.state = EpState::Stopped;
+            // The Error Count is reloaded, and with TSP clear the TRBs read
+            // ahead are forgotten (xHCI §4.6.8).
+            endpoint.errors = endpoint.context.dword1.error_count();
+            if !trb.transfer_state_preserve() {
+                endpoint.cache.clear();
+            }
         }
         self.write_endpoint_state(id, dci)?;
         done(CompletionCode::Success)
@@ -960,23 +968,16 @@ impl State {
         if let Err(code) = self.check_slot(id, SlotState::has_device) {
             return done(code);
         }
-        let Some(endpoint) = self
+        let running = self
             .slot(id)
             .and_then(|slot| slot.endpoints.get(usize::from(dci).checked_sub(1)?))
-            .copied()
-            .filter(|endpoint| endpoint.state == EpState::Running)
-        else {
+            .is_some_and(|endpoint| endpoint.state == EpState::Running);
+        if !running {
             return done(CompletionCode::ContextStateError);
-        };
-        // A ring stopped between TDs forces a Stopped Transfer Event, Stopped
-        // - Length Invalid, at the Dequeue Pointer (xHCI §4.6.9, Table 4-2).
-        let target = self.slot(id).map_or(0, |slot| slot.interrupter);
-        let event = TransferEventTrb::typed()
-            .with_trb_pointer(endpoint.dequeue)
-            .with_completion_code(CompletionCode::StoppedLengthInvalid.into())
-            .with_endpoint_id(trb.endpoint_id())
-            .with_slot_id(id);
-        self.post(target, event.into_trb(), true);
+        }
+        // The TD in progress reports where it stopped, and a ring stopped
+        // between TDs forces a Stopped event (xHCI §4.6.9, Table 4-2).
+        self.stop_transfer(id, dci);
         // The final Dequeue Pointer and the cycle state go to the Output
         // Endpoint Context before the completion event.
         if let Some(record) = self.slot_mut(id).and_then(|slot| slot.endpoint(dci)) {
@@ -993,7 +994,7 @@ impl State {
         let Some(endpoint) = self
             .slot(id)
             .and_then(|slot| slot.endpoints.get(usize::from(dci).checked_sub(1)?))
-            .copied()
+            .cloned()
         else {
             return Ok(());
         };
@@ -1021,7 +1022,7 @@ impl State {
         let Some(endpoint) = self
             .slot(id)
             .and_then(|slot| slot.endpoints.get(usize::from(dci).checked_sub(1)?))
-            .copied()
+            .cloned()
             .filter(|endpoint| matches!(endpoint.state, EpState::Stopped | EpState::Error))
         else {
             return done(CompletionCode::ContextStateError);
@@ -1035,6 +1036,7 @@ impl State {
         if let Some(record) = self.slot_mut(id).and_then(|slot| slot.endpoint(dci)) {
             record.dequeue = trb.new_tr_dequeue_pointer().iova().as_u64();
             record.cycle = trb.dequeue_cycle_state();
+            record.clear_transfer();
         }
         self.write_dequeue(id, dci)?;
         done(CompletionCode::Success)
@@ -1057,7 +1059,7 @@ impl State {
         // other field clear (xHCI §6.2.3.7).
         let kept = self
             .slot(id)
-            .map(|slot| slot.endpoints[0])
+            .map(|slot| slot.endpoints[0].clone())
             .filter(|endpoint| endpoint.state != EpState::Disabled);
         if let Some(kept) = kept {
             let reset = EndpointContext {
