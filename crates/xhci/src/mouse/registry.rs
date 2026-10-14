@@ -11,7 +11,7 @@
 //!   holds, and never comes back to one it had, nor to 0.
 //! - No place's lock is taken with another's held.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::target::{MouseTarget, TargetId};
@@ -35,6 +35,14 @@ struct Entry {
     taken: AtomicBool,
     /// What it holds.
     held: IrqLock<Held>,
+}
+
+/// The registry every controller's mice and the hypervisor's interface share:
+/// made when first asked for, which allocates.
+#[must_use]
+pub fn shared() -> &'static Arc<Registry> {
+    static SHARED: spin::Once<Arc<Registry>> = spin::Once::new();
+    SHARED.call_once(|| Arc::new(Registry::new()))
 }
 
 /// Every mouse the layer speaks for.

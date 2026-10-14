@@ -51,6 +51,9 @@ pub struct Description {
     pub protocol: Protocol,
     /// Whether an endpoint the layer emulates carries its reports.
     pub attached: bool,
+    /// Whether it has a report in the protocol the guest set, so that it
+    /// takes events.
+    pub injectable: bool,
     /// The buttons its report can say are held.
     pub buttons: Buttons,
     /// The logical extents of each axis its report has, by [`Axis::ALL`].
@@ -69,6 +72,7 @@ impl Description {
             report_id: plan.and_then(FieldPlan::report_id),
             protocol: target.protocol(),
             attached: target.attached(),
+            injectable: plan.is_some(),
             buttons: plan.map_or(Buttons::empty(), FieldPlan::buttons),
             axes: Axis::ALL.map(|axis| {
                 plan.and_then(|plan| plan.axis(axis))
@@ -245,6 +249,7 @@ mod tests {
         assert_eq!(first.owner, owner(1));
         assert_eq!(first.protocol, Protocol::Report);
         assert!(!first.attached);
+        assert!(first.injectable);
         assert_eq!(first.buttons.bits(), 0b111);
         assert!(first.axes[Axis::Wheel as usize].is_some());
         assert!(first.axes[Axis::Z as usize].is_none());
