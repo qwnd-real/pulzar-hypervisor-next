@@ -403,7 +403,9 @@ impl State {
     }
 
     /// Writes the state of slot `id`'s endpoint `dci` to the Output Endpoint
-    /// Context.
+    /// Context, with the Dequeue Pointer if the endpoint halted, which is
+    /// where the controller stores it when an endpoint enters the Halted
+    /// state (xHCI Table 6-10).
     pub(super) fn write_endpoint_state(&self, id: u8, dci: u8) -> Result<(), Fault> {
         let Some(state) = self
             .slot(id)
@@ -412,6 +414,9 @@ impl State {
         else {
             return Ok(());
         };
+        if state == EpState::Halted {
+            self.write_dequeue(id, dci)?;
+        }
         self.update_endpoint(id, dci, |mut endpoint| {
             endpoint.dword0 = endpoint.dword0.with_endpoint_state(state.context().into());
             endpoint
@@ -1037,8 +1042,12 @@ impl State {
             record.dequeue = trb.new_tr_dequeue_pointer().iova().as_u64();
             record.cycle = trb.dequeue_cycle_state();
             record.clear_transfer();
+            // An endpoint in the Error state is recovered by this command,
+            // which leaves it Stopped (xHCI §4.8.3).
+            record.state = EpState::Stopped;
         }
         self.write_dequeue(id, dci)?;
+        self.write_endpoint_state(id, dci)?;
         done(CompletionCode::Success)
     }
 

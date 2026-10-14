@@ -461,6 +461,65 @@ fn a_stall_halts_the_endpoint_until_reset_and_a_new_dequeue_pointer() {
 }
 
 #[test]
+fn a_halted_endpoint_stores_the_trb_it_halted_on_as_its_dequeue_pointer() {
+    let (bench, probe, slot) = rig(&SimConfig::default());
+    inbound(&probe, [Response::Data((1..=8).collect()), Response::Stall]);
+    let first = queue(&bench, slot, bench.buffer(&[]));
+    // The TD that stalls begins with a No-Op, so that the endpoint has moved
+    // on within it by the time it halts.
+    bench.push(slot, IN, guest::transfer_no_op().with_chain_bit(true));
+    let stalled = queue(&bench, slot, bench.buffer(&[]));
+    bench.doorbell(slot, IN);
+    assert_eq!(
+        run(&bench, 4).iter().map(summary).collect::<Vec<_>>(),
+        [
+            (first.as_u64(), 0, CompletionCode::Success),
+            (stalled.as_u64(), 8, CompletionCode::StallError)
+        ]
+    );
+    // Where the endpoint halted, as the Output Endpoint Context stores it
+    // when an endpoint enters the Halted state (xHCI Table 6-10).
+    let halted = bench.endpoint_context(slot, IN).tr_dequeue;
+    assert_eq!(halted.tr_dequeue_pointer().iova(), stalled);
+    assert!(halted.dequeue_cycle_state());
+}
+
+#[test]
+fn a_halt_past_the_wrap_of_the_ring_stores_the_cycle_state_it_halted_with() {
+    let (bench, probe, slot) = rig(&SimConfig::default());
+    let (start, _) = bench.ring(slot, IN);
+    let buffer = bench.buffer(&[]);
+    // 62 TDs, then a TD of a No-Op in the last slot before the Link TRB and a
+    // Normal TRB after it, on the next pass of the ring.
+    for round in 0..62_u8 {
+        queue(&bench, slot, buffer);
+        inbound(&probe, [Response::Data(alloc::vec![round; 8])]);
+        bench.doorbell(slot, IN);
+        assert_eq!(run(&bench, 2).len(), 1);
+    }
+    bench.push(slot, IN, guest::transfer_no_op().with_chain_bit(true));
+    let stalled = queue(&bench, slot, buffer);
+    assert_eq!(stalled, start);
+    // The Link TRB is part of the TD.
+    let link = Iova::new(start.as_u64() + 63 * 16);
+    let written = bench.memory.read_trb(link).expect("the Link TRB");
+    let chained = LinkTrb::from_trb(written).with_chain_bit(true);
+    bench
+        .memory
+        .publish_trb(link, chained.into_trb())
+        .expect("ring memory");
+    inbound(&probe, [Response::Stall]);
+    bench.doorbell(slot, IN);
+    assert_eq!(
+        run(&bench, 2).iter().map(summary).collect::<Vec<_>>(),
+        [(stalled.as_u64(), 8, CompletionCode::StallError)]
+    );
+    let halted = bench.endpoint_context(slot, IN).tr_dequeue;
+    assert_eq!(halted.tr_dequeue_pointer().iova(), stalled);
+    assert!(!halted.dequeue_cycle_state());
+}
+
+#[test]
 fn transaction_errors_are_retried_until_the_error_count_runs_out() {
     let (bench, probe, slot) = rig(&SimConfig::default());
     let buffer = bench.buffer(&[]);

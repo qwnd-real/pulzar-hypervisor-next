@@ -613,6 +613,10 @@ fn set_tr_dequeue_pointer_moves_a_stopped_or_errored_endpoint() {
     bench.hc.inject_endpoint_state(slot, 3, EpState::Error);
     let event = bench.command(guest::set_tr_dequeue_pointer(slot, 3, ring, cycle));
     assert_eq!(code(&event), CompletionCode::Success);
+    // And it is Stopped from then on (xHCI §4.8.3).
+    assert_eq!(endpoint_state(&bench, slot, 3), EndpointState::Stopped);
+    let event = bench.command(guest::set_tr_dequeue_pointer(slot, 3, to, !cycle));
+    assert_eq!(code(&event), CompletionCode::Success);
     // A halted one is not.
     bench.hc.inject_endpoint_state(slot, 3, EpState::Halted);
     let event = bench.command(guest::set_tr_dequeue_pointer(slot, 3, ring, cycle));

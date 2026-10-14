@@ -483,6 +483,10 @@ impl State {
             .and_then(|slot| slot.endpoint(who.dci))
         {
             stored.state = state;
+            // Where the endpoint stopped, which a halt stores (xHCI Table
+            // 6-10).
+            stored.dequeue = endpoint.dequeue;
+            stored.cycle = endpoint.cycle;
         }
         if let Err(Fault(at)) = self.write_endpoint_state(who.id, who.dci) {
             self.fail(at);
