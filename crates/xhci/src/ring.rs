@@ -19,7 +19,7 @@ mod cursor;
 mod event;
 mod expect;
 #[cfg(test)]
-mod model;
+pub(crate) mod model;
 mod private;
 mod walk;
 

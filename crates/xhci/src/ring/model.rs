@@ -509,7 +509,7 @@ pub(super) fn consume(
 }
 
 /// A run of test memory standing for one of the hypervisor's own.
-pub(super) struct TestRun<'m> {
+pub(crate) struct TestRun<'m> {
     /// The memory it is in.
     memory: &'m TestMemory,
     /// Its first byte.
@@ -521,7 +521,7 @@ pub(super) struct TestRun<'m> {
 impl<'m> TestRun<'m> {
     /// A zeroed run of `bytes` from `iova` in `memory`, which must not hold
     /// those pages yet.
-    pub(super) fn new(memory: &'m TestMemory, iova: Iova, bytes: u64) -> Self {
+    pub(crate) fn new(memory: &'m TestMemory, iova: Iova, bytes: u64) -> Self {
         memory.ram(iova, bytes);
         Self {
             memory,
@@ -1059,7 +1059,7 @@ impl EventConsumer {
 /// A controller running an interrupt IN endpoint's transfer ring, as xHCI
 /// §4.9.2, §4.10.1 and Table 4-2 describe it, for a device that sends what it
 /// is given.
-pub(super) struct InterruptEndpoint {
+pub(crate) struct InterruptEndpoint {
     /// The endpoint's Dequeue Pointer.
     dequeue: Iova,
     /// Its Consumer Cycle State.
@@ -1071,7 +1071,7 @@ pub(super) struct InterruptEndpoint {
 impl InterruptEndpoint {
     /// A running endpoint whose TR Dequeue Pointer is `dequeue` and DCS
     /// `ccs`.
-    pub(super) fn new(dequeue: Iova, ccs: bool) -> Self {
+    pub(crate) fn new(dequeue: Iova, ccs: bool) -> Self {
         Self {
             dequeue,
             ccs,
@@ -1082,7 +1082,7 @@ impl InterruptEndpoint {
     /// The device sends `report`: if a TD is queued, the controller puts the
     /// report in it and returns the Transfer Event the TD's IOC asks for;
     /// otherwise the device is not asked and keeps it.
-    pub(super) fn send(
+    pub(crate) fn send(
         &mut self,
         memory: &impl DmaSpace,
         report: &[u8],
@@ -1118,7 +1118,7 @@ impl InterruptEndpoint {
 
     /// The device stalls: the next TD, if one is queued, ends with a Stall
     /// Error, and the endpoint halts.
-    pub(super) fn stall(&mut self, memory: &impl DmaSpace) -> Option<TransferEventTrb> {
+    pub(crate) fn stall(&mut self, memory: &impl DmaSpace) -> Option<TransferEventTrb> {
         let (at, _) = self.next_td(memory)?;
         self.halted = true;
         Some(
@@ -1131,7 +1131,7 @@ impl InterruptEndpoint {
     /// Software stopped the endpoint between TDs: the Stopped Transfer Event
     /// of xHCI Table 4-2, pointing at the Dequeue Pointer, unless the
     /// endpoint is halted, which a Stop Endpoint Command leaves as it is.
-    pub(super) fn stop(&self) -> Option<TransferEventTrb> {
+    pub(crate) fn stop(&self) -> Option<TransferEventTrb> {
         (!self.halted).then(|| {
             TransferEventTrb::typed()
                 .with_trb_pointer(self.dequeue.as_u64())
@@ -1141,7 +1141,7 @@ impl InterruptEndpoint {
 
     /// Software reset the endpoint and set its TR Dequeue Pointer to
     /// `dequeue` with DCS `ccs`.
-    pub(super) fn reset(&mut self, dequeue: Iova, ccs: bool) {
+    pub(crate) fn reset(&mut self, dequeue: Iova, ccs: bool) {
         self.dequeue = dequeue;
         self.ccs = ccs;
         self.halted = false;
