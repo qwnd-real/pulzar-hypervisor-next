@@ -874,6 +874,32 @@ fn a_halt_reaches_the_output_context_when_the_state_write_knob_says() {
 }
 
 #[test]
+fn a_reset_that_overtakes_a_halt_not_written_yet_stores_where_the_endpoint_halted() {
+    for state_write in [StateWrite::AfterEvent, StateWrite::NextCompletion] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            state_write,
+            ..SimKnobs::default()
+        });
+        inbound(&probe, [Response::Data((1..=8).collect()), Response::Stall]);
+        queue(&bench, slot, bench.buffer(&[]));
+        let stalled = queue(&bench, slot, bench.buffer(&[]));
+        bench.doorbell(slot, IN);
+        run(&bench, 1);
+        assert_eq!(state(&bench, slot, IN), EndpointState::Running);
+        let event = bench.command(guest::reset_endpoint(slot, IN, false));
+        assert_eq!(
+            event.completion_code().known(),
+            Some(CompletionCode::Success)
+        );
+        assert_eq!(
+            (state(&bench, slot, IN), output_dequeue(&bench, slot, IN)),
+            (EndpointState::Stopped, stalled),
+            "{state_write:?}"
+        );
+    }
+}
+
+#[test]
 fn a_restart_reaches_the_output_context_before_the_endpoints_next_transfer_event() {
     for state_write in [
         StateWrite::Immediate,

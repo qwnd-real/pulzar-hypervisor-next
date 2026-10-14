@@ -426,10 +426,11 @@ impl State {
     }
 
     /// Writes the state of slot `id`'s endpoint `dci` to the Output Endpoint
-    /// Context, with the Dequeue Pointer if the endpoint halted, which is
-    /// where the controller stores it when an endpoint enters the Halted
-    /// state (xHCI Table 6-10). A change of state that waited to be written
-    /// waits no more.
+    /// Context, with the Dequeue Pointer if the endpoint is Halted or Stopped,
+    /// which is where the controller stores it when an endpoint enters either
+    /// state (xHCI Table 6-10): a Reset Endpoint Command that overtook a halt
+    /// not written yet stores it too. A change of state that waited to be
+    /// written waits no more.
     pub(super) fn write_endpoint_state(&mut self, id: u8, dci: u8) -> Result<(), Fault> {
         self.forget_lag(id, dci);
         let Some(state) = self
@@ -439,7 +440,7 @@ impl State {
         else {
             return Ok(());
         };
-        if state == EpState::Halted {
+        if matches!(state, EpState::Halted | EpState::Stopped) {
             self.write_dequeue(id, dci)?;
         }
         self.update_endpoint(id, dci, |mut endpoint| {
