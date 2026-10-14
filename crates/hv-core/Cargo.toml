@@ -85,7 +85,7 @@ vtpm = ["config/vtpm", "dep:vtpm", "exits/vtpm"]
 
 # Takes over the machine's xHCI host controllers, so that input can be injected
 # into what the guest sees of its USB devices.
-xhci = ["config/xhci"]
+xhci = ["config/xhci", "exits/xhci"]
 
 [lints]
 workspace = true
