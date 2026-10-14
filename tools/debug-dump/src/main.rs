@@ -1,6 +1,6 @@
 //! Reads what the pulzar hypervisor underneath holds for its guest's own
-//! guests, the machine's own numbers, and what its own TPM is doing, and
-//! prints all three.
+//! guests, the machine's own numbers, what its own TPM is doing, and what its
+//! layer for the USB mice has done, and prints all four.
 //!
 //! There is no driver and no privileged step: the hypervisor answers the
 //! hypercall at any privilege level and at either level of guest, so this is
@@ -23,13 +23,14 @@
 //! buffer, or answered with a dump from another version.
 
 mod vtpm;
+mod xhci;
 
 use std::process::ExitCode;
 
 use hypercall::{
     Answer, ClockSource, Dump, DumpHeader, GuestFlags, MachineDump, MachinePresent, Memory,
     Mismatch, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest, NestedPresent,
-    NestedSlot, SlotFlags, Status, TimeFlags, UNKNOWN, VtpmDump,
+    NestedSlot, SlotFlags, Status, TimeFlags, UNKNOWN, VtpmDump, XhciDump,
 };
 
 /// Asks for every dump, and prints them or says why there is none.
@@ -48,7 +49,10 @@ fn main() -> ExitCode {
     .map(|()| report_machine(&machine));
     let mut tpm = Box::new(VtpmDump::zeroed());
     let tpm = call("vtpm dump", hypercall::vtpm_dump(&mut tpm), &*tpm).map(|()| vtpm::report(&tpm));
-    match nested.and(machine).and(tpm) {
+    let mut mice = Box::new(XhciDump::zeroed());
+    let mice =
+        call("xhci dump", hypercall::xhci_dump(&mut mice), &*mice).map(|()| xhci::report(&mice));
+    match nested.and(machine).and(tpm).and(mice) {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => ExitCode::from(code),
     }
