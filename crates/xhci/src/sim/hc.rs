@@ -10,6 +10,7 @@
 //! fallen due.
 
 mod command;
+mod state;
 mod transfer;
 
 use alloc::{boxed::Box, vec::Vec};
@@ -26,7 +27,7 @@ use super::{
     mmio::{Mmio, Width},
     port::{AttachError, Port},
     signal::{Delivery, Msi, Signals},
-    slot::{EpState, Slot},
+    slot::{EpState, Lag, Slot},
 };
 use crate::{
     iova::TestMemory,
@@ -153,8 +154,8 @@ struct CommandRingRegister {
     /// Whether CRCR was written since the ring stopped, so that the ring
     /// restarts where it says (xHCI §4.6.1.1).
     dirty: bool,
-    /// Whether the command ring is running (CRR).
-    running: bool,
+    /// Whether the command ring runs.
+    run: CommandRun,
     /// A stop or abort asked for and not yet carried out.
     stop: Option<StopRequest>,
     /// The Command Ring Dequeue Pointer: the TRB being executed, or the next
@@ -166,6 +167,20 @@ struct CommandRingRegister {
     executing: Option<command::Executing>,
 }
 
+/// Whether the Command Ring runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CommandRun {
+    /// It is stopped: CRR reads 0.
+    #[default]
+    Stopped,
+    /// It runs: CRR reads 1 (xHCI Table 5-24).
+    Running,
+    /// It ran when Run/Stop was cleared, and goes on executing the commands it
+    /// has until it is empty or the controller halts (xHCI §5.4.1.1), though
+    /// CRR reads 0 (Table 5-24).
+    Draining,
+}
+
 /// A reset in progress.
 #[derive(Clone, Copy, Debug)]
 struct Resetting {
@@ -173,6 +188,16 @@ struct Resetting {
     full: bool,
     /// When it ends.
     ends: Nanos,
+}
+
+/// Run/Stop cleared, and the controller not halted yet: it completes the
+/// commands and TDs it has, then halts (xHCI §5.4.1.1).
+#[derive(Clone, Copy, Debug)]
+struct Halting {
+    /// The earliest it halts: once what is in its pipeline is done.
+    earliest: Nanos,
+    /// The latest it halts, whatever work it still has (xHCI §5.4.1).
+    latest: Nanos,
 }
 
 /// A save or a restore of the controller's state in progress.
@@ -198,8 +223,8 @@ struct State {
     command: UsbCommand,
     /// USBSTS.
     status: StatusImage,
-    /// When the controller halts, once Run/Stop is cleared.
-    halts: Option<Nanos>,
+    /// Run/Stop cleared and the controller not halted yet.
+    halting: Option<Halting>,
     /// A host controller reset in progress.
     resetting: Option<Resetting>,
     /// A save or restore in progress.
@@ -224,6 +249,10 @@ struct State {
     ports: Vec<Port>,
     /// The Device Slots, numbered from 1 as the index plus one.
     slots: Vec<Slot>,
+    /// The endpoints, as slot and Device Context Index, whose state changed
+    /// without a command and has not reached the Output Endpoint Context yet,
+    /// and when it is to (xHCI §4.8.3).
+    lags: Vec<(u8, u8, Lag)>,
     /// The doorbells rung, in order, for a test to look at.
     rung: Vec<Ring>,
     /// Rules software broke.
@@ -235,7 +264,6 @@ impl SimHc {
     /// [`SimConfig::power_on`], with nothing attached, reaching guest memory
     /// as `memory`.
     pub(crate) fn new(config: SimConfig, memory: Arc<TestMemory>) -> Self {
-        config.knobs.check();
         let config = Arc::new(config);
         let state = State::new(Arc::clone(&config), memory);
         Self {
@@ -449,7 +477,7 @@ impl State {
             status: StatusImage::new()
                 .with_halted(true)
                 .with_not_ready(ready_at.is_some()),
-            halts: None,
+            halting: None,
             resetting: None,
             saving: None,
             ready_at,
@@ -458,6 +486,7 @@ impl State {
             context_base: 0,
             command_ring: CommandRingRegister::default(),
             slots: (0..config.max_slots).map(|_| Slot::new()).collect(),
+            lags: Vec::new(),
             memory,
             interrupters,
             signals,
@@ -482,7 +511,9 @@ impl State {
     /// When the next thing the controller does is due.
     fn next_deadline(&self) -> Option<Nanos> {
         [
-            self.halts,
+            self.halting.map(|halting| halting.earliest),
+            self.halting.map(|halting| halting.latest),
+            self.next_lag(),
             self.resetting.map(|resetting| resetting.ends),
             self.saving.map(|saving| saving.ends),
             self.ready_at,
@@ -523,10 +554,6 @@ impl State {
             self.ready_at = None;
             self.status.set_not_ready(false);
         }
-        if self.halts.is_some_and(|halts| halts <= now) {
-            self.halts = None;
-            self.status.set_halted(true);
-        }
         if self
             .resetting
             .is_some_and(|resetting| resetting.ends <= now)
@@ -556,6 +583,8 @@ impl State {
         self.step_commands();
         self.step_endpoints();
         self.write_events();
+        self.write_lags();
+        self.finish_halting();
         // Writing events may have halted the controller.
         self.report_ports();
         self.interrupt();
@@ -576,7 +605,7 @@ impl State {
                     .with_port_id(number)
                     .with_completion_code(CompletionCode::Success.into());
                 if let Some(primary) = self.interrupters.first_mut() {
-                    primary.ring().post(event.into_trb(), true);
+                    primary.ring().post(event.into_trb(), true, None);
                 }
             }
         }
@@ -585,8 +614,21 @@ impl State {
     /// Posts `event` to interrupter `interrupter`'s Event Ring; `interrupts`
     /// if it is a Non-blocking Event.
     fn post(&mut self, interrupter: u16, event: Trb, interrupts: bool) {
+        self.post_explaining(interrupter, event, interrupts, None);
+    }
+
+    /// Posts `event` as [`Self::post`] does, as the event that explains the
+    /// change of state of endpoint `explains`, as slot and Device Context
+    /// Index, if one is named.
+    fn post_explaining(
+        &mut self,
+        interrupter: u16,
+        event: Trb,
+        interrupts: bool,
+        explains: Option<(u8, u8)>,
+    ) {
         if let Some(interrupter) = self.interrupters.get_mut(usize::from(interrupter)) {
-            interrupter.ring().post(event, interrupts);
+            interrupter.ring().post(event, interrupts, explains);
         }
     }
 
@@ -597,19 +639,50 @@ impl State {
             return;
         }
         let memory = Arc::clone(&self.memory);
+        let mut explained = Vec::new();
         for interrupter in &mut self.interrupters {
             if interrupter.ring_ref().queued() == 0 {
                 continue;
             }
             let (size, dequeue) = (interrupter.segments(), interrupter.dequeue_pointer());
             match interrupter.ring().run(&*memory, size, dequeue) {
-                Ok(written) => interrupter.written(written),
+                Ok(written) => {
+                    interrupter.written(&written);
+                    explained.extend(written.explained);
+                }
                 Err(Fault(at)) => {
                     self.fail(at);
                     return;
                 }
             }
         }
+        self.explained(&explained);
+    }
+
+    /// Halts the controller once Run/Stop has been clear long enough and it
+    /// has finished its work, or at the latest it may (xHCI §5.4.1.1).
+    fn finish_halting(&mut self) {
+        let Some(halting) = self.halting else {
+            return;
+        };
+        if halting.earliest <= self.now && (halting.latest <= self.now || self.drained()) {
+            self.halting = None;
+            self.command_ring.run = CommandRun::Stopped;
+            self.status.set_halted(true);
+        }
+    }
+
+    /// Whether the controller has done the work it had when Run/Stop was
+    /// cleared: no command executes or waits on the Command Ring, and every
+    /// running endpoint is idle (xHCI §5.4.1.1).
+    fn drained(&self) -> bool {
+        self.command_ring.run != CommandRun::Draining
+            && self.command_ring.executing.is_none()
+            && self
+                .slots
+                .iter()
+                .flat_map(|slot| slot.endpoints.iter())
+                .all(|endpoint| !self.busy(endpoint))
     }
 
     /// Asserts the interrupt of each interrupter that is due to, and writes the
@@ -651,8 +724,8 @@ impl State {
     /// Clears Run/Stop and halts at once: the controller itself stopped.
     fn stop_running(&mut self) {
         self.command.set_run_stop(false);
-        self.command_ring.running = false;
-        self.halts = None;
+        self.command_ring.run = CommandRun::Stopped;
+        self.halting = None;
         self.status.set_halted(true);
     }
 
@@ -679,7 +752,9 @@ impl State {
             Register::UsbStatus => self.status.into_bits(),
             Register::PageSize => 1,
             Register::DeviceNotification => self.notification,
-            Register::CommandRing(Half::Low) => u32::from(self.command_ring.running) * CRR,
+            Register::CommandRing(Half::Low) => {
+                u32::from(self.command_ring.run == CommandRun::Running) * CRR
+            }
             Register::DeviceContextBase(half) => self.half_of(self.context_base, half),
             Register::Config => self.configuration.into_bits(),
             Register::Port(port, PortRegister::Status) => usize::from(port)
@@ -857,8 +932,13 @@ impl State {
             }
         } else if !written.run_stop() && running {
             self.command.set_run_stop(false);
-            self.command_ring.running = false;
-            self.halts = Some(self.now + self.config.halt);
+            if self.command_ring.run == CommandRun::Running {
+                self.command_ring.run = CommandRun::Draining;
+            }
+            self.halting = Some(Halting {
+                earliest: self.now + self.config.halt,
+                latest: self.now + HALT_LIMIT,
+            });
         }
         self.command = written
             .with_run_stop(self.command.run_stop())
@@ -899,7 +979,7 @@ impl State {
         };
         self.command = UsbCommand::new();
         self.status = StatusImage::new().with_halted(true).with_not_ready(true);
-        self.halts = None;
+        self.halting = None;
         self.saving = None;
         self.configuration = Config::new();
         self.notification = 0;
@@ -909,6 +989,7 @@ impl State {
         self.interrupters.fill_with(Interrupter::new);
         self.signals.forget();
         self.slots.fill_with(Slot::new);
+        self.lags.clear();
         self.rung.clear();
         if full {
             self.microframe = 0;
@@ -926,7 +1007,7 @@ impl State {
     /// are ignored while the ring runs, and Command Stop and Command Abort
     /// while it does not; both together are an abort.
     fn write_command_ring(&mut self, value: u64, part: Part) {
-        let running = self.command_ring.running;
+        let running = self.command_ring.run == CommandRun::Running;
         let flags = !matches!(part, Part::Half(Half::High));
         let write = CommandRingControlWrite::from_bits(value);
         if flags && running {
@@ -1032,6 +1113,10 @@ impl State {
     }
 }
 
+/// How long after Run/Stop is cleared the controller halts at the latest,
+/// whatever work it still has (xHCI §5.4.1).
+const HALT_LIMIT: Nanos = 16_000_000;
+
 /// The values MFINDEX takes before it wraps (xHCI Table 5-36).
 const MICROFRAME_COUNT: u64 = 0x4000;
 
@@ -1050,6 +1135,7 @@ mod tests {
 
     use super::{SimHc, Violation};
     use crate::{
+        Iova,
         iova::TestMemory,
         layout::{
             CapabilityLength, CapabilityParameters1, CommandCompletionEventTrb, CommandRingControl,
@@ -1062,6 +1148,7 @@ mod tests {
                 Bench, CONFIG, CRCR, CRS, CSC, CSS, DCBAAP, HCRST, LHCRST, PED, PR, PRC, RUN,
                 USBCMD, USBSTS, stub,
             },
+            guest,
             port::AttachError,
         },
     };
@@ -1156,6 +1243,40 @@ mod tests {
         bench.run();
         assert!(!bench.status().hc_halted());
         assert!(UsbCommand::from_bits(bench.op(USBCMD)).run_stop());
+    }
+
+    #[test]
+    fn clearing_run_stop_completes_the_queued_commands_before_the_controller_halts() {
+        let bench = Bench::standard();
+        bench.start();
+        let config = bench.hc.config().clone();
+        // Ten No-Ops take longer than the controller takes to halt.
+        let commands: Vec<Iova> = (0..10).map(|_| bench.submit(guest::no_op())).collect();
+        assert!(10 * config.command > config.halt);
+        bench.set_op(USBCMD, 0);
+        // CRR reads 0 as soon as Run/Stop is cleared (xHCI Table 5-24).
+        let crcr = CommandRingControl::from_bits(u64::from(bench.op(CRCR)));
+        assert!(!crcr.command_ring_running());
+        bench.hc.advance(config.halt);
+        assert!(!bench.status().hc_halted());
+        bench.hc.advance(10 * config.command);
+        assert!(bench.status().hc_halted());
+        let completed: Vec<Iova> = bench
+            .drain(0)
+            .into_iter()
+            .map(|event| {
+                let event = event
+                    .view::<CommandCompletionEventTrb>()
+                    .expect("a completion");
+                assert_eq!(
+                    event.completion_code().known(),
+                    Some(CompletionCode::Success)
+                );
+                event.command_trb_pointer().iova()
+            })
+            .collect();
+        assert_eq!(completed, commands);
+        assert!(bench.hc.violations().is_empty());
     }
 
     #[test]

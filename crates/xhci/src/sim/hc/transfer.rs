@@ -12,18 +12,19 @@ use alloc::vec::Vec;
 
 use usb::Direction;
 
-use super::{MICROFRAME, Nanos, State};
+use super::{MICROFRAME, Nanos, State, state::Change};
 use crate::{
     DmaSpace, Iova,
     layout::{
         CompletionCode, EndpointId, EndpointType, ResidualLength, TransferEventTrb, TransferType,
         Trb, TrbView,
     },
+    ring::Cursor,
     sim::{
-        config::{ShortFill, StopStyle},
+        config::{DequeueWrite, RingFull, ShortFill, StopStyle},
         device::Response,
         events::Fault,
-        slot::{Endpoint, EpState},
+        slot::{Endpoint, EpState, Lag},
         td::{self, Buffer, Control, Entry, Flags, Kind, Td},
     },
 };
@@ -124,13 +125,74 @@ impl State {
                 .enumerate()
                 .find_map(|(index, endpoint)| {
                     let due = endpoint.state == EpState::Running
-                        && endpoint.next.is_some_and(|next| next <= self.now);
+                        && endpoint.next.is_some_and(|next| next <= self.now)
+                        && !self.transfers_blocked(endpoint);
                     due.then(|| Who {
                         id: u8::try_from(slot + 1).expect("a slot number"),
                         dci: u8::try_from(index + 1).expect("a Device Context Index"),
                     })
                 })
         })
+    }
+
+    /// Whether a full Event Ring stops `endpoint`'s Transfer Ring (xHCI
+    /// §4.9.4): a full Primary Event Ring stops them all, and a full
+    /// Secondary one all of them or only those that target it, as the
+    /// controller's knob says. A ring targets the interrupters its TD in
+    /// progress names, or else the TRB it executes next.
+    fn transfers_blocked(&self, endpoint: &Endpoint) -> bool {
+        let full = |index: u16| {
+            self.interrupters
+                .get(usize::from(index))
+                .is_some_and(|interrupter| interrupter.ring_ref().waiting_for_room())
+        };
+        if full(0) {
+            return true;
+        }
+        if self.config.knobs.ring_full == RingFull::All {
+            return self
+                .interrupters
+                .iter()
+                .any(|interrupter| interrupter.ring_ref().waiting_for_room());
+        }
+        match endpoint.td.as_ref().filter(|td| !td.entries.is_empty()) {
+            Some(td) => td
+                .entries
+                .iter()
+                .any(|entry| full(Flags::of(entry.trb).target)),
+            None => self
+                .next_trb(endpoint.dequeue, endpoint.cycle)
+                .is_some_and(|trb| full(Flags::of(trb).target)),
+        }
+    }
+
+    /// The TRB a consumer at `at` with Consumer Cycle State `cycle` executes
+    /// next, past any Link TRB, if software has handed it over.
+    fn next_trb(&self, at: u64, cycle: bool) -> Option<Trb> {
+        let at = crate::layout::Ptr16::new(Iova::new(at))?;
+        Cursor::new(at, cycle).peek(&*self.memory).ok().flatten()
+    }
+
+    /// Whether `endpoint` has work it is to finish before the controller
+    /// halts: it runs, and has a TD in progress or one handed over (xHCI
+    /// §5.4.1.1).
+    pub(super) fn busy(&self, endpoint: &Endpoint) -> bool {
+        if endpoint.state != EpState::Running {
+            return false;
+        }
+        let entries = endpoint.td.as_ref().map_or(&[][..], |td| &td.entries[..]);
+        if entries
+            .iter()
+            .any(|entry| Kind::of(entry.trb) != Kind::Link)
+        {
+            return true;
+        }
+        let (at, cycle) = entries
+            .last()
+            .map_or((endpoint.dequeue, endpoint.cycle), |last| {
+                (last.next, last.cycle)
+            });
+        self.next_trb(at, cycle).is_some()
     }
 
     /// When the first endpoint to be given the bus is.
@@ -181,7 +243,14 @@ impl State {
         } else if !finished && !td.entries.is_empty() {
             endpoint.td = Some(td);
         }
+        let running = endpoint.state == EpState::Running;
         self.slots[slot].endpoints[index] = endpoint;
+        // A controller may keep the Output Endpoint Context's TR Dequeue
+        // Pointer current while the endpoint runs, though it is defined only
+        // once the endpoint halts or stops (xHCI Table 6-10).
+        if finished && running && self.config.knobs.dequeue_write == DequeueWrite::EveryTd {
+            self.write_dequeue(who.id, who.dci)?;
+        }
         Ok(())
     }
 
@@ -414,6 +483,25 @@ impl State {
     /// Posts the Transfer Event `report` to interrupter `target`, a
     /// non-blocking event if `interrupts`.
     fn post_transfer(&mut self, who: Who, target: u16, interrupts: bool, report: Report) {
+        self.post_transfer_explaining(who, target, interrupts, report, false);
+    }
+
+    /// Posts the Transfer Event `report` as [`Self::post_transfer`] does, as
+    /// the event that explains the endpoint's change of state if `explains`.
+    /// An endpoint a doorbell restarted shows Running before it posts any
+    /// Transfer Event (xHCI §4.8.3).
+    fn post_transfer_explaining(
+        &mut self,
+        who: Who,
+        target: u16,
+        interrupts: bool,
+        report: Report,
+        explains: bool,
+    ) {
+        if let Err(Fault(at)) = self.before_transfer(who.id, who.dci) {
+            self.fail(at);
+            return;
+        }
         let length = ResidualLength::new(report.length.min(ResidualLength::MAX.get()))
             .expect("a length of 24 bits");
         let event = TransferEventTrb::typed()
@@ -423,7 +511,8 @@ impl State {
             .with_event_data(report.data)
             .with_endpoint_id(EndpointId::new(who.dci).expect("a Device Context Index"))
             .with_slot_id(who.id);
-        self.post(target, event.into_trb(), interrupts);
+        let explains = explains.then_some((who.id, who.dci));
+        self.post_explaining(target, event.into_trb(), interrupts, explains);
     }
 
     /// Halts the endpoint on the error `code` of the TRB `entry`, reporting
@@ -452,8 +541,9 @@ impl State {
         )
     }
 
-    /// Reports an error, which is never a blocked event (xHCI §4.17.5), and
-    /// moves the endpoint to `state`.
+    /// Moves the endpoint to `state` and reports the error, which is never a
+    /// blocked event (xHCI §4.17.5). The state reaches the Output Endpoint
+    /// Context when the controller's knob says.
     fn stop_on_error(
         &mut self,
         who: Who,
@@ -463,20 +553,6 @@ impl State {
         residual: u32,
         state: EpState,
     ) -> Step {
-        let flags = Flags {
-            bei: false,
-            ..Flags::of(entry.trb)
-        };
-        self.report(
-            who,
-            flags,
-            Report {
-                pointer: entry.at,
-                length: residual,
-                code,
-                data: false,
-            },
-        );
         endpoint.state = state;
         if let Some(stored) = self
             .slot_mut(who.id)
@@ -488,9 +564,19 @@ impl State {
             stored.dequeue = endpoint.dequeue;
             stored.cycle = endpoint.cycle;
         }
-        if let Err(Fault(at)) = self.write_endpoint_state(who.id, who.dci) {
+        let lag = self.lag_of(Change::Error);
+        if let Err(Fault(at)) = self.note_change(who.id, who.dci, lag) {
             self.fail(at);
         }
+        let flags = Flags::of(entry.trb);
+        let report = Report {
+            pointer: entry.at,
+            length: residual,
+            code,
+            data: false,
+        };
+        let explains = lag == Some(Lag::AfterEvent(None));
+        self.post_transfer_explaining(who, flags.target, true, report, explains);
         Step::Halt
     }
 

@@ -6,7 +6,7 @@
 //! Count, and reads ERSTSZ and ERDP as software last wrote them each time it
 //! has an event to write. An event it may not write yet waits in a queue.
 
-use alloc::collections::VecDeque;
+use alloc::{collections::VecDeque, vec::Vec};
 
 use crate::{
     DmaError, DmaSpace, Iova,
@@ -43,6 +43,9 @@ struct Posted {
     /// Whether it is a Non-blocking Event: one that may raise an interrupt
     /// (xHCI §4.17.5).
     interrupts: bool,
+    /// The endpoint, as slot and Device Context Index, whose change of state
+    /// the event explains and is written after it.
+    explains: Option<(u8, u8)>,
 }
 
 /// Where the controller is in the ring it fills.
@@ -73,12 +76,14 @@ pub(super) struct EventRing {
 }
 
 /// What writing events did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Written {
     /// Events written.
     pub(super) events: usize,
     /// Whether one of them was a Non-blocking Event.
     pub(super) interrupts: bool,
+    /// The endpoints whose change of state an event written explains.
+    pub(super) explained: Vec<(u8, u8)>,
 }
 
 impl EventRing {
@@ -96,9 +101,14 @@ impl EventRing {
         self.table != 0
     }
 
-    /// Queues an event to write; `interrupts` if it is a Non-blocking Event.
-    pub(super) fn post(&mut self, trb: Trb, interrupts: bool) {
-        self.queue.push_back(Posted { trb, interrupts });
+    /// Queues an event to write; `interrupts` if it is a Non-blocking Event,
+    /// and `explains` the endpoint whose change of state it explains.
+    pub(super) fn post(&mut self, trb: Trb, interrupts: bool, explains: Option<(u8, u8)>) {
+        self.queue.push_back(Posted {
+            trb,
+            interrupts,
+            explains,
+        });
     }
 
     /// Events posted and not written yet.
@@ -159,6 +169,7 @@ impl EventRing {
             self.queue.pop_front();
             written.events += 1;
             written.interrupts |= event.interrupts;
+            written.explained.extend(event.explains);
         }
         Ok(written)
     }

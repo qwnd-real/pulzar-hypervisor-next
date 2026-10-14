@@ -84,6 +84,23 @@ impl EpState {
     }
 }
 
+/// When a change of an endpoint's state that no command made reaches its
+/// Output Endpoint Context, as the knob that lets it lag says (xHCI §4.8.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lag {
+    /// A microframe after the Transfer Event reporting the error is written:
+    /// when that is, once it is.
+    AfterEvent(Option<Nanos>),
+    /// With the next Command Completion Event.
+    NextCompletion,
+    /// A doorbell's restart: before the endpoint's next Transfer Event, and
+    /// with the next Command Completion Event if `completion`.
+    Restart {
+        /// Whether the next Command Completion Event writes it too.
+        completion: bool,
+    },
+}
+
 /// One endpoint of a slot.
 #[derive(Clone, Debug)]
 pub(super) struct Endpoint {

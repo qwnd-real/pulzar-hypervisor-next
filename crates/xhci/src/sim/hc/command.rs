@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use usb::SetupPacket;
 use zerocopy::FromZeros;
 
-use super::{MICROFRAME, Nanos, State, StopRequest, Violation};
+use super::{CommandRun, MICROFRAME, Nanos, State, StopRequest, Violation, state::Change};
 use crate::{
     DmaSpace, Iova,
     layout::{
@@ -23,6 +23,7 @@ use crate::{
         TransferEventTrb, Trb, TrbType, TrbView,
     },
     sim::{
+        config::RingFull,
         context::{load, output_context, store},
         device::Response,
         events::Fault,
@@ -120,7 +121,7 @@ impl State {
         if self.command_ring.stop.is_some() {
             self.violate(Violation::DoorbellBeforeStopped);
         }
-        if self.command_ring.running {
+        if self.command_ring.run == CommandRun::Running {
             return;
         }
         // A pointer written while the ring was stopped is where it restarts,
@@ -132,7 +133,7 @@ impl State {
             self.command_ring.cycle = written.ring_cycle_state();
             self.command_ring.dirty = false;
         }
-        self.command_ring.running = true;
+        self.command_ring.run = CommandRun::Running;
     }
 
     /// A write to the doorbell of slot `id` with DB Target `target` (xHCI
@@ -170,7 +171,8 @@ impl State {
                     endpoint.state = EpState::Running;
                 }
                 self.kick(id, dci.get());
-                if let Err(Fault(at)) = self.write_endpoint_state(id, dci.get()) {
+                let lag = self.lag_of(Change::Restart);
+                if let Err(Fault(at)) = self.note_change(id, dci.get(), lag) {
                     self.fail(at);
                 }
             }
@@ -213,10 +215,23 @@ impl State {
             self.stop_command_ring();
             return Ok(Some(()));
         }
-        if !self.command_ring.running || self.interrupters[0].ring_ref().waiting_for_room() {
+        if self.command_ring.run == CommandRun::Stopped || self.commands_blocked() {
             return Ok(None);
         }
         self.fetch_command().map(|started| started.then_some(()))
+    }
+
+    /// Whether a full Event Ring stops the Command Ring (xHCI §4.9.4): a full
+    /// Primary Event Ring does, and a full Secondary one unless the
+    /// controller stops only the Transfer Rings that target it.
+    fn commands_blocked(&self) -> bool {
+        self.interrupters
+            .iter()
+            .enumerate()
+            .any(|(index, interrupter)| {
+                interrupter.ring_ref().waiting_for_room()
+                    && (index == 0 || self.config.knobs.ring_full == RingFull::All)
+            })
     }
 
     /// Takes the next Command TRB off the ring and starts it, following Link
@@ -226,8 +241,12 @@ impl State {
             let at = self.command_ring.dequeue;
             let trb = self.memory.read_trb(Iova::new(at)).map_err(Fault::from)?;
             // A TRB the consumer does not own yet: the ring is empty, and
-            // stays running (xHCI §4.9.2, §5.4.5 CRR).
+            // stays running (xHCI §4.9.2, §5.4.5 CRR); a ring the controller
+            // drains before it halts is done.
             if trb.cycle_bit() != self.command_ring.cycle {
+                if self.command_ring.run == CommandRun::Draining {
+                    self.command_ring.run = CommandRun::Stopped;
+                }
                 return Ok(false);
             }
             if let Some(link) = trb.view::<LinkTrb>() {
@@ -281,14 +300,18 @@ impl State {
     /// Stops the ring, with the event that says so, whose Command TRB Pointer
     /// is the Dequeue Pointer (xHCI §4.6.1.1).
     fn stop_command_ring(&mut self) {
-        self.command_ring.running = false;
+        self.command_ring.run = CommandRun::Stopped;
         let at = self.command_ring.dequeue;
         self.complete(at, CompletionCode::CommandRingStopped, 0, 0);
     }
 
     /// Posts a Command Completion Event on the Primary Event Ring (xHCI
-    /// §4.6.1.1).
+    /// §4.6.1.1), after the endpoint states that wait for it.
     fn complete(&mut self, at: u64, code: CompletionCode, slot: u8, parameter: u32) {
+        if let Err(Fault(fault)) = self.before_completion() {
+            self.fail(fault);
+            return;
+        }
         let event = CommandCompletionEventTrb::typed()
             .with_command_trb_pointer(Ptr16::new(Iova::new(at)).expect("a TRB address"))
             .with_completion_code(code.into())
@@ -405,8 +428,10 @@ impl State {
     /// Writes the state of slot `id`'s endpoint `dci` to the Output Endpoint
     /// Context, with the Dequeue Pointer if the endpoint halted, which is
     /// where the controller stores it when an endpoint enters the Halted
-    /// state (xHCI Table 6-10).
-    pub(super) fn write_endpoint_state(&self, id: u8, dci: u8) -> Result<(), Fault> {
+    /// state (xHCI Table 6-10). A change of state that waited to be written
+    /// waits no more.
+    pub(super) fn write_endpoint_state(&mut self, id: u8, dci: u8) -> Result<(), Fault> {
+        self.forget_lag(id, dci);
         let Some(state) = self
             .slot(id)
             .and_then(|slot| slot.endpoints.get(usize::from(dci).checked_sub(1)?))
@@ -451,6 +476,7 @@ impl State {
         if let Some(slot) = self.slot_mut(id) {
             slot.clear();
         }
+        self.forget_lags(id);
         Ok(Completion::new(CompletionCode::Success, id))
     }
 
@@ -592,6 +618,7 @@ impl State {
         };
         let first = EndpointId::new(1).expect("a Device Context Index");
         store(&*self.memory, device.endpoint(first), &out_endpoint)?;
+        self.forget_lag(id, 1);
         let entry = Endpoint::new(
             EpState::Running,
             out_endpoint,
@@ -764,6 +791,7 @@ impl State {
                 let index = EndpointId::new(*dci).expect("a Device Context Index");
                 store(&*self.memory, output.endpoint(index), &enabled)?;
             }
+            self.forget_lag(id, *dci);
             if let Some(record) = self.slot_mut(id) {
                 record.endpoints[usize::from(*dci) - 1] = Endpoint::new(
                     EpState::Running,
@@ -1091,6 +1119,7 @@ impl State {
                 ..kept.context
             };
             self.update_endpoint(id, 1, |_| reset)?;
+            self.forget_lag(id, 1);
             if let Some(record) = self.slot_mut(id).and_then(|slot| slot.endpoint(1)) {
                 record.state = EpState::Running;
                 record.context = reset;

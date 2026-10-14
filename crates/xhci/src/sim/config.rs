@@ -34,13 +34,19 @@ pub(crate) enum StopStyle {
     LengthInvalid,
 }
 
-/// When an endpoint's EP State reaches its Output Endpoint Context (xHCI
-/// §4.8.3 lets the controller lag).
+/// When an endpoint's EP State reaches its Output Endpoint Context, if the
+/// change was not a command's (xHCI §4.8.3 lets the controller lag).
+///
+/// A command's change is always written before its Command Completion Event,
+/// the latest §4.8.3 allows. A doorbell's restart of a stopped endpoint lags
+/// at most until the endpoint's next Transfer Event, before which it shall be
+/// written (§4.8.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StateWrite {
     /// As the state changes.
     Immediate,
-    /// After the event that explains the change.
+    /// A microframe after the Transfer Event that explains the change is
+    /// written, so that software can see the event before the state.
     AfterEvent,
     /// With the next Command Completion Event.
     NextCompletion,
@@ -56,20 +62,19 @@ pub(crate) enum DequeueWrite {
     EveryTd,
 }
 
-/// Which rings stop when an Event Ring is full (xHCI §4.9.4, Figure 4-12).
+/// Which rings stop when a Secondary Event Ring is full (xHCI §4.9.4). A full
+/// Primary Event Ring stops every Command and Transfer Ring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RingFull {
     /// All of them.
     All,
-    /// Only the endpoints whose events target that ring.
+    /// Only the Transfer Rings whose TRBs target that ring.
     Targeting,
 }
 
 /// Every choice the specification leaves to the implementation. A test that
-/// must hold under any of them runs once for each setting.
-///
-/// Only the defaults of `state_write`, `dequeue_write` and `ring_full` are
-/// modelled so far: [`SimKnobs::check`] refuses the others.
+/// must hold under any of them runs once for each setting, which
+/// [`SimKnobs::all`] lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SimKnobs {
     /// What stopping a fetched TD that moved no data reports.
@@ -100,16 +105,40 @@ impl Default for SimKnobs {
 }
 
 impl SimKnobs {
-    /// Panics if a knob is set to a behaviour the simulator does not model
-    /// yet, so that a test never passes under a setting it did not get.
-    pub(crate) fn check(self) {
-        let modelled = Self::default();
-        assert!(
-            self.state_write == modelled.state_write
-                && self.dequeue_write == modelled.dequeue_write
-                && self.ring_full == modelled.ring_full,
-            "a knob is set to a behaviour the simulator does not model yet: {self:?}"
-        );
+    /// The TRB read-ahead depths a test runs under: none, the least, and
+    /// more than a short TD holds.
+    pub(crate) const READ_AHEAD: [u8; 3] = [0, 1, 4];
+
+    /// Every setting: the cartesian product of the choices of each knob,
+    /// with the read-ahead depths of [`Self::READ_AHEAD`].
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        let stops = [StopStyle::Residual, StopStyle::LengthInvalid];
+        let states = [
+            StateWrite::Immediate,
+            StateWrite::AfterEvent,
+            StateWrite::NextCompletion,
+        ];
+        let dequeues = [DequeueWrite::Stopped, DequeueWrite::EveryTd];
+        let short_fills = [ShortFill::Filled, ShortFill::Following];
+        let ring_fulls = [RingFull::All, RingFull::Targeting];
+        stops.into_iter().flat_map(move |stop_untouched| {
+            states.into_iter().flat_map(move |state_write| {
+                dequeues.into_iter().flat_map(move |dequeue_write| {
+                    Self::READ_AHEAD.into_iter().flat_map(move |read_ahead| {
+                        short_fills.into_iter().flat_map(move |short_fill| {
+                            ring_fulls.into_iter().map(move |ring_full| Self {
+                                stop_untouched,
+                                state_write,
+                                dequeue_write,
+                                read_ahead,
+                                short_fill,
+                                ring_full,
+                            })
+                        })
+                    })
+                })
+            })
+        })
     }
 }
 
@@ -233,35 +262,17 @@ pub(crate) const EXTENDED_BYTES: u64 = 2 * 16;
 
 #[cfg(test)]
 mod tests {
-    use super::{DequeueWrite, RingFull, SimKnobs, StateWrite};
+    use alloc::vec::Vec;
+
+    use super::SimKnobs;
 
     #[test]
-    fn the_default_knobs_are_the_ones_that_are_modelled() {
-        SimKnobs::default().check();
-    }
-
-    #[test]
-    fn a_knob_that_is_not_modelled_yet_is_refused() {
-        let others = [
-            SimKnobs {
-                state_write: StateWrite::AfterEvent,
-                ..SimKnobs::default()
-            },
-            SimKnobs {
-                state_write: StateWrite::NextCompletion,
-                ..SimKnobs::default()
-            },
-            SimKnobs {
-                dequeue_write: DequeueWrite::EveryTd,
-                ..SimKnobs::default()
-            },
-            SimKnobs {
-                ring_full: RingFull::Targeting,
-                ..SimKnobs::default()
-            },
-        ];
-        for knobs in others {
-            assert!(std::panic::catch_unwind(|| knobs.check()).is_err());
+    fn every_setting_of_every_knob_is_listed_once_and_the_default_among_them() {
+        let all: Vec<SimKnobs> = SimKnobs::all().collect();
+        assert_eq!(all.len(), 2 * 3 * 2 * 3 * 2 * 2);
+        for (index, knobs) in all.iter().enumerate() {
+            assert!(!all[..index].contains(knobs), "{knobs:?} twice");
         }
+        assert!(all.contains(&SimKnobs::default()));
     }
 }

@@ -200,7 +200,7 @@ impl Interrupter {
     }
 
     /// Notes events written: a Non-blocking Event sets IPE (xHCI §4.17.5).
-    pub(super) fn written(&mut self, written: Written) {
+    pub(super) fn written(&mut self, written: &Written) {
         self.pending_enable |= written.interrupts;
     }
 

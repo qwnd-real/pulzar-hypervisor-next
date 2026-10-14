@@ -2,19 +2,20 @@
 //! doorbell, and the Transfer Events and buffers that come back.
 
 use alloc::vec::Vec;
+use std::sync::atomic::Ordering;
 
 use usb::{Direction, Speed};
 
 use crate::{
     DmaSpace, Iova,
     layout::{
-        CompletionCode, EndpointState, EndpointType, LinkTrb, TransferEventTrb, TransferType,
-        TrbView,
+        CompletionCode, EndpointState, EndpointType, InterrupterTarget, LinkTrb, NormalTrb,
+        TransferEventTrb, TransferType, TrbView,
     },
     sim::{
         MICROFRAME, SimConfig, SimKnobs,
-        bench::{Bench, Probe},
-        config::{ShortFill, StopStyle},
+        bench::{Bench, Probe, USBCMD, port_event},
+        config::{DequeueWrite, RingFull, ShortFill, StateWrite, StopStyle},
         device::Response,
         guest,
     },
@@ -802,4 +803,418 @@ fn stopping_a_td_that_moved_nothing_is_reported_as_the_knob_says() {
             .expect("a Transfer Event");
         assert_eq!(summary(&transfer), (td.as_u64(), expected.0, expected.1));
     }
+}
+
+/// A rig whose controller has `knobs`.
+fn rig_with(knobs: SimKnobs) -> (Bench, Probe, u8) {
+    rig(&SimConfig {
+        knobs,
+        ..SimConfig::default()
+    })
+}
+
+/// The Output Endpoint Context's TR Dequeue Pointer of `slot`'s endpoint
+/// `dci`.
+fn output_dequeue(bench: &Bench, slot: u8, dci: u8) -> Iova {
+    bench
+        .endpoint_context(slot, dci)
+        .tr_dequeue
+        .tr_dequeue_pointer()
+        .iova()
+}
+
+#[test]
+fn a_halt_reaches_the_output_context_when_the_state_write_knob_says() {
+    for state_write in [
+        StateWrite::Immediate,
+        StateWrite::AfterEvent,
+        StateWrite::NextCompletion,
+    ] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            state_write,
+            ..SimKnobs::default()
+        });
+        let (start, _) = bench.ring(slot, IN);
+        inbound(&probe, [Response::Data((1..=8).collect()), Response::Stall]);
+        queue(&bench, slot, bench.buffer(&[]));
+        let stalled = queue(&bench, slot, bench.buffer(&[]));
+        bench.doorbell(slot, IN);
+        let events = run(&bench, 1);
+        assert_eq!(
+            events.last().map(summary),
+            Some((stalled.as_u64(), 8, CompletionCode::StallError)),
+            "{state_write:?}"
+        );
+        // The error event is seen before the state, unless the controller
+        // keeps its contexts current.
+        let expected = if state_write == StateWrite::Immediate {
+            (EndpointState::Halted, stalled)
+        } else {
+            (EndpointState::Running, start)
+        };
+        assert_eq!(
+            (state(&bench, slot, IN), output_dequeue(&bench, slot, IN)),
+            expected,
+            "{state_write:?}"
+        );
+        bench.hc.advance(MICROFRAME);
+        assert_eq!(
+            state(&bench, slot, IN) == EndpointState::Halted,
+            state_write != StateWrite::NextCompletion,
+            "{state_write:?}"
+        );
+        // Any command's completion brings the state up to date.
+        bench.command(guest::no_op());
+        assert_eq!(
+            (state(&bench, slot, IN), output_dequeue(&bench, slot, IN)),
+            (EndpointState::Halted, stalled),
+            "{state_write:?}"
+        );
+    }
+}
+
+#[test]
+fn a_restart_reaches_the_output_context_before_the_endpoints_next_transfer_event() {
+    for state_write in [
+        StateWrite::Immediate,
+        StateWrite::AfterEvent,
+        StateWrite::NextCompletion,
+    ] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            state_write,
+            ..SimKnobs::default()
+        });
+        bench.command_all(guest::stop_endpoint(slot, IN));
+        assert_eq!(state(&bench, slot, IN), EndpointState::Stopped);
+        // The device has no data for a while.
+        inbound(&probe, [Response::Nak, Response::Nak]);
+        let td = queue(&bench, slot, bench.buffer(&[]));
+        bench.doorbell(slot, IN);
+        assert_eq!(
+            state(&bench, slot, IN) == EndpointState::Running,
+            state_write == StateWrite::Immediate,
+            "{state_write:?}"
+        );
+        // A command's completion writes it, where the knob waits for one.
+        bench.command(guest::no_op());
+        assert_eq!(
+            state(&bench, slot, IN) == EndpointState::Running,
+            state_write != StateWrite::AfterEvent,
+            "{state_write:?}"
+        );
+        // Whatever the knob, the endpoint shows Running once its Transfer
+        // Event can be seen (xHCI §4.8.3).
+        inbound(&probe, [Response::Data((1..=8).collect())]);
+        assert_eq!(
+            run(&bench, 4).iter().map(summary).collect::<Vec<_>>(),
+            [(td.as_u64(), 0, CompletionCode::Success)]
+        );
+        assert_eq!(state(&bench, slot, IN), EndpointState::Running);
+    }
+}
+
+#[test]
+fn a_commands_change_of_state_is_written_before_its_completion_whatever_the_knob() {
+    for state_write in [
+        StateWrite::Immediate,
+        StateWrite::AfterEvent,
+        StateWrite::NextCompletion,
+    ] {
+        let (bench, _probe, slot) = rig_with(SimKnobs {
+            state_write,
+            ..SimKnobs::default()
+        });
+        let (start, _) = bench.ring(slot, IN);
+        let events = bench.command_all(guest::stop_endpoint(slot, IN));
+        assert_eq!(events.len(), 2, "a Stopped event and the completion");
+        assert_eq!(
+            (state(&bench, slot, IN), output_dequeue(&bench, slot, IN)),
+            (EndpointState::Stopped, start),
+            "{state_write:?}"
+        );
+    }
+}
+
+#[test]
+fn the_output_dequeue_pointer_follows_a_running_endpoint_only_if_the_knob_says() {
+    for dequeue_write in [DequeueWrite::Stopped, DequeueWrite::EveryTd] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            dequeue_write,
+            ..SimKnobs::default()
+        });
+        let (start, _) = bench.ring(slot, IN);
+        inbound(
+            &probe,
+            [
+                Response::Data((1..=8).collect()),
+                Response::Data((1..=8).collect()),
+            ],
+        );
+        queue(&bench, slot, bench.buffer(&[]));
+        queue(&bench, slot, bench.buffer(&[]));
+        bench.doorbell(slot, IN);
+        assert_eq!(run(&bench, 4).len(), 2);
+        let expected = match dequeue_write {
+            DequeueWrite::Stopped => start,
+            DequeueWrite::EveryTd => Iova::new(start.as_u64() + 2 * 16),
+        };
+        assert_eq!(output_dequeue(&bench, slot, IN), expected);
+        // A TD of two TRBs: the pointer does not move between them.
+        inbound(
+            &probe,
+            [
+                Response::Data((1..=8).collect()),
+                Response::Data((1..=8).collect()),
+            ],
+        );
+        let first = bench.buffer(&[]);
+        bench.push(
+            slot,
+            IN,
+            guest::normal(first.as_u64(), 8).with_chain_bit(true),
+        );
+        queue(&bench, slot, bench.buffer(&[]));
+        bench.doorbell(slot, IN);
+        assert_eq!(bench.contents(first, 8), (1..=8).collect::<Vec<u8>>());
+        assert_eq!(output_dequeue(&bench, slot, IN), expected);
+        assert_eq!(run(&bench, 2).len(), 1);
+        let expected = match dequeue_write {
+            DequeueWrite::Stopped => start,
+            DequeueWrite::EveryTd => Iova::new(start.as_u64() + 4 * 16),
+        };
+        assert_eq!(output_dequeue(&bench, slot, IN), expected);
+    }
+}
+
+/// A Normal TRB for eight bytes at `buffer` with IOC, whose event goes to
+/// interrupter `target`.
+fn targeted(buffer: Iova, target: u16) -> NormalTrb {
+    guest::normal(buffer.as_u64(), 8)
+        .with_interrupt_on_completion(true)
+        .with_interrupter_target(InterrupterTarget::new(target).expect("an interrupter"))
+}
+
+#[test]
+fn a_full_secondary_event_ring_stops_the_rings_the_knob_says() {
+    for ring_full in [RingFull::All, RingFull::Targeting] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            ring_full,
+            ..SimKnobs::default()
+        });
+        bench.ring_up(1, &[16]);
+        let buffer = bench.buffer(&[]);
+        // Twenty TDs whose events go to interrupter 1, whose ring holds 15
+        // and the Event Ring Full Error.
+        inbound(
+            &probe,
+            (0..20).map(|round| Response::Data(alloc::vec![round; 8])),
+        );
+        for _ in 0..20 {
+            bench.push(slot, IN, targeted(buffer, 1));
+        }
+        let before = probe.polls.load(Ordering::SeqCst);
+        bench.doorbell(slot, IN);
+        bench.hc.advance(40 * MICROFRAME);
+        assert!(bench.hc.event_ring_full(1), "{ring_full:?}");
+        assert_eq!(bench.read(1, usize::MAX).len(), 16);
+        // Sixteen TDs ran, the last with its event waiting; the rest wait for
+        // room.
+        let polls = probe.polls.load(Ordering::SeqCst);
+        assert_eq!(polls - before, 16, "{ring_full:?}");
+        // An OUT TD and a command, both reporting on the Primary Event Ring.
+        let data = bench.buffer(&[7; 8]);
+        let out = bench.push(
+            slot,
+            OUT,
+            guest::normal(data.as_u64(), 8).with_interrupt_on_completion(true),
+        );
+        bench.doorbell(slot, OUT);
+        let command = bench.submit(guest::no_op());
+        bench.hc.advance(5_000_000);
+        let primary = bench.drain(0);
+        assert_eq!(
+            primary.is_empty(),
+            ring_full == RingFull::All,
+            "{ring_full:?}"
+        );
+        // Either way, the IN endpoint whose TDs target the full ring waited.
+        assert_eq!(probe.polls.load(Ordering::SeqCst), polls, "{ring_full:?}");
+        // Reading the full ring lets everything go on.
+        bench.acknowledge(1);
+        bench.hc.advance(5_000_000);
+        let pointers: Vec<u64> = primary
+            .into_iter()
+            .chain(bench.drain(0))
+            .map(|event| event.parameter())
+            .collect();
+        assert_eq!(pointers.len(), 2, "{ring_full:?}");
+        assert!(pointers.contains(&out.as_u64()) && pointers.contains(&command.as_u64()));
+        // The rest of the twenty, behind the Event Ring Full Error.
+        assert_eq!(bench.read(1, usize::MAX).len(), 5, "{ring_full:?}");
+    }
+}
+
+#[test]
+fn a_full_primary_event_ring_stops_every_transfer_ring() {
+    for ring_full in [RingFull::All, RingFull::Targeting] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            ring_full,
+            ..SimKnobs::default()
+        });
+        bench.ring_up(1, &[16]);
+        // Port events fill the Primary Event Ring of 64 TRBs, which holds 63
+        // and its error.
+        let mut posted: u8 = 0;
+        while !bench.hc.event_ring_full(0) {
+            assert!(posted < 64, "{ring_full:?}");
+            bench.hc.inject_event(0, port_event(1 + posted % 4), false);
+            posted += 1;
+        }
+        inbound(&probe, [Response::Data((1..=8).collect())]);
+        let td = bench.push(slot, IN, targeted(bench.buffer(&[]), 1));
+        bench.doorbell(slot, IN);
+        // The Command Ring stops too: the command is not executed.
+        bench.submit(guest::stop_endpoint(slot, OUT));
+        bench.hc.advance(10 * MICROFRAME);
+        assert!(bench.read(1, usize::MAX).is_empty(), "{ring_full:?}");
+        assert_eq!(state(&bench, slot, OUT), EndpointState::Running);
+        bench.drain(0);
+        bench.hc.advance(10 * MICROFRAME);
+        let events = bench.read(1, usize::MAX);
+        assert_eq!(events.len(), 1, "{ring_full:?}");
+        assert_eq!(events[0].parameter(), td.as_u64());
+        assert_eq!(state(&bench, slot, OUT), EndpointState::Stopped);
+    }
+}
+
+#[test]
+fn a_controller_told_to_halt_finishes_its_tds_first_but_waits_at_most_16_ms() {
+    let (bench, probe, slot) = rig(&SimConfig::default());
+    let halt = bench.hc.config().halt;
+    // The device has the data after three polls, later than the controller
+    // would halt if it had nothing to do.
+    inbound(
+        &probe,
+        [
+            Response::Nak,
+            Response::Nak,
+            Response::Nak,
+            Response::Data((1..=8).collect()),
+        ],
+    );
+    let td = queue(&bench, slot, bench.buffer(&[]));
+    bench.doorbell(slot, IN);
+    bench.set_op(USBCMD, 0);
+    bench.hc.advance(halt);
+    assert!(!bench.status().hc_halted());
+    bench.hc.advance(4 * MICROFRAME);
+    assert!(bench.status().hc_halted());
+    assert_eq!(
+        bench.transfers().iter().map(summary).collect::<Vec<_>>(),
+        [(td.as_u64(), 0, CompletionCode::Success)]
+    );
+    // A TD the device never answers: the controller halts 16 ms after
+    // Run/Stop was cleared (xHCI §5.4.1), and not before. The port's change
+    // bits, still set, are reported again as it runs (xHCI §4.19.2).
+    bench.run();
+    assert_eq!(bench.ports_reported(), [1]);
+    let stuck = queue(&bench, slot, bench.buffer(&[]));
+    bench.doorbell(slot, IN);
+    bench.set_op(USBCMD, 0);
+    bench.hc.advance(16_000_000 - 1);
+    assert!(!bench.status().hc_halted());
+    bench.hc.advance(1);
+    assert!(bench.status().hc_halted());
+    assert!(bench.transfers().is_empty());
+    // Running again, it goes on with the TD it had.
+    bench.run();
+    assert_eq!(bench.ports_reported(), [1]);
+    inbound(&probe, [Response::Data((1..=8).collect())]);
+    assert_eq!(
+        run(&bench, 2).iter().map(summary).collect::<Vec<_>>(),
+        [(stuck.as_u64(), 0, CompletionCode::Success)]
+    );
+    assert!(bench.hc.violations().is_empty());
+}
+
+#[test]
+fn a_td_in_progress_waits_for_room_on_the_ring_its_event_targets() {
+    for ring_full in [RingFull::All, RingFull::Targeting] {
+        let (bench, probe, slot) = rig_with(SimKnobs {
+            ring_full,
+            ..SimKnobs::default()
+        });
+        bench.ring_up(1, &[16]);
+        inbound(
+            &probe,
+            [
+                Response::Data((1..=8).collect()),
+                Response::Data((9..=16).collect()),
+            ],
+        );
+        let buffer = bench.buffer(&[]);
+        let td = bench.push(
+            slot,
+            IN,
+            guest::normal(buffer.as_u64(), 16)
+                .with_interrupt_on_completion(true)
+                .with_interrupter_target(InterrupterTarget::new(1).expect("an interrupter")),
+        );
+        let polls = probe.polls.load(Ordering::SeqCst);
+        bench.doorbell(slot, IN);
+        // The first packet moves at once; then interrupter 1's ring fills,
+        // fifteen events and the error with one more waiting.
+        assert_eq!(probe.polls.load(Ordering::SeqCst), polls + 1);
+        for _ in 0..16 {
+            bench.hc.inject_event(1, port_event(1), false);
+        }
+        assert!(bench.hc.event_ring_full(1));
+        bench.hc.advance(8 * MICROFRAME);
+        assert_eq!(
+            probe.polls.load(Ordering::SeqCst),
+            polls + 1,
+            "{ring_full:?}"
+        );
+        assert_eq!(bench.read(1, usize::MAX).len(), 16);
+        bench.acknowledge(1);
+        bench.hc.advance(2 * MICROFRAME);
+        let events = bench.read(1, usize::MAX);
+        assert_eq!(events.len(), 2, "{ring_full:?}");
+        assert_eq!(events[1].parameter(), td.as_u64());
+        assert_eq!(bench.contents(buffer, 16), (1..=16).collect::<Vec<u8>>());
+    }
+}
+
+#[test]
+fn an_endpoint_that_is_not_running_does_not_keep_the_controller_from_halting() {
+    let (bench, probe, slot) = rig(&SimConfig::default());
+    let halt = bench.hc.config().halt;
+    // A stopped endpoint with a TD handed over, and a halted one with a TD
+    // behind the one it halted on.
+    bench.command_all(guest::stop_endpoint(slot, IN));
+    queue(&bench, slot, bench.buffer(&[]));
+    probe
+        .replies
+        .lock()
+        .expect("the probe")
+        .push_back(Response::Stall);
+    for _ in 0..2 {
+        let data = bench.buffer(&[7; 8]);
+        bench.push(
+            slot,
+            OUT,
+            guest::normal(data.as_u64(), 8).with_interrupt_on_completion(true),
+        );
+    }
+    bench.doorbell(slot, OUT);
+    let events = bench.transfers();
+    assert_eq!(
+        events
+            .last()
+            .and_then(|event| event.completion_code().known()),
+        Some(CompletionCode::StallError)
+    );
+    bench.set_op(USBCMD, 0);
+    bench.hc.advance(halt);
+    assert!(bench.status().hc_halted());
 }
