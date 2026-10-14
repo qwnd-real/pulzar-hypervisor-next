@@ -55,10 +55,10 @@
 //!
 //! # Deadlines
 //!
-//! A processor has one deadline of the host's. A forced slice and a wait's
-//! quantum each put theirs on it for the slice, and put the tick back
-//! afterwards where the processor carries one, or take the deadline off where
-//! it does not.
+//! A processor has one deadline of the host's for the TPM, shared with the
+//! other users of its timer. A forced slice and a wait's quantum each put
+//! theirs on it for the slice, and put the tick back afterwards where the
+//! processor carries one, or take the deadline off where it does not.
 
 mod policy;
 
@@ -75,7 +75,7 @@ use ipi::{Ipi, Request};
 use log::{trace, warn};
 use spin::Once;
 use vcpu::Vcpu;
-use vlapic::VlapicError;
+use vlapic::{HostSource, VlapicError};
 
 use self::policy::{Kind, Pick, Signals, Standing, Tick, Times, Work};
 use crate::{Enclave, Ended, VtpmError, crb::Device};
@@ -281,7 +281,7 @@ pub fn duty() -> Result<(), VtpmError> {
     let scheduler = SCHEDULER.get().ok_or(VtpmError::NotStarted)?;
     let here = here();
     let next = processor::timestamp().saturating_add(scheduler.times.poll);
-    vlapic::set_host_deadline(Some(next)).map_err(VtpmError::Deadline)?;
+    vlapic::set_host_deadline(HostSource::Vtpm, Some(next)).map_err(VtpmError::Deadline)?;
     scheduler.tick.store(next, Ordering::Relaxed);
     scheduler.duty.store(here + 1, Ordering::Release);
     scheduler.seats[here]
@@ -481,7 +481,7 @@ impl Scheduler {
     #[cold]
     fn serve(&self, on: &Vcpu, here: usize) -> Option<bool> {
         let flags = self.seats[here].flags.fetch_and(TICKING, Ordering::AcqRel);
-        if flags & TICKING != 0 && vlapic::host_deadline_due() {
+        if flags & TICKING != 0 && vlapic::host_deadline_due(HostSource::Vtpm) {
             self.tick(on, here);
         }
         if flags & CALLED != 0 {
@@ -679,7 +679,7 @@ impl Scheduler {
     /// that fell due meanwhile is not lost by that: put back in the past, it
     /// falls due again at once.
     fn restore(&self, here: usize) {
-        let _ = vlapic::host_deadline_due();
+        let _ = vlapic::host_deadline_due(HostSource::Vtpm);
         let ticking = self.seats[here].flags.load(Ordering::Relaxed) & TICKING != 0;
         self.deadline(ticking.then(|| self.tick.load(Ordering::Relaxed)));
     }
@@ -688,7 +688,7 @@ impl Scheduler {
     /// host's, or takes the deadline off. Answers whether it could, saying
     /// once if it could not.
     fn deadline(&self, at: Option<u64>) -> bool {
-        match vlapic::set_host_deadline(at) {
+        match vlapic::set_host_deadline(HostSource::Vtpm, at) {
             Ok(()) => true,
             Err(error) => {
                 self.unbounded(error);
@@ -712,7 +712,8 @@ impl Scheduler {
     /// was last asked, forgetting that it did. Only ever asked on that
     /// processor.
     fn due(&self, here: usize) -> bool {
-        self.seats[here].flags.load(Ordering::Relaxed) & TICKING != 0 && vlapic::host_deadline_due()
+        self.seats[here].flags.load(Ordering::Relaxed) & TICKING != 0
+            && vlapic::host_deadline_due(HostSource::Vtpm)
     }
 
     /// Records where the processor at `position` stands.

@@ -119,7 +119,7 @@ pub use crate::{
         mmio::region,
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
-    hardware::timer::{adjust_deadline, host_deadline_due, set_host_deadline},
+    hardware::timer::{HostSource, adjust_deadline, host_deadline_due, set_host_deadline},
     lifecycle::{
         arrival::{arrived, suppressed},
         hold, redirect_init, running, settle,

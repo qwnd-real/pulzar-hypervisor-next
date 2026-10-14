@@ -85,6 +85,7 @@
 //! before the new offset is published, so an absolute appointment remains the
 //! same guest-visible number in the adjusted timestamp domain.
 
+mod appointments;
 mod clamp;
 mod deadline;
 mod host;
@@ -96,6 +97,7 @@ use descriptors::Vector;
 use log::{Level, log_enabled, trace, warn};
 
 pub use crate::hardware::timer::{
+    appointments::HostSource,
     deadline::adjust_deadline,
     host::{host_deadline_due, set_host_deadline},
 };

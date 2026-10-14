@@ -1831,6 +1831,7 @@ dependencies = [
  "paging",
  "probe",
  "processor",
+ "proptest",
  "snapshot",
  "spin 0.12.2",
  "svm",

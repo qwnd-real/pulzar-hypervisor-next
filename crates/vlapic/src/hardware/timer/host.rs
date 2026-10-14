@@ -34,7 +34,7 @@
 //! giving the timer back — so a reach that finds it clear may use the real
 //! timer without masking anything.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use apic::{ApicError, Divisor, LocalApic, TimerMode as HardwareMode};
 use clock::{Frequency, Kind};
@@ -48,6 +48,7 @@ use crate::{
     hardware::{
         sources::{self, Refusal},
         timer::{
+            appointments::{Appointments, HostSource},
             armed,
             clamp::Physical,
             divisor, hardware_mode, reprogram,
@@ -58,16 +59,18 @@ use crate::{
     registers::{Accepted, Vlapic, icr::Trigger, lvt::Entry},
 };
 
-/// Puts a deadline of the host's own on this processor's timer, or takes it
-/// off again.
+/// Puts a deadline of `source`'s on this processor's timer, or takes it off
+/// again.
 ///
 /// `deadline` is a moment on the physical timestamp counter. Once it has
-/// passed, [`host_deadline_due`] says so — the interrupt that marks it is the
-/// host's and reaches no guest — and the deadline is gone; another is set by
-/// calling this again. `None` takes an unexpired one off. The guest's timer is
-/// unaffected either way: while a deadline is set it is counted in software
-/// and answered from there, and it is given back to the real timer when the
-/// deadline passes or is taken off.
+/// passed, [`host_deadline_due`] says so to `source` — the interrupt that marks
+/// it is the host's and reaches no guest — and the deadline is gone; another
+/// is set by calling this again. `None` takes an unexpired one off. The
+/// deadlines of the other sources are not touched, and the timer counts
+/// towards the first of them all. The guest's timer is unaffected either way:
+/// while a deadline is set it is counted in software and answered from there,
+/// and it is given back to the real timer when the last deadline passes or is
+/// taken off.
 ///
 /// Not to be called from an interrupt handler, which may have interrupted a
 /// reach of the real timer this would take over.
@@ -79,7 +82,7 @@ use crate::{
 /// [`VlapicError::NoHostDeadline`] where the image claimed no vector for
 /// these deadlines or the rates they are counted at are not known, or
 /// [`VlapicError::Apic`] if the real timer could not be taken.
-pub fn set_host_deadline(deadline: Option<u64>) -> Result<(), VlapicError> {
+pub fn set_host_deadline(source: HostSource, deadline: Option<u64>) -> Result<(), VlapicError> {
     let vlapic = current()?;
     let local = apic::local()?;
     let host = vlapic.host_timer();
@@ -95,7 +98,7 @@ pub fn set_host_deadline(deadline: Option<u64>) -> Result<(), VlapicError> {
             (Some(_), _) => {}
         }
         if let Some(held) = kept.as_mut() {
-            held.deadline = deadline;
+            held.deadlines.set(source, deadline);
             held.waiting = false;
         }
         if deadline.is_some() {
@@ -106,11 +109,20 @@ pub fn set_host_deadline(deadline: Option<u64>) -> Result<(), VlapicError> {
     })
 }
 
-/// Whether the host's deadline on this processor has passed since this was
-/// last asked, forgetting that it has.
+/// Whether `source`'s deadline on this processor has passed since this was
+/// last asked of it, forgetting that it has.
+///
+/// The other sources' deadlines are not forgotten.
 #[must_use]
-pub fn host_deadline_due() -> bool {
-    current().is_ok_and(|vlapic| vlapic.host_timer().due.swap(false, Ordering::AcqRel))
+pub fn host_deadline_due(source: HostSource) -> bool {
+    current().is_ok_and(|vlapic| {
+        vlapic
+            .host_timer()
+            .due
+            .fetch_and(!source.bit(), Ordering::AcqRel)
+            & source.bit()
+            != 0
+    })
 }
 
 /// Claims the vector the host's deadlines arrive on.
@@ -269,8 +281,9 @@ pub(crate) struct HostTimer {
     /// Whether the real timer is the host's, which is whether `kept` holds
     /// anything; readable without the lock, for the reach that finds it clear.
     held: AtomicBool,
-    /// Whether a deadline has passed that nothing has asked about yet.
-    due: AtomicBool,
+    /// The sources whose deadline has passed and who have not asked about it
+    /// yet, a bit each.
+    due: AtomicU8,
     /// Whether one more arrival on the host's vector is the host's although
     /// the timer has been given back: it was raised before the real timer
     /// stopped.
@@ -284,7 +297,7 @@ impl HostTimer {
     pub(crate) const fn new() -> Self {
         Self {
             held: AtomicBool::new(false),
-            due: AtomicBool::new(false),
+            due: AtomicU8::new(0),
             stray: AtomicBool::new(false),
             kept: Mutex::new(None),
         }
@@ -299,8 +312,8 @@ impl HostTimer {
 /// What is kept while the real timer is the host's.
 #[derive(Debug)]
 struct Held {
-    /// The host's deadline, until it passes or is taken off.
-    deadline: Option<u64>,
+    /// The host's deadlines, each until it passes or is taken off.
+    deadlines: Appointments,
     /// The guest's timer.
     guest: Software,
     /// The rates the guest's timer is counted at, known when it was taken.
@@ -371,7 +384,7 @@ fn take(vlapic: &Vlapic, local: LocalApic, now: u64) -> Result<Held, VlapicError
         vlapic.index()
     );
     Ok(Held {
-        deadline: None,
+        deadlines: Appointments::default(),
         guest,
         rates,
         armed: None,
@@ -389,20 +402,21 @@ fn settle(vlapic: &Vlapic, local: LocalApic, kept: &mut Option<Held>, now: u64, 
         return;
     };
     let expired = take_expiry(vlapic, &held.guest, now, held.rates) || moved == Moved::Expired;
-    if held.deadline.is_some_and(|deadline| deadline <= now) {
-        held.deadline = None;
-        vlapic.host_timer().due.store(true, Ordering::Release);
+    let passed = held.deadlines.pass(now);
+    if passed != 0 {
+        vlapic.host_timer().due.fetch_or(passed, Ordering::Release);
         vlapic.diagnostics().host_passed();
     }
+    let deadline = held.deadlines.earliest();
     match plan(
-        held.deadline,
+        deadline,
         &held.guest,
         now,
         held.rates,
         held.waiting && expired,
     ) {
         Plan::Arm(at) => {
-            held.waiting = held.deadline.is_none();
+            held.waiting = deadline.is_none();
             // Once armed for a moment, the real timer is left counting towards
             // it until it runs out: re-arming for the same moment would be an
             // uncached write for nothing.
