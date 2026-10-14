@@ -8,6 +8,7 @@
 //! as the device lays out its own, complete the guest's transfers as the
 //! controller would have completed them.
 
+pub mod api;
 pub mod complete;
 pub mod emulate;
 pub mod physical;

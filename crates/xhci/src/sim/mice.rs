@@ -18,7 +18,10 @@ use super::{
 };
 use crate::{
     layout::CompletionCode,
-    mouse::target::{Injection, TargetId},
+    mouse::{
+        api::Status,
+        target::{Injection, TargetId},
+    },
 };
 
 /// The driver, on a controller behind the layer with the mouse on port 1.
@@ -139,12 +142,13 @@ fn movement_injected_reaches_the_guest_once_and_in_order() {
         press: Buttons::button(2).expect("a button"),
         ..Injection::default()
     };
-    let mut injected_into = 0;
-    registry.each(|target| {
-        target.inject(&injected).expect("room");
-        injected_into += 1;
-    });
-    assert_eq!(injected_into, 1);
+    let (description, _) = registry.describe(0).expect("the mouse");
+    assert!(description.attached);
+    let id = description.id;
+    assert_eq!(
+        registry.inject(id.index, id.generation, &injected),
+        Status::Queued
+    );
     let reports = collect(&mut linux, &mut hid, 1);
     // The device's button 1 is still held, and the injected button 2 with
     // it; the movement is reported once.

@@ -102,6 +102,13 @@ impl Registry {
         }
     }
 
+    /// The name of the target in place `index`, if one is there.
+    #[must_use]
+    pub fn named(&self, index: u16) -> Option<TargetId> {
+        let held = self.entries.get(usize::from(index))?.held.lock();
+        held.target.as_ref().map(MouseTarget::id)
+    }
+
     /// Runs `work` on the target named `id`, if a target has that name.
     pub fn with<T>(&self, id: TargetId, work: impl FnOnce(&mut MouseTarget) -> T) -> Option<T> {
         let entry = self.entries.get(usize::from(id.index))?;

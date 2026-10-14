@@ -250,6 +250,13 @@ impl MouseTarget {
         self.set_multipliers(wheel, pan);
     }
 
+    /// The Resolution Multipliers of the Wheel and of AC Pan the device's
+    /// feature reports set.
+    #[must_use]
+    pub const fn multipliers(&self) -> [Multiplier; 2] {
+        self.multipliers
+    }
+
     /// How many more changes of buttons the target's queue takes for
     /// certain.
     #[must_use]
