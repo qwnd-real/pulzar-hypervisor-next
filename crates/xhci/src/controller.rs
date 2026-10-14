@@ -576,6 +576,10 @@ impl<A: Arena> State<A> {
         }
         if !written.run_stop() && before.run_stop() && self.phase == Phase::Running {
             self.set_phase(cx, Phase::Halting);
+            // The devices of emulated endpoints are stopped before the
+            // controller is: the guest's halt finds nothing of the layer's
+            // busy.
+            self.drive_mice(cx);
         }
         if written.interrupter_enable() && !before.interrupter_enable() {
             for index in 0..self.interrupters.len() {
@@ -600,6 +604,18 @@ impl<A: Arena> State<A> {
         cx.hc.set_usbcmd(written);
         self.set_phase(cx, Phase::Running);
         self.mice.look();
+        self.drive_mice(cx);
+        // Stops of the layer's own the halt came before wait in its ring.
+        let hidden = self.commands.as_ref().is_some_and(|commands| {
+            commands
+                .ring
+                .pending()
+                .any(|tag| matches!(tag, commands::Tag::Mouse(_)))
+        });
+        if hidden {
+            self.pump_commands(cx);
+        }
+
         // Commands the guest queued before it started the controller wait for
         // its doorbell, as the controller's own would.
         Commit::Done

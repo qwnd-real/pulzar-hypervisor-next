@@ -7,14 +7,19 @@ use alloc::vec::Vec;
 use usb::hid::{Buttons, Motion};
 
 use super::{
-    SimConfig,
+    SimConfig, Width,
+    bench::{HCRST, INTE, RUN, USBCMD},
     devices::{self, Handle, ReportMouse},
     driver::DriverApi,
-    drivers::linux::{Hid, Linux},
+    drivers::linux::{Hid, INTERRUPT, Linux},
+    guest,
     recorder::Recorded,
     shadowed::Shadowed,
 };
-use crate::mouse::target::Injection;
+use crate::{
+    layout::CompletionCode,
+    mouse::target::{Injection, TargetId},
+};
 
 /// The driver, on a controller behind the layer with the mouse on port 1.
 type Host = Linux<Recorded<Shadowed>>;
@@ -86,6 +91,29 @@ fn clean(linux: &Host) {
     assert!(leaks.is_empty(), "{leaks:?}");
 }
 
+/// The names of the mice the layer speaks for.
+fn targets(linux: &Host) -> Vec<TargetId> {
+    let mut ids = Vec::new();
+    let registry = linux.api().inner().mice().expect("mice taken over");
+    registry.each(|target| ids.push(target.id()));
+    ids
+}
+
+/// Halts the controller and resets it: then the layer holds none of its
+/// memory, watches no doorbell and speaks for no mouse.
+fn released(linux: Host) {
+    let mut host = linux.shutdown().expect("a halted controller").into_inner();
+    let layout = host.layout();
+    host.write(layout.operational + USBCMD, Width::Dword, u64::from(HCRST));
+    for _ in 0..100 {
+        host.wait(100_000);
+    }
+    assert!(host.layer().arena_idle(), "memory still held");
+    assert!(host.layer().watches_no_doorbell());
+    let mut left = 0;
+    host.mice().expect("mice taken over").each(|_| left += 1);
+    assert_eq!(left, 0);
+}
 #[test]
 fn the_mouse_is_taken_over_and_its_reports_reach_the_guest_as_it_sent_them() {
     let (mut linux, handle, mut hid) = polling();
@@ -123,4 +151,106 @@ fn movement_injected_reaches_the_guest_once_and_in_order() {
     assert_eq!(reports, [ReportMouse::report(0b11, 40, -3, 0, 0)]);
     assert!(collect(&mut linux, &mut hid, 1).is_empty());
     clean(&linux);
+}
+
+/// A command that releases the mouse's endpoint.
+#[derive(Clone, Copy, Debug)]
+enum Release {
+    /// Configure Endpoint with Deconfigure.
+    Deconfigure,
+    /// Reset Device.
+    ResetDevice,
+    /// Disable Slot.
+    DisableSlot,
+}
+
+#[test]
+fn commands_that_release_the_endpoint_let_the_layer_go_of_it() {
+    for release in [
+        Release::Deconfigure,
+        Release::ResetDevice,
+        Release::DisableSlot,
+    ] {
+        let (mut linux, handle, mut hid) = polling();
+        let expected = sent(&handle, 2);
+        assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+        let command = match release {
+            Release::Deconfigure => {
+                let input = linux.api_mut().allocate(0x1000, 0x1000);
+                guest::configure_endpoint(hid.slot, input, true)
+            }
+            Release::ResetDevice => guest::reset_device(hid.slot),
+            Release::DisableSlot => guest::disable_slot(hid.slot),
+        };
+        let done = linux.command(command).expect("a completion");
+        assert_eq!(
+            done.completion_code().known(),
+            Some(CompletionCode::Success),
+            "{release:?}"
+        );
+        // The endpoint is the controller's again, or gone with the device.
+        assert_eq!(attached(&linux), 0, "{release:?}");
+        let kept = targets(&linux).len();
+        let expected = usize::from(matches!(release, Release::Deconfigure));
+        assert_eq!(kept, expected, "{release:?}");
+        // The device is not polled any more.
+        let polled = handle.observed().delivered;
+        let _ = sent(&handle, 1);
+        linux.api_mut().wait(30_000_000);
+        assert_eq!(handle.observed().delivered, polled, "{release:?}");
+        clean(&linux);
+        released(linux);
+    }
+}
+
+#[test]
+fn a_halted_controller_stops_the_device_and_a_restart_runs_it_again() {
+    let (mut linux, handle, mut hid) = polling();
+    let first = sent(&handle, 1);
+    assert_eq!(collect(&mut linux, &mut hid, 1), first);
+    let layout = linux.api().layout();
+    linux
+        .api_mut()
+        .write(layout.operational + USBCMD, Width::Dword, u64::from(INTE));
+    for _ in 0..100 {
+        if linux.status().hc_halted() {
+            break;
+        }
+        linux.api_mut().wait(100_000);
+    }
+    assert!(linux.status().hc_halted());
+    linux.api_mut().write(
+        layout.operational + USBCMD,
+        Width::Dword,
+        u64::from(RUN | INTE),
+    );
+    let more = sent(&handle, 3);
+    assert_eq!(collect(&mut linux, &mut hid, 3), more);
+    clean(&linux);
+    released(linux);
+}
+
+#[test]
+fn a_mouse_enumerated_again_after_a_reset_has_a_new_name() {
+    let (mut linux, handle, mut hid) = polling();
+    let expected = sent(&handle, 1);
+    assert_eq!(collect(&mut linux, &mut hid, 1), expected);
+    let before = targets(&linux);
+    assert_eq!(before.len(), 1);
+    let api = linux.shutdown().expect("a halted controller");
+    let mut linux = Linux::new(api).expect("a restarted driver");
+    let mut hid = linux.enumerate(1).expect("an enumerated device again");
+    for _ in 0..4 {
+        linux.submit(&mut hid);
+    }
+    let expected = sent(&handle, 2);
+    assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+    let after = targets(&linux);
+    assert_eq!(after.len(), 1);
+    assert_ne!(after, before);
+    assert_eq!(attached(&linux), 1);
+    // The interrupt endpoint is the one the driver configured.
+    assert_eq!(INTERRUPT, 3);
+    clean(&linux);
+    released(linux);
 }

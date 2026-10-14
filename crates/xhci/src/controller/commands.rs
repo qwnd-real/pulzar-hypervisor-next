@@ -30,7 +30,7 @@ use crate::{
         TrDequeuePointer, Trb, TrbType, TrbView,
     },
     mmio::{Half, low},
-    ring::{CommandRing, Completion, Cursor, Placement, StopAction, StopKind},
+    ring::{Before, CommandRing, Completion, Cursor, Placement, StopAction, StopKind},
 };
 
 /// How long a command of the layer's own may take before the layer aborts it:
@@ -242,18 +242,17 @@ impl<A: Arena> State<A> {
             return;
         };
         let mut lost = false;
-        let pumped = shadow.ring.pump(cx.guest, |_, command, _| {
+        let pumped = shadow.ring.pump(cx.guest, |_, command, before| {
             let mut parts = Parts {
                 slots: &mut slots[..],
                 arena: &mut *arena,
                 dcbaa: &*dcbaa,
                 virt: &*virt,
                 geometry: &*geometry,
-                mice: &**mice,
+                mice: &mut **mice,
             };
-            if let Some(placement) = copy(cx, &mut parts, command, *next_command) {
+            if let Some(placement) = copy(cx, &mut parts, command, before, &mut *next_command) {
                 if !matches!(placement, Placement::Hold) {
-                    *next_command += 1;
                     Census::count(&cx.shared.census().commands);
                 }
                 placement
@@ -490,18 +489,22 @@ struct Parts<'a, A: Arena> {
     /// The controller's geometry.
     geometry: &'a Geometry,
     /// The mice.
-    mice: &'a Mice<A::Memory>,
+    mice: &'a mut Mice<A::Memory>,
 }
 
-/// How the guest command `command`, the layer's command number `number`, is
-/// placed in the controller's ring; `None` if the state that needs could not
+/// How the guest command `command` is placed in the controller's ring, with
+/// the commands of the layer's own it needs before it, the layer's commands
+/// being numbered from `numbers` on; `None` if the state that needs could not
 /// be set up.
 fn copy<A: Arena, G: DmaSpace>(
     cx: &Cx<'_, G>,
     parts: &mut Parts<'_, A>,
     command: Trb,
-    number: u64,
+    before: &mut Before<'_, Tag>,
+    numbers: &mut u64,
 ) -> Option<Placement<Tag>> {
+    let number = *numbers;
+    *numbers += 1;
     let kind = command.trb_type().known();
     let mut guest = GuestCommand {
         kind,
@@ -576,13 +579,26 @@ fn copy<A: Arena, G: DmaSpace>(
     );
     // A command for an endpoint the layer is taking over waits until the
     // takeover is over; one for an endpoint it emulates, the layer answers.
+    // The endpoints a command releases are stopped first if they run: the
+    // command finds them as the guest left them.
+    let released = match kind {
+        Some(TrbType::ConfigureEndpointCommand) => guest.units - unit(0),
+        Some(TrbType::DisableSlotCommand) => ALL_UNITS,
+        Some(TrbType::ResetDeviceCommand) => ALL_UNITS - SLOT_AND_EP0,
+        _ => 0,
+    };
     let claim = if endpoint_command {
         parts.mice.claim(guest.slot, guest.endpoint)
-    } else if slot_command && parts.mice.busy(guest.slot) {
+    } else if (slot_command && parts.mice.busy(guest.slot))
+        || !parts
+            .mice
+            .stop_before(guest.slot, released, before, numbers)
+    {
         Claim::Wait
     } else {
         Claim::Guest
     };
+
     Some(match claim {
         Claim::Guest => Placement::Command(command, Tag::Guest(guest)),
         Claim::Wait => Placement::Hold,

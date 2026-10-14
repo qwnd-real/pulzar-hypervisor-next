@@ -23,7 +23,7 @@ use alloc::sync::Arc;
 
 use heapless::Vec;
 use usb::hid::{FieldPlan, MouseSpec, Movement, ReportDescriptor, SYNTHESIZED_BYTES};
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
     Cx, Nanos, Phase, State,
@@ -38,19 +38,19 @@ use crate::{
     layout::{
         CommandCompletionEventTrb, CompletionCode, Doorbell, EndpointContext, EndpointId,
         EndpointState, EndpointType, InterrupterTarget, Ptr16, ResetEndpointCommandTrb,
-        SetTrDequeuePointerCommandTrb, SlotContext, StopEndpointCommandTrb, TransferEventTrb,
-        TransferLength, Trb, TrbType, TrbView,
+        SetTrDequeuePointerCommandTrb, SlotContext, StopEndpointCommandTrb, TrDequeuePointer,
+        TransferEventTrb, TransferLength, Trb, TrbType, TrbView,
     },
     mmio::Commit,
     mouse::{
         complete::{Event, Source, Td},
         emulate::{Emulated, Report, Side, StopStyle},
-        physical::{PHYSICAL_TDS, Physical, Step, Taken},
+        physical::{PHYSICAL_TDS, Physical, Run, Step, Taken},
         registry::Registry,
         takeover::{Stopped, classify},
         target::{MouseTarget, Owner, TargetId},
     },
-    ring::{Cursor, PrivateRing, RingMemory},
+    ring::{Before, Cursor, PrivateRing, RingMemory},
 };
 
 /// Endpoints of one controller the layer takes over at most.
@@ -78,6 +78,10 @@ const INTERVAL_UNIT: u64 = 125_000;
 
 /// The largest Interval an endpoint has: 2^15 units (xHCI Table 6-12).
 const MAX_INTERVAL: u8 = 15;
+
+/// Bytes into an Endpoint Context of its TR Dequeue Pointer (xHCI Figure
+/// 6-3).
+const TR_DEQUEUE_OFFSET: u64 = 8;
 
 /// The registry a controller's mice are kept in, and the number the
 /// controller is known by there.
@@ -228,6 +232,53 @@ impl<M> Mice<M> {
         self.owned.iter().any(|owned| {
             owned.slot == slot && matches!(owned.hold, Hold::Quiescing | Hold::Rehoming)
         })
+    }
+}
+
+impl<M: RingMemory> Mice<M> {
+    /// Places a Stop Endpoint Command of the layer's own before the guest
+    /// command being copied for each endpoint of slot `slot` that `units`
+    /// names, the layer emulates and the controller runs: the guest's command
+    /// releases them, and finds them as the guest left them, not busy (xHCI
+    /// §4.6.4, §4.6.6, §4.6.11). The commands are numbered from `numbers` on.
+    /// Returns whether all of them fit; if not, the guest command is to wait.
+    pub(crate) fn stop_before(
+        &mut self,
+        slot: u8,
+        units: u32,
+        before: &mut Before<'_, Tag>,
+        numbers: &mut u64,
+    ) -> bool {
+        for owned in &mut self.owned {
+            let running = owned
+                .mouse
+                .as_ref()
+                .is_some_and(|mouse| mouse.physical.run() == Run::Running);
+            if owned.slot != slot || units & unit(owned.dci) == 0 || !running {
+                continue;
+            }
+            let (Some(endpoint), Some(mouse)) = (EndpointId::new(owned.dci), &mut owned.mouse)
+            else {
+                continue;
+            };
+            let stop = StopEndpointCommandTrb::typed()
+                .with_slot_id(slot)
+                .with_endpoint_id(endpoint)
+                .into_trb();
+            let hidden = Hidden {
+                slot,
+                dci: owned.dci,
+                purpose: Purpose::Step,
+                number: *numbers,
+            };
+            if before.push(stop, Tag::Mouse(hidden)).is_err() {
+                return false;
+            }
+            *numbers += 1;
+            // The stop just placed is the step this asks for.
+            let _ = mouse.physical.want(false);
+        }
+        true
     }
 }
 
@@ -500,6 +551,17 @@ impl<A: Arena> State<A> {
         }
     }
 
+    /// Makes the device's side of every endpoint the layer emulates follow
+    /// the guest's endpoint and the controller: the controller stopping or
+    /// starting changes whether it runs.
+    pub(super) fn drive_mice<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        for index in 0..self.mice.owned.len() {
+            if self.mice.owned[index].hold == Hold::Emulated {
+                self.drive(cx, index);
+            }
+        }
+    }
+
     /// Serves every endpoint the layer emulates: the reports there are
     /// complete the guest's TDs.
     pub(super) fn serve_mice<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
@@ -633,8 +695,11 @@ impl<A: Arena> State<A> {
             let owned = self.mice.owned.swap_remove(index);
             cx.shared.watch(slot, owned.dci, false);
             if let Some(mouse) = owned.mouse {
+                // The controller left the private ring's address in the
+                // context it disabled, which the guest's copy is to show as
+                // the guest's own ring: where the guest's endpoint was.
+                self.scrub(slot, owned.dci, mouse.emulated.cursor());
                 Self::detach(cx, &mouse);
-
                 self.retire_mouse(mouse, until);
             }
         }
@@ -1166,6 +1231,31 @@ impl<A: Arena> State<A> {
         let mut bytes = [0; 32];
         output.shadow.read(at, &mut bytes).ok()?;
         EndpointContext::read_from_bytes(&bytes).ok()
+    }
+
+    /// Writes `cursor` as the TR Dequeue Pointer of endpoint `dci` of slot
+    /// `slot` in the output context the controller writes, which it no
+    /// longer does for that endpoint: it was disabled, and is written anew
+    /// only when the endpoint is added again.
+    fn scrub(&mut self, slot: u8, dci: u8, cursor: Cursor) {
+        let stride = self.geometry.context_stride.bytes();
+        let Some(output) = self
+            .slot_mut(slot)
+            .and_then(|record| record.output.as_ref())
+        else {
+            return;
+        };
+        let Some(at) = output
+            .shadow
+            .iova()
+            .checked_add(u64::from(dci) * stride + TR_DEQUEUE_OFFSET)
+        else {
+            return;
+        };
+        let dequeue = TrDequeuePointer::new()
+            .with_tr_dequeue_pointer(Ptr16::containing(cursor.at()))
+            .with_dequeue_cycle_state(cursor.ccs());
+        let _ = output.shadow.write(at, dequeue.as_bytes());
     }
 
     /// The Slot Context of slot `slot` as the controller wrote it.
