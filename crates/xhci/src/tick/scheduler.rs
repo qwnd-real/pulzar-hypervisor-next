@@ -32,7 +32,7 @@
 //!   at least a millisecond away.
 
 use alloc::{boxed::Box, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use spin::Mutex;
 
@@ -127,8 +127,6 @@ pub struct Scheduler<H, T> {
     carrier: AtomicUsize,
     /// The moment the carrier's deadline is armed for, or [`UNARMED`].
     armed: AtomicU64,
-    /// Emulated endpoints with work in flight.
-    emulated: AtomicU32,
     /// Whether the timer's refusal to keep a deadline was said.
     said: AtomicBool,
     /// The controllers and the cadence.
@@ -147,7 +145,6 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
                 .collect(),
             carrier: AtomicUsize::new(NOBODY),
             armed: AtomicU64::new(UNARMED),
-            emulated: AtomicU32::new(0),
             said: AtomicBool::new(false),
             inner: Mutex::new(Inner {
                 controllers: Vec::new(),
@@ -162,23 +159,6 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
         self.activity();
     }
 
-    /// An emulated endpoint has work in flight: its reports are served every
-    /// millisecond until [`Self::work_ended`].
-    pub fn work_began(&self) {
-        self.emulated.fetch_add(1, Ordering::AcqRel);
-        self.activity();
-    }
-
-    /// An emulated endpoint has no work in flight any more.
-    pub fn work_ended(&self) {
-        // Saturating, so that a count never goes below the endpoints it counts.
-        let _ = self
-            .emulated
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            });
-    }
-
     /// The controllers' work was handled on the calling processor, which may
     /// have changed what they stand in need of.
     ///
@@ -190,7 +170,7 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
         let inner = self.inner.lock();
         let now = self.host.now();
         let standing = inner.standing(now);
-        let Some(at) = inner.cadence.next(now, standing, self.emulating()) else {
+        let Some(at) = inner.cadence.next(now, standing) else {
             return;
         };
         let carrier = self.carrier.load(Ordering::Acquire);
@@ -240,9 +220,8 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
             return;
         }
         let now = self.host.now();
-        let emulating = self.emulating();
         let mut standing = inner.standing(now);
-        let duties = inner.cadence.due(now, standing, emulating);
+        let duties = inner.cadence.due(now, standing);
         if !duties.is_empty() {
             let mut moved = false;
             standing = Standing::default();
@@ -253,7 +232,7 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
             }
             inner.cadence.ran(now, duties, moved);
         }
-        if let Some(at) = inner.cadence.next(now, standing, emulating) {
+        if let Some(at) = inner.cadence.next(now, standing) {
             self.arm(here, Some(if at <= now { now + RETRY } else { at }));
         } else {
             let _ =
@@ -339,11 +318,6 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
             seat.flags.fetch_and(!TICKING, Ordering::Release);
         }
         let _ = self.host.arm(None);
-    }
-
-    /// Whether any emulated endpoint has work in flight.
-    fn emulating(&self) -> bool {
-        self.emulated.load(Ordering::Acquire) != 0
     }
 }
 
@@ -524,7 +498,7 @@ mod tests {
         fake.standing.set(Standing {
             sweep: true,
             watch: true,
-            timers: None,
+            ..Standing::default()
         });
         scheduler.activity();
         scheduler.safe_point();
@@ -562,16 +536,29 @@ mod tests {
     }
 
     #[test]
-    fn work_in_flight_on_emulated_endpoints_is_served_every_millisecond() {
+    fn emulated_endpoints_with_reports_to_send_are_served_every_millisecond() {
         let (scheduler, machine, fake) = scheduler(1);
-        scheduler.work_began();
+        fake.standing.set(Standing {
+            emit: Some(0),
+            ..Standing::default()
+        });
+        scheduler.activity();
         assert_eq!(machine.armed(), [Some(0)]);
         scheduler.safe_point();
         assert_eq!(*fake.ticks.borrow(), [(0, Duties::EMIT)]);
         assert_eq!(machine.armed(), [Some(MS)]);
-        scheduler.work_ended();
-        scheduler.work_ended();
+        // A report to repeat later is armed for its moment; none at all lets
+        // the deadline lapse.
+        fake.standing.set(Standing {
+            emit: Some(7 * MS),
+            ..Standing::default()
+        });
         machine.now.set(MS);
+        scheduler.safe_point();
+        assert_eq!(fake.ticks.borrow().len(), 1);
+        assert_eq!(machine.armed(), [Some(7 * MS)]);
+        fake.standing.set(Standing::default());
+        machine.now.set(7 * MS);
         scheduler.safe_point();
         assert_eq!(fake.ticks.borrow().len(), 1);
         assert_eq!(machine.armed(), [None]);

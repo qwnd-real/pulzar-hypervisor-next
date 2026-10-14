@@ -664,6 +664,7 @@ impl<A: Arena> State<A> {
                 .chain(self.deferred_deadline())
                 .chain(held)
                 .min(),
+            emit: None,
         }
     }
 
@@ -966,7 +967,8 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
     /// When [`Self::tick`] next has something to do by itself, after `now`.
     pub fn next_deadline(&self, now: Nanos) -> Option<Nanos> {
-        self.standing(now).timers
+        let standing = self.standing(now);
+        standing.timers.into_iter().chain(standing.emit).min()
     }
 
     /// Whether every run of the layer's memory is free: once the controller

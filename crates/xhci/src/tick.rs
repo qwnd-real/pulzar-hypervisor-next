@@ -18,8 +18,9 @@
 //!   took too long.
 //! - *Watchdog* is the slow look at what nothing tells the layer of: the
 //!   function's configuration space, and a controller that halted by itself.
-//! - *Emit* serves the endpoints the layer emulates, every millisecond while
-//!   any has work.
+//! - *Emit* serves the endpoints the layer emulates: the reports they owe the
+//!   guest, at most every millisecond, from the moment a controller says one
+//!   has something to send.
 //!
 //! # Invariants
 //!
@@ -59,8 +60,8 @@ bitflags! {
         const TIMERS = 2;
         /// Look at what nothing tells the layer of.
         const WATCHDOG = 4;
-        /// Serve the endpoints the layer emulates: the controller itself has
-        /// none yet to serve.
+        /// Serve the endpoints the layer emulates: send the guest the reports
+        /// they owe it.
         const EMIT = 8;
     }
 }
@@ -76,6 +77,9 @@ pub struct Standing {
     pub watch: bool,
     /// The first moment the controller has something to do at by itself.
     pub timers: Option<Nanos>,
+    /// The first moment an endpoint the layer emulates has a report to send:
+    /// movement or a button to report, or a report to repeat.
+    pub emit: Option<Nanos>,
 }
 
 impl Standing {
@@ -86,6 +90,7 @@ impl Standing {
             sweep: self.sweep || other.sweep,
             watch: self.watch || other.watch,
             timers: self.timers.into_iter().chain(other.timers).min(),
+            emit: self.emit.into_iter().chain(other.emit).min(),
         }
     }
 }
@@ -114,10 +119,9 @@ pub struct Cadence {
 }
 
 impl Cadence {
-    /// The duties due at `now`, given what the controllers stand in need of,
-    /// and whether any emulated endpoint has work.
+    /// The duties due at `now`, given what the controllers stand in need of.
     #[must_use]
-    pub fn due(&self, now: Nanos, standing: Standing, emulated: bool) -> Duties {
+    pub fn due(&self, now: Nanos, standing: Standing) -> Duties {
         let mut duties = Duties::empty();
         duties.set(Duties::SWEEP, standing.sweep && self.sweep_at(now) <= now);
         duties.set(
@@ -130,7 +134,8 @@ impl Cadence {
         );
         duties.set(
             Duties::EMIT,
-            emulated && later(self.emitted, EMIT_PERIOD, now) <= now,
+            standing.emit.is_some_and(|moment| moment <= now)
+                && later(self.emitted, EMIT_PERIOD, now) <= now,
         );
         duties
     }
@@ -138,14 +143,16 @@ impl Cadence {
     /// The first moment after `now` that anything is due, or `None` while
     /// nothing is demanded. A moment at or before `now` is due already.
     #[must_use]
-    pub fn next(&self, now: Nanos, standing: Standing, emulated: bool) -> Option<Nanos> {
+    pub fn next(&self, now: Nanos, standing: Standing) -> Option<Nanos> {
         [
             standing.sweep.then(|| self.sweep_at(now)),
             standing.timers,
             standing
                 .watch
                 .then(|| later(self.watched, WATCHDOG_PERIOD, now)),
-            emulated.then(|| later(self.emitted, EMIT_PERIOD, now)),
+            standing
+                .emit
+                .map(|moment| moment.max(later(self.emitted, EMIT_PERIOD, now))),
         ]
         .into_iter()
         .flatten()
@@ -203,11 +210,8 @@ mod tests {
     fn nothing_demanded_is_nothing_due_and_no_moment() {
         let cadence = Cadence::default();
         for now in [0, 1, 50 * MS, u64::MAX] {
-            assert_eq!(
-                cadence.due(now, Standing::default(), false),
-                Duties::empty()
-            );
-            assert_eq!(cadence.next(now, Standing::default(), false), None);
+            assert_eq!(cadence.due(now, Standing::default()), Duties::empty());
+            assert_eq!(cadence.next(now, Standing::default()), None);
         }
     }
 
@@ -218,21 +222,22 @@ mod tests {
             sweep: true,
             watch: true,
             timers: None,
+            emit: Some(7),
         };
         assert_eq!(
-            cadence.due(7, standing, true),
+            cadence.due(7, standing),
             Duties::SWEEP | Duties::WATCHDOG | Duties::EMIT
         );
-        assert_eq!(cadence.next(7, standing, false), Some(7));
+        assert_eq!(cadence.next(7, standing), Some(7));
     }
 
     #[test]
     fn a_quiet_sweep_waits_eight_milliseconds() {
         let mut cadence = Cadence::default();
         cadence.ran(10 * MS, Duties::SWEEP, false);
-        assert_eq!(cadence.due(17 * MS, polling(), false), Duties::empty());
-        assert_eq!(cadence.next(17 * MS, polling(), false), Some(18 * MS));
-        assert_eq!(cadence.due(18 * MS, polling(), false), Duties::SWEEP);
+        assert_eq!(cadence.due(17 * MS, polling()), Duties::empty());
+        assert_eq!(cadence.next(17 * MS, polling()), Some(18 * MS));
+        assert_eq!(cadence.due(18 * MS, polling()), Duties::SWEEP);
     }
 
     #[test]
@@ -241,12 +246,12 @@ mod tests {
         let mut now = 0;
         cadence.ran(now, Duties::SWEEP, true);
         for _ in 0..BUSY_SWEEPS {
-            assert_eq!(cadence.next(now, polling(), false), Some(now + MS));
+            assert_eq!(cadence.next(now, polling()), Some(now + MS));
             now += MS;
-            assert_eq!(cadence.due(now, polling(), false), Duties::SWEEP);
+            assert_eq!(cadence.due(now, polling()), Duties::SWEEP);
             cadence.ran(now, Duties::SWEEP, false);
         }
-        assert_eq!(cadence.next(now, polling(), false), Some(now + 8 * MS));
+        assert_eq!(cadence.next(now, polling()), Some(now + 8 * MS));
     }
 
     #[test]
@@ -256,7 +261,7 @@ mod tests {
             cadence.ran(0, Duties::SWEEP, false);
         }
         cadence.ran(0, Duties::SWEEP, true);
-        assert_eq!(cadence.next(0, polling(), false), Some(MS));
+        assert_eq!(cadence.next(0, polling()), Some(MS));
     }
 
     #[test]
@@ -267,13 +272,14 @@ mod tests {
             sweep: true,
             watch: true,
             timers: None,
+            emit: Some(0),
         };
         let now = 10_000 * MS;
-        let duties = cadence.due(now, standing, true);
+        let duties = cadence.due(now, standing);
         assert_eq!(duties, Duties::SWEEP | Duties::WATCHDOG | Duties::EMIT);
         cadence.ran(now, duties, false);
-        assert_eq!(cadence.due(now, standing, true), Duties::empty());
-        assert_eq!(cadence.next(now, standing, true), Some(now + MS));
+        assert_eq!(cadence.due(now, standing), Duties::empty());
+        assert_eq!(cadence.next(now, standing), Some(now + MS));
     }
 
     #[test]
@@ -284,9 +290,9 @@ mod tests {
             ..Standing::default()
         };
         cadence.ran(0, Duties::WATCHDOG, false);
-        assert_eq!(cadence.due(99 * MS, standing, false), Duties::empty());
-        assert_eq!(cadence.next(0, standing, false), Some(100 * MS));
-        assert_eq!(cadence.due(100 * MS, standing, false), Duties::WATCHDOG);
+        assert_eq!(cadence.due(99 * MS, standing), Duties::empty());
+        assert_eq!(cadence.next(0, standing), Some(100 * MS));
+        assert_eq!(cadence.due(100 * MS, standing), Duties::WATCHDOG);
     }
 
     #[test]
@@ -296,25 +302,31 @@ mod tests {
             timers: Some(5 * MS),
             ..Standing::default()
         };
-        assert_eq!(cadence.due(4 * MS, standing, false), Duties::empty());
-        assert_eq!(cadence.next(4 * MS, standing, false), Some(5 * MS));
-        assert_eq!(cadence.due(5 * MS, standing, false), Duties::TIMERS);
+        assert_eq!(cadence.due(4 * MS, standing), Duties::empty());
+        assert_eq!(cadence.next(4 * MS, standing), Some(5 * MS));
+        assert_eq!(cadence.due(5 * MS, standing), Duties::TIMERS);
     }
 
     #[test]
-    fn emulated_endpoints_are_served_every_millisecond_while_they_have_work() {
+    fn emulated_endpoints_are_served_at_most_every_millisecond_from_their_moment() {
         let mut cadence = Cadence::default();
+        let busy = Standing {
+            emit: Some(0),
+            ..Standing::default()
+        };
         cadence.ran(3 * MS, Duties::EMIT, false);
-        assert_eq!(
-            cadence.due(3 * MS, Standing::default(), true),
-            Duties::empty()
-        );
-        assert_eq!(
-            cadence.next(3 * MS, Standing::default(), true),
-            Some(4 * MS)
-        );
-        assert_eq!(cadence.due(4 * MS, Standing::default(), true), Duties::EMIT);
-        assert_eq!(cadence.next(4 * MS, Standing::default(), false), None);
+        assert_eq!(cadence.due(3 * MS, busy), Duties::empty());
+        assert_eq!(cadence.next(3 * MS, busy), Some(4 * MS));
+        assert_eq!(cadence.due(4 * MS, busy), Duties::EMIT);
+        // A report to repeat later is served at its moment, not before.
+        let later = Standing {
+            emit: Some(9 * MS),
+            ..Standing::default()
+        };
+        assert_eq!(cadence.due(4 * MS, later), Duties::empty());
+        assert_eq!(cadence.next(4 * MS, later), Some(9 * MS));
+        assert_eq!(cadence.due(9 * MS, later), Duties::EMIT);
+        assert_eq!(cadence.next(4 * MS, Standing::default()), None);
     }
 
     #[test]
@@ -325,14 +337,19 @@ mod tests {
             sweep: true,
             watch: true,
             timers: Some(50 * MS),
+            emit: None,
         };
-        assert_eq!(cadence.next(0, standing, false), Some(8 * MS));
-        assert_eq!(cadence.next(0, standing, true), Some(MS));
+        assert_eq!(cadence.next(0, standing), Some(8 * MS));
+        let emitting = Standing {
+            emit: Some(0),
+            ..standing
+        };
+        assert_eq!(cadence.next(0, emitting), Some(MS));
         let standing = Standing {
             sweep: false,
             ..standing
         };
-        assert_eq!(cadence.next(0, standing, false), Some(50 * MS));
+        assert_eq!(cadence.next(0, standing), Some(50 * MS));
     }
 
     #[test]
@@ -341,18 +358,21 @@ mod tests {
             sweep: true,
             watch: false,
             timers: Some(9),
+            emit: None,
         };
         let second = Standing {
             sweep: false,
             watch: true,
             timers: Some(4),
+            emit: Some(6),
         };
         assert_eq!(
             first.with(second),
             Standing {
                 sweep: true,
                 watch: true,
-                timers: Some(4)
+                timers: Some(4),
+                emit: Some(6),
             }
         );
         assert_eq!(Standing::default().with(first), first);
@@ -373,7 +393,7 @@ mod tests {
                 sweep in any::<bool>(),
                 watch in any::<bool>(),
                 timers in proptest::option::of(0..2000_u64),
-                emulated in any::<bool>(),
+                emit in proptest::option::of(0..2000_u64),
                 ahead in 0..2000_u64,
             ) {
                 let mut cadence = Cadence::default();
@@ -382,11 +402,19 @@ mod tests {
                     clock += step * MS;
                     cadence.ran(clock, Duties::from_bits_truncate(bits), moved);
                 }
-                let standing = Standing { sweep, watch, timers: timers.map(|at| at * MS) };
+                let standing = Standing {
+                    sweep,
+                    watch,
+                    timers: timers.map(|at| at * MS),
+                    emit: emit.map(|at| at * MS),
+                };
                 let now = clock + ahead * MS;
-                let duties = cadence.due(now, standing, emulated);
-                let next = cadence.next(now, standing, emulated);
-                prop_assert_eq!(next.is_some(), sweep || watch || timers.is_some() || emulated);
+                let duties = cadence.due(now, standing);
+                let next = cadence.next(now, standing);
+                prop_assert_eq!(
+                    next.is_some(),
+                    sweep || watch || timers.is_some() || emit.is_some()
+                );
                 if !duties.is_empty() {
                     prop_assert!(next.is_some_and(|next| next <= now));
                 }
@@ -394,7 +422,7 @@ mod tests {
                     prop_assert!(!duties.is_empty());
                 }
                 cadence.ran(now, duties, false);
-                let after = cadence.due(now, standing, emulated);
+                let after = cadence.due(now, standing);
                 prop_assert_eq!(after.difference(Duties::TIMERS), Duties::empty());
             }
         }
