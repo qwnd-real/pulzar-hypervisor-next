@@ -21,6 +21,7 @@ zerocopy = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+usb = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

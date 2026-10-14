@@ -31,6 +31,7 @@ mod iova;
 pub mod layout;
 pub mod lock;
 pub mod mmio;
+pub mod mouse;
 pub mod plan;
 pub mod ring;
 #[cfg(test)]
