@@ -29,6 +29,9 @@ pub struct ConfigSnapshot {
     pub powered: bool,
     /// How it signals its interrupts.
     pub signalling: Signalling,
+    /// Whether MSI-X holds every message back: the Function Mask of the MSI-X
+    /// capability. Meaningless unless `signalling` is MSI-X.
+    pub function_masked: bool,
 }
 
 /// What changed between two reads of the configuration space.
@@ -48,6 +51,17 @@ pub enum Change {
 }
 
 impl ConfigSnapshot {
+    /// Whether the function would write the message of an unmasked MSI-X entry
+    /// now: MSI-X is how it signals, nothing masks the whole function, and it
+    /// is powered and may master the bus.
+    #[must_use]
+    pub const fn message_open(&self) -> bool {
+        matches!(self.signalling, Signalling::MsiX)
+            && !self.function_masked
+            && self.powered
+            && self.bus_master
+    }
+
     /// What changed from this read to `now`, the most consequential change
     /// first.
     #[must_use]
@@ -77,6 +91,43 @@ mod tests {
     use super::{Change, ConfigSnapshot, Signalling};
 
     #[test]
+    fn a_message_is_written_only_by_a_powered_unmasked_function_that_masters_the_bus() {
+        let open = ConfigSnapshot {
+            bar: 0,
+            memory_space: true,
+            bus_master: true,
+            powered: true,
+            signalling: Signalling::MsiX,
+            function_masked: false,
+        };
+        assert!(open.message_open());
+        assert!(
+            !ConfigSnapshot {
+                function_masked: true,
+                ..open
+            }
+            .message_open()
+        );
+        assert!(
+            !ConfigSnapshot {
+                bus_master: false,
+                ..open
+            }
+            .message_open()
+        );
+        assert!(
+            !ConfigSnapshot {
+                powered: false,
+                ..open
+            }
+            .message_open()
+        );
+        for signalling in [Signalling::Pin, Signalling::Msi] {
+            assert!(!ConfigSnapshot { signalling, ..open }.message_open());
+        }
+    }
+
+    #[test]
     fn the_change_that_matters_most_is_the_one_reported() {
         let baseline = ConfigSnapshot {
             bar: 0xF000_0000,
@@ -84,6 +135,7 @@ mod tests {
             bus_master: true,
             powered: true,
             signalling: Signalling::MsiX,
+            function_masked: false,
         };
         let changed = |change: fn(&mut ConfigSnapshot)| {
             let mut now = baseline;
@@ -97,6 +149,8 @@ mod tests {
         );
         assert_eq!(changed(|now| now.bus_master = false), Change::Unreachable);
         assert_eq!(changed(|now| now.memory_space = false), Change::Moved);
+        // The mask gates messages and is not a change of how they are made.
+        assert_eq!(changed(|now| now.function_masked = true), Change::Unchanged);
         assert_eq!(changed(|now| now.bar = 0xE000_0000), Change::Moved);
         assert_eq!(
             changed(|now| {
