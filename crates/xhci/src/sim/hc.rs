@@ -235,6 +235,7 @@ impl SimHc {
     /// [`SimConfig::power_on`], with nothing attached, reaching guest memory
     /// as `memory`.
     pub(crate) fn new(config: SimConfig, memory: Arc<TestMemory>) -> Self {
+        config.knobs.check();
         let config = Arc::new(config);
         let state = State::new(Arc::clone(&config), memory);
         Self {

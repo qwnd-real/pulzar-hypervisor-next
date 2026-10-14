@@ -47,7 +47,7 @@ mod slot;
 mod td;
 
 pub(crate) use self::{
-    config::SimConfig,
+    config::{SimConfig, SimKnobs},
     device::Device,
     mmio::{Mmio, Width},
     reader::EventReader,

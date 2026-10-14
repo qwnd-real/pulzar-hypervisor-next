@@ -12,7 +12,7 @@ use crate::{
         TrbView,
     },
     sim::{
-        MICROFRAME, SimConfig,
+        MICROFRAME, SimConfig, SimKnobs,
         bench::{Bench, Probe},
         config::{ShortFill, StopStyle},
         device::Response,
@@ -332,7 +332,10 @@ fn a_short_packet_skips_the_rest_of_the_td_and_the_next_td_goes_on() {
 fn a_short_packet_on_an_exact_fill_goes_to_the_trb_the_knob_names() {
     for (fill, pointer, residual) in [(ShortFill::Filled, 0, 0), (ShortFill::Following, 1, 4)] {
         let config = SimConfig {
-            short_fill: fill,
+            knobs: SimKnobs {
+                short_fill: fill,
+                ..SimKnobs::default()
+            },
             ..SimConfig::default()
         };
         let (bench, probe, slot) = rig(&config);
@@ -603,7 +606,10 @@ fn the_ring_wraps_through_its_link_trb_and_a_link_with_ioc_is_reported() {
 fn trbs_read_ahead_are_not_seen_changed_until_the_endpoint_is_stopped() {
     for (depth, seen_at_once) in [(0, true), (4, false)] {
         let config = SimConfig {
-            read_ahead: depth,
+            knobs: SimKnobs {
+                read_ahead: depth,
+                ..SimKnobs::default()
+            },
             ..SimConfig::default()
         };
         let (bench, probe, slot) = rig(&config);
@@ -647,7 +653,10 @@ fn trbs_read_ahead_are_not_seen_changed_until_the_endpoint_is_stopped() {
 #[test]
 fn stopping_an_endpoint_forgets_what_it_read_ahead() {
     let config = SimConfig {
-        read_ahead: 4,
+        knobs: SimKnobs {
+            read_ahead: 4,
+            ..SimKnobs::default()
+        },
         ..SimConfig::default()
     };
     let (bench, probe, slot) = rig(&config);
@@ -718,7 +727,10 @@ fn stopping_a_td_that_moved_nothing_is_reported_as_the_knob_says() {
         ),
     ] {
         let config = SimConfig {
-            stop_untouched: style,
+            knobs: SimKnobs {
+                stop_untouched: style,
+                ..SimKnobs::default()
+            },
             ..SimConfig::default()
         };
         let (bench, _probe, slot) = rig(&config);

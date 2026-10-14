@@ -296,7 +296,7 @@ impl State {
     /// controller reads ahead and as long as they are valid TRBs of the same
     /// segment (xHCI §4.6.9: the controller may hold TRBs it has read).
     fn read_ahead(&self, endpoint: &mut Endpoint, at: u64, cycle: bool) {
-        for step in 1..=u64::from(self.config.read_ahead) {
+        for step in 1..=u64::from(self.config.knobs.read_ahead) {
             let ahead = at + step * TRB;
             if endpoint.cache.iter().any(|(cached, _)| *cached == ahead) {
                 continue;
@@ -793,7 +793,9 @@ impl State {
                 let follows = td.entries[td.index + 1..]
                     .iter()
                     .any(|other| Kind::of(other.trb).moves_data());
-                if td.offset == length && follows && self.config.short_fill == ShortFill::Following
+                if td.offset == length
+                    && follows
+                    && self.config.knobs.short_fill == ShortFill::Following
                 {
                     // The data ended where this TRB does: it completes, and
                     // the next one gets the Short Packet.
@@ -846,7 +848,7 @@ impl State {
     /// stopped between TDs, or a TD that moved nothing and `StopStyle` says
     /// the controller reports that way, Stopped - Length Invalid.
     pub(super) fn stop_transfer(&mut self, id: u8, dci: u8) {
-        let style = self.config.stop_untouched;
+        let style = self.config.knobs.stop_untouched;
         let fallback = self.slot(id).map_or(0, |slot| slot.interrupter);
         let Some(endpoint) = self.slot_mut(id).and_then(|slot| slot.endpoint(dci)) else {
             return;

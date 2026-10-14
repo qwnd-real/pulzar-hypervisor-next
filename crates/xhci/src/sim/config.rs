@@ -34,6 +34,85 @@ pub(crate) enum StopStyle {
     LengthInvalid,
 }
 
+/// When an endpoint's EP State reaches its Output Endpoint Context (xHCI
+/// §4.8.3 lets the controller lag).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StateWrite {
+    /// As the state changes.
+    Immediate,
+    /// After the event that explains the change.
+    AfterEvent,
+    /// With the next Command Completion Event.
+    NextCompletion,
+}
+
+/// Whether the Output Endpoint Context's TR Dequeue Pointer follows the
+/// controller's while the endpoint runs (xHCI §4.8.3: undefined while Running).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DequeueWrite {
+    /// Only when the endpoint stops, as the specification promises.
+    Stopped,
+    /// After every TD as well.
+    EveryTd,
+}
+
+/// Which rings stop when an Event Ring is full (xHCI §4.9.4, Figure 4-12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RingFull {
+    /// All of them.
+    All,
+    /// Only the endpoints whose events target that ring.
+    Targeting,
+}
+
+/// Every choice the specification leaves to the implementation. A test that
+/// must hold under any of them runs once for each setting.
+///
+/// Only the defaults of `state_write`, `dequeue_write` and `ring_full` are
+/// modelled so far: [`SimKnobs::check`] refuses the others.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SimKnobs {
+    /// What stopping a fetched TD that moved no data reports.
+    pub(crate) stop_untouched: StopStyle,
+    /// When EP State reaches the Output Endpoint Context.
+    pub(crate) state_write: StateWrite,
+    /// Whether the output TR Dequeue Pointer follows while Running.
+    pub(crate) dequeue_write: DequeueWrite,
+    /// TRBs the controller reads ahead of the one it executes.
+    pub(crate) read_ahead: u8,
+    /// Where a Short Packet that ends on a TRB boundary is attributed.
+    pub(crate) short_fill: ShortFill,
+    /// Which rings an Event Ring Full stops.
+    pub(crate) ring_full: RingFull,
+}
+
+impl Default for SimKnobs {
+    fn default() -> Self {
+        Self {
+            stop_untouched: StopStyle::Residual,
+            state_write: StateWrite::Immediate,
+            dequeue_write: DequeueWrite::Stopped,
+            read_ahead: 0,
+            short_fill: ShortFill::Filled,
+            ring_full: RingFull::All,
+        }
+    }
+}
+
+impl SimKnobs {
+    /// Panics if a knob is set to a behaviour the simulator does not model
+    /// yet, so that a test never passes under a setting it did not get.
+    pub(crate) fn check(self) {
+        let modelled = Self::default();
+        assert!(
+            self.state_write == modelled.state_write
+                && self.dequeue_write == modelled.dequeue_write
+                && self.ring_full == modelled.ring_full,
+            "a knob is set to a behaviour the simulator does not model yet: {self:?}"
+        );
+    }
+}
+
 /// A simulated controller's parameters. [`SimConfig::default`] is a small
 /// controller with 64-bit addressing and 32-byte contexts.
 #[derive(Clone, Debug)]
@@ -53,12 +132,8 @@ pub(crate) struct SimConfig {
     /// Whether the controller parses every Event Data TRB after a short packet
     /// (PAE).
     pub(crate) parse_all_event_data: bool,
-    /// Where a Short Packet that ends on a TRB boundary is attributed.
-    pub(crate) short_fill: ShortFill,
-    /// What stopping a fetched TD that moved no data reports.
-    pub(crate) stop_untouched: StopStyle,
-    /// TRBs the controller reads ahead of the one it executes.
-    pub(crate) read_ahead: u8,
+    /// What the specification leaves to the implementation.
+    pub(crate) knobs: SimKnobs,
     /// The log base 2 of the largest Event Ring Segment Table (ERST Max).
     pub(crate) erst_max_log2: u8,
     /// Scratchpad buffers the controller asks for.
@@ -105,9 +180,7 @@ impl Default for SimConfig {
             addressing_64: true,
             context_stride: ContextStride::Bytes32,
             parse_all_event_data: true,
-            short_fill: ShortFill::Filled,
-            stop_untouched: StopStyle::Residual,
-            read_ahead: 0,
+            knobs: SimKnobs::default(),
             erst_max_log2: 7,
             scratchpad_buffers: 4,
             capability_length: 0x20,
@@ -157,3 +230,38 @@ impl SimConfig {
 /// Bytes of extended capabilities: two xHCI Supported Protocol capabilities of
 /// four Dwords (xHCI §7.2).
 pub(crate) const EXTENDED_BYTES: u64 = 2 * 16;
+
+#[cfg(test)]
+mod tests {
+    use super::{DequeueWrite, RingFull, SimKnobs, StateWrite};
+
+    #[test]
+    fn the_default_knobs_are_the_ones_that_are_modelled() {
+        SimKnobs::default().check();
+    }
+
+    #[test]
+    fn a_knob_that_is_not_modelled_yet_is_refused() {
+        let others = [
+            SimKnobs {
+                state_write: StateWrite::AfterEvent,
+                ..SimKnobs::default()
+            },
+            SimKnobs {
+                state_write: StateWrite::NextCompletion,
+                ..SimKnobs::default()
+            },
+            SimKnobs {
+                dequeue_write: DequeueWrite::EveryTd,
+                ..SimKnobs::default()
+            },
+            SimKnobs {
+                ring_full: RingFull::Targeting,
+                ..SimKnobs::default()
+            },
+        ];
+        for knobs in others {
+            assert!(std::panic::catch_unwind(|| knobs.check()).is_err());
+        }
+    }
+}
