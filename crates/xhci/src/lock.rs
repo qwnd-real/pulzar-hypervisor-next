@@ -27,10 +27,10 @@ use core::{
 };
 
 use spin::{Mutex, MutexGuard};
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 use x86_64::instructions::interrupts;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use self::simulated as interrupts;
 
 /// The processor's interrupts, masked until this is dropped and then
@@ -181,7 +181,7 @@ impl<T> IrqLock<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod simulated {
     //! The processor's interrupt flag as host tests see it: one flag per
     //! thread, each thread standing for a processor, and interrupts that

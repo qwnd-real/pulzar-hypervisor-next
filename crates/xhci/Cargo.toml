@@ -8,16 +8,36 @@ publish.workspace = true
 [dependencies]
 bitfield-struct = { workspace = true }
 bitflags = { workspace = true }
+# The clock the controllers keep time by, and the processors their tick runs on.
+clock = { workspace = true }
+cpu = { workspace = true }
+# The controllers' pages the guest reaches, answered by the layer.
+emulate = { workspace = true }
 heapless = { workspace = true }
+# Making a processor leave its guest, so that it serves the controllers' tick.
+ipi = { workspace = true }
 log = { workspace = true }
 memory = { workspace = true }
+npt = { workspace = true }
 paging = { workspace = true }
+# The guest whose controllers they are, and the functions they are found among.
+partition = { workspace = true }
+pci = { workspace = true }
+processor = { workspace = true }
 spin = { workspace = true }
 thiserror = { workspace = true }
 usb = { workspace = true }
+# The guest's interrupt controllers the layer's messages and deadlines go to.
+vlapic = { workspace = true }
 volatile = { workspace = true }
 x86_64 = { workspace = true }
 zerocopy = { workspace = true }
+
+[features]
+# Makes the layer's locks mask a simulated interrupt flag rather than the
+# processor's, so that other crates' host tests can take them: a host test is
+# a process, which may not mask interrupts.
+test-support = []
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -13,7 +13,7 @@ use portal::{Notification, Portal};
 use vcpu::{Flow, Vcpu};
 use x86_64::PhysAddr;
 
-use crate::{instruction::Completion, tpm};
+use crate::{instruction::Completion, tpm, usb};
 
 /// What the host does once firmware's services are gone.
 ///
@@ -317,6 +317,11 @@ impl Firmware {
             // has driven it yet, and its pages are backed while barriers cost
             // nothing and before any other processor could be driving it.
             tpm::take_over(vcpu, partition);
+            // The USB host controllers are taken over in the same moment and
+            // for the same reasons: firmware's driver has left them, nothing of
+            // the guest's drives them yet, and their pages are intercepted
+            // while barriers cost nothing.
+            usb::take_over(partition);
             info!("exits: About to boot APICs");
             let started = apic::start(self.boot.trampoline, self.boot.attach);
             // Whatever came of it, and before the guest is let go: every

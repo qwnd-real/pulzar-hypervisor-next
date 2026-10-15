@@ -87,6 +87,7 @@ pub mod mtrr;
 mod npf;
 mod task_priority;
 mod tpm;
+mod usb;
 
 use core::convert::Infallible;
 
@@ -225,9 +226,11 @@ impl Exits {
             // machine.
             while !self.startable(vcpu)? {
                 tpm::present(false);
+                usb::present(false);
                 vlapic::hold()?;
             }
             tpm::present(true);
+            usb::present(true);
             // Deciding what the guest takes can also discover that there is no
             // longer a guest to give it to, because a startup message can arrive
             // at any point up to the entry itself.
@@ -264,6 +267,7 @@ impl Exits {
                         // the way out of the guest for good.
                         if flow == Flow::Resume {
                             tpm::safe_point(vcpu, self.nested.as_mut());
+                            usb::safe_point();
                         }
                         flow
                     }
@@ -935,7 +939,7 @@ fn park(vcpu: &Vcpu, wakeable: impl Fn() -> bool) {
     }
     let _ = vlapic::set_away(true);
     trace!("exits: the guest halted with nothing to take; waiting for something to give it");
-    tpm::halt(vcpu, &wakeable);
+    usb::halt(vcpu, &wakeable);
     let _ = vlapic::set_away(false);
 }
 

@@ -35,7 +35,7 @@ use std::{env, fs, process::ExitCode, thread};
 use hypercall::{
     Answer, Dump, InjectResult, InjectStatus, Mismatch, Status, XhciList, XhciPresent,
 };
-use mouse::{Action, Aim, blocks, describe, parse};
+use mouse::{Action, Aim, blocks, describe, parse, tree};
 
 /// The hypervisor would not serve the call, or an event was not queued.
 const REFUSED: u8 = 1;
@@ -134,6 +134,10 @@ fn list() -> Result<(), u8> {
         eprintln!("mouse: this hypervisor was built without the xHCI layer");
         return Err(REFUSED);
     }
+    if list.controllers().is_empty() {
+        println!("no controllers taken over");
+    }
+    print!("{}", tree(&list));
     if list.mice().is_empty() {
         println!("no mice");
     }

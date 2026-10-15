@@ -55,7 +55,15 @@ vtpm = { workspace = true, optional = true }
 # are made of. Only in the image that takes the host controllers over.
 usb = { workspace = true, optional = true }
 xhci = { workspace = true, optional = true }
+# The functions the controllers taken over are, as the list names them.
+pci = { workspace = true, optional = true }
 x86_64 = { workspace = true }
+
+[dev-dependencies]
+# The mice behind the hypercalls, with locks a host test can take and the
+# report descriptors the tests share.
+usb = { workspace = true, features = ["test-support"] }
+xhci = { workspace = true, features = ["test-support"] }
 
 [features]
 # Gives the TPM of the hypervisor's own the guest's halts and waits, and the
@@ -63,7 +71,7 @@ x86_64 = { workspace = true }
 vtpm = ["dep:vtpm"]
 
 # Lets the hypercalls list the USB mice and inject into them.
-xhci = ["dep:xhci", "dep:usb"]
+xhci = ["dep:xhci", "dep:usb", "dep:pci"]
 
 [lints]
 workspace = true

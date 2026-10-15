@@ -35,8 +35,8 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use log::{error, info};
-use paging::{Frames, chunk};
-use x86_64::{PhysAddr, structures::paging::PhysFrame};
+use paging::{Frames, PagingError, chunk};
+use x86_64::{PhysAddr, instructions::interrupts, structures::paging::PhysFrame};
 
 use crate::{NptError, tree::walk::Level};
 
@@ -129,7 +129,19 @@ impl FrameCache {
         if self.mine().held() >= RESERVE {
             return;
         }
-        if let Err(cause) = paging::with(|space| self.stock(space.frames())) {
+        // Code that masked this processor's interrupts — an interrupt handler
+        // among it — does not wait for the address space: its holder on
+        // another processor may be waiting for this one to take an interrupt.
+        // A list it finds held is refilled by the next fault that can wait.
+        let waits = interrupts::are_enabled();
+        let stocked = if waits {
+            paging::with(|space| self.stock(space.frames()))
+        } else {
+            paging::try_with(|space| self.stock(space.frames()))
+        };
+        if let Err(cause) = stocked
+            && (waits || !matches!(cause, PagingError::InUse))
+        {
             error!("npt: this processor's table frames could not be replenished: {cause}");
         }
     }

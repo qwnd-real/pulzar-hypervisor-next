@@ -153,6 +153,11 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
         }
     }
 
+    /// The processors and the clock.
+    pub const fn host(&self) -> &H {
+        &self.host
+    }
+
     /// Puts `controller` among those whose time is kept.
     pub fn add(&self, controller: T) {
         self.inner.lock().controllers.push(controller);

@@ -20,6 +20,7 @@
 mod commands;
 mod contexts;
 pub(crate) mod control;
+pub mod describe;
 pub(crate) mod events;
 mod mice;
 mod teardown;

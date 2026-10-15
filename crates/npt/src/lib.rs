@@ -535,6 +535,18 @@ impl Npt {
         self.tree.translate(gpa)
     }
 
+    /// Runs `work` with the map held exclusively and this processor's
+    /// interrupts masked for as long as it is held.
+    ///
+    /// An interrupt handler may reach the guest's memory, which reads the map:
+    /// one that interrupted a writer on its own processor would wait for ever
+    /// for a lock that processor cannot release. Masking makes that
+    /// interruption impossible, and nothing done under the map waits for
+    /// another processor.
+    fn exclusively<T>(&self, work: impl FnOnce(&mut Map) -> T) -> T {
+        masked(|| work(&mut self.map.write()))
+    }
+
     /// The leaf these tables describe the region `gpa` is in with, or `None`
     /// if nothing describes it yet.
     ///
@@ -720,25 +732,26 @@ impl Npt {
         self.frames.replenish();
         // Exclusively, because a fault describing the page as the memory it is
         // between the two steps below would let its writes through unseen.
-        let map = self.map.write();
-        let verdict = map.resolve(range.base());
-        if !matches!(verdict.kind, Kind::Ram { .. }) {
-            return Err(NptError::Untrackable { gpa: page.as_u64() });
-        }
-        if self.tree.tracked(page)? {
-            return Ok(());
-        }
-        let tables = self.tree.narrowing(page)?;
-        let spent = self.tracking.load(Ordering::Relaxed);
-        if spent + tables > TRACKING_BUDGET {
-            return Err(NptError::TrackingBudget {
-                gpa: page.as_u64(),
-                tables,
-            });
-        }
-        self.tree.track(&self.frames, verdict, page)?;
-        self.tracking.store(spent + tables, Ordering::Relaxed);
-        Ok(())
+        self.exclusively(|map| {
+            let verdict = map.resolve(range.base());
+            if !matches!(verdict.kind, Kind::Ram { .. }) {
+                return Err(NptError::Untrackable { gpa: page.as_u64() });
+            }
+            if self.tree.tracked(page)? {
+                return Ok(());
+            }
+            let tables = self.tree.narrowing(page)?;
+            let spent = self.tracking.load(Ordering::Relaxed);
+            if spent + tables > TRACKING_BUDGET {
+                return Err(NptError::TrackingBudget {
+                    gpa: page.as_u64(),
+                    tables,
+                });
+            }
+            self.tree.track(&self.frames, verdict, page)?;
+            self.tracking.store(spent + tables, Ordering::Relaxed);
+            Ok(())
+        })
     }
 
     /// Whether the writes of `page` are watched, as these tables say now.
@@ -768,15 +781,16 @@ impl Npt {
     /// tables.
     pub fn untrack(&self, page: PhysAddr) -> Result<Change, NptError> {
         let range = Range::new(page, chunk::FRAME_SIZE)?;
-        let map = self.map.write();
-        let verdict = map.resolve(range.base());
-        if !matches!(verdict.kind, Kind::Ram { .. }) {
-            return Ok(Change::None);
-        }
-        Ok(if self.tree.untrack(verdict, page)? {
-            Change::Loosened
-        } else {
-            Change::None
+        self.exclusively(|map| {
+            let verdict = map.resolve(range.base());
+            if !matches!(verdict.kind, Kind::Ram { .. }) {
+                return Ok(Change::None);
+            }
+            Ok(if self.tree.untrack(verdict, page)? {
+                Change::Loosened
+            } else {
+                Change::None
+            })
         })
     }
 
@@ -832,35 +846,36 @@ impl Npt {
         // on another processor sees either all of this or none of it: one that
         // read the map before the region was recorded and described a page after
         // it was would describe a page nothing may describe.
-        let mut map = self.map.write();
-        if let Some(tag) = map.interposed(range, trap) {
-            return Ok((tag, Change::None));
-        }
-        // Recorded before it is described, so that a failure part-way through
-        // leaves a region that still traps everything it should. The reverse
-        // order would leave pages described as untouchable that nothing knows to
-        // trap, which is a guest faulting for ever on an address the tables have
-        // no answer for.
-        let tag = map.interpose(range, trap)?;
-        let described = range.pages().try_fold(Written::Same, |written, page| {
-            self.interpose(&map, frames, page.base())
-                .map(|entry| written.and(entry))
-        });
-        match described {
-            Ok(written) => Ok((tag, owed(written, range))),
-            // The region is not described and so must not go on being recorded:
-            // a record naming pages that were never trapped would refuse to let
-            // `fault` describe them, and the guest would fault on them for ever
-            // with nothing to answer. The pages that *were* described are left
-            // as they are — they trap, which is safe — and the caller undoing
-            // this registration removes them. The region was recorded a moment
-            // ago, so nothing can refuse to give it back, and what the caller
-            // needs to hear about is the failure to describe it.
-            Err(refused) => {
-                let _ = map.release(range);
-                Err(refused)
+        self.exclusively(|map| {
+            if let Some(tag) = map.interposed(range, trap) {
+                return Ok((tag, Change::None));
             }
-        }
+            // Recorded before it is described, so that a failure part-way through
+            // leaves a region that still traps everything it should. The reverse
+            // order would leave pages described as untouchable that nothing knows to
+            // trap, which is a guest faulting for ever on an address the tables have
+            // no answer for.
+            let tag = map.interpose(range, trap)?;
+            let described = range.pages().try_fold(Written::Same, |written, page| {
+                self.interpose(map, frames, page.base())
+                    .map(|entry| written.and(entry))
+            });
+            match described {
+                Ok(written) => Ok((tag, owed(written, range))),
+                // The region is not described and so must not go on being recorded:
+                // a record naming pages that were never trapped would refuse to let
+                // `fault` describe them, and the guest would fault on them for ever
+                // with nothing to answer. The pages that *were* described are left
+                // as they are — they trap, which is safe — and the caller undoing
+                // this registration removes them. The region was recorded a moment
+                // ago, so nothing can refuse to give it back, and what the caller
+                // needs to hear about is the failure to describe it.
+                Err(refused) => {
+                    let _ = map.release(range);
+                    Err(refused)
+                }
+            }
+        })
     }
 
     /// Stops trapping a region, leaving its pages to be described on demand
@@ -896,15 +911,16 @@ impl Npt {
     /// tables.
     pub fn release(&self, gpa: PhysAddr, bytes: u64) -> Result<Change, NptError> {
         let range = Range::new(gpa, bytes)?;
-        let mut map = self.map.write();
-        // Forgotten first, so that a failure part-way through leaves pages that
-        // `fault` is willing to describe rather than pages it refuses to touch
-        // and nothing answers for.
-        map.release(range)?;
-        for page in range.pages() {
-            self.tree.abandon(page.base())?;
-        }
-        Ok(Change::Loosened.and(self.coarsen(&map, range)?))
+        self.exclusively(|map| {
+            // Forgotten first, so that a failure part-way through leaves pages that
+            // `fault` is willing to describe rather than pages it refuses to touch
+            // and nothing answers for.
+            map.release(range)?;
+            for page in range.pages() {
+                self.tree.abandon(page.base())?;
+            }
+            Ok(Change::Loosened.and(self.coarsen(map, range)?))
+        })
     }
 
     /// Maps immutable pages of the owned chunk for guest access.
@@ -933,14 +949,15 @@ impl Npt {
         bytes: u64,
         exposure: Exposure,
     ) -> Result<Change, NptError> {
-        let mut map = self.map.write();
-        let range = owned(&map, gpa, bytes)?;
-        map.expose(range, exposure.access())?;
-        let written = range.pages().try_fold(Written::Same, |written, page| {
-            self.describe_page(&map, frames, page.base())
-                .map(|entry| written.and(entry))
-        })?;
-        Ok(owed(written, range))
+        self.exclusively(|map| {
+            let range = owned(map, gpa, bytes)?;
+            map.expose(range, exposure.access())?;
+            let written = range.pages().try_fold(Written::Same, |written, page| {
+                self.describe_page(map, frames, page.base())
+                    .map(|entry| written.and(entry))
+            })?;
+            Ok(owed(written, range))
+        })
     }
 
     /// Takes an exposed range back, leaving it as every other page of the
@@ -981,17 +998,18 @@ impl Npt {
     pub fn conceal(&self, gpa: PhysAddr, bytes: u64) -> Result<Change, NptError> {
         // Before the map is taken, for the reason `fault` does it there.
         self.frames.replenish();
-        let mut map = self.map.write();
-        let range = owned(&map, gpa, bytes)?;
-        map.conceal(range)?;
-        let written = range.pages().try_fold(Written::Same, |written, page| {
-            self.fill_page(&map, page.base())
-                .map(|entry| written.and(entry))
-        })?;
-        // Nothing to coarsen: this range is the hypervisor's own memory, which is
-        // described one page at a time whatever else is true of it, so the region
-        // holding it needed a table of its own before this and needs one still.
-        Ok(owed(written, range))
+        self.exclusively(|map| {
+            let range = owned(map, gpa, bytes)?;
+            map.conceal(range)?;
+            let written = range.pages().try_fold(Written::Same, |written, page| {
+                self.fill_page(map, page.base())
+                    .map(|entry| written.and(entry))
+            })?;
+            // Nothing to coarsen: this range is the hypervisor's own memory, which is
+            // described one page at a time whatever else is true of it, so the region
+            // holding it needed a table of its own before this and needs one still.
+            Ok(owed(written, range))
+        })
     }
 
     /// Describes one page as a place the guest may touch without anything
@@ -1033,22 +1051,23 @@ impl Npt {
         // not describe this way costs the chunk nothing.
         let page = Range::new(gpa, chunk::FRAME_SIZE)?;
         let frame = frame(frames, self.window())?;
-        let mut map = self.map.write();
-        // Recorded before it is described, because the map is what `fault`
-        // consults: a page the map calls sunk is described that way whenever it
-        // is next touched, while a page described as a sink that the map did not
-        // record would be filled back over as ordinary memory.
-        let tag = match map.sink(gpa, frame) {
-            Ok(tag) => tag,
-            // The frame was handed out for a page the map will not describe that
-            // way, so it goes back rather than being held by nothing.
-            Err(refused) => {
-                frames::release(frames, frame);
-                return Err(refused.into());
-            }
-        };
-        let written = self.describe_page(&map, frames, gpa)?;
-        Ok((tag, owed(written, page)))
+        self.exclusively(|map| {
+            // Recorded before it is described, because the map is what `fault`
+            // consults: a page the map calls sunk is described that way whenever it
+            // is next touched, while a page described as a sink that the map did not
+            // record would be filled back over as ordinary memory.
+            let tag = match map.sink(gpa, frame) {
+                Ok(tag) => tag,
+                // The frame was handed out for a page the map will not describe that
+                // way, so it goes back rather than being held by nothing.
+                Err(refused) => {
+                    frames::release(frames, frame);
+                    return Err(refused.into());
+                }
+            };
+            let written = self.describe_page(map, frames, gpa)?;
+            Ok((tag, owed(written, page)))
+        })
     }
 
     /// Stops giving one page to the guest, leaving it with no translation and
@@ -1076,23 +1095,24 @@ impl Npt {
     /// tables.
     pub fn unsink(&self, gpa: PhysAddr) -> Result<Change, NptError> {
         let page = Range::new(gpa, chunk::FRAME_SIZE)?;
-        let mut map = self.map.write();
-        // Forgotten first, so that a failure part-way through leaves a page that
-        // `fault` is willing to describe rather than one it describes as a sink
-        // the map no longer holds a frame for.
-        let frame = map.unsink(gpa)?;
-        // Before the compaction below, which stops detaining tables once there is
-        // nowhere left to keep one: the frame this page was given must be the
-        // first thing to get a place, since handing it out again while a
-        // processor still writes to it is the one failure that corrupts memory
-        // rather than costing a table.
-        self.frames.detain(frame);
-        self.tree.abandon(gpa)?;
-        Ok(Change::Tightened {
-            first: page.base(),
-            bytes: page.bytes(),
-        }
-        .and(self.coarsen(&map, page)?))
+        self.exclusively(|map| {
+            // Forgotten first, so that a failure part-way through leaves a page that
+            // `fault` is willing to describe rather than one it describes as a sink
+            // the map no longer holds a frame for.
+            let frame = map.unsink(gpa)?;
+            // Before the compaction below, which stops detaining tables once there is
+            // nowhere left to keep one: the frame this page was given must be the
+            // first thing to get a place, since handing it out again while a
+            // processor still writes to it is the one failure that corrupts memory
+            // rather than costing a table.
+            self.frames.detain(frame);
+            self.tree.abandon(gpa)?;
+            Ok(Change::Tightened {
+                first: page.base(),
+                bytes: page.bytes(),
+            }
+            .and(self.coarsen(map, page)?))
+        })
     }
 
     /// Gives a sunk page to the guest, so that its accesses reach the frame
@@ -1118,11 +1138,12 @@ impl Npt {
     /// reaches memory nothing reads.
     pub fn give(&self, gpa: PhysAddr) -> Result<Change, NptError> {
         let page = Range::new(gpa, chunk::FRAME_SIZE)?;
-        let mut map = self.map.write();
-        if !map.sink_given(gpa, true)? {
-            return Ok(Change::None);
-        }
-        Ok(owed(self.fill_page(&map, gpa)?, page))
+        self.exclusively(|map| {
+            if !map.sink_given(gpa, true)? {
+                return Ok(Change::None);
+            }
+            Ok(owed(self.fill_page(map, gpa)?, page))
+        })
     }
 
     /// Stops giving a sunk page to the guest, so that every access to it faults
@@ -1149,20 +1170,21 @@ impl Npt {
     /// it would be a caller told the page was trapped when it is not.
     pub fn withhold(&self, gpa: PhysAddr) -> Result<Change, NptError> {
         let page = Range::new(gpa, chunk::FRAME_SIZE)?;
-        let mut map = self.map.write();
-        if !map.sink_given(gpa, false)? {
-            return Ok(Change::None);
-        }
-        // Cleared rather than rewritten, for the reason [`Npt::release`] clears
-        // one: nothing here has to say what the page should be instead, because
-        // the map has just been made to say it and [`Npt::fault`] is what asks.
-        match self.tree.abandon(gpa) {
-            Ok(written) => Ok(owed(written, page)),
-            Err(refused) => {
-                let _ = map.sink_given(gpa, true);
-                Err(refused)
+        self.exclusively(|map| {
+            if !map.sink_given(gpa, false)? {
+                return Ok(Change::None);
             }
-        }
+            // Cleared rather than rewritten, for the reason [`Npt::release`] clears
+            // one: nothing here has to say what the page should be instead, because
+            // the map has just been made to say it and [`Npt::fault`] is what asks.
+            match self.tree.abandon(gpa) {
+                Ok(written) => Ok(owed(written, page)),
+                Err(refused) => {
+                    let _ = map.sink_given(gpa, true);
+                    Err(refused)
+                }
+            }
+        })
     }
 
     /// Describes one page as `frame`, a frame of the hypervisor's that the
@@ -1194,11 +1216,12 @@ impl Npt {
         frame: PhysAddr,
     ) -> Result<Change, NptError> {
         let page = Range::new(gpa, chunk::FRAME_SIZE)?;
-        let mut map = self.map.write();
-        // Recorded before it is described, for the reason a sunk page is: the
-        // map is what a fault consults.
-        map.back(gpa, frame)?;
-        Ok(owed(self.interpose(&map, frames, gpa)?, page))
+        self.exclusively(|map| {
+            // Recorded before it is described, for the reason a sunk page is: the
+            // map is what a fault consults.
+            map.back(gpa, frame)?;
+            Ok(owed(self.interpose(map, frames, gpa)?, page))
+        })
     }
 
     /// The region something other than the hardware answers for that `gpa` is
@@ -1701,6 +1724,20 @@ fn frame(frames: &mut Frames, window: DirectMap) -> Result<PhysAddr, NptError> {
         });
     }
     Ok(frame)
+}
+
+/// Runs `work` with this processor's interrupts masked, restoring them as
+/// they were found.
+#[cfg(not(test))]
+fn masked<T>(work: impl FnOnce() -> T) -> T {
+    x86_64::instructions::interrupts::without_interrupts(work)
+}
+
+/// Runs `work`: a host test is a process, which may not mask the processor's
+/// interrupts, and has no interrupt handler to keep out.
+#[cfg(test)]
+fn masked<T>(work: impl FnOnce() -> T) -> T {
+    work()
 }
 
 const _: () = assert!(

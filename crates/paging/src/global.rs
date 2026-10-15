@@ -62,7 +62,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::{Mutex, Once};
 
-use crate::{AddressSpace, PagingError};
+use crate::{AddressSpace, DirectWalk, PagingError};
 
 /// Hands the address space over, so that every processor reaches the same one.
 ///
@@ -89,6 +89,7 @@ pub fn adopt(space: AddressSpace) -> Result<(), PagingError> {
     let mut claimed = false;
     SPACE.call_once(|| {
         claimed = true;
+        DIRECT.call_once(|| space.direct_walk());
         Mutex::new(space)
     });
     claimed.then_some(()).ok_or(PagingError::AlreadyAdopted)
@@ -132,6 +133,15 @@ pub fn try_with<T>(action: impl FnOnce(&mut AddressSpace) -> T) -> Result<T, Pag
     let mut space = space.try_lock().ok_or(PagingError::InUse)?;
     let _held = Held::mark(stack_page());
     Ok(action(&mut space))
+}
+
+/// The walk of the adopted space's direct map, which takes no lock: for
+/// callers that must not wait for the space, an interrupt handler among them.
+///
+/// `None` until a space is adopted.
+#[must_use]
+pub fn direct_walk() -> Option<DirectWalk> {
+    DIRECT.get().copied()
 }
 
 /// Whether the address space has been handed over yet.
@@ -194,6 +204,9 @@ fn stack_page() -> u64 {
     let local = 0_u8;
     core::ptr::from_ref(&local) as u64 & !(crate::chunk::FRAME_SIZE - 1)
 }
+
+/// The walk of the adopted space's direct map, published with it.
+static DIRECT: Once<DirectWalk> = Once::new();
 
 /// The address space, once it stops belonging to one function.
 static SPACE: Once<Mutex<AddressSpace>> = Once::new();

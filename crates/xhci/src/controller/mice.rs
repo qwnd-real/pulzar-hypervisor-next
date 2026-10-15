@@ -28,6 +28,7 @@ use zerocopy::{FromBytes, IntoBytes};
 use super::{
     Cx, Nanos, Phase, State,
     commands::{GuestCommand, Tag, translated, unit},
+    describe::Handling,
     events::Fate,
 };
 use crate::{
@@ -44,7 +45,7 @@ use crate::{
     mmio::Commit,
     mouse::{
         complete::{Event, Source, Td},
-        emulate::{Emulated, Report, Side, StopStyle},
+        emulate::{Emulated, Report, Side, StopStyle, Virtual},
         physical::{PHYSICAL_TDS, Physical, Run, Step, Taken},
         registry::Registry,
         takeover::{Stopped, classify},
@@ -224,6 +225,33 @@ impl<M> Mice<M> {
             Some(Hold::Emulated) => Claim::Answer,
             Some(Hold::Waiting | Hold::Refused) | None => Claim::Guest,
         }
+    }
+
+    /// What the layer does with endpoint `dci` of slot `slot`, and the state
+    /// the guest sees of it where the layer emulates it.
+    pub(crate) fn handling(&self, slot: u8, dci: u8) -> (Handling, Option<Virtual>) {
+        let Some(owned) = self.find(slot, dci).map(|index| &self.owned[index]) else {
+            return (Handling::Guest, None);
+        };
+        match owned.hold {
+            Hold::Emulated => (
+                Handling::Emulated,
+                owned.mouse.as_ref().map(|mouse| mouse.emulated.state()),
+            ),
+            Hold::Waiting | Hold::Quiescing | Hold::Rehoming => (Handling::Taking, None),
+            Hold::Refused => (Handling::Refused, None),
+        }
+    }
+
+    /// How many endpoints the layer emulates.
+    pub(crate) fn emulated(&self) -> u8 {
+        u8::try_from(
+            self.owned
+                .iter()
+                .filter(|owned| owned.hold == Hold::Emulated)
+                .count(),
+        )
+        .unwrap_or(u8::MAX)
     }
 
     /// Whether an endpoint of slot `slot` is being taken over: commands for

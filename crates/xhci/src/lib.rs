@@ -17,7 +17,7 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 extern crate std;
 
 pub mod arena;
@@ -30,6 +30,7 @@ pub mod interrupt;
 mod iova;
 pub mod layout;
 pub mod lock;
+pub mod machine;
 pub mod mmio;
 pub mod mouse;
 pub mod plan;

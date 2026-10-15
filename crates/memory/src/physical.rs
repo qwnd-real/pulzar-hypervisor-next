@@ -260,18 +260,18 @@ impl<'a> Physical<'a> {
     /// The direct map is built only over firmware-described RAM. Checking its
     /// actual host mapping distinguishes backing memory from numeric holes and
     /// passthrough apertures, even if an identity NPT entry already exists.
+    ///
+    /// The mapping is read without the address space's lock, which the direct
+    /// map does not need: no entry of it comes or goes once it is adopted. So a
+    /// guest's memory is reached without waiting for any processor's mapping
+    /// work, from an interrupt handler too.
     fn ram_span(&self, gpa: PhysAddr, there: npt::Translation) -> Result<u64, MemoryError> {
         checked_ram_span(self.window, gpa, there, |virt| {
-            paging::with(|space| {
-                if space.direct_map() != self.window {
-                    return Ok(None);
-                }
-                match space.translate(virt) {
-                    Ok(physical) => Ok(Some(physical)),
-                    Err(PagingError::NotMapped { .. }) => Ok(None),
-                    Err(error) => Err(error),
-                }
-            })?
+            let walk = paging::direct_walk().ok_or(PagingError::NotAdopted)?;
+            if walk.direct_map() != self.window {
+                return Ok(None);
+            }
+            walk.translate(virt)
         })
     }
 }

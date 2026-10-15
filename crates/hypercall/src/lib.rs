@@ -85,9 +85,12 @@ pub use crate::{
         VtpmTakeover,
     },
     xhci::{
-        AXES, AxisExtent, EventFlags, Fraction, INJECT_STATUSES, InjectBlock, InjectEvent,
-        InjectResult, InjectStatus, MAX_EVENTS, MAX_TARGETS, MouseFlags, MouseRecord, XhciDump,
-        XhciList, XhciPresent,
+        AXES, AxisExtent, CONTROLLER_COUNTERS, COUNTER_NAMES, ControllerDump, ControllerPhase,
+        ControllerRecord, DeviceFlags, DeviceRecord, EndpointRecord, EventFlags, Fraction,
+        Handling, HidProtocol, INJECT_STATUSES, InjectBlock, InjectEvent, InjectResult,
+        InjectStatus, InterfaceRecord, ListFlags, MAX_CONTROLLERS, MAX_DEVICES, MAX_ENDPOINTS,
+        MAX_EVENTS, MAX_INTERFACES, MAX_TARGETS, MouseFlags, MouseRecord, REASON_BYTES, Signalling,
+        Takeover, TakeoverStage, UNKNOWN_STATE, XhciDump, XhciList, XhciPresent,
     },
 };
 
@@ -105,7 +108,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 7;
+pub const VERSION: u16 = 8;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;

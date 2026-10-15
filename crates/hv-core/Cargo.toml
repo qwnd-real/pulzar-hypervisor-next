@@ -56,6 +56,10 @@ vlapic = { workspace = true }
 # The TPM of the hypervisor's own, compiled only into the image that has one:
 # building it compiles the TPM and its cryptography.
 vtpm = { workspace = true, optional = true }
+# The USB host controllers' layer, which is asked about an interrupt before the
+# guest is given it: one the controllers raised for the layer's own events is
+# consumed. Only in the image that takes them over.
+xhci = { workspace = true, optional = true }
 x86_64 = { workspace = true }
 
 [features]
@@ -85,7 +89,7 @@ vtpm = ["config/vtpm", "dep:vtpm", "exits/vtpm"]
 
 # Takes over the machine's xHCI host controllers, so that input can be injected
 # into what the guest sees of its USB devices.
-xhci = ["config/xhci", "exits/xhci"]
+xhci = ["config/xhci", "dep:xhci", "exits/xhci"]
 
 [lints]
 workspace = true

@@ -1,0 +1,76 @@
+//! What the exit loop does for the USB host controllers, in the image that
+//! takes them over: the moment they are taken, the tick that serves them at
+//! the loop's safe points and in the guest's halts, and the processors that
+//! can carry it.
+//!
+//! In an image without the layer, nothing here does anything and a halt
+//! waits as it always has.
+
+use partition::Partition;
+use vcpu::Vcpu;
+
+use crate::tpm;
+
+/// Takes the machine's USB host controllers over, at the end of firmware's
+/// boot services. Each one that cannot be is left to the guest as it is.
+#[cfg(feature = "xhci")]
+pub(crate) fn take_over(partition: &'static Partition) {
+    xhci::machine::take_over(partition);
+}
+
+/// Nothing: the image does not take the controllers over.
+#[cfg(not(feature = "xhci"))]
+pub(crate) const fn take_over(_: &'static Partition) {}
+
+/// Serves the controllers' tick if it fell due on this processor, at the end
+/// of answering an exit that resumes the guest. One load and one branch when
+/// there is nothing.
+#[cfg(feature = "xhci")]
+pub(crate) fn safe_point() {
+    xhci::machine::safe_point();
+}
+
+/// Nothing: no controller asks for time.
+#[cfg(not(feature = "xhci"))]
+pub(crate) const fn safe_point() {}
+
+/// Says whether this processor is running its guest, which is what makes it
+/// one that can carry the controllers' tick.
+#[cfg(feature = "xhci")]
+pub(crate) fn present(running: bool) {
+    xhci::machine::present(running);
+}
+
+/// Nothing: no controller asks for time.
+#[cfg(not(feature = "xhci"))]
+pub(crate) const fn present(_: bool) {}
+
+/// Waits, halted, until `wakeable` says the guest that halted on this
+/// processor has something to be woken for — serving the controllers' tick as
+/// it falls due, so that a halted guest does not stop it, and giving the TPM
+/// of the hypervisor's own the time in between.
+#[cfg(feature = "xhci")]
+pub(crate) fn halt(vcpu: &Vcpu, wakeable: &impl Fn() -> bool) {
+    // Whether the tick fell due, as the last look found: a look takes it, so
+    // what it found is kept until it is served.
+    let due = core::cell::Cell::new(false);
+    loop {
+        tpm::halt(vcpu, &|| {
+            due.set(due.get() || xhci::machine::due());
+            due.get() || wakeable()
+        });
+        if due.take() {
+            xhci::machine::tick();
+        }
+        if wakeable() {
+            return;
+        }
+    }
+}
+
+/// Waits, halted, until `wakeable` says the guest that halted on this
+/// processor has something to be woken for.
+#[cfg(not(feature = "xhci"))]
+pub(crate) fn halt(vcpu: &Vcpu, wakeable: &impl Fn() -> bool) {
+    tpm::halt(vcpu, wakeable);
+}

@@ -20,7 +20,11 @@
 
 use std::{fmt::Write as _, time::Duration};
 
-use hypercall::{AXES, EventFlags, InjectBlock, InjectEvent, MAX_EVENTS, MouseFlags, MouseRecord};
+use hypercall::{
+    AXES, ControllerPhase, ControllerRecord, DeviceFlags, EventFlags, Handling, HidProtocol,
+    InjectBlock, InjectEvent, ListFlags, MAX_EVENTS, MouseFlags, MouseRecord, UNKNOWN_STATE,
+    XhciList,
+};
 use thiserror::Error;
 
 /// A mouse button, by its number on the Button page.
@@ -256,6 +260,102 @@ pub fn blocks(events: &[InjectEvent]) -> Vec<Box<InjectBlock>> {
         .collect()
 }
 
+/// The controllers of a list and what is on them, as an indented tree: each
+/// controller, its devices, their interfaces and those interfaces' endpoints.
+#[must_use]
+pub fn tree(list: &XhciList) -> String {
+    let mut text = String::new();
+    let (mut interfaces, mut endpoints) = (list.interfaces().iter(), list.endpoints().iter());
+    for controller in list.controllers() {
+        let _ = writeln!(text, "{}", controller_line(controller));
+        for device in list
+            .devices()
+            .iter()
+            .filter(|device| device.controller == controller.number)
+        {
+            let _ = write!(
+                text,
+                "  slot {} port {} speed {}",
+                device.slot, device.port, device.speed
+            );
+            if device.flags.contains(DeviceFlags::DESCRIBED) {
+                let _ = write!(
+                    text,
+                    "  {:04x}:{:04x} class {:06x}",
+                    device.vendor, device.product, device.class
+                );
+            }
+            if device.flags.contains(DeviceFlags::CONFIGURED) {
+                let _ = write!(text, "  configuration {}", device.configuration);
+            }
+            text.push('\n');
+            for interface in interfaces.by_ref().take(device.interfaces as usize) {
+                let protocol = match interface.protocol {
+                    p if p == HidProtocol::Boot as u32 => ", boot protocol",
+                    p if p == HidProtocol::Report as u32 => ", report protocol",
+                    _ => "",
+                };
+                let _ = writeln!(
+                    text,
+                    "    interface {}.{} class {:06x}{protocol}",
+                    interface.number, interface.alternate, interface.class
+                );
+                for endpoint in endpoints.by_ref().take(interface.endpoints as usize) {
+                    let kind = ["control", "isochronous", "bulk", "interrupt"]
+                        .get(endpoint.kind as usize)
+                        .copied()
+                        .unwrap_or("?");
+                    let state = match endpoint.state {
+                        UNKNOWN_STATE => "unknown",
+                        state => ["disabled", "running", "halted", "stopped", "error"]
+                            .get(state as usize)
+                            .copied()
+                            .unwrap_or("reserved"),
+                    };
+                    let handling = match endpoint.handling {
+                        h if h == Handling::Emulated as u32 => "  emulated",
+                        h if h == Handling::Taking as u32 => "  being taken over",
+                        h if h == Handling::Refused as u32 => "  not taken over",
+                        _ => "",
+                    };
+                    let _ = writeln!(
+                        text,
+                        "      endpoint {:02x} dci {} {kind} interval {} max packet {} {state}{handling}",
+                        endpoint.address, endpoint.dci, endpoint.interval, endpoint.max_packet
+                    );
+                }
+            }
+        }
+    }
+    if list.flags.contains(ListFlags::TRUNCATED) {
+        text.push_str("(more devices than the list holds)\n");
+    }
+    text
+}
+
+/// A controller as a line of a listing.
+fn controller_line(controller: &ControllerRecord) -> String {
+    let function = controller.function;
+    format!(
+        "controller {}  {:04x}:{:02x}:{:02x}.{}  {:04x}:{:04x}  {}  {} ports, {} of {} slots, {} of \
+         {} interrupters shadowed, {} endpoints emulated",
+        controller.number,
+        function >> 16,
+        function >> 8 & 0xFF,
+        function >> 3 & 0x1F,
+        function & 0x7,
+        controller.vendor,
+        controller.device,
+        ControllerPhase::from_number(controller.phase).map_or("?", ControllerPhase::name),
+        controller.ports,
+        controller.slots_in_use,
+        controller.slots,
+        controller.shadowed,
+        controller.interrupters,
+        controller.emulated,
+    )
+}
+
 /// A mouse as a line of a listing.
 #[must_use]
 pub fn describe(mouse: &MouseRecord) -> String {
@@ -315,10 +415,12 @@ mod tests {
     use std::time::Duration;
 
     use hypercall::{
-        AxisExtent, EventFlags, Fraction, InjectEvent, MAX_EVENTS, MouseFlags, MouseRecord,
+        AxisExtent, ControllerPhase, ControllerRecord, DeviceFlags, DeviceRecord, EndpointRecord,
+        EventFlags, Fraction, Handling, HidProtocol, InjectEvent, InterfaceRecord, MAX_EVENTS,
+        MouseFlags, MouseRecord, XhciList,
     };
 
-    use super::{Action, Aim, Button, ParseError, Step, blocks, describe, parse};
+    use super::{Action, Aim, Button, ParseError, Step, blocks, describe, parse, tree};
 
     fn step(line: &str) -> Step {
         match parse(line) {
@@ -447,6 +549,67 @@ mod tests {
         assert_eq!(packed[1].events[0].dx, 512);
         assert_eq!(packed[2].events[2].dx, 1026);
         assert!(blocks(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_tree_shows_each_device_under_its_controller() {
+        let mut list = Box::new(XhciList::zeroed());
+        list.controller_count = 1;
+        list.controllers[0] = ControllerRecord {
+            number: 0,
+            function: 0x0000_0310,
+            vendor: 0x1022,
+            device: 0x15B6,
+            phase: ControllerPhase::Running as u32,
+            ports: 4,
+            slots: 64,
+            slots_in_use: 1,
+            interrupters: 8,
+            shadowed: 1,
+            emulated: 1,
+            ..ControllerRecord::ZERO
+        };
+        list.device_count = 1;
+        list.devices[0] = DeviceRecord {
+            slot: 1,
+            port: 2,
+            speed: 2,
+            vendor: 0x046D,
+            product: 0xC077,
+            interfaces: 1,
+            configuration: 1,
+            flags: DeviceFlags::DESCRIBED | DeviceFlags::CONFIGURED,
+            ..DeviceRecord::ZERO
+        };
+        list.interface_count = 1;
+        list.interfaces[0] = InterfaceRecord {
+            slot: 1,
+            class: 0x0003_0102,
+            protocol: HidProtocol::Report as u32,
+            endpoints: 1,
+            ..InterfaceRecord::ZERO
+        };
+        list.endpoint_count = 1;
+        list.endpoints[0] = EndpointRecord {
+            slot: 1,
+            address: 0x81,
+            dci: 3,
+            kind: 3,
+            interval: 10,
+            max_packet: 4,
+            state: 1,
+            handling: Handling::Emulated as u32,
+            ..EndpointRecord::ZERO
+        };
+        let text = tree(&list);
+        for wanted in [
+            "controller 0  0000:03:02.0  1022:15b6  running  4 ports, 1 of 64 slots",
+            "  slot 1 port 2 speed 2  046d:c077 class 000000  configuration 1",
+            "    interface 0.0 class 030102, report protocol",
+            "      endpoint 81 dci 3 interrupt interval 10 max packet 4 running  emulated",
+        ] {
+            assert!(text.contains(wanted), "{wanted} in {text}");
+        }
     }
 
     #[test]

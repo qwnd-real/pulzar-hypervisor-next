@@ -1,8 +1,9 @@
 //! The USB mice the hypervisor speaks for, as they travel to and from a tool.
 //!
-//! Three commands: a list of the mice and what each can report, a batch of
-//! movement and button changes to inject into them, and the numbers of the
-//! layer that does it.
+//! Three commands: a list of the controllers taken over, the devices on them
+//! with their interfaces and endpoints, and the mice and what each can report;
+//! a batch of movement and button changes to inject into the mice; and the
+//! numbers of the layer that does it, controller by controller.
 //!
 //! # Names
 //!
@@ -40,20 +41,264 @@ pub const AXES: usize = 5;
 /// How many ways an event can end.
 pub const INJECT_STATUSES: usize = InjectStatus::ALL.len();
 
-/// The mice the hypervisor speaks for.
+/// The most controllers the hypervisor takes over.
+pub const MAX_CONTROLLERS: usize = 8;
+
+/// The most devices a list carries, on every controller together.
+pub const MAX_DEVICES: usize = 32;
+
+/// The most interfaces a list carries.
+pub const MAX_INTERFACES: usize = 64;
+
+/// The most endpoints a list carries.
+pub const MAX_ENDPOINTS: usize = 128;
+
+/// How many of a controller's counters a dump carries.
+pub const CONTROLLER_COUNTERS: usize = 14;
+
+/// Bytes of the text that says why a controller was left to the guest.
+pub const REASON_BYTES: usize = 64;
+
+/// The controllers taken over, what is on them, and the mice the hypervisor
+/// speaks for.
 ///
 /// The answer to [`Command::XHCI_ENUMERATE`](crate::Command::XHCI_ENUMERATE).
+/// Each array holds its records first and zeroes after; a device's interfaces
+/// follow it in `interfaces` in the order its records are listed, and an
+/// interface's endpoints likewise.
 #[derive(Debug)]
 #[repr(C)]
 pub struct XhciList {
     /// What this is, and whether the layer is in the image.
     pub header: DumpHeader<XhciPresent>,
-    /// How many of `mice` hold a mouse, which come first.
+    /// How many of `mice` hold a mouse.
     pub count: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// How many of `controllers` hold a controller.
+    pub controller_count: u32,
+    /// How many of `devices` hold a device.
+    pub device_count: u32,
+    /// How many of `interfaces` hold an interface.
+    pub interface_count: u32,
+    /// How many of `endpoints` hold an endpoint.
+    pub endpoint_count: u32,
+    /// What did not fit.
+    pub flags: ListFlags,
+    /// The controllers.
+    pub controllers: [ControllerRecord; MAX_CONTROLLERS],
+    /// The devices.
+    pub devices: [DeviceRecord; MAX_DEVICES],
+    /// The interfaces.
+    pub interfaces: [InterfaceRecord; MAX_INTERFACES],
+    /// The endpoints.
+    pub endpoints: [EndpointRecord; MAX_ENDPOINTS],
     /// The mice.
     pub mice: [MouseRecord; MAX_TARGETS],
+}
+
+/// A controller taken over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct ControllerRecord {
+    /// The number its devices and mice name it by.
+    pub number: u32,
+    /// Its PCI function: segment in bits 31:16, bus 15:8, device 7:3,
+    /// function 2:0.
+    pub function: u32,
+    /// Its vendor identifier.
+    pub vendor: u32,
+    /// Its device identifier.
+    pub device: u32,
+    /// Where it is in its life, as [`ControllerPhase`] numbers it.
+    pub phase: u32,
+    /// How it signals its interrupts, as [`Signalling`] numbers it.
+    pub signalling: u32,
+    /// Its root hub ports.
+    pub ports: u32,
+    /// Its device slots.
+    pub slots: u32,
+    /// Slots the guest has addressed a device in.
+    pub slots_in_use: u32,
+    /// Its interrupters.
+    pub interrupters: u32,
+    /// Interrupters whose Event Ring the hypervisor shadows.
+    pub shadowed: u32,
+    /// Endpoints the hypervisor emulates.
+    pub emulated: u32,
+}
+
+/// A device the guest addressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct DeviceRecord {
+    /// The controller's number.
+    pub controller: u32,
+    /// Its slot.
+    pub slot: u32,
+    /// The root hub port it is reached through.
+    pub port: u32,
+    /// The Protocol Speed ID of that port.
+    pub speed: u32,
+    /// Its vendor identifier; meaningful with [`DeviceFlags::DESCRIBED`].
+    pub vendor: u32,
+    /// Its product identifier.
+    pub product: u32,
+    /// Its class in bits 23:16, subclass 15:8 and protocol 7:0.
+    pub class: u32,
+    /// The configuration the guest set; meaningful with
+    /// [`DeviceFlags::CONFIGURED`].
+    pub configuration: u32,
+    /// How many interfaces of that configuration follow it.
+    pub interfaces: u32,
+    /// What is known of it.
+    pub flags: DeviceFlags,
+}
+
+/// An interface of a device's active configuration, in its selected setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct InterfaceRecord {
+    /// The controller's number.
+    pub controller: u32,
+    /// The device's slot.
+    pub slot: u32,
+    /// Its number.
+    pub number: u32,
+    /// Its selected setting.
+    pub alternate: u32,
+    /// Its class in bits 23:16, subclass 15:8 and protocol 7:0.
+    pub class: u32,
+    /// The HID protocol the guest set it to, as [`HidProtocol`] numbers it.
+    pub protocol: u32,
+    /// How many of its endpoints follow it.
+    pub endpoints: u32,
+    /// Zero.
+    pub reserved: u32,
+}
+
+/// An endpoint of an interface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct EndpointRecord {
+    /// The controller's number.
+    pub controller: u32,
+    /// The device's slot.
+    pub slot: u32,
+    /// The interface's number.
+    pub interface: u32,
+    /// Its address, the direction in bit 7.
+    pub address: u32,
+    /// Its Device Context Index.
+    pub dci: u32,
+    /// Its transfer type: 0 control, 1 isochronous, 2 bulk, 3 interrupt.
+    pub kind: u32,
+    /// Its bInterval.
+    pub interval: u32,
+    /// Its largest packet.
+    pub max_packet: u32,
+    /// Its EP State as the guest sees it (xHCI Table 6-8), or
+    /// [`UNKNOWN_STATE`].
+    pub state: u32,
+    /// What the hypervisor does with it, as [`Handling`] numbers it.
+    pub handling: u32,
+}
+
+/// An endpoint state that was not read.
+pub const UNKNOWN_STATE: u32 = u32::MAX;
+
+/// Where a controller is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ControllerPhase {
+    /// Taken over, not programmed by the guest yet.
+    Attached = 0,
+    /// Halted and being programmed.
+    Configuring = 1,
+    /// Running, its rings shadowed.
+    Running = 2,
+    /// Halting.
+    Halting = 3,
+    /// Halted.
+    Halted = 4,
+    /// Being reset.
+    Resetting = 5,
+    /// Stopped by the hypervisor for an inconsistency.
+    FailStopped = 6,
+    /// Passed through, the guest having started it without programming it
+    /// through the hypervisor.
+    Legacy = 7,
+}
+
+impl ControllerPhase {
+    /// Every phase, by its number.
+    pub const ALL: [Self; 8] = [
+        Self::Attached,
+        Self::Configuring,
+        Self::Running,
+        Self::Halting,
+        Self::Halted,
+        Self::Resetting,
+        Self::FailStopped,
+        Self::Legacy,
+    ];
+
+    /// The phase numbered `number`.
+    #[must_use]
+    pub fn from_number(number: u32) -> Option<Self> {
+        Self::ALL.into_iter().find(|phase| *phase as u32 == number)
+    }
+
+    /// Its name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Attached => "attached",
+            Self::Configuring => "configuring",
+            Self::Running => "running",
+            Self::Halting => "halting",
+            Self::Halted => "halted",
+            Self::Resetting => "resetting",
+            Self::FailStopped => "fail-stopped",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+/// How a controller signals its interrupts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Signalling {
+    /// The interrupt pin.
+    Pin = 0,
+    /// MSI.
+    Msi = 1,
+    /// MSI-X.
+    MsiX = 2,
+}
+
+/// The HID protocol of an interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum HidProtocol {
+    /// The guest set none.
+    Unset = 0,
+    /// The boot protocol.
+    Boot = 1,
+    /// The report protocol.
+    Report = 2,
+}
+
+/// What the hypervisor does with an endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Handling {
+    /// Nothing.
+    Guest = 0,
+    /// It is taking it over.
+    Taking = 1,
+    /// It gave up taking it over.
+    Refused = 2,
+    /// It emulates it.
+    Emulated = 3,
 }
 
 impl XhciList {
@@ -72,9 +317,41 @@ impl XhciList {
                 processors: 0,
             },
             count: 0,
-            reserved: 0,
+            controller_count: 0,
+            device_count: 0,
+            interface_count: 0,
+            endpoint_count: 0,
+            flags: ListFlags::empty(),
+            controllers: [ControllerRecord::ZERO; MAX_CONTROLLERS],
+            devices: [DeviceRecord::ZERO; MAX_DEVICES],
+            interfaces: [InterfaceRecord::ZERO; MAX_INTERFACES],
+            endpoints: [EndpointRecord::ZERO; MAX_ENDPOINTS],
             mice: [MouseRecord::zeroed(); MAX_TARGETS],
         }
+    }
+
+    /// The controllers the list holds.
+    #[must_use]
+    pub fn controllers(&self) -> &[ControllerRecord] {
+        held(&self.controllers, self.controller_count)
+    }
+
+    /// The devices the list holds.
+    #[must_use]
+    pub fn devices(&self) -> &[DeviceRecord] {
+        held(&self.devices, self.device_count)
+    }
+
+    /// The interfaces the list holds.
+    #[must_use]
+    pub fn interfaces(&self) -> &[InterfaceRecord] {
+        held(&self.interfaces, self.interface_count)
+    }
+
+    /// The endpoints the list holds.
+    #[must_use]
+    pub fn endpoints(&self) -> &[EndpointRecord] {
+        held(&self.endpoints, self.endpoint_count)
     }
 
     /// The mice the list holds.
@@ -94,6 +371,76 @@ impl Dump for XhciList {
     fn header(&self) -> &DumpHeader<XhciPresent> {
         &self.header
     }
+}
+
+/// The first `count` records of `records`, or all of them.
+fn held<T>(records: &[T], count: u32) -> &[T] {
+    let count = usize::try_from(count).map_or(records.len(), |count| count.min(records.len()));
+    &records[..count]
+}
+
+impl ControllerRecord {
+    /// A record with nothing in it.
+    pub const ZERO: Self = Self {
+        number: 0,
+        function: 0,
+        vendor: 0,
+        device: 0,
+        phase: 0,
+        signalling: 0,
+        ports: 0,
+        slots: 0,
+        slots_in_use: 0,
+        interrupters: 0,
+        shadowed: 0,
+        emulated: 0,
+    };
+}
+
+impl DeviceRecord {
+    /// A record with nothing in it.
+    pub const ZERO: Self = Self {
+        controller: 0,
+        slot: 0,
+        port: 0,
+        speed: 0,
+        vendor: 0,
+        product: 0,
+        class: 0,
+        configuration: 0,
+        interfaces: 0,
+        flags: DeviceFlags::empty(),
+    };
+}
+
+impl InterfaceRecord {
+    /// A record with nothing in it.
+    pub const ZERO: Self = Self {
+        controller: 0,
+        slot: 0,
+        number: 0,
+        alternate: 0,
+        class: 0,
+        protocol: 0,
+        endpoints: 0,
+        reserved: 0,
+    };
+}
+
+impl EndpointRecord {
+    /// A record with nothing in it.
+    pub const ZERO: Self = Self {
+        controller: 0,
+        slot: 0,
+        interface: 0,
+        address: 0,
+        dci: 0,
+        kind: 0,
+        interval: 0,
+        max_packet: 0,
+        state: 0,
+        handling: 0,
+    };
 }
 
 impl Wire for XhciList {}
@@ -185,6 +532,24 @@ bitflags! {
     pub struct XhciPresent: u64 {
         /// The image has the layer, and its records were read.
         const LAYER = 1 << 0;
+    }
+
+    /// What a list could not carry.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct ListFlags: u32 {
+        /// Some devices, interfaces or endpoints did not fit.
+        const TRUNCATED = 1 << 0;
+    }
+
+    /// What is known of a device.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    #[repr(transparent)]
+    pub struct DeviceFlags: u32 {
+        /// Its device descriptor was seen.
+        const DESCRIBED = 1 << 0;
+        /// The guest set a configuration.
+        const CONFIGURED = 1 << 1;
     }
 
     /// What is true of a mouse.
@@ -498,6 +863,142 @@ pub struct XhciDump {
     /// How many events have been injected, on every processor, by what
     /// became of them as [`InjectStatus`] orders them.
     pub injected: [u64; INJECT_STATUSES],
+    /// How many controllers were found, which `controllers` holds first.
+    pub found: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Each controller found, and what became of it.
+    pub controllers: [ControllerDump; MAX_CONTROLLERS],
+}
+
+/// A controller found, and what became of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct ControllerDump {
+    /// Its PCI function, as [`ControllerRecord::function`] encodes it.
+    pub function: u32,
+    /// Its vendor identifier.
+    pub vendor: u32,
+    /// Its device identifier.
+    pub device: u32,
+    /// The number it was taken over as; meaningful with
+    /// [`Takeover::Taken`].
+    pub number: u32,
+    /// What became of it, as [`Takeover`] numbers it.
+    pub takeover: u32,
+    /// The step that failed, as [`TakeoverStage`] numbers it; meaningful
+    /// with [`Takeover::Left`].
+    pub stage: u32,
+    /// Where it is in its life, as [`ControllerPhase`] numbers it.
+    pub phase: u32,
+    /// Zero.
+    pub reserved: u32,
+    /// Its counters, in the order [`COUNTER_NAMES`] names them.
+    pub counters: [u64; CONTROLLER_COUNTERS],
+    /// Why it was left to the guest, as UTF-8 cut to fit and padded with
+    /// zeroes.
+    pub reason: [u8; REASON_BYTES],
+}
+
+impl ControllerDump {
+    /// A record with nothing in it.
+    pub const ZERO: Self = Self {
+        function: 0,
+        vendor: 0,
+        device: 0,
+        number: 0,
+        takeover: 0,
+        stage: 0,
+        phase: 0,
+        reserved: 0,
+        counters: [0; CONTROLLER_COUNTERS],
+        reason: [0; REASON_BYTES],
+    };
+
+    /// Why it was left to the guest, as far as it reads as text.
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        let end = self
+            .reason
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(REASON_BYTES);
+        let bytes = &self.reason[..end];
+        core::str::from_utf8(bytes).unwrap_or_else(|error| {
+            core::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap_or_default()
+        })
+    }
+}
+
+/// The names of a controller's counters, in the order a dump carries them.
+pub const COUNTER_NAMES: [&str; CONTROLLER_COUNTERS] = [
+    "guest commands copied",
+    "events forwarded",
+    "events hidden",
+    "guest event ring full",
+    "undefined writes ignored",
+    "slots not observed",
+    "context copies deferred",
+    "own commands timed out",
+    "configuration changes",
+    "fail-stops",
+    "legacy starts",
+    "messages made",
+    "messages held by a mask",
+    "messages not supported",
+];
+
+/// What became of a controller found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Takeover {
+    /// It was taken over.
+    Taken = 0,
+    /// It was left to the guest.
+    Left = 1,
+}
+
+/// The step of a takeover that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum TakeoverStage {
+    /// Finding its registers.
+    Registers = 0,
+    /// Asking how far its registers decode.
+    Size = 1,
+    /// Mapping them.
+    Map = 2,
+    /// Setting the hypervisor's memory for it aside.
+    Arena = 3,
+    /// Taking it from firmware.
+    Halt = 4,
+    /// Intercepting its pages.
+    Interpose = 5,
+}
+
+impl TakeoverStage {
+    /// Every stage, by its number.
+    pub const ALL: [Self; 6] = [
+        Self::Registers,
+        Self::Size,
+        Self::Map,
+        Self::Arena,
+        Self::Halt,
+        Self::Interpose,
+    ];
+
+    /// Its name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Registers => "registers",
+            Self::Size => "size",
+            Self::Map => "map",
+            Self::Arena => "memory",
+            Self::Halt => "halt",
+            Self::Interpose => "interception",
+        }
+    }
 }
 
 impl XhciDump {
@@ -520,6 +1021,9 @@ impl XhciDump {
             attached: 0,
             injectable: 0,
             injected: [0; INJECT_STATUSES],
+            found: 0,
+            reserved: 0,
+            controllers: [ControllerDump::ZERO; MAX_CONTROLLERS],
         }
     }
 }
@@ -545,10 +1049,23 @@ const _: () = assert!(
         && size_of::<Fraction>() == 16
         && size_of::<MouseRecord>() == 10 * 4 + AXES * 8 + 2 * 16
         && size_of::<InjectEvent>() == 10 * 4
-        && size_of::<XhciList>() == 40 + 8 + MAX_TARGETS * size_of::<MouseRecord>()
+        && size_of::<ControllerRecord>() == 12 * 4
+        && size_of::<DeviceRecord>() == 10 * 4
+        && size_of::<InterfaceRecord>() == 8 * 4
+        && size_of::<EndpointRecord>() == 10 * 4
+        && size_of::<ControllerDump>() == 8 * 4 + CONTROLLER_COUNTERS * 8 + REASON_BYTES
+        && size_of::<XhciList>()
+            == 40
+                + 24
+                + MAX_CONTROLLERS * size_of::<ControllerRecord>()
+                + MAX_DEVICES * size_of::<DeviceRecord>()
+                + MAX_INTERFACES * size_of::<InterfaceRecord>()
+                + MAX_ENDPOINTS * size_of::<EndpointRecord>()
+                + MAX_TARGETS * size_of::<MouseRecord>()
         && size_of::<InjectBlock>() == 8 + MAX_EVENTS * size_of::<InjectEvent>()
         && size_of::<InjectResult>() == 40 + 8 + MAX_EVENTS
-        && size_of::<XhciDump>() == 40 + 16 + INJECT_STATUSES * 8
+        && size_of::<XhciDump>()
+            == 40 + 16 + INJECT_STATUSES * 8 + 8 + MAX_CONTROLLERS * size_of::<ControllerDump>()
         && align_of::<XhciList>() as u64 == crate::ALIGNMENT
         && align_of::<InjectBlock>() as u64 == crate::ALIGNMENT
         && align_of::<InjectResult>() as u64 == crate::ALIGNMENT
@@ -593,10 +1110,13 @@ mod tests {
     fn wire_sizes_are_pinned() {
         assert_eq!(size_of::<MouseRecord>(), 112);
         assert_eq!(size_of::<InjectEvent>(), 40);
-        assert_eq!(size_of::<XhciList>(), 48 + 16 * 112);
+        assert_eq!(
+            size_of::<XhciList>(),
+            64 + 8 * 48 + 32 * 40 + 64 * 32 + 128 * 40 + 16 * 112
+        );
         assert_eq!(size_of::<InjectBlock>(), 8 + 512 * 40);
         assert_eq!(size_of::<InjectResult>(), 48 + 512);
-        assert_eq!(size_of::<XhciDump>(), 56 + 7 * 8);
+        assert_eq!(size_of::<XhciDump>(), 56 + 7 * 8 + 8 + 8 * 208);
         assert_eq!(InjectBlock::HEADER_BYTES, 8);
     }
 

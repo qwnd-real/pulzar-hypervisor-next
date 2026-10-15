@@ -1238,6 +1238,16 @@ impl AddressSpace {
             .then_some(entry))
     }
 
+    /// What walks this space's direct map without holding the space.
+    #[must_use]
+    pub const fn direct_walk(&self) -> DirectWalk {
+        DirectWalk {
+            root: self.root,
+            window: self.window,
+            direct_map: self.direct_map,
+        }
+    }
+
     /// Borrows this space's PML4 as something `x86_64`'s mapper can drive.
     ///
     /// Takes the root and the window by value rather than borrowing `self`,
@@ -1305,6 +1315,94 @@ fn check_span(virt: VirtAddr, len: u64) -> Result<u64, PagingError> {
 /// The `index`th page of a region starting at `virt`.
 fn page_at(virt: VirtAddr, index: u64) -> Result<Page<Size4KiB>, PagingError> {
     virt_at(virt, index * FRAME_SIZE, "a page of a mapped region").map(Page::containing_address)
+}
+
+/// The walk of one space's direct map, made without its lock.
+///
+/// The direct map is built before the space is adopted and is never changed
+/// after but for the protection of its pages: no entry of it comes or goes
+/// and no table under it is freed. So the entries that lead to an address of
+/// it can be read while another processor holds the space and changes other
+/// parts of it — each is read with one aligned, volatile access, never through
+/// a reference to a table someone may be writing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectWalk {
+    /// The space's PML4.
+    root: PhysFrame,
+    /// How the tables are reached.
+    window: DirectMap,
+    /// The direct map walked.
+    direct_map: DirectMap,
+}
+
+impl DirectWalk {
+    /// The direct map this walks.
+    #[must_use]
+    pub const fn direct_map(&self) -> DirectMap {
+        self.direct_map
+    }
+
+    /// The physical address the direct map takes `virt` to, or `None` where it
+    /// describes nothing: a hole between runs of memory, or an address outside
+    /// the direct map, whose tables may change under a walk and are not
+    /// walked.
+    ///
+    /// # Errors
+    ///
+    /// [`PagingError::TableUnreachable`] or [`PagingError::InvalidFrame`] as
+    /// [`AddressSpace::translate`].
+    pub fn translate(&self, virt: VirtAddr) -> Result<Option<PhysAddr>, PagingError> {
+        let base = self.direct_map.base().as_u64();
+        let offset = virt.as_u64().wrapping_sub(base);
+        if virt.as_u64() < base || offset >= self.direct_map.size() {
+            return Ok(None);
+        }
+        let mut table = self.root.start_address();
+        for level in [Level::Pml4, Level::Pdpt, Level::Pd, Level::Pt] {
+            let Some(entry) = self.entry(table, virt, level)? else {
+                return Ok(None);
+            };
+            let huge = level != Level::Pt && entry.flags().contains(PageTableFlags::HUGE_PAGE);
+            if huge || level == Level::Pt {
+                let size = level.page_size().ok_or(PagingError::InvalidFrame {
+                    phys: entry.addr().as_u64(),
+                })?;
+                return phys_at(
+                    entry.addr(),
+                    virt.as_u64() & (size - 1),
+                    "the translation of an address",
+                )
+                .map(Some);
+            }
+            table = entry.addr();
+        }
+        Ok(None)
+    }
+
+    /// The present entry `virt` selects in the table at `table`, read once.
+    fn entry(
+        &self,
+        table: PhysAddr,
+        virt: VirtAddr,
+        level: Level,
+    ) -> Result<Option<PageTableEntry>, PagingError> {
+        let at = table + as_u64(level.index_of(virt) * size_of::<u64>());
+        let entry =
+            self.window
+                .ptr::<PageTableEntry>(at)
+                .map_err(|_| PagingError::TableUnreachable {
+                    phys: table.as_u64(),
+                })?;
+        // SAFETY: the window reaches the whole table, which is frame-aligned,
+        // so the entry is an aligned quadword of it. A volatile load of an
+        // aligned quadword is one access the processor makes whole, so a
+        // concurrent write elsewhere in the table cannot tear it.
+        let read = unsafe { entry.as_ptr().read_volatile() };
+        Ok(read
+            .flags()
+            .contains(PageTableFlags::PRESENT)
+            .then_some(read))
+    }
 }
 
 /// What a walk of the hierarchy found.

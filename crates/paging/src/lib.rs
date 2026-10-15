@@ -72,9 +72,9 @@ use core::ptr::NonNull;
 
 pub use direct::DirectMap;
 pub use frames::Frames;
-pub use global::{adopt, adopted, try_with, with};
+pub use global::{adopt, adopted, direct_walk, try_with, with};
 pub use slots::Slots;
-pub use space::{AddressSpace, CacheType, Existing, Mapping, Protection, Ram, Stack};
+pub use space::{AddressSpace, CacheType, DirectWalk, Existing, Mapping, Protection, Ram, Stack};
 use thiserror::Error;
 use x86_64::{PhysAddr, VirtAddr};
 

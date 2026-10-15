@@ -63,15 +63,28 @@ mod absent {
 mod layer {
     use core::sync::atomic::{AtomicU64, Ordering};
 
-    use hypercall::{AXES, AxisExtent, Fraction, INJECT_STATUSES, MouseFlags, MouseRecord};
+    use hypercall::{
+        AXES, AxisExtent, CONTROLLER_COUNTERS, ControllerDump, ControllerPhase, ControllerRecord,
+        DeviceFlags, DeviceRecord, EndpointRecord, Fraction, Handling, HidProtocol,
+        INJECT_STATUSES, InterfaceRecord, ListFlags, MAX_CONTROLLERS, MouseFlags, MouseRecord,
+        REASON_BYTES, Signalling, Takeover, TakeoverStage, UNKNOWN_STATE,
+    };
     use usb::{
-        Protocol,
+        Protocol, TransferType,
         hid::{Axis, Buttons, Motion},
     };
-    use xhci::mouse::{
-        api::{Description, Status},
-        registry::{self, TARGETS},
-        target::Injection,
+    use xhci::{
+        config,
+        controller::{
+            Census, Phase,
+            describe::{self, Item},
+        },
+        machine::{self, Outcome, Stage},
+        mouse::{
+            api::{Description, Status},
+            registry::{self, TARGETS},
+            target::Injection,
+        },
     };
 
     use super::{EventFlags, InjectEvent, InjectStatus, XhciDump, XhciList, XhciPresent};
@@ -88,8 +101,10 @@ mod layer {
     // The registry's places are the list's records.
     const _: () = assert!(TARGETS == hypercall::MAX_TARGETS);
 
-    /// Lists the mice in `list`, which the caller has zeroed.
+    /// Lists the controllers, what is on them and the mice in `list`, which
+    /// the caller has zeroed.
     pub(crate) fn report(list: &mut XhciList) -> XhciPresent {
+        controllers(list);
         let (mut from, mut count) = (0, 0);
         while let Some((description, next)) = registry::shared().describe(from) {
             from = next;
@@ -103,8 +118,232 @@ mod layer {
         XhciPresent::LAYER
     }
 
+    /// Lists the controllers taken over and what is on them in `list`.
+    fn controllers(list: &mut XhciList) {
+        let mut truncated = false;
+        let mut counts = [0_usize; 4];
+        for adopted in machine::controllers() {
+            let controller = adopted.controller();
+            let number = u32::from(adopted.number());
+            let summary = controller.summary();
+            let function = machine::records()
+                .iter()
+                .find(|record| record.outcome == Outcome::Taken(adopted.number()))
+                .map(|record| record.function);
+            if let Some(slot) = list.controllers.get_mut(counts[0]) {
+                *slot = ControllerRecord {
+                    number,
+                    function: function.map_or(0, |function| encoded(function.address())),
+                    vendor: function.map_or(0, |function| u32::from(function.vendor())),
+                    device: function.map_or(0, |function| u32::from(function.device())),
+                    phase: phase(summary.phase) as u32,
+                    signalling: signalling(summary.signalling) as u32,
+                    ports: u32::from(summary.ports),
+                    slots: u32::from(summary.slots),
+                    slots_in_use: u32::from(summary.slots_in_use),
+                    interrupters: u32::from(summary.interrupters),
+                    shadowed: u32::from(summary.shadowed),
+                    emulated: u32::from(summary.emulated),
+                };
+                counts[0] += 1;
+            }
+            controller.describe(|item| {
+                let placed = match item {
+                    Item::Device(device) => list.devices.get_mut(counts[1]).map(|slot| {
+                        *slot = device_record(number, &device);
+                        counts[1] += 1;
+                    }),
+                    Item::Interface(interface) => list.interfaces.get_mut(counts[2]).map(|slot| {
+                        *slot = InterfaceRecord {
+                            controller: number,
+                            slot: u32::from(interface.slot),
+                            number: u32::from(interface.number),
+                            alternate: u32::from(interface.alternate),
+                            class: class(interface.class),
+                            protocol: match interface.protocol {
+                                None => HidProtocol::Unset,
+                                Some(Protocol::Boot) => HidProtocol::Boot,
+                                Some(Protocol::Report) => HidProtocol::Report,
+                            } as u32,
+                            endpoints: u32::from(interface.endpoints),
+                            reserved: 0,
+                        };
+                        counts[2] += 1;
+                    }),
+                    Item::Endpoint(endpoint) => list.endpoints.get_mut(counts[3]).map(|slot| {
+                        *slot = endpoint_record(number, &endpoint);
+                        counts[3] += 1;
+                    }),
+                };
+                truncated |= placed.is_none();
+            });
+        }
+        let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+        list.controller_count = count(counts[0]);
+        list.device_count = count(counts[1]);
+        list.interface_count = count(counts[2]);
+        list.endpoint_count = count(counts[3]);
+        list.flags.set(ListFlags::TRUNCATED, truncated);
+    }
+
+    /// A PCI function's address as the records carry it.
+    fn encoded(address: pci::Address) -> u32 {
+        u32::from(address.segment().get()) << 16
+            | u32::from(address.bus().get()) << 8
+            | u32::from(address.device()) << 3
+            | u32::from(address.function())
+    }
+
+    /// A class, subclass and protocol as the records carry them.
+    fn class([class, sub, protocol]: [u8; 3]) -> u32 {
+        u32::from(class) << 16 | u32::from(sub) << 8 | u32::from(protocol)
+    }
+
+    /// A controller's phase as the records number it.
+    const fn phase(phase: Phase) -> ControllerPhase {
+        match phase {
+            Phase::Attached => ControllerPhase::Attached,
+            Phase::Configuring => ControllerPhase::Configuring,
+            Phase::Running => ControllerPhase::Running,
+            Phase::Halting => ControllerPhase::Halting,
+            Phase::Halted => ControllerPhase::Halted,
+            Phase::Resetting => ControllerPhase::Resetting,
+            Phase::FailStopped => ControllerPhase::FailStopped,
+            Phase::Legacy => ControllerPhase::Legacy,
+        }
+    }
+
+    /// How a controller signals, as the records number it.
+    const fn signalling(signalling: config::Signalling) -> Signalling {
+        match signalling {
+            config::Signalling::Pin => Signalling::Pin,
+            config::Signalling::Msi => Signalling::Msi,
+            config::Signalling::MsiX => Signalling::MsiX,
+        }
+    }
+
+    /// A device of controller `number` as the list carries it.
+    fn device_record(number: u32, device: &describe::Device) -> DeviceRecord {
+        let mut flags = DeviceFlags::empty();
+        flags.set(DeviceFlags::DESCRIBED, device.vendor.is_some());
+        flags.set(DeviceFlags::CONFIGURED, device.configuration.is_some());
+        DeviceRecord {
+            controller: number,
+            slot: u32::from(device.slot),
+            port: u32::from(device.port),
+            speed: u32::from(device.speed),
+            vendor: device.vendor.map_or(0, u32::from),
+            product: u32::from(device.product),
+            class: class(device.class),
+            configuration: device.configuration.map_or(0, u32::from),
+            interfaces: u32::from(device.interfaces),
+            flags,
+        }
+    }
+
+    /// An endpoint of controller `number` as the list carries it.
+    fn endpoint_record(number: u32, endpoint: &describe::Endpoint) -> EndpointRecord {
+        EndpointRecord {
+            controller: number,
+            slot: u32::from(endpoint.slot),
+            interface: u32::from(endpoint.interface),
+            address: u32::from(endpoint.address),
+            dci: u32::from(endpoint.dci),
+            kind: match endpoint.kind {
+                TransferType::Control => 0,
+                TransferType::Isochronous => 1,
+                TransferType::Bulk => 2,
+                TransferType::Interrupt => 3,
+            },
+            interval: u32::from(endpoint.interval),
+            max_packet: u32::from(endpoint.max_packet),
+            state: endpoint
+                .state
+                .map_or(UNKNOWN_STATE, |state| u32::from(state.into_bits())),
+            handling: match endpoint.handling {
+                describe::Handling::Guest => Handling::Guest,
+                describe::Handling::Taking => Handling::Taking,
+                describe::Handling::Refused => Handling::Refused,
+                describe::Handling::Emulated => Handling::Emulated,
+            } as u32,
+        }
+    }
+
+    /// A controller's counters, in the order the dump carries them.
+    fn counters(census: &Census) -> [u64; CONTROLLER_COUNTERS] {
+        [
+            &census.commands,
+            &census.forwarded,
+            &census.hidden,
+            &census.full,
+            &census.ignored,
+            &census.unobserved,
+            &census.deferred,
+            &census.timeouts,
+            &census.config_changes,
+            &census.fail_stops,
+            &census.legacy,
+            &census.messages,
+            &census.held,
+            &census.unsupported,
+        ]
+        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+
+    /// The step of a takeover as the dump numbers it.
+    const fn stage(stage: Stage) -> TakeoverStage {
+        match stage {
+            Stage::Registers => TakeoverStage::Registers,
+            Stage::Size => TakeoverStage::Size,
+            Stage::Map => TakeoverStage::Map,
+            Stage::Arena => TakeoverStage::Arena,
+            Stage::Halt => TakeoverStage::Halt,
+            Stage::Interpose => TakeoverStage::Interpose,
+        }
+    }
+
+    /// Puts what became of each controller found in `dump`.
+    fn found(dump: &mut XhciDump) {
+        let records = machine::records();
+        dump.found = u32::try_from(records.len().min(MAX_CONTROLLERS)).unwrap_or(u32::MAX);
+        for (slot, record) in dump.controllers.iter_mut().zip(records) {
+            let function = record.function;
+            *slot = ControllerDump {
+                function: encoded(function.address()),
+                vendor: u32::from(function.vendor()),
+                device: u32::from(function.device()),
+                ..ControllerDump::ZERO
+            };
+            match &record.outcome {
+                Outcome::Taken(number) => {
+                    slot.takeover = Takeover::Taken as u32;
+                    slot.number = u32::from(*number);
+                    if let Some(adopted) = machine::controllers()
+                        .iter()
+                        .find(|adopted| adopted.number() == *number)
+                    {
+                        let controller = adopted.controller();
+                        slot.phase = phase(controller.phase()) as u32;
+                        slot.counters = counters(controller.census());
+                    }
+                }
+                Outcome::Left {
+                    stage: failed,
+                    reason,
+                } => {
+                    slot.takeover = Takeover::Left as u32;
+                    slot.stage = stage(*failed) as u32;
+                    let bytes = reason.as_bytes();
+                    let length = bytes.len().min(REASON_BYTES);
+                    slot.reason[..length].copy_from_slice(&bytes[..length]);
+                }
+            }
+        }
+    }
+
     /// Fills `dump`, which the caller has zeroed.
     pub(crate) fn tally(dump: &mut XhciDump) -> XhciPresent {
+        found(dump);
         dump.capacity = u32::try_from(TARGETS).unwrap_or(u32::MAX);
         let (mut from, mut mice, mut attached, mut injectable) = (0, 0, 0, 0);
         while let Some((description, next)) = registry::shared().describe(from) {
@@ -157,6 +396,11 @@ mod layer {
         };
         if let Some(injected) = INJECTED.get(usize::from(status.byte())) {
             injected.fetch_add(1, Ordering::Relaxed);
+        }
+        // A mouse given something to report is served by the tick, which is
+        // armed only for work it was told of.
+        if queued != 0 {
+            xhci::machine::activity();
         }
         (status, u32::try_from(queued).unwrap_or(u32::MAX))
     }
@@ -253,6 +497,59 @@ mod tests {
             ..InjectEvent::zeroed()
         };
         assert_eq!(inject(&event), (InjectStatus::BadEvent, 0));
+    }
+
+    #[cfg(feature = "xhci")]
+    #[test]
+    fn an_event_reaches_a_mouse_the_registry_holds_and_the_list_names_it() {
+        use hypercall::{InjectStatus, XhciList, XhciPresent};
+        use usb::hid::{FieldPlan, ReportDescriptor, corpus::C32_TWO_MULTIPLIERS};
+        use xhci::mouse::{
+            registry,
+            target::{MouseTarget, Owner},
+        };
+
+        use super::report;
+
+        let mut descriptor = ReportDescriptor::new();
+        descriptor.parse(C32_TWO_MULTIPLIERS).expect("a mouse");
+        let mouse = descriptor.mice().next().expect("a mouse");
+        let plan = FieldPlan::new(&descriptor, mouse).expect("a plan");
+        let owner = Owner {
+            controller: 2,
+            slot: 3,
+            interface: 0,
+        };
+        let registry = registry::shared();
+        let id = registry
+            .create(|id| MouseTarget::new(id, owner, Some(plan), true))
+            .expect("a free place");
+        let event = InjectEvent {
+            place: u32::from(id.index),
+            generation: id.generation,
+            dx: 5,
+            ..InjectEvent::zeroed()
+        };
+        // Not carried by an endpoint yet: refused.
+        assert_eq!(inject(&event), (InjectStatus::NotAttached, 0));
+        registry.with(id, |target| target.attach(Some(1_000_000)));
+        assert_eq!(inject(&event), (InjectStatus::Queued, 1));
+        let stale = InjectEvent {
+            generation: id.generation + 1,
+            ..event
+        };
+        assert_eq!(inject(&stale), (InjectStatus::StaleGeneration, 0));
+        let mut list = XhciList::zeroed();
+        assert_eq!(report(&mut list), XhciPresent::LAYER);
+        let listed = list
+            .mice()
+            .iter()
+            .find(|record| record.place == u32::from(id.index))
+            .expect("the mouse listed");
+        assert_eq!((listed.controller, listed.slot), (2, 3));
+        // No controller was taken over in a host test.
+        assert!(list.controllers().is_empty());
+        registry.remove(id);
     }
 
     #[cfg(not(feature = "xhci"))]

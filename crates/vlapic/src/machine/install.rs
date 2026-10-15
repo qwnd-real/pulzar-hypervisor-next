@@ -143,9 +143,10 @@ pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), V
     // because both cells are written once and never cleared, a failure between
     // them would be permanent and a retry would find the page already there.
     let doorbell = doorbell::acquire()?;
-    // Only in the image that has something to keep a deadline of its own for:
-    // a vector claimed is one a guest's source may no longer be armed with.
-    if config::VTPM {
+    // Only in the image that has something to keep a deadline of its own for —
+    // the TPM's scheduler, or the USB host controllers' tick: a vector claimed
+    // is one a guest's source may no longer be armed with.
+    if config::VTPM || config::XHCI {
         timer::claim_host_vector()?;
     }
 

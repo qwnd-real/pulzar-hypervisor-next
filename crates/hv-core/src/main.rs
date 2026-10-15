@@ -984,6 +984,9 @@ fn unclaimed(interrupt: &Interrupt) {
     // hardware may be acknowledged now depends on how it was triggered, which
     // is what the controller works out.
     trace!("core: unclaimed {interrupt}");
+    if consumed(interrupt.vector()) {
+        return;
+    }
     if let Err(error) = vlapic::arrived(interrupt.vector()) {
         warn!("core: ignoring unclaimed {interrupt}: {error}");
         if let Err(error) = apic::end_of_interrupt() {
@@ -993,6 +996,30 @@ fn unclaimed(interrupt: &Interrupt) {
             );
         }
     }
+}
+
+/// Whether an arrival on `vector` was raised by a USB host controller for
+/// events the guest is not to see, and has been acknowledged without being
+/// given to it.
+///
+/// The controllers' layer moves the events of every interrupter that can
+/// have raised it first, so an arrival the guest is owed finds them in its
+/// rings.
+#[cfg(feature = "xhci")]
+fn consumed(vector: Vector) -> bool {
+    if xhci::machine::classify(vector.number()) != xhci::interrupt::Verdict::Suppress {
+        return false;
+    }
+    if let Err(error) = vlapic::suppressed(vector) {
+        warn!("core: could not acknowledge {vector}: {error}");
+    }
+    true
+}
+
+/// Never: nothing but the guest raises the interrupts it is given.
+#[cfg(not(feature = "xhci"))]
+const fn consumed(_: Vector) -> bool {
+    false
 }
 
 /// A physical address out of the boot protocol.

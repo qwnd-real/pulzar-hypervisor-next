@@ -725,6 +725,55 @@ impl Hc {
     }
 }
 
+/// Reads the `bytes` bytes of a function's MSI-X table at `phys`, a Dword at a
+/// time: `each` is given every Dword's offset into the table and its value.
+///
+/// The table is mapped uncached for as long as this runs and no longer.
+///
+/// # Errors
+///
+/// [`HcError::Map`] if the table cannot be mapped, or
+/// [`HcError::MisalignedWindow`] if it does not start on a Dword.
+///
+/// # Safety
+///
+/// `phys` and `bytes` must be a function's MSI-X table, whose reads have no
+/// side effects.
+pub unsafe fn read_msix(
+    phys: PhysAddr,
+    bytes: u64,
+    mut each: impl FnMut(u64, u32),
+) -> Result<(), HcError> {
+    // SAFETY: the caller vouches that the range is a table of registers;
+    // uncached is what registers need.
+    let mapping = paging::with(|space| unsafe {
+        space.map_physical(phys, bytes, Protection::ReadWrite, CacheType::UncachedMinus)
+    })??;
+    let window = Window {
+        base: mapping.addr().as_mut_ptr(),
+        bytes,
+        mapping: Some(mapping),
+    };
+    let misaligned = window.base.addr() % 4;
+    if misaligned != 0 {
+        return Err(HcError::MisalignedWindow(misaligned as u64));
+    }
+    for offset in (0..bytes / 4).map(|dword| dword * 4) {
+        let at = usize::try_from(offset).unwrap_or(usize::MAX);
+        // SAFETY: the Dword at `offset` lies inside the mapping just made,
+        // which the caller vouches is a table of registers, at an aligned
+        // address that is not null.
+        let value = unsafe {
+            VolatilePtr::new_read_only(
+                NonNull::new_unchecked(window.base.byte_add(at)).cast::<u32>(),
+            )
+        }
+        .read();
+        each(offset, value);
+    }
+    Ok(())
+}
+
 /// Registers reached through `bytes` bytes of the address space at `base`.
 struct Window {
     /// Where the registers start.
@@ -735,6 +784,15 @@ struct Window {
     /// none if something else made the window reachable.
     mapping: Option<Mapping>,
 }
+
+// SAFETY: a window owns its mapping and reaches device registers through
+// volatile accesses alone, holding no state of its own that an access
+// changes; every processor reaching the same registers at once is how the
+// device is used, and the mapping is the same on every one of them.
+unsafe impl Send for Window {}
+
+// SAFETY: as for `Send`: a shared window only ever makes volatile accesses.
+unsafe impl Sync for Window {}
 
 impl Drop for Window {
     fn drop(&mut self) {

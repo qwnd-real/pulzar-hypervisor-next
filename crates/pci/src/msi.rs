@@ -316,6 +316,18 @@ impl Display for MsiX {
 /// # Errors
 ///
 /// Whatever the configuration mechanism reported.
+/// Whether the MSI capability at `at` is on, read now.
+pub(crate) fn msi_on(config: &Config, at: Offset) -> Result<bool, PciError> {
+    Ok(MsiControl::from_bits(config.u16(at.plus(CONTROL))?).on())
+}
+
+/// Whether the MSI-X capability at `at` is on, and whether it masks every
+/// vector, read now.
+pub(crate) fn msi_x_state(config: &Config, at: Offset) -> Result<(bool, bool), PciError> {
+    let control = MsiXControl::from_bits(config.u16(at.plus(CONTROL))?);
+    Ok((control.on(), control.masked()))
+}
+
 pub(crate) fn msi(config: &Config, at: Offset) -> Result<Msi, PciError> {
     let control = MsiControl::from_bits(config.u16(at.plus(CONTROL))?);
     let (upper, data) = if control.wide() {
