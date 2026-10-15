@@ -83,7 +83,7 @@ impl Adopted {
 
     /// Whether the layer answers the guest's accesses to its pages.
     fn answering(&self) -> bool {
-        self.answering.load(Ordering::Acquire)
+        self.answering.load(Ordering::Acquire) && !self.controller.detached()
     }
 }
 

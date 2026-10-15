@@ -150,6 +150,31 @@ fn reach(offset: u64, base: u64, width: Width) -> Option<Reach> {
 }
 
 impl Register {
+    /// A number that tells registers apart, for a journal: the register in
+    /// the low byte, the interrupter or slot above it.
+    pub(crate) fn code(self) -> u32 {
+        match self {
+            Self::UsbCommand => 1,
+            Self::UsbStatus => 2,
+            Self::CommandRing(_) => 3,
+            Self::DeviceContextBase(_) => 4,
+            Self::Config => 5,
+            Self::Interrupter(index, register) => {
+                u32::from(index.get()) * 256
+                    + 16
+                    + match register {
+                        InterrupterRegister::Management => 0,
+                        InterrupterRegister::Moderation => 1,
+                        InterrupterRegister::TableSize => 2,
+                        InterrupterRegister::TableBase(_) => 3,
+                        InterrupterRegister::Dequeue(_) => 4,
+                    }
+            }
+            Self::Doorbell(slot) => 0x100_0000 + u32::from(slot),
+            Self::Forwarded => 0,
+        }
+    }
+
     /// What an access of `width` at `offset` into the BAR of a controller of
     /// `geometry` reaches.
     pub(crate) fn decode(geometry: &Geometry, offset: u64, width: Width) -> Self {

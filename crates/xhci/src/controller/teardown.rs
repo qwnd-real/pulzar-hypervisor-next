@@ -6,7 +6,7 @@
 //! written to the Event Ring that replaced the one in the memory. Each run is
 //! retired with the event it waits for, and reclaimed when that event is seen.
 
-use super::{Cx, Phase, State, Virtual};
+use super::{Cx, Phase, State, Virtual, journal::Kind};
 use crate::{arena::Quiescence, backend::Arena, device::Slot};
 
 impl<A: Arena> State<A> {
@@ -37,6 +37,7 @@ impl<A: Arena> State<A> {
     /// everything comes back as the guest programs the controller again
     /// (xHCI §4.2, §5.4.1).
     pub(super) fn reset<G>(&mut self, cx: &Cx<'_, G>) {
+        cx.shared.note(cx.now, Kind::Reset, 0, 0);
         self.tear_down(cx, Quiescence::Reset);
 
         self.reset_interrupters();

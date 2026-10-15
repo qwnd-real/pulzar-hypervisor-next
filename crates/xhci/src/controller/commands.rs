@@ -14,6 +14,7 @@ use zerocopy::FromBytes;
 use super::{
     Census, Cx, Nanos, Phase, State, Virtual,
     events::Fate,
+    journal::Kind,
     mice::{Claim, Hidden, Mice},
 };
 use crate::{
@@ -254,6 +255,12 @@ impl<A: Arena> State<A> {
             if let Some(placement) = copy(cx, &mut parts, command, before, &mut *next_command) {
                 if !matches!(placement, Placement::Hold) {
                     Census::count(&cx.shared.census().commands);
+                    cx.shared.note(
+                        cx.now,
+                        Kind::Command,
+                        u32::from(command.trb_type().get()),
+                        command.parameter(),
+                    );
                 }
                 placement
             } else {

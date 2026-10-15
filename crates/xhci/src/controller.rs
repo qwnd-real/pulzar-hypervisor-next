@@ -22,11 +22,12 @@ mod contexts;
 pub(crate) mod control;
 pub mod describe;
 pub(crate) mod events;
+pub mod journal;
 mod mice;
 mod teardown;
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use spin::Once;
 use usb::hid::ReportDescriptor;
@@ -34,6 +35,7 @@ use usb::hid::ReportDescriptor;
 use self::{
     commands::CommandShadow,
     events::{Interrupter, MADE},
+    journal::{Journal, Kind},
     mice::{Herd, Mice},
 };
 use crate::{
@@ -131,6 +133,13 @@ pub struct Census {
     pub config_changes: AtomicU64,
     /// Times the controller was stopped for an inconsistency.
     pub fail_stops: AtomicU64,
+    /// Times the function's registers were found somewhere else, and the
+    /// controller was let go.
+    pub detached: AtomicU64,
+    /// Times bus mastering was found off while the controller ran.
+    pub lost_mastery: AtomicU64,
+    /// Times the function was found out of D0, losing its state.
+    pub power_lost: AtomicU64,
     /// Times the guest started the controller without programming it
     /// through the layer.
     pub legacy: AtomicU64,
@@ -163,6 +172,9 @@ const SLOTS: usize = 256;
 pub(crate) struct Shared {
     /// The phase.
     phase: AtomicU8,
+    /// Whether the controller was let go: its registers are somewhere the
+    /// layer no longer reaches, and nothing of it is touched or answered.
+    detached: AtomicBool,
     /// For each slot, the Device Context Indices whose doorbell the layer
     /// must see: bit `n` for DCI `n`.
     fast: [AtomicU32; SLOTS],
@@ -170,6 +182,8 @@ pub(crate) struct Shared {
     census: Census,
     /// The guest's MSI-X table.
     table: MsixTable,
+    /// The last things that happened.
+    journal: Journal,
     /// The interrupters whose message waits for a mask to lift.
     held: Held,
     /// The routes the table's messages are entered in, once there are any.
@@ -202,9 +216,11 @@ impl Shared {
     fn new(interrupters: usize) -> Self {
         Self {
             phase: AtomicU8::new(Phase::Attached as u8),
+            detached: AtomicBool::new(false),
             fast: [const { AtomicU32::new(0) }; SLOTS],
             census: Census::default(),
             table: MsixTable::new(interrupters),
+            journal: Journal::new(),
             held: Held::default(),
             routes: Once::new(),
             held_check: AtomicU64::new(0),
@@ -216,6 +232,21 @@ impl Shared {
     pub(crate) fn phase(&self) -> Phase {
         let value = usize::from(self.phase.load(Ordering::Acquire));
         Phase::ALL.get(value).copied().unwrap_or(Phase::FailStopped)
+    }
+
+    /// Whether the controller was let go.
+    pub(crate) fn detached(&self) -> bool {
+        self.detached.load(Ordering::Acquire)
+    }
+
+    /// Lets the controller go: the guest's accesses and its interrupts are no
+    /// longer the layer's, and its routes are withdrawn.
+    pub(crate) fn detach(&self) {
+        self.detached.store(true, Ordering::Release);
+        self.watch_none();
+        if let Some(binding) = self.routes.get() {
+            binding.routes.withdraw_controller(binding.controller);
+        }
     }
 
     /// Publishes `phase`.
@@ -260,6 +291,11 @@ impl Shared {
     /// What happened.
     pub(crate) const fn census(&self) -> &Census {
         &self.census
+    }
+
+    /// Notes that, at `at`, `kind` happened to `a`, with `value`.
+    pub(crate) fn note(&self, at: Nanos, kind: Kind, a: u32, value: u64) {
+        self.journal.note(at, kind, a, value);
     }
 }
 
@@ -490,6 +526,7 @@ impl<A: Arena> State<A> {
 
     /// The guest writes `value` to `register`.
     fn write<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, register: Register, value: u64) -> Commit {
+        cx.shared.note(cx.now, Kind::Write, register.code(), value);
         if let Register::UsbCommand = register {
             return self.write_usbcmd(cx, UsbCommand::from_bits(low(value)));
         }
@@ -726,7 +763,14 @@ impl<A: Arena> State<A> {
 
     /// Stops the controller because what the layer knows of it is lost: the
     /// guest sees Host Controller Error and is to reset it (xHCI §4.24.1).
+    #[track_caller]
     pub(crate) fn fail_stop<G>(&mut self, cx: &Cx<'_, G>) {
+        cx.shared.note(
+            cx.now,
+            Kind::FailStop,
+            core::panic::Location::caller().line(),
+            0,
+        );
         Census::count(&cx.shared.census.fail_stops);
         log::warn!("xhci: the controller is stopped, its state being inconsistent");
         cx.hc.set_usbcmd(cx.hc.usbcmd().with_run_stop(false));
@@ -744,21 +788,39 @@ impl<A: Arena> State<A> {
             return;
         }
         Census::count(&cx.shared.census.config_changes);
+        cx.shared.note(cx.now, Kind::Config, change as u32, now.bar);
         self.baseline = now;
         self.signalling = now.signalling;
         match change {
-            // The registers moved, so accesses no longer reach the layer; or
-            // the controller can no longer reach memory.
-            Change::Moved | Change::Unreachable if self.shadowing() => self.fail_stop(cx),
+            // The registers moved: accesses no longer reach the layer, and the
+            // address they were at may be another device's now. The guest
+            // drives the controller where it put it, and resets it before it
+            // starts it again, as it must after moving it.
+            Change::Moved => {
+                Census::count(&cx.shared.census.detached);
+                log::warn!("xhci: a controller's registers moved; the layer lets it go");
+                cx.shared.detach();
+                self.set_phase(cx, Phase::Legacy);
+            }
+            // The controller can no longer reach memory while it runs. One
+            // that is halted reaches none, and a driver that switches bus
+            // mastering off has halted it.
+            Change::Unreachable if matches!(self.phase, Phase::Running | Phase::Halting) => {
+                Census::count(&cx.shared.census.lost_mastery);
+                self.fail_stop(cx);
+            }
             // The function lost its state: everything the layer held of it is
             // gone with it.
-            Change::PowerLost => self.reset(cx),
+            Change::PowerLost => {
+                Census::count(&cx.shared.census.power_lost);
+                self.reset(cx);
+            }
             Change::Signalling if now.signalling != Signalling::MsiX => log::warn!(
                 "xhci: the controller signals by {:?}, which is not supported: the guest is \
                  given the interrupts the controller raises, and no others",
                 now.signalling
             ),
-            Change::Unchanged | Change::Signalling | Change::Moved | Change::Unreachable => {}
+            Change::Unchanged | Change::Signalling | Change::Unreachable => {}
         }
     }
 }
@@ -861,6 +923,11 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         &self.shared.census
     }
 
+    /// Whether the controller was let go: its registers moved.
+    pub fn detached(&self) -> bool {
+        self.shared.detached()
+    }
+
     /// The guest reads `width` bytes at `offset` into the BAR, its memory
     /// being `guest`, at `now`. Returns what it reads, or `None` if the read
     /// is the controller's own.
@@ -916,6 +983,9 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         interrupter: InterrupterTarget,
         now: Nanos,
     ) -> Arrival {
+        if self.shared.detached() {
+            return Arrival::default();
+        }
         let bit = 1_u64
             .checked_shl(u32::from(interrupter.get().min(63)))
             .unwrap_or(0);
@@ -930,13 +1000,29 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         // The arrival is the interrupt the interrupter's events are due, if
         // they are: the guest is given it, and no other is made.
         let carried = ran && owed.contains(interrupter.get());
+        self.shared.note(
+            now,
+            Kind::Arrival,
+            u32::from(interrupter.get()),
+            u64::from(carried) + 2 * u64::from(!ran) + 4 * u64::from(self.shadowed()),
+        );
         owed.clear(interrupter.get());
         self.deliver_owed(owed, now);
         Arrival {
             carried,
             contended: !ran,
-            shadowed: matches!(self.phase(), Phase::Running | Phase::Halting),
+            shadowed: self.shadowed(),
         }
+    }
+
+    /// Whether the controller's events are shadowed.
+    fn shadowed(&self) -> bool {
+        matches!(self.phase(), Phase::Running | Phase::Halting)
+    }
+
+    /// The last things that happened to the controller, the oldest first.
+    pub fn journal(&self) -> heapless::Vec<journal::Entry, { journal::JOURNAL }> {
+        self.shared.journal.entries()
     }
 
     /// The guest writes the `width` bytes of `value` at `offset` into the
@@ -967,6 +1053,9 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
     /// Makes interrupter `index`'s route what its table entry says.
     fn program_route(&self, index: u16) {
+        if self.shared.detached() {
+            return;
+        }
         if let Some(binding) = self.shared.routes.get() {
             let message = self
                 .shared
@@ -999,6 +1088,9 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     /// whether events moved between the rings, and what the controller stands
     /// in need of now.
     pub fn tick(&self, guest: &impl DmaSpace, now: Nanos, duties: Duties) -> Outcome {
+        if self.shared.detached() {
+            return Outcome::default();
+        }
         let before = self.shared.census.moved();
         self.locked(guest, now, |state, cx| state.tick(cx, duties));
         Outcome {
@@ -1010,6 +1102,9 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     /// What the controller stands in need of from the passing of time at
     /// `now`.
     pub fn standing(&self, now: Nanos) -> Standing {
+        if self.shared.detached() {
+            return Standing::default();
+        }
         self.state.lock().standing(&self.shared, now)
     }
 
@@ -1091,15 +1186,18 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
             };
             if function.signalling != Signalling::MsiX {
                 Census::count(&self.shared.census.unsupported);
+                self.shared.note(now, Kind::Message, u32::from(index), 3);
                 continue;
             }
             match self.shared.table.message(index) {
                 Some((message, false)) if function.message_open() => {
                     Census::count(&self.shared.census.messages);
+                    self.shared.note(now, Kind::Message, u32::from(index), 1);
                     self.deliver.message(target, message, now);
                 }
                 Some(_) => {
                     Census::count(&self.shared.census.held);
+                    self.shared.note(now, Kind::Message, u32::from(index), 2);
                     self.shared
                         .held_check
                         .store(now + HELD_POLL, Ordering::Release);

@@ -66,8 +66,9 @@ mod layer {
     use hypercall::{
         AXES, AxisExtent, CONTROLLER_COUNTERS, ControllerDump, ControllerPhase, ControllerRecord,
         DeviceFlags, DeviceRecord, EndpointRecord, Fraction, Handling, HidProtocol,
-        INJECT_STATUSES, InterfaceRecord, ListFlags, MAX_CONTROLLERS, MouseFlags, MouseRecord,
-        REASON_BYTES, Signalling, Takeover, TakeoverStage, UNKNOWN_STATE,
+        INJECT_STATUSES, InterfaceRecord, JOURNAL_ENTRIES, JournalEntry, ListFlags,
+        MAX_CONTROLLERS, MouseFlags, MouseRecord, REASON_BYTES, Signalling, Takeover,
+        TakeoverStage, UNKNOWN_STATE,
     };
     use usb::{
         Protocol, TransferType,
@@ -78,6 +79,7 @@ mod layer {
         controller::{
             Census, Phase,
             describe::{self, Item},
+            journal,
         },
         machine::{self, Outcome, Stage},
         mouse::{
@@ -97,6 +99,9 @@ mod layer {
 
     // The report descriptor's axes are the record's.
     const _: () = assert!(Axis::ALL.len() == AXES);
+
+    // The controller's journal is the dump's.
+    const _: () = assert!(JOURNAL_ENTRIES == journal::JOURNAL);
 
     // The registry's places are the list's records.
     const _: () = assert!(TARGETS == hypercall::MAX_TARGETS);
@@ -282,6 +287,9 @@ mod layer {
             &census.timeouts,
             &census.config_changes,
             &census.fail_stops,
+            &census.detached,
+            &census.lost_mastery,
+            &census.power_lost,
             &census.legacy,
             &census.messages,
             &census.held,
@@ -325,6 +333,16 @@ mod layer {
                         let controller = adopted.controller();
                         slot.phase = phase(controller.phase()) as u32;
                         slot.counters = counters(controller.census());
+                        let journal = controller.journal();
+                        slot.journal_count = u32::try_from(journal.len()).unwrap_or(u32::MAX);
+                        for (note, entry) in slot.journal.iter_mut().zip(&journal) {
+                            *note = JournalEntry {
+                                at: entry.at,
+                                kind: entry.kind,
+                                a: entry.a,
+                                value: entry.value,
+                            };
+                        }
                     }
                 }
                 Outcome::Left {

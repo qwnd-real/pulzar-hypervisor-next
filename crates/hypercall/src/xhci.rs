@@ -54,10 +54,74 @@ pub const MAX_INTERFACES: usize = 64;
 pub const MAX_ENDPOINTS: usize = 128;
 
 /// How many of a controller's counters a dump carries.
-pub const CONTROLLER_COUNTERS: usize = 14;
+pub const CONTROLLER_COUNTERS: usize = 17;
 
 /// Bytes of the text that says why a controller was left to the guest.
 pub const REASON_BYTES: usize = 64;
+
+/// How many of a controller's last notes a dump carries.
+pub const JOURNAL_ENTRIES: usize = 48;
+
+/// One note of a controller's journal: something that happened to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct JournalEntry {
+    /// When, in nanoseconds on the hypervisor's clock.
+    pub at: u64,
+    /// What, as [`JournalKind`] numbers it.
+    pub kind: u32,
+    /// Which register, command, event or interrupter, as the kind says.
+    pub a: u32,
+    /// The value, as the kind says.
+    pub value: u64,
+}
+
+/// What a journal note says happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum JournalKind {
+    /// The guest wrote a register: `a` names it, the value is what it wrote.
+    Write = 1,
+    /// A guest command was copied to the controller: `a` is its TRB type, the
+    /// value its parameter.
+    Command = 2,
+    /// An event reached a guest's Event Ring: `a` is its TRB type times 256
+    /// plus its completion code, the value its parameter.
+    Event = 3,
+    /// An interrupt of interrupter `a` arrived: bit 0 of the value says the
+    /// guest is owed it, bit 1 that the controller was busy, bit 2 that its
+    /// events are shadowed.
+    Arrival = 4,
+    /// The hypervisor made interrupter `a`'s interrupt: the value is 1 if it
+    /// wrote the message, 2 if a mask held it back, 3 if the function does
+    /// not signal by MSI-X.
+    Message = 5,
+    /// The function's configuration space changed: `a` is the change, the
+    /// value where BAR0 is.
+    Config = 6,
+    /// The hypervisor stopped the controller: `a` is the source line that did.
+    FailStop = 7,
+    /// The guest reset the controller.
+    Reset = 8,
+}
+
+impl JournalKind {
+    /// The kind numbered `number`.
+    #[must_use]
+    pub const fn from_number(number: u32) -> Option<Self> {
+        Some(match number {
+            1 => Self::Write,
+            2 => Self::Command,
+            3 => Self::Event,
+            4 => Self::Arrival,
+            5 => Self::Message,
+            6 => Self::Config,
+            7 => Self::FailStop,
+            8 => Self::Reset,
+            _ => return None,
+        })
+    }
+}
 
 /// The controllers taken over, what is on them, and the mice the hypervisor
 /// speaks for.
@@ -891,10 +955,12 @@ pub struct ControllerDump {
     pub stage: u32,
     /// Where it is in its life, as [`ControllerPhase`] numbers it.
     pub phase: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// How many of `journal` hold a note, which come first.
+    pub journal_count: u32,
     /// Its counters, in the order [`COUNTER_NAMES`] names them.
     pub counters: [u64; CONTROLLER_COUNTERS],
+    /// Its last notes, the oldest first.
+    pub journal: [JournalEntry; JOURNAL_ENTRIES],
     /// Why it was left to the guest, as UTF-8 cut to fit and padded with
     /// zeroes.
     pub reason: [u8; REASON_BYTES],
@@ -910,10 +976,24 @@ impl ControllerDump {
         takeover: 0,
         stage: 0,
         phase: 0,
-        reserved: 0,
+        journal_count: 0,
         counters: [0; CONTROLLER_COUNTERS],
+        journal: [JournalEntry {
+            at: 0,
+            kind: 0,
+            a: 0,
+            value: 0,
+        }; JOURNAL_ENTRIES],
         reason: [0; REASON_BYTES],
     };
+
+    /// The notes the controller's journal holds.
+    #[must_use]
+    pub fn journal(&self) -> &[JournalEntry] {
+        let count = usize::try_from(self.journal_count)
+            .map_or(JOURNAL_ENTRIES, |count| count.min(JOURNAL_ENTRIES));
+        &self.journal[..count]
+    }
 
     /// Why it was left to the guest, as far as it reads as text.
     #[must_use]
@@ -942,6 +1022,9 @@ pub const COUNTER_NAMES: [&str; CONTROLLER_COUNTERS] = [
     "own commands timed out",
     "configuration changes",
     "fail-stops",
+    "registers moved, controller let go",
+    "bus mastering lost while running",
+    "power lost",
     "legacy starts",
     "messages made",
     "messages held by a mask",
@@ -1053,7 +1136,9 @@ const _: () = assert!(
         && size_of::<DeviceRecord>() == 10 * 4
         && size_of::<InterfaceRecord>() == 8 * 4
         && size_of::<EndpointRecord>() == 10 * 4
-        && size_of::<ControllerDump>() == 8 * 4 + CONTROLLER_COUNTERS * 8 + REASON_BYTES
+        && size_of::<JournalEntry>() == 24
+        && size_of::<ControllerDump>()
+            == 8 * 4 + CONTROLLER_COUNTERS * 8 + JOURNAL_ENTRIES * 24 + REASON_BYTES
         && size_of::<XhciList>()
             == 40
                 + 24
@@ -1116,7 +1201,7 @@ mod tests {
         );
         assert_eq!(size_of::<InjectBlock>(), 8 + 512 * 40);
         assert_eq!(size_of::<InjectResult>(), 48 + 512);
-        assert_eq!(size_of::<XhciDump>(), 56 + 7 * 8 + 8 + 8 * 208);
+        assert_eq!(size_of::<XhciDump>(), 56 + 7 * 8 + 8 + 8 * (232 + 48 * 24));
         assert_eq!(InjectBlock::HEADER_BYTES, 8);
     }
 

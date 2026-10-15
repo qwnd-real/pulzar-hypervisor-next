@@ -40,13 +40,14 @@ pub struct ConfigSnapshot {
 
 /// What changed between two reads of the configuration space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Change {
     /// Nothing that matters.
     Unchanged,
     /// How the function signals its interrupts.
     Signalling,
     /// The registers are no longer where the layer intercepts them: BAR0
-    /// moved, or memory space was disabled.
+    /// moved.
     Moved,
     /// The function can no longer reach memory: bus mastering was disabled.
     Unreachable,
@@ -72,7 +73,7 @@ impl ConfigSnapshot {
     pub fn change(&self, now: &Self) -> Change {
         if self.powered && !now.powered {
             Change::PowerLost
-        } else if self.bar != now.bar || (self.memory_space && !now.memory_space) {
+        } else if self.bar != now.bar {
             Change::Moved
         } else if self.bus_master && !now.bus_master {
             Change::Unreachable
@@ -152,7 +153,9 @@ mod tests {
             Change::Signalling
         );
         assert_eq!(changed(|now| now.bus_master = false), Change::Unreachable);
-        assert_eq!(changed(|now| now.memory_space = false), Change::Moved);
+        // Memory space switched off reaches nobody; where the registers come
+        // back is what matters.
+        assert_eq!(changed(|now| now.memory_space = false), Change::Unchanged);
         // The mask gates messages and is not a change of how they are made.
         assert_eq!(changed(|now| now.function_masked = true), Change::Unchanged);
         assert_eq!(changed(|now| now.bar = 0xE000_0000), Change::Moved);

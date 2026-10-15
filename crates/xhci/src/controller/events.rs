@@ -11,7 +11,7 @@
 
 use zerocopy::FromBytes;
 
-use super::{Census, Cx, Nanos, State, Virtual};
+use super::{Census, Cx, Nanos, State, Virtual, journal::Kind};
 use crate::{
     DmaSpace, Iova,
     arena::{Class, Quiescence},
@@ -874,6 +874,12 @@ impl<A: Arena> State<A> {
         match guest.push(cx.guest, event) {
             Ok(Pushed::Written) => {
                 Census::count(&cx.shared.census().forwarded);
+                cx.shared.note(
+                    cx.now,
+                    Kind::Event,
+                    u32::from(event.trb_type().get()) * 256 + event.status() / 0x100_0000,
+                    event.parameter(),
+                );
                 if !blocking {
                     interrupter.flags.insert(Flags::IPE);
                 }
