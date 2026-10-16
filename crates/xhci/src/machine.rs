@@ -499,9 +499,15 @@ pub fn present(running: bool) {
 }
 
 /// Tells the tick that the controllers have work: a mouse was given something
-/// to report.
+/// to report. The reports were queued in the mice's registry, where no
+/// controller's state was worked on, so each controller publishes what it
+/// stands in need of again before the tick is told.
 pub fn activity() {
     if let Some(machine) = MACHINE.get() {
+        let now = now();
+        for adopted in &machine.controllers {
+            adopted.controller.republish_standing(now);
+        }
         machine.scheduler.activity();
     }
 }

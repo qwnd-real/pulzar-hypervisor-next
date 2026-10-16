@@ -167,6 +167,80 @@ impl Census {
 /// Slots a controller can have, the doorbells of which the fast path knows.
 const SLOTS: usize = 256;
 
+/// Bits one packed moment takes: a quarter of a second of nanoseconds, which
+/// is further ahead than the layer ever puts off for.
+const MOMENT_BITS: u32 = 28;
+
+/// How far ahead a packed moment may lie: [`MOMENT_BITS`] one bits. A moment
+/// further off is reported at this distance instead, and reported again by
+/// whichever work next looks at the controller, so nothing is lost: the tick
+/// only ever wakes early.
+const MOMENT_CAP: u64 = 0x0FFF_FFFF;
+
+/// A [`Standing`] packed into one word, so that a reader that must not take
+/// the controller's lock reads it whole, whatever a writer is doing.
+///
+/// The controller's standing is read at every safe point after an interrupt
+/// is answered or a write is delivered, to know whether to arm a deadline.
+/// Taking the controller's lock there would both block behind whoever holds
+/// it and strand the work an interrupt left in the handoff, which is the one
+/// thing that must not happen: until that work is drained the controller is
+/// told the interrupt was consumed while its EHB stays set, and it raises no
+/// more.
+///
+/// Each moment is packed as its distance from the moment it was published,
+/// so the word stays whole and a reader recovers an absolute moment from the
+/// time it is asking at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StandingWord(u64);
+
+impl StandingWord {
+    /// Bit 0: a sweep is needed. Bit 1: the watchdog has work to look at.
+    const SWEEP: u64 = 1;
+    const WATCH: u64 = 2;
+    /// Bit 2: `timers` holds a moment. Bit 3: `emit` holds one. Each moment
+    /// lies above its flag.
+    const TIMERS: u64 = 4;
+    const EMIT: u64 = 8;
+    const TIMERS_AT: u32 = 4;
+    const EMIT_AT: u32 = Self::TIMERS_AT + MOMENT_BITS;
+
+    /// `standing`, read at `now`, as a word.
+    fn pack(standing: Standing, now: Nanos) -> Self {
+        let mut word = Self::default();
+        word.0 |= Self::SWEEP * u64::from(standing.sweep);
+        word.0 |= Self::WATCH * u64::from(standing.watch);
+        word.0 |= Self::place(Self::TIMERS, Self::TIMERS_AT, standing.timers, now);
+        word.0 |= Self::place(Self::EMIT, Self::EMIT_AT, standing.emit, now);
+        word
+    }
+
+    /// The word as a [`Standing`], its moments taken from `now`.
+    fn unpack(self, now: Nanos) -> Standing {
+        Standing {
+            sweep: self.0 & Self::SWEEP != 0,
+            watch: self.0 & Self::WATCH != 0,
+            timers: self.recover(Self::TIMERS, Self::TIMERS_AT, now),
+            emit: self.recover(Self::EMIT, Self::EMIT_AT, now),
+        }
+    }
+
+    /// `moment` in its place, its flag set if it is one and it fits.
+    fn place(flag: u64, at: u32, moment: Option<Nanos>, now: Nanos) -> u64 {
+        let Some(moment) = moment else {
+            return 0;
+        };
+        let ahead = moment.saturating_sub(now).min(MOMENT_CAP);
+        flag | ahead.checked_shl(at).unwrap_or(0)
+    }
+
+    /// The moment `flag` and `at` hold, taken from `now`.
+    fn recover(self, flag: u64, at: u32, now: Nanos) -> Option<Nanos> {
+        (self.0 & flag != 0)
+            .then(|| now.saturating_add(self.0.checked_shr(at).unwrap_or(0) & MOMENT_CAP))
+    }
+}
+
 /// What every processor reads of a controller without its lock.
 #[derive(Debug)]
 pub(crate) struct Shared {
@@ -193,6 +267,11 @@ pub(crate) struct Shared {
     held_check: AtomicU64,
     /// The registry the controller's mice are kept in, once there is one.
     herd: Once<Herd>,
+    /// What the controller stands in need of, as of `standing_at`, for
+    /// readers that must not take the lock (see [`StandingWord`]).
+    standing: AtomicU64,
+    /// When the standing above was published.
+    standing_at: AtomicU64,
 }
 
 /// The routes a controller's messages are entered in, and the number it is
@@ -225,6 +304,8 @@ impl Shared {
             routes: Once::new(),
             held_check: AtomicU64::new(0),
             herd: Once::new(),
+            standing: AtomicU64::new(0),
+            standing_at: AtomicU64::new(0),
         }
     }
 
@@ -291,6 +372,36 @@ impl Shared {
     /// What happened.
     pub(crate) const fn census(&self) -> &Census {
         &self.census
+    }
+
+    /// Publishes what the controller stands in need of, as of `now`.
+    fn publish_standing(&self, standing: Standing, now: Nanos) {
+        self.standing
+            .store(StandingWord::pack(standing, now).0, Ordering::Release);
+        self.standing_at.store(now, Ordering::Release);
+    }
+
+    /// What the controller stood in need of when the standing was last
+    /// published.
+    ///
+    /// The stamp is read before the word it stamps: a reader that sees a new
+    /// word then always sees the stamp it was published under, and the one
+    /// tear left — an old word under a new stamp — puts the word's moments
+    /// behind the ones they stand for. A deadline read here is never armed
+    /// after its moment; the tick wakes early and works the moment out again.
+    fn published_standing(&self) -> Standing {
+        let at = self.standing_at.load(Ordering::Acquire);
+        let word = StandingWord(self.standing.load(Ordering::Acquire));
+        word.unpack(at)
+    }
+
+    /// The first moment the layer owes anything at that no work on the state
+    /// publishes: a message a mask holds back, which the layer looks at again
+    /// on its own account.
+    fn held_moment(&self) -> Option<Nanos> {
+        self.held
+            .any()
+            .then(|| self.held_check.load(Ordering::Acquire))
     }
 
     /// Notes that, at `at`, `kind` happened to `a`, with `value`.
@@ -719,8 +830,9 @@ impl<A: Arena> State<A> {
     }
 
     /// What the controller stands in need of from the passing of time at
-    /// `now`.
-    fn standing(&self, shared: &Shared, registers: &impl Registers) -> Standing {
+    /// `now`, published as it is worked out so that a reader that must not
+    /// take the lock has it.
+    fn standing(&self, shared: &Shared, registers: &impl Registers, now: Nanos) -> Standing {
         // A shadow ring holding events while the controller's EHB is set has
         // no interrupt of the guest's coming to fetch them: the controller
         // raises no more for that interrupter until EHB is cleared. Its
@@ -735,11 +847,7 @@ impl<A: Arena> State<A> {
                 .and_then(|index| registers.erdp(index).ok())
                 .is_some_and(|erdp| erdp.event_handler_busy())
         };
-        let held = shared
-            .held
-            .any()
-            .then(|| shared.held_check.load(Ordering::Acquire));
-        Standing {
+        let standing = Standing {
             sweep: matches!(self.phase, Phase::Running | Phase::Halting)
                 && (0..self.interrupters.len())
                     .any(|index| self.unserved(shared, index) || asserted(index)),
@@ -753,10 +861,12 @@ impl<A: Arena> State<A> {
                 .filter_map(|interrupter| interrupter.deadline(&self.virt))
                 .chain(self.command_deadline())
                 .chain(self.deferred_deadline())
-                .chain(held)
+                .chain(shared.held_moment())
                 .min(),
             emit: self.mice_moment(shared.herd.get()),
-        }
+        };
+        shared.publish_standing(standing, now);
+        standing
     }
 
     /// Whether interrupter `index` has a ring of events that no interrupt of
@@ -1011,6 +1121,11 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
             ran = true;
             state.pump_signalled(&cx, bits);
             owed.merge(core::mem::take(&mut state.owed));
+            // The events this moved, and the work it left for a holder of the
+            // lock, may be all that says a sweep is wanted: nothing else looks
+            // at the state between this and the next safe point, so the
+            // standing is published here too.
+            state.standing(&self.shared, &self.registers, now);
         });
         // The arrival is the interrupt the interrupter's events are due, if
         // they are: the guest is given it, and no other is made.
@@ -1052,6 +1167,10 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
             owed.set(written.interrupter);
             self.deliver_owed(owed, now);
         }
+        // The sweep the standing reports is worked out from the mask this
+        // wrote: the standing is published again, so that a reader that must
+        // not take the lock arms for the sweep the mask now calls for.
+        self.republish_standing(now);
         Commit::Hardware
     }
 
@@ -1115,11 +1234,41 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     }
 
     /// What the controller stands in need of from the passing of time.
+    ///
+    /// Read without the controller's lock: this is asked at every safe point
+    /// after an interrupt is answered or a write is delivered, to know
+    /// whether to arm a deadline, and a holder of the lock may be unable to
+    /// drain the work an interrupt left in the handoff while this waits. What
+    /// the standing is worked out from changes only where it is published
+    /// again: every path that works on the state, and
+    /// [`Self::republish_standing`] where the interrupt table's masks or the
+    /// mice's reports change. What is read here is at worst one work behind,
+    /// and a read that tears across a publish wakes the tick early rather
+    /// than late, each moment being kept as its distance from when the
+    /// standing was published.
     pub fn standing(&self, _now: Nanos) -> Standing {
         if self.shared.detached() {
             return Standing::default();
         }
-        self.state.lock().standing(&self.shared, &self.registers)
+        let mut standing = self.shared.published_standing();
+        // A message a mask holds back is held outside the lock and may have
+        // been held since the standing was published: fold its moment in
+        // again here.
+        standing.timers = standing
+            .timers
+            .into_iter()
+            .chain(self.shared.held_moment())
+            .min();
+        standing
+    }
+
+    /// Publishes the standing again at `now`: something it is worked out from
+    /// changed where no work on the state was done — the masks of the
+    /// interrupt table, or the reports a mouse was given in the registry.
+    pub fn republish_standing(&self, now: Nanos) {
+        self.state
+            .lock()
+            .standing(&self.shared, &self.registers, now);
     }
 
     /// When [`Self::tick`] next has something to do by itself, after `now`.
@@ -1161,11 +1310,16 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
             |state| {
                 let result = work(state, &cx);
                 first = core::mem::take(&mut state.owed);
+                // What the work left the controller standing in need of is
+                // published here, under the lock, so that a reader that must
+                // not take it has the standing as it is rather than as it was.
+                state.standing(&self.shared, &self.registers, now);
                 result
             },
             |state, bits| {
                 state.pump_signalled(&cx, bits);
                 later.merge(core::mem::take(&mut state.owed));
+                state.standing(&self.shared, &self.registers, now);
             },
         );
         first.merge(later);
@@ -1242,5 +1396,64 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     #[cfg(test)]
     pub(crate) fn inject(&self, guest: &impl DmaSpace, now: Nanos, probes: usize, abort: bool) {
         self.locked(guest, now, |state, cx| state.inject(cx, probes, abort));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MOMENT_BITS, MOMENT_CAP, StandingWord};
+    use crate::tick::Standing;
+
+    /// What one packed moment takes is the width of the place it lies in.
+    #[test]
+    fn a_place_holds_one_moment() {
+        assert_eq!(MOMENT_CAP.count_ones(), MOMENT_BITS);
+    }
+
+    /// A standing packed at a moment and unpacked at it is itself.
+    #[test]
+    fn a_packed_standing_comes_back_whole() {
+        let now = 5_000;
+        let whole = Standing {
+            sweep: true,
+            watch: true,
+            timers: Some(now + 100),
+            emit: Some(now + MOMENT_CAP),
+        };
+        assert_eq!(StandingWord::pack(whole, now).unpack(now), whole);
+        let bare = Standing::default();
+        assert_eq!(StandingWord::pack(bare, now).unpack(now), bare);
+    }
+
+    /// A moment further off than the cap is reported at the cap, and one
+    /// already past at the moment it is read at: neither is lost, each with
+    /// its flag set, and the tick works it out when it wakes.
+    #[test]
+    fn a_moment_out_of_range_is_reported_at_its_edge() {
+        let now = 5_000;
+        let standing = Standing {
+            timers: Some(now + MOMENT_CAP + 1),
+            emit: Some(1),
+            ..Standing::default()
+        };
+        let unpacked = StandingWord::pack(standing, now).unpack(now);
+        assert_eq!(unpacked.timers, Some(now + MOMENT_CAP));
+        assert_eq!(unpacked.emit, Some(now));
+    }
+
+    /// The one tear a reader can find — a new word under the stamp it
+    /// overwrote — puts its moments behind the ones they stand for: the tick
+    /// wakes early and works them out again, never after their moment.
+    #[test]
+    fn a_torn_read_puts_moments_behind() {
+        let standing = Standing {
+            timers: Some(900),
+            emit: Some(800),
+            ..Standing::default()
+        };
+        let word = StandingWord::pack(standing, 100);
+        let torn = word.unpack(50);
+        assert_eq!(torn.timers, Some(850));
+        assert_eq!(torn.emit, Some(750));
     }
 }

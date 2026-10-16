@@ -69,6 +69,8 @@ pub enum Verdict {
 pub struct Outcome {
     /// The arrival is the interrupt the guest is due.
     pub carried: bool,
+    /// The controller's lock was held, so nothing was looked at.
+    pub contended: bool,
     /// The route is confirmed and the controller's events are shadowed.
     pub trusted: bool,
     /// The controller had raised an interrupt.
@@ -80,13 +82,25 @@ pub struct Outcome {
 /// What becomes of an arrival, given what every interrupter that can have
 /// raised it found. `unknown` says there may be interrupters that were not
 /// looked at.
+///
+/// A contended arrival is always forwarded: the controller's lock was held
+/// by another processor, so the events were not moved and nothing has been
+/// looked at — the arrival may be the interrupt the guest is due, and the
+/// holder will raise it again only once it reaches a safe point. Forwarding
+/// costs the guest one look at a ring that may be empty; suppressing one the
+/// guest was owed costs it the interrupt the layer already consumed from the
+/// controller, which no later event need remind it of.
 #[must_use]
 pub fn decide(outcomes: &[Outcome], unknown: bool) -> Verdict {
     if outcomes.is_empty() && !unknown {
         return Verdict::NotOurs;
     }
     let settled = |outcome: &Outcome| {
-        !outcome.carried && outcome.trusted && outcome.asserted && outcome.gate_open
+        !outcome.carried
+            && !outcome.contended
+            && outcome.trusted
+            && outcome.asserted
+            && outcome.gate_open
     };
     if !unknown && outcomes.iter().all(settled) {
         Verdict::Suppress
@@ -120,6 +134,7 @@ pub fn classify(
         let arrival = controller.arrive(route.interrupter, now);
         let outcome = Outcome {
             carried: arrival.carried,
+            contended: arrival.contended,
             trusted: route.confirmed && arrival.shadowed,
             asserted,
             gate_open: controller.gate_open(),
@@ -149,11 +164,12 @@ mod tests {
 
     /// All sixteen outcomes.
     fn outcomes() -> impl Iterator<Item = Outcome> {
-        (0..16_u8).map(|bits| Outcome {
+        (0..32_u8).map(|bits| Outcome {
             carried: bits % 2 == 1,
-            trusted: bits / 2 % 2 == 1,
-            asserted: bits / 4 % 2 == 1,
-            gate_open: bits / 8 % 2 == 1,
+            contended: bits / 2 % 2 == 1,
+            trusted: bits / 4 % 2 == 1,
+            asserted: bits / 8 % 2 == 1,
+            gate_open: bits / 16 % 2 == 1,
         })
     }
 
@@ -168,6 +184,7 @@ mod tests {
     fn an_arrival_is_consumed_only_when_every_doubt_is_settled() {
         let settled = Outcome {
             carried: false,
+            contended: false,
             trusted: true,
             asserted: true,
             gate_open: true,
@@ -178,6 +195,10 @@ mod tests {
         for doubt in [
             Outcome {
                 carried: true,
+                ..settled
+            },
+            Outcome {
+                contended: true,
                 ..settled
             },
             Outcome {
@@ -204,7 +225,11 @@ mod tests {
         for first in outcomes() {
             for second in outcomes() {
                 let expected = [first, second].iter().all(|outcome| {
-                    !outcome.carried && outcome.trusted && outcome.asserted && outcome.gate_open
+                    !outcome.carried
+                        && !outcome.contended
+                        && outcome.trusted
+                        && outcome.asserted
+                        && outcome.gate_open
                 });
                 let verdict = decide(&[first, second], false);
                 assert_eq!(
@@ -331,8 +356,9 @@ mod tests {
         );
         assert_eq!(verdict(QUIET, false, true), Verdict::Forward);
         assert_eq!(verdict(QUIET, true, false), Verdict::Forward);
-        // Contention alone does not make an arrival doubtful: whoever holds
-        // the lock delivers what is due.
+        // A contended arrival is forwarded: the lock was held, so nothing
+        // was looked at, and whoever holds it may be the only one that knows
+        // whether the guest is due this interrupt.
         assert_eq!(
             verdict(
                 Arrival {
@@ -342,7 +368,7 @@ mod tests {
                 true,
                 true
             ),
-            Verdict::Suppress
+            Verdict::Forward
         );
     }
 
@@ -367,17 +393,27 @@ mod tests {
         /// raised it is settled, however many there are.
         #[test]
         fn a_consumed_arrival_has_every_candidate_settled(
-            outcomes in proptest::collection::vec((any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()), 0..6),
+            outcomes in proptest::collection::vec(
+                (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()),
+                0..6,
+            ),
             unknown in any::<bool>(),
         ) {
             let outcomes: Vec<Outcome> = outcomes
                 .into_iter()
-                .map(|(carried, trusted, asserted, gate_open)| Outcome { carried, trusted, asserted, gate_open })
+                .map(|(carried, contended, trusted, asserted, gate_open)| Outcome {
+                    carried,
+                    contended,
+                    trusted,
+                    asserted,
+                    gate_open,
+                })
                 .collect();
             if decide(&outcomes, unknown) == Verdict::Suppress {
                 prop_assert!(!unknown && !outcomes.is_empty());
                 for outcome in outcomes {
-                    prop_assert!(!outcome.carried && outcome.trusted && outcome.asserted && outcome.gate_open);
+                    prop_assert!(!outcome.carried && !outcome.contended);
+                    prop_assert!(outcome.trusted && outcome.asserted && outcome.gate_open);
                 }
             }
         }
