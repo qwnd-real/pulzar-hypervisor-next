@@ -1,6 +1,7 @@
 //! Taking an endpoint over from the guest: where a Stop Endpoint Command of
-//! the layer's own left it, read from the Transfer Event the stop generated
-//! (xHCI §4.6.9, Table 4-2).
+//! the layer's own left it, read from the Transfer Event the stop generated,
+//! or from the TR Dequeue Pointer the stop wrote where the controller posts
+//! no event (xHCI §4.6.9, Table 4-2).
 //!
 //! An endpoint can change hands only between TDs: a TD the controller has
 //! begun on the guest's ring, with data moved, ends there, or the report it
@@ -10,8 +11,9 @@
 //!
 //! # Invariants
 //!
-//! - A stop is taken to be between TDs only when the event proves it: any
-//!   doubt, a ring that cannot be walked, makes it one inside a TD.
+//! - A stop is taken to be between TDs only when the event proves it, or —
+//!   where the controller posts none — when the TR Dequeue Pointer begins a TD.
+//!   Any other doubt, a ring that cannot be walked, makes it one inside a TD.
 
 use crate::{
     DmaSpace, Iova,
@@ -36,10 +38,10 @@ pub enum Stopped {
     Inside,
 }
 
-/// Where the stop that generated `event`, a Transfer Event of the endpoint,
-/// left it on the guest's ring; `dequeue` is the TR Dequeue Pointer and
-/// Dequeue Cycle State the controller wrote to the endpoint's context
-/// before it completed the command.
+/// Where the stop left the endpoint on the guest's ring; `dequeue` is the TR
+/// Dequeue Pointer and Dequeue Cycle State the controller wrote to the
+/// endpoint's context before it completed the command, and `event` the
+/// Transfer Event the stop generated, if the controller posted one.
 ///
 /// Stopped - Length Invalid is a stop between TDs, or at a ring with none
 /// (Table 4-2), and `dequeue` is where the ring goes on. Stopped at a TRB that
@@ -47,7 +49,25 @@ pub enum Stopped {
 /// that moved nothing: the TD begins there. Anything else — Stopped - Short
 /// Packet, a TRB with some of its bytes moved, a TRB in the middle of a TD,
 /// an Event Data event — is a stop inside a TD.
-pub fn classify(guest: &impl DmaSpace, event: TransferEventTrb, dequeue: Cursor) -> Stopped {
+///
+/// Some controllers post no event at all for a stop. Only `dequeue` says
+/// where it left the endpoint then: between TDs where it begins a TD, and
+/// inside one — or on a ring that cannot be walked — otherwise.
+pub fn classify(
+    guest: &impl DmaSpace,
+    event: Option<TransferEventTrb>,
+    dequeue: Cursor,
+) -> Stopped {
+    let Some(event) = event else {
+        return if starts_td(guest, dequeue.at()).unwrap_or(false) {
+            Stopped::Between {
+                at: dequeue,
+                style: None,
+            }
+        } else {
+            Stopped::Inside
+        };
+    };
     match event.completion_code().known() {
         Some(CompletionCode::StoppedLengthInvalid) => Stopped::Between {
             at: dequeue,
@@ -136,7 +156,7 @@ mod tests {
         let memory = memory();
         let event = stopped(CompletionCode::StoppedLengthInvalid, at(1), 0);
         assert_eq!(
-            classify(&memory, event, dequeue()),
+            classify(&memory, Some(event), dequeue()),
             Stopped::Between {
                 at: dequeue(),
                 style: None
@@ -150,11 +170,23 @@ mod tests {
         for index in [0, 1] {
             let event = stopped(CompletionCode::Stopped, at(index), 8);
             assert_eq!(
-                classify(&memory, event, dequeue()),
+                classify(&memory, Some(event), dequeue()),
                 Stopped::Between {
                     at: Cursor::new(Ptr16::new(Iova::new(at(index))).unwrap(), true),
                     style: Some(StopStyle::Residual),
                 }
+            );
+        }
+    }
+
+    #[test]
+    fn no_event_is_between_tds_where_the_dequeue_begins_one() {
+        let memory = memory();
+        for index in [0, 1] {
+            let at = Cursor::new(Ptr16::new(Iova::new(at(index))).unwrap(), true);
+            assert_eq!(
+                classify(&memory, None, at),
+                Stopped::Between { at, style: None }
             );
         }
     }
@@ -172,7 +204,20 @@ mod tests {
             // A TRB the ring does not have.
             stopped(CompletionCode::Stopped, 0x9_0000, 8),
         ] {
-            assert_eq!(classify(&memory, event, dequeue()), Stopped::Inside);
+            assert_eq!(classify(&memory, Some(event), dequeue()), Stopped::Inside);
+        }
+    }
+
+    #[test]
+    fn no_event_in_the_middle_of_a_td_or_on_an_unwalkable_ring_is_inside() {
+        let memory = memory();
+        for dequeue in [
+            // The second TRB of a two-TRB TD.
+            Cursor::new(Ptr16::new(Iova::new(at(2))).unwrap(), true),
+            // A place the ring does not have.
+            Cursor::new(Ptr16::new(Iova::new(0x9_0000)).unwrap(), true),
+        ] {
+            assert_eq!(classify(&memory, None, dequeue), Stopped::Inside);
         }
     }
 }

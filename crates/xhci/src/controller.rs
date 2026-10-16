@@ -812,6 +812,7 @@ impl<A: Arena> State<A> {
         }
         self.copy_deferred(cx, true);
         self.time_commands(cx);
+        self.time_mice(cx);
         for index in 0..self.interrupters.len() {
             self.maybe_interrupt(cx, index);
         }
@@ -861,6 +862,7 @@ impl<A: Arena> State<A> {
                 .filter_map(|interrupter| interrupter.deadline(&self.virt))
                 .chain(self.command_deadline())
                 .chain(self.deferred_deadline())
+                .chain(self.mice.deadline())
                 .chain(shared.held_moment())
                 .min(),
             emit: self.mice_moment(shared.herd.get()),

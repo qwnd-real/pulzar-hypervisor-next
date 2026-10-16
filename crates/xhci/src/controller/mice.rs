@@ -64,6 +64,11 @@ const ENDPOINT_TARGETS: usize = 4;
 /// guest for as long as it is configured.
 const ATTEMPTS: u8 = 8;
 
+/// How long the layer waits for the Transfer Event a Stop Endpoint Command of
+/// its own generates before it decides where the stop left the endpoint from
+/// the endpoint's context alone: some controllers post no such event.
+const STOP_EVENT_GRACE: Nanos = 5_000_000;
+
 /// Bytes of a private ring: a page.
 const RING_BYTES: u64 = 4096;
 
@@ -179,6 +184,8 @@ struct Owned<M> {
     stopped_command: Option<CompletionCode>,
     /// The Transfer Event the stop generated.
     stopped_event: Option<TransferEventTrb>,
+    /// When the stop's completion came, if it has.
+    stopped_at: Option<Nanos>,
     /// The endpoint, once the layer has taken it over.
     mouse: Option<Mouse<M>>,
 }
@@ -260,6 +267,20 @@ impl<M> Mice<M> {
         self.owned.iter().any(|owned| {
             owned.slot == slot && matches!(owned.hold, Hold::Quiescing | Hold::Rehoming)
         })
+    }
+
+    /// When the layer next has to look at a takeover: the grace for the
+    /// Transfer Event of a stop that completed, while one is still in it.
+    pub(crate) fn deadline(&self) -> Option<Nanos> {
+        self.owned
+            .iter()
+            .filter(|owned| {
+                owned.hold == Hold::Quiescing
+                    && owned.stopped_command == Some(CompletionCode::Success)
+                    && owned.stopped_event.is_none()
+            })
+            .filter_map(|owned| owned.stopped_at.map(|at| at + STOP_EVENT_GRACE))
+            .min()
     }
 }
 
@@ -456,7 +477,9 @@ impl<A: Arena> State<A> {
         };
         match hidden.purpose {
             Purpose::Quiesce => {
-                self.mice.owned[index].stopped_command = Some(code);
+                let owned = &mut self.mice.owned[index];
+                owned.stopped_command = Some(code);
+                owned.stopped_at = Some(cx.now);
                 self.join(cx, index);
             }
             Purpose::Rehome if code == CompletionCode::Success => self.rehomed(cx, index),
@@ -468,7 +491,7 @@ impl<A: Arena> State<A> {
                     self.retire_mouse(mouse, until);
                 }
                 self.arena.reclaim(until);
-                self.give_back(cx, index, true);
+                self.failed(cx, index, true);
             }
             Purpose::Step => {
                 let step = self.mice.owned[index]
@@ -881,6 +904,7 @@ impl<A: Arena> State<A> {
             doorbells: false,
             stopped_command: None,
             stopped_event: None,
+            stopped_at: None,
             mouse: None,
         };
         let index = if let Some(index) = existing {
@@ -896,21 +920,31 @@ impl<A: Arena> State<A> {
         self.queue_hidden(cx, index, Purpose::Quiesce, stop);
     }
 
-    /// The stop of a takeover completed and generated its event, perhaps:
-    /// once both are in, the takeover goes on where the stop left the
-    /// endpoint.
+    /// The stop of a takeover completed: the takeover goes on where the stop
+    /// left the endpoint, once the Transfer Event the stop generated is in —
+    /// it proves more of where that is — or the grace for one is over. Some
+    /// controllers post no such event (xHCI §4.6.9, Table 4-2).
     fn join<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize) {
         let owned = &self.mice.owned[index];
         let (slot, dci) = (owned.slot, owned.dci);
         match (owned.stopped_command, owned.stopped_event) {
-            (Some(CompletionCode::Success), Some(event)) => {
+            (Some(CompletionCode::Success), event) => {
+                let settled = event.is_some()
+                    || owned
+                        .stopped_at
+                        .is_some_and(|at| cx.now.saturating_sub(at) >= STOP_EVENT_GRACE);
+                if !settled {
+                    // The event may still be on its way; the grace for it
+                    // brings the layer back here when it ends.
+                    return;
+                }
                 let Some(dequeue) = self.endpoint_context(slot, dci).map(|context| {
                     Cursor::new(
                         context.tr_dequeue.tr_dequeue_pointer(),
                         context.tr_dequeue.dequeue_cycle_state(),
                     )
                 }) else {
-                    self.resume(cx, index);
+                    self.failed(cx, index, true);
                     return;
                 };
                 match classify(cx.guest, event, dequeue) {
@@ -920,20 +954,37 @@ impl<A: Arena> State<A> {
                         }
                         self.rehome(cx, index, at);
                     }
-                    Stopped::Inside => self.resume(cx, index),
+                    Stopped::Inside => self.failed(cx, index, true),
                 }
             }
             // The endpoint did not stop: it had halted or stopped meanwhile,
-            // and the guest sees to it.
-            (Some(code), _) if code != CompletionCode::Success => self.give_back(cx, index, false),
+            // and the guest sees to it. Where the stop's event came anyway,
+            // the endpoint did stop and the layer rings it back to life before
+            // it leaves, so a guest that does not ring it is not left with a
+            // stopped endpoint it believes to run.
+            (Some(code), event) if code != CompletionCode::Success => {
+                self.failed(cx, index, event.is_some());
+            }
             _ => {}
         }
     }
 
-    /// The stop left the endpoint inside a TD: it runs on from where it was,
-    /// and the takeover is tried after its next completion.
-    fn resume<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize) {
-        self.give_back(cx, index, true);
+    /// Lets the takeovers time has to do with go on: those whose stop
+    /// completed, the grace for its Transfer Event being over.
+    pub(super) fn time_mice<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        for index in 0..self.mice.owned.len() {
+            if self.mice.owned[index].hold == Hold::Quiescing {
+                self.join(cx, index);
+            }
+        }
+    }
+
+    /// A try at taking endpoint `index` over came to nothing: it is the
+    /// guest's again, the doorbell rung if `restart` undoes a stop of the
+    /// layer's own, and the takeover is tried again after its next
+    /// completion — never after [`ATTEMPTS`] tries.
+    fn failed<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize, restart: bool) {
+        self.give_back(cx, index, restart);
         let owned = &mut self.mice.owned[index];
         owned.attempts += 1;
         if owned.attempts >= ATTEMPTS {
@@ -954,6 +1005,7 @@ impl<A: Arena> State<A> {
         owned.doorbells = false;
         owned.stopped_command = None;
         owned.stopped_event = None;
+        owned.stopped_at = None;
         cx.shared.watch(slot, dci, false);
     }
 
@@ -962,7 +1014,7 @@ impl<A: Arena> State<A> {
     /// points it at.
     fn rehome<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize, at: Cursor) {
         let Some(mouse) = self.build_mouse(cx, index, at) else {
-            self.resume(cx, index);
+            self.failed(cx, index, true);
             return;
         };
         let owned = &self.mice.owned[index];
