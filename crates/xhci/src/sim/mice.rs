@@ -8,7 +8,7 @@ use usb::hid::{Buttons, Motion};
 
 use super::{
     SimConfig, Width,
-    bench::{HCRST, INTE, RUN, USBCMD},
+    bench::{CRCR, HCRST, INTE, RUN, USBCMD},
     devices::{self, Handle, ReportMouse},
     driver::DriverApi,
     drivers::linux::{Hid, INTERRUPT, Linux},
@@ -17,7 +17,7 @@ use super::{
     shadowed::Shadowed,
 };
 use crate::{
-    layout::CompletionCode,
+    layout::{CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode},
     mouse::{
         api::Status,
         target::{Injection, TargetId},
@@ -257,4 +257,59 @@ fn a_mouse_enumerated_again_after_a_reset_has_a_new_name() {
     assert_eq!(INTERRUPT, 3);
     clean(&linux);
     released(linux);
+}
+
+#[test]
+fn a_command_abort_written_as_two_dwords_leaves_the_command_cursor_alone() {
+    let (mut linux, _handle) = host();
+    let _hid = linux.enumerate(1).expect("an enumerated device");
+    for _ in 0..3 {
+        assert!(linux.command(guest::no_op()).is_ok());
+    }
+    // A 64-bit register is written low Dword first, then high (xHCI §5.1), as
+    // Windows writes Command Abort: `0xC` and then `0x0`. Together they are
+    // one write of CRCR, and its pointer — a ring base — is ignored for the
+    // abort the write carries (xHCI §5.4.5): the ring stands where it
+    // stopped.
+    let layout = linux.api().layout();
+    let abort = CommandRingControlWrite::new()
+        .with_command_stop(true)
+        .with_command_abort(true)
+        .into_bits();
+    linux
+        .api_mut()
+        .write(layout.operational + CRCR, Width::Dword, abort);
+    linux
+        .api_mut()
+        .write(layout.operational + CRCR + 4, Width::Dword, 0);
+    // The next command runs on from there.
+    let event = linux.command(guest::no_op()).expect("a completion");
+    assert_eq!(
+        event.completion_code().known(),
+        Some(CompletionCode::Success)
+    );
+    // Nothing that ran before ran again.
+    let recording = linux.api().recording();
+    let events: Vec<_> = recording.events[&0]
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .map(|completion| {
+            (
+                completion.completion_code().known(),
+                completion.command_trb_pointer().iova(),
+            )
+        })
+        .collect();
+    let mut seen = Vec::new();
+    for (code, at) in &events {
+        if *code == Some(CompletionCode::CommandRingStopped) {
+            continue;
+        }
+        assert!(
+            !seen.contains(at),
+            "a command at {at:?} completed twice; events: {events:?}"
+        );
+        seen.push(*at);
+    }
+    clean(&linux);
 }

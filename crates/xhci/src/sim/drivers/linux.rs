@@ -284,7 +284,9 @@ impl<A: DriverApi> Linux<A> {
         at
     }
 
-    /// Waits for the Command Completion Event of the command at `at`.
+    /// Waits for the Command Completion Event of the command at `at`. The
+    /// Command Ring Stopped event is not one: it names where the ring rests,
+    /// which is where the next command goes.
     fn await_command(&mut self, at: Iova) -> Result<CommandCompletionEventTrb, Error> {
         let mut found = None;
         self.wait_until(|driver| {
@@ -292,7 +294,10 @@ impl<A: DriverApi> Linux<A> {
             let position = driver.inbox.iter().position(|event| {
                 event
                     .view::<CommandCompletionEventTrb>()
-                    .is_some_and(|event| event.command_trb_pointer().iova() == at)
+                    .is_some_and(|event| {
+                        event.completion_code().known() != Some(CompletionCode::CommandRingStopped)
+                            && event.command_trb_pointer().iova() == at
+                    })
             });
             found = position.map(|position| driver.inbox.remove(position));
             found.is_some()

@@ -122,22 +122,6 @@ impl<A: Arena> State<A> {
         value: u64,
     ) {
         self.check_config(cx);
-        // Command Stop and Command Abort lie in the low half, which acts
-        // whatever the controller addresses.
-        if half != Some(Half::High) {
-            let flags = CommandRingControlWrite::from_bits(u64::from(low(value)));
-            let kind = if flags.command_abort() {
-                Some(StopKind::Abort)
-            } else if flags.command_stop() {
-                Some(StopKind::Stop)
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                self.guest_stop(cx, kind);
-                return;
-            }
-        }
         let old = self.virt.crcr;
         let Some(written) =
             self.virt
@@ -146,6 +130,23 @@ impl<A: Arena> State<A> {
         else {
             return;
         };
+        // Command Stop and Command Abort lie in the low half of the write,
+        // whatever the controller addresses. The Command Ring Pointer is
+        // ignored where one is set (xHCI §5.4.5): such a write acts as a stop
+        // or abort alone, and the halves that pair up to it never move the
+        // guest's cursor.
+        let flags = CommandRingControlWrite::from_bits(u64::from(low(written)));
+        let kind = if flags.command_abort() {
+            Some(StopKind::Abort)
+        } else if flags.command_stop() {
+            Some(StopKind::Stop)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
+            self.guest_stop(cx, kind);
+            return;
+        }
         self.virt.crcr = written;
         let written = CommandRingControlWrite::from_bits(written);
         let (pointer, rcs) = (written.command_ring_pointer(), written.ring_cycle_state());
