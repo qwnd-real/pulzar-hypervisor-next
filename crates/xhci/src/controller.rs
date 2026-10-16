@@ -720,14 +720,29 @@ impl<A: Arena> State<A> {
 
     /// What the controller stands in need of from the passing of time at
     /// `now`.
-    fn standing(&self, shared: &Shared) -> Standing {
+    fn standing(&self, shared: &Shared, registers: &impl Registers) -> Standing {
+        // A shadow ring holding events while the controller's EHB is set has
+        // no interrupt of the guest's coming to fetch them: the controller
+        // raises no more for that interrupter until EHB is cleared. Its
+        // interrupt may have been raised for events the layer had already
+        // moved, or consumed at an arrival that found nothing to move, and
+        // time then has to look: a driver with nothing to do never touches
+        // the controller again.
+        let asserted = |index: usize| {
+            u16::try_from(index)
+                .ok()
+                .and_then(InterrupterTarget::new)
+                .and_then(|index| registers.erdp(index).ok())
+                .is_some_and(|erdp| erdp.event_handler_busy())
+        };
         let held = shared
             .held
             .any()
             .then(|| shared.held_check.load(Ordering::Acquire));
         Standing {
             sweep: matches!(self.phase, Phase::Running | Phase::Halting)
-                && (0..self.interrupters.len()).any(|index| self.unserved(shared, index)),
+                && (0..self.interrupters.len())
+                    .any(|index| self.unserved(shared, index) || asserted(index)),
             watch: matches!(
                 self.phase,
                 Phase::Configuring | Phase::Running | Phase::Halting | Phase::Resetting
@@ -1104,7 +1119,7 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         if self.shared.detached() {
             return Standing::default();
         }
-        self.state.lock().standing(&self.shared)
+        self.state.lock().standing(&self.shared, &self.registers)
     }
 
     /// When [`Self::tick`] next has something to do by itself, after `now`.

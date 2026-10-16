@@ -665,10 +665,14 @@ impl<A: Arena> State<A> {
     /// ring, for as long as the guest's ring has room and the pump's budget
     /// lasts.
     ///
-    /// The controller's ERDP is written once per pump, with EHB, and only if
-    /// events were moved: the controller sets EHB only when it raises an
-    /// interrupt, which needs an event not yet moved, so its EHB never stays
-    /// set, and no value is written twice in a row (xHCI §4.9.4).
+    /// The controller's ERDP is written once per pump, with EHB, whenever the
+    /// controller raised an interrupt for this interrupter: writing ERDP with
+    /// EHB set clears it, and the controller raises no more interrupts for an
+    /// interrupter whose EHB is set (xHCI §4.9.4, Figure 4-22). That must not
+    /// wait for events to move — a pump that finds the shadow ring empty is
+    /// exactly the case where the controller's interrupt was raised for
+    /// events moved before it arrived, and leaving EHB set would silence the
+    /// interrupter for good, with nothing of the guest's left to look at.
     pub(crate) fn pump<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) {
         if !self.shadowing() {
             return;
@@ -676,6 +680,15 @@ impl<A: Arena> State<A> {
         let Some(index) = u16::try_from(slot).ok().and_then(InterrupterTarget::new) else {
             return;
         };
+        // Read before the work below, which is where the events go.
+        let asserted = self
+            .interrupters
+            .get(slot)
+            .is_some_and(|interrupter| interrupter.shadow.is_some())
+            && cx
+                .hc
+                .erdp(index)
+                .is_ok_and(|erdp| erdp.event_handler_busy());
         let mut moved = 0;
         while moved < PUMP_BUDGET {
             // Events the layer made go before any later one, and a stalled
@@ -751,7 +764,7 @@ impl<A: Arena> State<A> {
                 return;
             }
         }
-        if moved > 0
+        if (moved > 0 || asserted)
             && let Some(shadow) = self
                 .interrupters
                 .get(slot)
