@@ -764,32 +764,42 @@ impl<A: Arena> State<A> {
                 return;
             }
         }
-        if (moved > 0 || asserted)
-            && let Some(shadow) = self
-                .interrupters
-                .get(slot)
-                .and_then(|interrupter| interrupter.shadow.as_ref())
-        {
-            let (dequeue, segment) = shadow.dequeue();
-            let _ = cx.hc.set_erdp(
-                index,
-                EventRingDequeuePointerWrite::new()
-                    .with_event_ring_dequeue_pointer(dequeue)
-                    .with_dequeue_erst_segment_index(segment)
-                    .with_event_handler_busy(true),
-            );
-            if self.signalling == Signalling::Pin && slot == 0 {
-                // The pin follows the controller's IP (xHCI §4.17.3).
-                let _ = cx.hc.set_iman(
-                    index,
-                    InterrupterManagementWrite::new()
-                        .with_interrupt_enable(self.interrupters[0].flags.contains(Flags::IE))
-                        .with_interrupt_pending(true),
-                );
-            }
+        if moved > 0 || asserted {
+            self.write_dequeue(cx, slot, index);
         }
         self.copy_deferred(cx, false);
         self.look_for_mice(cx);
+    }
+
+    /// Writes what interrupter `slot`'s shadow ring holds as its dequeue to
+    /// the controller's Event Ring Dequeue Pointer, with Event Handler Busy
+    /// set, and its IMAN where the pin follows the controller's IP (xHCI
+    /// §4.17.3).
+    fn write_dequeue<G: DmaSpace>(&self, cx: &Cx<'_, G>, slot: usize, index: InterrupterTarget) {
+        let Some(shadow) = self
+            .interrupters
+            .get(slot)
+            .and_then(|interrupter| interrupter.shadow.as_ref())
+        else {
+            return;
+        };
+        let (dequeue, segment) = shadow.dequeue();
+        let _ = cx.hc.set_erdp(
+            index,
+            EventRingDequeuePointerWrite::new()
+                .with_event_ring_dequeue_pointer(dequeue)
+                .with_dequeue_erst_segment_index(segment)
+                .with_event_handler_busy(true),
+        );
+        if self.signalling == Signalling::Pin && slot == 0 {
+            // The pin follows the controller's IP (xHCI §4.17.3).
+            let _ = cx.hc.set_iman(
+                index,
+                InterrupterManagementWrite::new()
+                    .with_interrupt_enable(self.interrupters[0].flags.contains(Flags::IE))
+                    .with_interrupt_pending(true),
+            );
+        }
     }
 
     /// What becomes of `event`, which interrupter `slot`'s shadow ring holds.
