@@ -720,7 +720,7 @@ impl<A: Arena> State<A> {
 
     /// What the controller stands in need of from the passing of time at
     /// `now`.
-    fn standing(&self, shared: &Shared, now: Nanos) -> Standing {
+    fn standing(&self, shared: &Shared) -> Standing {
         let held = shared
             .held
             .any()
@@ -735,7 +735,7 @@ impl<A: Arena> State<A> {
             timers: self
                 .interrupters
                 .iter()
-                .filter_map(|interrupter| interrupter.deadline(&self.virt, now))
+                .filter_map(|interrupter| interrupter.deadline(&self.virt))
                 .chain(self.command_deadline())
                 .chain(self.deferred_deadline())
                 .chain(held)
@@ -1099,13 +1099,12 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         }
     }
 
-    /// What the controller stands in need of from the passing of time at
-    /// `now`.
-    pub fn standing(&self, now: Nanos) -> Standing {
+    /// What the controller stands in need of from the passing of time.
+    pub fn standing(&self, _now: Nanos) -> Standing {
         if self.shared.detached() {
             return Standing::default();
         }
-        self.state.lock().standing(&self.shared, now)
+        self.state.lock().standing(&self.shared)
     }
 
     /// When [`Self::tick`] next has something to do by itself, after `now`.

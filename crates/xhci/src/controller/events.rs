@@ -119,6 +119,22 @@ fn flag(flags: Flags, set: bool) -> Flags {
     if set { flags } else { Flags::empty() }
 }
 
+impl<A: Arena> State<A> {
+    /// What the controller is to hold as the moderation of an interrupter
+    /// whose interval the layer keeps: none.
+    ///
+    /// The guest's interval is applied once, by the layer, at the moment it
+    /// decides the guest is due an interrupt (Figures 4-22 and 4-23). Letting
+    /// the controller moderate as well would apply it twice, once from the
+    /// moment the controller raised its own interrupt and once from the moment
+    /// the layer saw it, so a request the guest made just inside its window
+    /// would wait for a second one. With the controller at 0 the layer's
+    /// interrupt is the only one, and it is the one the guest asked for.
+    fn no_moderation() -> InterrupterModeration {
+        InterrupterModeration::new()
+    }
+}
+
 /// One interrupter, its two rings and its state as the guest sees it.
 pub(crate) struct Interrupter<M> {
     /// IE, IP, IPE and EHB, and the pump's own flags.
@@ -218,13 +234,20 @@ impl<M> Interrupter<M> {
         u16::try_from(left).unwrap_or(u16::MAX)
     }
 
-    /// When an interrupt that waits for the moderation counter is due.
-    pub(crate) fn deadline(&self, virt: &Virtual, now: Nanos) -> Option<Nanos> {
+    /// When an interrupt this interrupter owed from an earlier moment is to
+    /// be raised, whether or not that moment has passed.
+    ///
+    /// Figure 4-22 raises the interrupt as soon as the moderation counter
+    /// reaches 0 with an event pending, the handler not busy and interrupts
+    /// enabled; a counter that ran out while nothing looked leaves a moment
+    /// that is due now, and one the tick serves. Nothing else raises it: the
+    /// controller's own interrupt for those events was consumed when the
+    /// events were moved (xHCI §4.17.2).
+    pub(crate) fn deadline(&self, virt: &Virtual) -> Option<Nanos> {
         let waiting = self.flags.contains(Flags::IPE)
             && !self.flags.contains(Flags::EHB)
             && self.flags.contains(Flags::IE)
-            && virt.usbcmd.interrupter_enable()
-            && self.expiry > now;
+            && virt.usbcmd.interrupter_enable();
         waiting.then_some(self.expiry)
     }
 
@@ -339,7 +362,9 @@ impl<A: Arena> State<A> {
                 } else {
                     cx.now
                 };
-                let _ = cx.hc.set_imod(index, written);
+                // The counter is the layer's: the controller's moderation is
+                // off, so that the interval the guest set is applied once.
+                let _ = cx.hc.set_imod(index, Self::no_moderation());
                 self.maybe_interrupt(cx, slot);
             }
             InterrupterRegister::TableSize => {
@@ -512,6 +537,9 @@ impl<A: Arena> State<A> {
             EventRingSegmentTableBaseAddress::new()
                 .with_event_ring_segment_table_base_address(shadow.table()),
         );
+        // The interval the guest wrote is the layer's from here on; see
+        // [`State::no_moderation`].
+        let _ = cx.hc.set_imod(index, State::<A>::no_moderation());
         if let Some(interrupter) = self.interrupters.get_mut(slot) {
             interrupter.guest = Some(guest);
             interrupter.shadow = Some(shadow);
@@ -947,6 +975,13 @@ impl<A: Arena> State<A> {
                 continue;
             };
             let interrupter = &self.interrupters[slot];
+            // The controller's own moderation was turned off while the layer
+            // kept the guest's interval; it is the guest's again.
+            let _ = cx.hc.set_imod(
+                index,
+                InterrupterModeration::new()
+                    .with_interrupt_moderation_interval(interrupter.interval),
+            );
             let _ = cx.hc.set_erstsz(
                 index,
                 EventRingSegmentTableSize::from_bits(interrupter.erstsz),
