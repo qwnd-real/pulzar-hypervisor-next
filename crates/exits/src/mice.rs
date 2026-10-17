@@ -228,11 +228,11 @@ mod layer {
     }
 
     /// A device of controller `number` as the list carries it.
-    fn device_record(number: u32, device: &describe::Device) -> DeviceRecord {
+    fn device_record(number: u32, device: &describe::Device<'_>) -> DeviceRecord {
         let mut flags = DeviceFlags::empty();
         flags.set(DeviceFlags::DESCRIBED, device.vendor.is_some());
         flags.set(DeviceFlags::CONFIGURED, device.configuration.is_some());
-        DeviceRecord {
+        let mut record = DeviceRecord {
             controller: number,
             slot: u32::from(device.slot),
             port: u32::from(device.port),
@@ -243,7 +243,38 @@ mod layer {
             configuration: device.configuration.map_or(0, u32::from),
             interfaces: u32::from(device.interfaces),
             flags,
+            product_index: u32::from(device.product_index),
+            serial_index: u32::from(device.serial_index),
+            ..DeviceRecord::ZERO
+        };
+        // USB bounds this name to 126 UTF-16 code units; the ABI has room
+        // for their UTF-8 encoding, including replacement characters.
+        if let Some(into) = record.product_name.get_mut(..device.product_name.len()) {
+            into.copy_from_slice(device.product_name.as_bytes());
+            record.product_name_length = u32::try_from(into.len()).unwrap_or(0);
         }
+        record
+    }
+
+    #[test]
+    fn a_device_record_carries_the_product_text_and_string_indices() {
+        let device = describe::Device {
+            slot: 1,
+            port: 2,
+            speed: 3,
+            vendor: Some(0x1532),
+            product: 1,
+            product_index: 2,
+            serial_index: 3,
+            product_name: "Razer Viper V3 Pro",
+            class: [0; 3],
+            configuration: Some(1),
+            interfaces: 1,
+        };
+        let record = device_record(4, &device);
+        assert_eq!(record.product_name(), device.product_name);
+        assert_eq!((record.product_index, record.serial_index), (2, 3));
+        assert_eq!(record.controller, 4);
     }
 
     /// An endpoint of controller `number` as the list carries it.

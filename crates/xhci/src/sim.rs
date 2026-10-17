@@ -39,6 +39,7 @@ mod drivers;
 mod events;
 mod guest;
 mod hc;
+mod identity;
 mod image;
 mod interrupter;
 mod interrupts;

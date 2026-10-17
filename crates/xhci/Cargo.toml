@@ -11,6 +11,7 @@ bitflags = { workspace = true }
 # The clock the controllers keep time by, and the processors their tick runs on.
 clock = { workspace = true }
 cpu = { workspace = true }
+config = { workspace = true }
 # The controllers' pages the guest reaches, answered by the layer.
 emulate = { workspace = true }
 heapless = { workspace = true }
@@ -25,6 +26,7 @@ partition = { workspace = true }
 pci = { workspace = true }
 processor = { workspace = true }
 spin = { workspace = true }
+spoof = { workspace = true }
 thiserror = { workspace = true }
 usb = { workspace = true }
 # The guest's interrupt controllers the layer's messages and deadlines go to.

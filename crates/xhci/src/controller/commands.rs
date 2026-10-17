@@ -352,6 +352,7 @@ impl<A: Arena> State<A> {
         let slot = command.slot;
         match command.kind {
             Some(TrbType::EnableSlotCommand) if success => {
+                self.controls.forget(completion.slot_id());
                 if let Some(record) = self.slot_mut(completion.slot_id()) {
                     *record = Slot::new();
                 }

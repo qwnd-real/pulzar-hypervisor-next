@@ -288,6 +288,9 @@ pub fn tree(list: &XhciList) -> String {
             if device.flags.contains(DeviceFlags::CONFIGURED) {
                 let _ = write!(text, "  configuration {}", device.configuration);
             }
+            if !device.product_name().is_empty() {
+                let _ = write!(text, "  {:?}", device.product_name());
+            }
             text.push('\n');
             for interface in interfaces.by_ref().take(device.interfaces as usize) {
                 let protocol = match interface.protocol {
@@ -601,7 +604,11 @@ mod tests {
             handling: Handling::Emulated as u32,
             ..EndpointRecord::ZERO
         };
+        let name = b"Razer Viper V3 Pro";
+        list.devices[0].product_name[..name.len()].copy_from_slice(name);
+        list.devices[0].product_name_length = u32::try_from(name.len()).expect("a short name");
         let text = tree(&list);
+        assert!(text.contains("Razer Viper V3 Pro"));
         for wanted in [
             "controller 0  0000:03:02.0  1022:15b6  running  4 ports, 1 of 64 slots",
             "  slot 1 port 2 speed 2  046d:c077 class 000000  configuration 1",

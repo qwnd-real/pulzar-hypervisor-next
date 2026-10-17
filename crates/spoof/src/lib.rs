@@ -47,6 +47,35 @@ pub fn text<const N: usize>(original: &[u8; N], seed: &Seed) -> [u8; N] {
     replaced
 }
 
+/// Replaces a fragment of a UTF-16LE serial, starting at byte `offset`.
+///
+/// Each low byte is keyed independently by its position and original value,
+/// so a short read and a full read agree, including a read ending halfway
+/// through a code unit. High bytes stay intact, preserving surrogate pairs.
+/// ASCII character classes and punctuation follow [`text`], but the digit
+/// zero changes too so an all-zero serial is replaced. Zero code units stay
+/// zero; low bytes outside ASCII change within their high-bit-set range.
+pub fn serial_fragment(fragment: &mut [u8], offset: usize, seed: &Seed) {
+    for (position, byte) in (offset..).zip(fragment) {
+        if !position.is_multiple_of(2) {
+            continue;
+        }
+        let mut stream = Stream::new(seed, &position.to_le_bytes());
+        stream.0 = mix(stream.0 ^ u64::from(*byte));
+        let choice = stream.next();
+        let replacement = substitute(*byte, choice);
+        *byte = if *byte == b'0' {
+            b'1' + within(choice, 9)
+        } else if *byte >= 0x80 {
+            *byte ^ (low_byte(choice) % 127 + 1)
+        } else if replacement == *byte && byte.is_ascii_alphanumeric() && *byte != b'0' {
+            substitute(*byte, choice.wrapping_add(1))
+        } else {
+            replacement
+        };
+    }
+}
+
 /// Replaces a binary field with the same field in another identity.
 ///
 /// Each byte is mixed with its own decision from the stream, so the
@@ -128,7 +157,7 @@ const fn mix(value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Seed, bytes, text};
+    use super::{Seed, bytes, serial_fragment, text};
 
     /// A seed nothing in the tests shares with another.
     const SEED: Seed = Seed::new([
@@ -138,6 +167,34 @@ mod tests {
 
     /// Another seed, differing from [`SEED`] everywhere.
     const OTHER: Seed = Seed::new([0x91; 16]);
+
+    #[test]
+    fn serial_fragments_agree_at_every_byte_boundary() {
+        let original = *b"S\0N\0-\0A\xD8\x81\xDC9\0\0\0";
+        let mut whole = original;
+        serial_fragment(&mut whole, 0, &SEED);
+        assert_ne!(whole, original);
+        for split in 0..=original.len() {
+            let mut pieces = original;
+            serial_fragment(&mut pieces[..split], 0, &SEED);
+            serial_fragment(&mut pieces[split..], split, &SEED);
+            assert_eq!(pieces, whole);
+        }
+        for (index, (original, replaced)) in original.iter().zip(whole).enumerate() {
+            if index % 2 == 1 {
+                assert_eq!(*original, replaced);
+            }
+        }
+    }
+
+    #[test]
+    fn an_all_zero_digit_serial_changes() {
+        let original = *b"0\0\x30\0\x30\0";
+        let mut replaced = original;
+        serial_fragment(&mut replaced, 0, &SEED);
+        assert_ne!(replaced, original);
+        assert!(replaced.iter().step_by(2).all(u8::is_ascii_digit));
+    }
 
     #[test]
     fn zero_and_specials_are_fixed() {

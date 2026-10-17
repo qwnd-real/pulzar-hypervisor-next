@@ -59,6 +59,10 @@ pub const CONTROLLER_COUNTERS: usize = 17;
 /// Bytes of the text that says why a controller was left to the guest.
 pub const REASON_BYTES: usize = 64;
 
+/// UTF-8 bytes reserved for a device's product string, zero-filled after its
+/// length.
+pub const PRODUCT_BYTES: usize = 384;
+
 /// How many of a controller's last notes a dump carries.
 pub const JOURNAL_ENTRIES: usize = 48;
 
@@ -191,7 +195,7 @@ pub struct ControllerRecord {
 }
 
 /// A device the guest addressed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DeviceRecord {
     /// The controller's number.
@@ -215,6 +219,14 @@ pub struct DeviceRecord {
     pub interfaces: u32,
     /// What is known of it.
     pub flags: DeviceFlags,
+    /// Its `iProduct` index, or zero if absent or unknown.
+    pub product_index: u32,
+    /// Its `iSerialNumber` index, or zero if absent or unknown.
+    pub serial_index: u32,
+    /// UTF-8 bytes in `product_name`; zero if no complete name was observed.
+    pub product_name_length: u32,
+    /// The last complete product string observed.
+    pub product_name: [u8; PRODUCT_BYTES],
 }
 
 /// An interface of a device's active configuration, in its selected setting.
@@ -474,7 +486,23 @@ impl DeviceRecord {
         configuration: 0,
         interfaces: 0,
         flags: DeviceFlags::empty(),
+        product_index: 0,
+        serial_index: 0,
+        product_name_length: 0,
+        product_name: [0; PRODUCT_BYTES],
     };
+
+    /// The product name, or empty if the record contains invalid text.
+    #[must_use]
+    pub fn product_name(&self) -> &str {
+        core::str::from_utf8(held(&self.product_name, self.product_name_length)).unwrap_or_default()
+    }
+}
+
+impl Default for DeviceRecord {
+    fn default() -> Self {
+        Self::ZERO
+    }
 }
 
 impl InterfaceRecord {
@@ -1133,7 +1161,7 @@ const _: () = assert!(
         && size_of::<MouseRecord>() == 10 * 4 + AXES * 8 + 2 * 16
         && size_of::<InjectEvent>() == 10 * 4
         && size_of::<ControllerRecord>() == 12 * 4
-        && size_of::<DeviceRecord>() == 10 * 4
+        && size_of::<DeviceRecord>() == 13 * 4 + PRODUCT_BYTES
         && size_of::<InterfaceRecord>() == 8 * 4
         && size_of::<EndpointRecord>() == 10 * 4
         && size_of::<JournalEntry>() == 24
@@ -1197,7 +1225,7 @@ mod tests {
         assert_eq!(size_of::<InjectEvent>(), 40);
         assert_eq!(
             size_of::<XhciList>(),
-            64 + 8 * 48 + 32 * 40 + 64 * 32 + 128 * 40 + 16 * 112
+            64 + 8 * 48 + 32 * 436 + 64 * 32 + 128 * 40 + 16 * 112
         );
         assert_eq!(size_of::<InjectBlock>(), 8 + 512 * 40);
         assert_eq!(size_of::<InjectResult>(), 48 + 512);

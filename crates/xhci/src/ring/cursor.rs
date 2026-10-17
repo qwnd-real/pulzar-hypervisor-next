@@ -110,6 +110,32 @@ impl Cursor {
         self.advance()?;
         Ok(Some((at, trb)))
     }
+
+    /// Consumes one TRB, including a Link TRB rather than hiding it.
+    ///
+    /// Link completions can report progress within a control transfer, so an
+    /// observer must retain them too. The caller must bound its walk.
+    ///
+    /// # Errors
+    ///
+    /// [`RingError::Dma`] if the TRB cannot be reached or advanced past.
+    pub fn next_with_links(
+        &mut self,
+        memory: &impl DmaSpace,
+    ) -> Result<Option<(Iova, Trb)>, RingError> {
+        let at = self.at;
+        let trb = memory.read_trb(at)?;
+        if trb.cycle_bit() != self.ccs {
+            return Ok(None);
+        }
+        if let Some(link) = trb.view::<LinkTrb>() {
+            self.at = link.ring_segment_pointer().iova();
+            self.ccs ^= link.toggle_cycle();
+        } else {
+            self.advance()?;
+        }
+        Ok(Some((at, trb)))
+    }
 }
 
 #[cfg(test)]

@@ -177,8 +177,8 @@ impl<A: Arena> State<A> {
             return fate;
         }
         let (slot, dci) = (transfer.slot_id(), transfer.endpoint_id().get());
-        if dci == 1 {
-            self.ep0_event(cx, slot, transfer);
+        if dci == 1 && !self.ep0_event(cx, slot, transfer) {
+            return Fate::Hide;
         }
         let managed = self
             .slot_mut(slot)
@@ -282,6 +282,7 @@ impl<A: Arena> State<A> {
         let until = Quiescence::Completed(CommandId::new(number));
         self.release_mice(cx, id, commands::ALL_UNITS, until);
         self.forget_mice(cx, id);
+        self.controls.forget(id);
         if let Some(dcbaa) = &self.dcbaa
             && let Some(at) = dcbaa.iova().checked_add(8 * u64::from(id))
         {

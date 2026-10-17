@@ -17,7 +17,6 @@
 mod command;
 mod cursor;
 mod event;
-mod expect;
 #[cfg(test)]
 pub(crate) mod model;
 mod private;
@@ -32,7 +31,6 @@ pub use self::{
     },
     cursor::Cursor,
     event::{EventError, GuestEventRing, Pushed, Room, SHADOW_SEGMENTS, ShadowEventRing},
-    expect::{EXPECTED, Expect, Expected},
     private::{Delivery, PRIVATE_TDS, PrivateError, PrivateRing},
     walk::{WALK_SEGMENTS, WALK_TRBS, WalkError, predecessor, starts_td},
 };

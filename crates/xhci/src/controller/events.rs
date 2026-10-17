@@ -714,13 +714,7 @@ impl<A: Arena> State<A> {
             match guest.room(cx.guest) {
                 Ok(Room::Yes) => {}
                 Ok(Room::Last) => {
-                    // The guest's ring is full: the controller would write the
-                    // error in the slot kept for it, and wait (Figure 4-12).
-                    let _ = guest.push(cx.guest, event);
-                    interrupter.flags.insert(Flags::STALLED);
-                    Census::count(&cx.shared.census().full);
-                    interrupter.flags.insert(Flags::IPE);
-                    self.maybe_interrupt(cx, slot);
+                    self.ring_full(cx, slot, event);
                     break;
                 }
                 Ok(Room::No) => {
@@ -767,6 +761,33 @@ impl<A: Arena> State<A> {
         }
         self.copy_deferred(cx, false);
         self.look_for_mice(cx);
+    }
+
+    /// Reports a full guest ring. Control data is sanitized before the
+    /// interrupt and its completion deferred until the guest frees room.
+    fn ring_full<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize, event: Trb) {
+        if !is_control_event(event) {
+            let interrupter = &mut self.interrupters[slot];
+            if let Some(guest) = &mut interrupter.guest {
+                let _ = guest.push(cx.guest, event);
+            }
+            interrupter.flags.insert(Flags::STALLED | Flags::IPE);
+            Census::count(&cx.shared.census().full);
+            self.maybe_interrupt(cx, slot);
+            return;
+        }
+        if !self.can_make(1) {
+            self.fail_stop(cx);
+            return;
+        }
+        let fate = self.classify(cx, event);
+        if let Some(shadow) = &mut self.interrupters[slot].shadow {
+            shadow.advance();
+        }
+        match fate {
+            Fate::Hide => Census::count(&cx.shared.census().hidden),
+            Fate::Forward(event) => self.make_event(cx, slot, event),
+        }
     }
 
     /// Writes what interrupter `slot`'s shadow ring holds as its dequeue to
@@ -1031,6 +1052,13 @@ impl<A: Arena> State<A> {
             }
         }
     }
+}
+
+/// Whether an event belongs to a Default Control Endpoint.
+fn is_control_event(event: Trb) -> bool {
+    event
+        .view::<TransferEventTrb>()
+        .is_some_and(|transfer| transfer.endpoint_id().get() == 1)
 }
 
 /// Whether `event` is the Event Ring Full Error of a shadow ring.

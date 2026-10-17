@@ -30,6 +30,7 @@ use thiserror::Error;
 use crate::{
     descriptor::{
         Completeness, ConfigTree, DescriptorWalker, DeviceDescriptor, HID_CLASS, Interface,
+        StringDescriptor,
     },
     request::{DescriptorRequest, IdleRate, Protocol, ReportKind, Request},
     setup::SetupPacket,
@@ -51,6 +52,9 @@ pub const FEATURE_REPORTS: usize = 8;
 /// Bytes kept of each feature report.
 pub const FEATURE_BYTES: usize = 64;
 
+/// Room for every UTF-8 character of a USB string (126 UTF-16 code units).
+pub const PRODUCT_BYTES: usize = 384;
+
 /// Interface numbers: `bInterfaceNumber` is one byte.
 const INTERFACES: usize = 256;
 
@@ -58,6 +62,7 @@ const INTERFACES: usize = 256;
 #[derive(Clone, Debug)]
 pub struct DeviceEvidence {
     device: Option<DeviceDescriptor>,
+    product_name: heapless::String<PRODUCT_BYTES>,
     configurations: Configurations,
     configuration: u8,
     alternates: [u8; INTERFACES],
@@ -72,6 +77,7 @@ impl DeviceEvidence {
     pub const fn new() -> Self {
         Self {
             device: None,
+            product_name: heapless::String::new(),
             configurations: Configurations::new(),
             configuration: 0,
             alternates: [0; INTERFACES],
@@ -99,7 +105,20 @@ impl DeviceEvidence {
                     .next()
                     .and_then(|descriptor| descriptor.read::<DeviceDescriptor>())
                 {
+                    if self.device.as_ref() != Some(&device) {
+                        self.product_name.clear();
+                    }
                     self.device = Some(device);
+                }
+            }
+            Request::GetDescriptor(DescriptorRequest::String { index, .. })
+                if index != 0 && self.device.is_some_and(|device| device.i_product == index) =>
+            {
+                if let Ok(string) = StringDescriptor::from_bytes(data)
+                    && usize::from(string.b_length) <= data.len()
+                    && string.b_length.is_multiple_of(2)
+                {
+                    self.product_name = string.text();
                 }
             }
             Request::GetDescriptor(DescriptorRequest::Configuration(_)) => {
@@ -140,6 +159,12 @@ impl DeviceEvidence {
     #[must_use]
     pub const fn device(&self) -> Option<&DeviceDescriptor> {
         self.device.as_ref()
+    }
+
+    /// The last complete `iProduct` string observed, or empty if none was.
+    #[must_use]
+    pub fn product_name(&self) -> &str {
+        self.product_name.as_str()
     }
 
     /// The `bConfigurationValue` of the configuration last selected, or
@@ -498,6 +523,32 @@ mod tests {
         set_configuration(&mut evidence, 0);
         assert_eq!(evidence.configuration_value(), None);
         assert!(evidence.active_configuration().is_none());
+    }
+
+    #[test]
+    fn product_names_require_the_right_index_and_a_complete_string() {
+        let mut evidence = configured();
+        let index = evidence.device().expect("device").i_product;
+        let text = "Razer Viper V3 Pro 🖱";
+        let mut bytes = Vec::from([0, 3]);
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        bytes[0] = u8::try_from(bytes.len()).expect("a USB string");
+        let length = u16::try_from(bytes.len()).expect("a USB string");
+        let request = setup(0x80, 6, 0x0300 | u16::from(index), 0x0409, length);
+        evidence.observe(request, &bytes[..4]).expect("a prefix");
+        assert_eq!(evidence.product_name(), "");
+        evidence.observe(request, &bytes).expect("a whole string");
+        assert_eq!(evidence.product_name(), text);
+        evidence.observe(request, &bytes[..4]).expect("a prefix");
+        assert_eq!(evidence.product_name(), text);
+        let mut wrong = request;
+        wrong.w_value.set(0x0300);
+        evidence.observe(wrong, &[4, 3, 9, 4]).expect("languages");
+        assert_eq!(evidence.product_name(), text);
+        let mut other = fixtures::APPENDIX_E_DEVICE;
+        other[15] = index.wrapping_add(1);
+        get_device(&mut evidence, &other).expect("a new descriptor");
+        assert_eq!(evidence.product_name(), "");
     }
 
     #[test]

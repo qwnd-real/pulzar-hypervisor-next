@@ -534,6 +534,8 @@ pub(crate) struct State<A: Arena> {
     pub(crate) dcbaa: Option<A::Memory>,
     /// The device slots, slot `n` at index `n - 1`.
     pub(crate) slots: Box<[Slot<A::Memory>]>,
+    /// Control-transfer snapshots shared by all slots.
+    pub(crate) controls: Box<control::Transfers>,
     /// The interrupters.
     pub(crate) interrupters: Box<[Interrupter<A::Memory>]>,
     /// How the controller signals its interrupts.
@@ -598,6 +600,7 @@ impl<A: Arena> State<A> {
             commands: None,
             dcbaa: None,
             slots,
+            controls: Box::new(control::Transfers::new()),
             interrupters,
             signalling: baseline.signalling,
             baseline,

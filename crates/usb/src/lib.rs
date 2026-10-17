@@ -35,7 +35,7 @@ pub use crate::{
     },
     evidence::{
         CONFIGURATION_BYTES, CONFIGURATIONS, DeviceEvidence, EvidenceError, FEATURE_BYTES,
-        FEATURE_REPORTS, IDLE_RATES,
+        FEATURE_REPORTS, IDLE_RATES, PRODUCT_BYTES,
     },
     request::{DescriptorRequest, IdleRate, Protocol, ReportKind, ReportSelector, Request},
     setup::{Direction, Recipient, RequestKind, RequestType, SetupPacket},

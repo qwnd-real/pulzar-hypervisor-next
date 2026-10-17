@@ -38,7 +38,7 @@ pub struct Summary {
 
 /// A device in a slot, as the guest's control transfers showed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Device {
+pub struct Device<'a> {
     /// Its slot.
     pub slot: u8,
     /// The root hub port it is reached through.
@@ -49,6 +49,12 @@ pub struct Device {
     pub vendor: Option<u16>,
     /// Its product.
     pub product: u16,
+    /// Its product string index, or zero if absent or unknown.
+    pub product_index: u8,
+    /// Its serial string index, or zero if absent or unknown.
+    pub serial_index: u8,
+    /// Its last complete product string, or empty if none was observed.
+    pub product_name: &'a str,
     /// Its class, subclass and protocol.
     pub class: [u8; 3],
     /// The configuration the guest set, if it set one.
@@ -112,9 +118,9 @@ pub struct Endpoint {
 
 /// One thing a controller holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Item {
+pub enum Item<'a> {
     /// A device.
-    Device(Device),
+    Device(Device<'a>),
     /// An interface of the last device.
     Interface(Interface),
     /// An endpoint of the last interface.
@@ -154,7 +160,7 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     /// Gives `visit` every device the guest addressed, each followed by the
     /// interfaces of its active configuration and each of those by its
     /// endpoints.
-    pub fn describe(&self, mut visit: impl FnMut(Item)) {
+    pub fn describe(&self, mut visit: impl FnMut(Item<'_>)) {
         let state = self.state.lock();
         for (index, slot) in state.slots.iter().enumerate() {
             let (Some(output), Ok(id)) = (&slot.output, u8::try_from(index + 1)) else {
@@ -221,7 +227,7 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
 /// The device in slot `id`, whose Slot Context reads `context`, as
 /// `evidence` shows it.
-fn device(id: u8, context: Option<&SlotContext>, evidence: &DeviceEvidence) -> Device {
+fn device<'a>(id: u8, context: Option<&SlotContext>, evidence: &'a DeviceEvidence) -> Device<'a> {
     let descriptor = evidence.device();
     Device {
         slot: id,
@@ -229,6 +235,9 @@ fn device(id: u8, context: Option<&SlotContext>, evidence: &DeviceEvidence) -> D
         speed: context.map_or(0, |context| context.dword0.speed().get()),
         vendor: descriptor.map(|descriptor| descriptor.id_vendor.get()),
         product: descriptor.map_or(0, |descriptor| descriptor.id_product.get()),
+        product_index: descriptor.map_or(0, |descriptor| descriptor.i_product),
+        serial_index: descriptor.map_or(0, |descriptor| descriptor.i_serial_number),
+        product_name: evidence.product_name(),
         class: descriptor.map_or([0; 3], |descriptor| {
             [
                 descriptor.b_device_class,

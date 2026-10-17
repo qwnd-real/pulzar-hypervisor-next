@@ -15,6 +15,7 @@ impl<A: Arena> State<A> {
     pub(super) fn tear_down<G>(&mut self, cx: &Cx<'_, G>, until: Quiescence) {
         self.tear_down_mice(cx, until);
         self.made.clear();
+        self.controls.clear();
         if let Some(commands) = self.commands.take() {
             self.arena.retire(commands.ring.into_memory(), until);
         }
