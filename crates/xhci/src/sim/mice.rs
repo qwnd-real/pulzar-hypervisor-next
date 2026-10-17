@@ -19,9 +19,10 @@ use super::{
 };
 use crate::{
     DmaSpace, Iova,
+    controller::events::MADE,
     layout::{
         CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode, EndpointId,
-        TransferEventTrb, TrbType, TrbView,
+        PortStatusChangeEventTrb, TransferEventTrb, TrbType, TrbView,
     },
     mouse::{
         api::Status,
@@ -494,6 +495,152 @@ fn a_delayed_stop_event_keeps_takeover_waiting_and_then_completes_it() {
     assert_eq!(attached(&linux), 1);
     let expected = sent(&handle, 2);
     assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+    clean(&linux);
+}
+
+#[test]
+fn takeover_and_private_reports_progress_while_guest_event_queues_are_full() {
+    // The Linux fixture uses a 256-entry primary event ring.
+    const EVENT_TRBS: usize = 256;
+
+    for backlog in [0, MADE] {
+        let (mut linux, handle, mut hid) = stopping();
+        let (target, stopped) = linux
+            .api()
+            .inner()
+            .hc()
+            .take_withheld_stop_event()
+            .expect("the hidden Stop event");
+        for _ in 0..4 {
+            linux.submit(&mut hid);
+        }
+        let event = PortStatusChangeEventTrb::typed()
+            .with_port_id(1)
+            .with_completion_code(CompletionCode::Success.into());
+        for _ in 0..EVENT_TRBS - 1 + backlog {
+            linux
+                .api()
+                .inner()
+                .hc()
+                .inject_event(0, event.into_trb(), true);
+        }
+        linux.api_mut().wait(1_000_000);
+        linux.api().inner().hc().inject_event(target, stopped, true);
+        linux.api_mut().wait(1_000_000);
+        assert_eq!(attached(&linux), 1);
+        let hidden = linux
+            .api()
+            .inner()
+            .layer()
+            .census()
+            .hidden
+            .load(Ordering::Relaxed);
+        let expected = sent(&handle, 1);
+        linux.api_mut().wait(10_000_000);
+        assert!(
+            linux
+                .api()
+                .inner()
+                .layer()
+                .census()
+                .hidden
+                .load(Ordering::Relaxed)
+                > hidden
+        );
+        assert!(!linux.status().host_controller_error());
+        assert_eq!(
+            linux
+                .api()
+                .inner()
+                .layer()
+                .census()
+                .full
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(collect(&mut linux, &mut hid, 1), expected);
+        assert_eq!(
+            linux
+                .api()
+                .inner()
+                .layer()
+                .census()
+                .timeouts
+                .load(Ordering::Relaxed),
+            0
+        );
+        clean(&linux);
+    }
+}
+
+#[test]
+fn a_guest_stop_waits_for_room_for_both_of_its_events() {
+    const EVENT_TRBS: usize = 256;
+
+    let (mut linux, _handle, hid) = polling();
+    assert_eq!(attached(&linux), 1);
+    let last = linux.api().recording().events[&0]
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .next_back()
+        .expect("enumeration commands completed")
+        .command_trb_pointer()
+        .iova();
+    let command = last.checked_add(16).expect("the next command");
+    let pending = PortStatusChangeEventTrb::typed()
+        .with_port_id(1)
+        .with_completion_code(CompletionCode::Success.into());
+    for _ in 0..EVENT_TRBS - 1 + MADE - 1 {
+        linux
+            .api()
+            .inner()
+            .hc()
+            .inject_event(0, pending.into_trb(), true);
+    }
+    linux.api_mut().wait(1_000_000);
+    linux
+        .api()
+        .memory()
+        .publish_trb(
+            command,
+            guest::stop_endpoint(hid.slot, INTERRUPT).with_cycle_bit(true),
+        )
+        .unwrap();
+    let doorbell = linux.api().layout().doorbells;
+    linux.api_mut().write(doorbell, Width::Dword, 0);
+    linux.api_mut().wait(1_000_000);
+    assert!(!linux.status().host_controller_error());
+    let before = linux.api().recording().events[&0].len();
+    for _ in 0..3 {
+        linux.poll();
+        linux.api_mut().wait(1_000_000);
+    }
+    let events = &linux.api().recording().events[&0][before..];
+    let stopped = events
+        .iter()
+        .position(|event| {
+            event.view::<TransferEventTrb>().is_some_and(|event| {
+                event.slot_id() == hid.slot
+                    && event.endpoint_id().get() == INTERRUPT
+                    && matches!(
+                        event.completion_code().known(),
+                        Some(CompletionCode::Stopped | CompletionCode::StoppedLengthInvalid)
+                    )
+            })
+        })
+        .expect("the guest's Stop Transfer Event");
+    let completed: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| {
+            event
+                .view::<CommandCompletionEventTrb>()
+                .filter(|event| event.command_trb_pointer().iova() == command)
+                .map(|event| (index, event.completion_code().known()))
+        })
+        .collect();
+    assert_eq!(completed, [(stopped + 1, Some(CompletionCode::Success))]);
+    assert!(!linux.status().host_controller_error());
     clean(&linux);
 }
 

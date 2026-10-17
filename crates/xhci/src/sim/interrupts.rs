@@ -19,7 +19,7 @@ use super::{
 use crate::{
     backend::Registers,
     config::Signalling,
-    controller::Census,
+    controller::{Census, events::MADE},
     interrupt::{Message, Route, Routes},
     layout::{
         CompletionCode, HostControllerEventTrb, InterrupterModeration, InterrupterTarget,
@@ -270,12 +270,12 @@ fn a_message_in_any_other_format_is_still_the_guests_to_write() {
 }
 
 #[test]
-fn a_full_guest_ring_holds_hardware_busy_until_the_guest_makes_room() {
+fn a_full_deferred_queue_holds_hardware_busy_until_the_guest_makes_room() {
     let mut linux =
         Linux::new(Shadowed::scheduled(&SimConfig::default())).expect("a started controller");
     let host = linux.api_mut();
     let mut reader = secondary(host, 16);
-    for _ in 0..20 {
+    for _ in 0..20 + MADE {
         host.hc().inject_event(SECONDARY, event(), true);
     }
     host.wait(1);
@@ -329,6 +329,51 @@ fn a_delayed_hardware_assertion_releases_an_empty_shadow_ring() {
     assert_eq!(reader.read(host.memory(), usize::MAX).len(), 1);
     assert_eq!(host.interrupts().len(), 1);
     assert!(!hardware_busy(host));
+}
+
+#[test]
+fn deferred_queue_exhaustion_preserves_every_guest_event_in_order() {
+    const BURST: u8 = 100;
+
+    let mut linux =
+        Linux::new(Shadowed::scheduled(&SimConfig::default())).expect("a started controller");
+    let host = linux.api_mut();
+    let mut reader = secondary(host, 16);
+    for id in 1..=BURST {
+        let event = PortStatusChangeEventTrb::typed()
+            .with_port_id(id)
+            .with_completion_code(CompletionCode::Success.into());
+        host.hc().inject_event(SECONDARY, event.into_trb(), true);
+    }
+    host.wait(20 * MS);
+    assert!(hardware_busy(host));
+    assert_eq!(count(&census(host).fail_stops), 0);
+    let mut seen = Vec::new();
+    for _ in 0..BURST {
+        seen.extend(
+            reader
+                .read(host.memory(), usize::MAX)
+                .into_iter()
+                .filter_map(|event| {
+                    event
+                        .view::<PortStatusChangeEventTrb>()
+                        .map(|port| port.port_id())
+                }),
+        );
+        host.write(
+            registers(host) + ERDP,
+            Width::Qword,
+            reader.dequeue().as_u64() + EHB,
+        );
+        if seen.len() == usize::from(BURST) {
+            break;
+        }
+        host.wait(MS);
+    }
+    assert_eq!(seen, (1..=BURST).collect::<Vec<_>>());
+    assert!(!hardware_busy(host));
+    assert_eq!(count(&census(host).fail_stops), 0);
+    assert!(host.violations().is_empty(), "{:?}", host.violations());
 }
 
 #[test]

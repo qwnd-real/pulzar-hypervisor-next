@@ -11,21 +11,24 @@
 
 use zerocopy::FromBytes;
 
-use super::{Census, Cx, Nanos, State, Virtual, journal::Kind};
+use super::{Census, Cx, Nanos, State, Virtual, journal::Kind, mice::ENDPOINTS};
 use crate::{
     DmaSpace, Iova,
     arena::{Class, Quiescence},
     backend::Arena,
     config::Signalling,
     layout::{
-        CompletionCode, EventRingDequeuePointer, EventRingDequeuePointerWrite,
-        EventRingSegmentTableBaseAddress, EventRingSegmentTableEntry, EventRingSegmentTableSize,
-        HostControllerEventTrb, InterrupterManagement, InterrupterManagementWrite,
-        InterrupterModeration, InterrupterTarget, IsochTrb, NormalTrb, Ptr16, Ptr64,
-        TransferEventTrb, Trb, TrbType,
+        CommandCompletionEventTrb, CompletionCode, EventRingDequeuePointer,
+        EventRingDequeuePointerWrite, EventRingSegmentTableBaseAddress, EventRingSegmentTableEntry,
+        EventRingSegmentTableSize, HostControllerEventTrb, InterrupterManagement,
+        InterrupterManagementWrite, InterrupterModeration, InterrupterTarget, IsochTrb, NormalTrb,
+        Ptr16, Ptr64, TransferEventTrb, Trb, TrbType, TrbView,
     },
     mmio::{Half, InterrupterRegister, Pair, low, part},
-    ring::{GuestEventRing, Pushed, RingMemory, Room, SHADOW_SEGMENTS, ShadowEventRing},
+    mouse::physical::PHYSICAL_TDS,
+    ring::{
+        GuestEventRing, Pushed, QUEUED_COMMANDS, RingMemory, Room, SHADOW_SEGMENTS, ShadowEventRing,
+    },
 };
 
 /// Nanoseconds in a moderation interval (xHCI Table 5-39).
@@ -37,9 +40,10 @@ const DEFAULT_INTERVAL: u16 = 4000;
 /// Events one pump moves at most, so that the time it takes is bounded.
 const PUMP_BUDGET: usize = 128;
 
-/// Events a shadow ring holds beyond the guest's ring: the completions of the
-/// layer's own commands that may wait in it.
-const HIDDEN_MARGIN: u64 = 17;
+/// Space beyond the guest's ring for hidden commands, each private TD and
+/// each endpoint's Stop event, plus the ring's full-error slot.
+const HIDDEN_MARGIN: u64 =
+    QUEUED_COMMANDS as u64 + ENDPOINTS as u64 * (PHYSICAL_TDS as u64 + 1) + 1;
 
 /// TRBs of the largest Event Ring segment (xHCI Table 6-95).
 const SEGMENT_TRBS: u64 = 4096;
@@ -50,9 +54,12 @@ const TRB_BYTES: u64 = 16;
 /// Bytes of an Event Ring Segment Table entry (xHCI §6.5).
 const ENTRY_BYTES: u64 = 16;
 
-/// Events of the layer's making a controller holds at most before the
+/// Forwarded or synthesized events a controller defers at most before the
 /// guest's rings take them.
 pub(crate) const MADE: usize = 32;
+
+/// A guest Stop Endpoint can produce a Transfer Event and its command reply.
+pub(super) const COMMAND_EVENTS: usize = 2;
 
 /// An interrupter's registers as a halted controller holds them.
 #[derive(Clone, Copy, Debug, Default)]
@@ -648,15 +655,15 @@ impl<A: Arena> State<A> {
     }
 
     /// Moves the events interrupter `slot`'s shadow ring holds to its guest
-    /// ring, for as long as the guest's ring has room and the pump's budget
-    /// lasts.
+    /// ring, retaining guest events that wait for room. Hidden events need
+    /// no guest-ring space; the pump and deferred queue both stay bounded.
     ///
     /// The controller's ERDP is written once per pump, with EHB, whenever the
-    /// controller raised an interrupt and the guest ring is not stalled.
+    /// controller raised an interrupt and the deferred queue can accept work.
     /// Writing EHB clears it (xHCI §4.9.4, Figure 4-22): a delayed arrival
     /// whose events were already moved must release it even if the shadow is
-    /// empty. A full guest ring instead keeps EHB set until the guest makes
-    /// room, so the same blocked events cannot repeatedly raise interrupts.
+    /// empty. Exhausted deferred space keeps EHB set while an event waits,
+    /// so the same blocked events cannot repeatedly raise interrupts.
     pub(crate) fn pump<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) {
         if !self.shadowing() {
             return;
@@ -674,17 +681,18 @@ impl<A: Arena> State<A> {
                 .erdp(index)
                 .is_ok_and(|erdp| erdp.event_handler_busy());
         let mut moved = 0;
+        let mut blocked = false;
         while moved < PUMP_BUDGET {
-            // Events the layer made go before any later one, and a stalled
-            // ring takes none.
-            if !self.flush_made(cx, slot) {
-                break;
+            // Older guest events stay ahead of newly classified ones, but
+            // their backpressure must not block hidden work at the head.
+            self.flush_made(cx, slot);
+            if !self.shadowing() {
+                return;
             }
             let Some(interrupter) = self.interrupters.get_mut(slot) else {
                 return;
             };
-            let (Some(shadow), Some(guest)) = (&mut interrupter.shadow, &mut interrupter.guest)
-            else {
+            let (Some(shadow), Some(_)) = (&mut interrupter.shadow, &interrupter.guest) else {
                 break;
             };
             let event = match shadow.peek() {
@@ -711,20 +719,11 @@ impl<A: Arena> State<A> {
                 moved += 1;
                 continue;
             }
-            match guest.room(cx.guest) {
-                Ok(Room::Yes) => {}
-                Ok(Room::Last) => {
-                    self.ring_full(cx, slot, event);
-                    break;
-                }
-                Ok(Room::No) => {
-                    interrupter.flags.insert(Flags::STALLED);
-                    break;
-                }
-                Err(_) => {
-                    self.fail_stop(cx);
-                    return;
-                }
+            // Classification retires commands and may synthesize their
+            // replies. Reserve those slots before performing its effects.
+            if !self.can_make(COMMAND_EVENTS) && !self.can_make(self.guest_event_budget(event)) {
+                blocked = true;
+                break;
             }
             let fate = self.classify(cx, event);
             let Some(interrupter) = self.interrupters.get_mut(slot) else {
@@ -736,22 +735,19 @@ impl<A: Arena> State<A> {
             moved += 1;
             match fate {
                 Fate::Hide => Census::count(&cx.shared.census().hidden),
-                Fate::Forward(event) => self.push_guest_event(cx, slot, event),
+                Fate::Forward(event) => self.make_event(cx, slot, event),
             }
             if !self.shadowing() {
                 return;
             }
         }
-        let clear = self
-            .interrupters
-            .get(slot)
-            .is_some_and(|interrupter| !interrupter.flags.contains(Flags::STALLED));
+        let clear = !blocked;
         if moved > 0 || (asserted && clear) {
             self.write_dequeue(cx, slot, index, clear);
         }
         if (moved > 0 || asserted) && self.signalling == Signalling::Pin && slot == 0 {
             // The pin follows IP, independently of EHB (xHCI §4.17.3).
-            // Deassert it even while a full guest ring keeps EHB set.
+            // Deassert it even while exhausted deferred space keeps EHB set.
             let _ = cx.hc.set_iman(
                 index,
                 InterrupterManagementWrite::new()
@@ -763,36 +759,9 @@ impl<A: Arena> State<A> {
         self.look_for_mice(cx);
     }
 
-    /// Reports a full guest ring. Control data is sanitized before the
-    /// interrupt and its completion deferred until the guest frees room.
-    fn ring_full<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize, event: Trb) {
-        if !is_control_event(event) {
-            let interrupter = &mut self.interrupters[slot];
-            if let Some(guest) = &mut interrupter.guest {
-                let _ = guest.push(cx.guest, event);
-            }
-            interrupter.flags.insert(Flags::STALLED | Flags::IPE);
-            Census::count(&cx.shared.census().full);
-            self.maybe_interrupt(cx, slot);
-            return;
-        }
-        if !self.can_make(1) {
-            self.fail_stop(cx);
-            return;
-        }
-        let fate = self.classify(cx, event);
-        if let Some(shadow) = &mut self.interrupters[slot].shadow {
-            shadow.advance();
-        }
-        match fate {
-            Fate::Hide => Census::count(&cx.shared.census().hidden),
-            Fate::Forward(event) => self.make_event(cx, slot, event),
-        }
-    }
-
     /// Writes what interrupter `slot`'s shadow ring holds as its dequeue to
     /// the controller's Event Ring Dequeue Pointer, releasing EHB only if
-    /// `clear`: a stalled guest ring keeps backpressure.
+    /// `clear`: an event blocked by exhausted deferred space keeps EHB set.
     fn write_dequeue<G: DmaSpace>(
         &self,
         cx: &Cx<'_, G>,
@@ -823,6 +792,34 @@ impl<A: Arena> State<A> {
             Some(TrbType::CommandCompletionEvent) => self.complete_command(cx, event),
             Some(TrbType::TransferEvent) => self.transfer_event(cx, event),
             _ => Fate::Forward(event),
+        }
+    }
+
+    /// Deferred slots classification can require unconditionally. Mouse
+    /// reports check their own output capacity before consuming guest TDs.
+    fn guest_event_budget(&self, event: Trb) -> usize {
+        match event.trb_type().known() {
+            Some(TrbType::CommandCompletionEvent) => {
+                let completion = CommandCompletionEventTrb::from_trb(event);
+                if completion.completion_code().known() == Some(CompletionCode::CommandRingStopped)
+                {
+                    1
+                } else if self
+                    .commands
+                    .as_ref()
+                    .is_some_and(|commands| commands.ring.executing_hidden())
+                {
+                    0
+                } else {
+                    COMMAND_EVENTS
+                }
+            }
+            Some(TrbType::TransferEvent)
+                if self.hides_mouse_event(TransferEventTrb::from_trb(event)) =>
+            {
+                0
+            }
+            _ => 1,
         }
     }
 
@@ -877,27 +874,26 @@ impl<A: Arena> State<A> {
     }
 
     /// Writes the events made for interrupter `slot` to its guest ring,
-    /// oldest first, for as long as it has room. Returns whether the ring
-    /// takes more: none waits, and it is not stalled.
-    fn flush_made<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) -> bool {
+    /// oldest first, for as long as it has room.
+    fn flush_made<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) {
         loop {
             let Some(interrupter) = self.interrupters.get_mut(slot) else {
-                return true;
+                return;
             };
             if interrupter.flags.contains(Flags::STALLED) {
-                return false;
+                return;
             }
             let Some(index) = self
                 .made
                 .iter()
                 .position(|(target, _)| usize::from(*target) == slot)
             else {
-                return true;
+                return;
             };
 
             let Some(guest) = &mut interrupter.guest else {
                 self.made.retain(|(target, _)| usize::from(*target) != slot);
-                return true;
+                return;
             };
             match guest.room(cx.guest) {
                 Ok(Room::Yes) => {
@@ -913,15 +909,15 @@ impl<A: Arena> State<A> {
                     interrupter.flags.insert(Flags::IPE);
                     Census::count(&cx.shared.census().full);
                     self.maybe_interrupt(cx, slot);
-                    return false;
+                    return;
                 }
                 Ok(Room::No) => {
                     interrupter.flags.insert(Flags::STALLED);
-                    return false;
+                    return;
                 }
                 Err(_) => {
                     self.fail_stop(cx);
-                    return false;
+                    return;
                 }
             }
         }
@@ -1052,13 +1048,6 @@ impl<A: Arena> State<A> {
             }
         }
     }
-}
-
-/// Whether an event belongs to a Default Control Endpoint.
-fn is_control_event(event: Trb) -> bool {
-    event
-        .view::<TransferEventTrb>()
-        .is_some_and(|transfer| transfer.endpoint_id().get() == 1)
 }
 
 /// Whether `event` is the Event Ring Full Error of a shadow ring.

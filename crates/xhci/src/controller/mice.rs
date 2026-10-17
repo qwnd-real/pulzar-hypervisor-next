@@ -29,7 +29,7 @@ use super::{
     Cx, Nanos, Phase, State,
     commands::{GuestCommand, Tag, translated, unit},
     describe::Handling,
-    events::Fate,
+    events::{COMMAND_EVENTS, Fate},
 };
 use crate::{
     DmaSpace, Iova,
@@ -188,6 +188,27 @@ struct Owned<M> {
     stopped_at: Option<Nanos>,
     /// The endpoint, once the layer has taken it over.
     mouse: Option<Mouse<M>>,
+}
+
+impl<M: RingMemory> Owned<M> {
+    /// Whether the transfer is internal to this takeover or private ring.
+    fn hides(&self, event: TransferEventTrb) -> bool {
+        match self.hold {
+            Hold::Quiescing => matches!(
+                event.completion_code().known(),
+                Some(
+                    CompletionCode::Stopped
+                        | CompletionCode::StoppedLengthInvalid
+                        | CompletionCode::StoppedShortPacket
+                )
+            ),
+            Hold::Rehoming | Hold::Emulated => self
+                .mouse
+                .as_ref()
+                .is_some_and(|mouse| mouse.physical.owns(event)),
+            Hold::Waiting | Hold::Refused => false,
+        }
+    }
 }
 
 /// The mice of one controller.
@@ -427,6 +448,13 @@ impl<A: Arena> State<A> {
         }
     }
 
+    /// Whether `event` is consumed internally, without a forwarded event.
+    pub(super) fn hides_mouse_event(&self, event: TransferEventTrb) -> bool {
+        self.mice
+            .find(event.slot_id(), event.endpoint_id().get())
+            .is_some_and(|index| self.mice.owned[index].hides(event))
+    }
+
     /// `event`, a Transfer Event, passes the pump: what becomes of it, if it
     /// is one of an endpoint the layer takes over.
     pub(super) fn mouse_event<G: DmaSpace>(
@@ -443,19 +471,7 @@ impl<A: Arena> State<A> {
         };
         let owned = &mut self.mice.owned[index];
         match owned.hold {
-            Hold::Quiescing => {
-                let stop = matches!(
-                    event.completion_code().known(),
-                    Some(
-                        CompletionCode::Stopped
-                            | CompletionCode::StoppedLengthInvalid
-                            | CompletionCode::StoppedShortPacket
-                    )
-                );
-                if !stop {
-                    // A TD of the guest's that completed before the stop.
-                    return None;
-                }
+            Hold::Quiescing if owned.hides(event) => {
                 owned.stopped_event = Some(event);
                 self.join(cx, index);
                 if matches!(self.mice.owned[index].hold, Hold::Waiting | Hold::Refused) {
@@ -463,17 +479,7 @@ impl<A: Arena> State<A> {
                 }
                 Some(Fate::Hide)
             }
-            Hold::Rehoming | Hold::Emulated => {
-                // Events on different interrupters need not arrive in order
-                // (xHCI §4.17). Older guest TDs still complete on their rings
-                // after the endpoint has switched to the private ring.
-                if !owned
-                    .mouse
-                    .as_ref()
-                    .is_some_and(|mouse| mouse.physical.owns(event))
-                {
-                    return None;
-                }
+            Hold::Rehoming | Hold::Emulated if owned.hides(event) => {
                 self.device_event(cx, index, event);
                 Some(Fate::Hide)
             }
@@ -482,7 +488,9 @@ impl<A: Arena> State<A> {
                 self.mice.looking = true;
                 None
             }
-            Hold::Refused => None,
+            // Older guest TDs can complete on another interrupter after
+            // takeover (xHCI section 4.17); only private-ring events hide.
+            Hold::Quiescing | Hold::Rehoming | Hold::Emulated | Hold::Refused => None,
         }
     }
 
@@ -584,7 +592,7 @@ impl<A: Arena> State<A> {
             Some(TrbType::ResetEndpointCommand) => (mouse.emulated.reset(), None),
             _ => (CompletionCode::TrbError, None),
         };
-        if !self.can_make(2) {
+        if !self.can_make(COMMAND_EVENTS) {
             self.fail_stop(cx);
             return Fate::Hide;
         }

@@ -14,9 +14,10 @@ use super::{
 };
 use crate::{
     Iova,
-    controller::Phase,
+    controller::{Phase, events::MADE},
     layout::{
-        CommandCompletionEventTrb, CommandRingControl, CommandRingControlWrite, CompletionCode, Trb,
+        CommandCompletionEventTrb, CommandRingControl, CommandRingControlWrite, CompletionCode,
+        HostControllerEventTrb, PortStatusChangeEventTrb, Trb, TrbView,
     },
     tick::Duties,
 };
@@ -385,6 +386,69 @@ fn halt_disarms_the_hidden_timer_and_restart_arms_a_fresh_one() {
     assert!(commands.host.violations().is_empty());
 }
 
+#[test]
+fn hidden_completions_progress_with_full_guest_and_deferred_event_queues() {
+    for backlog in [0, 1, MADE] {
+        let mut commands = Commands::scheduled(SimConfig::default().command);
+        let submitted: Vec<_> = (1..TRBS).map(|_| commands.submit(guest::no_op())).collect();
+        commands
+            .host
+            .wait(SimConfig::default().command * u64::from(TRBS));
+        let pending: Vec<_> = (0..backlog)
+            .map(|index| {
+                PortStatusChangeEventTrb::typed()
+                    .with_port_id(u8::try_from(index + 1).expect("a port ID"))
+                    .with_completion_code(CompletionCode::Success.into())
+                    .into_trb()
+            })
+            .collect();
+        for event in &pending {
+            commands.host.hc().inject_event(0, *event, true);
+        }
+        commands.host.wait(SETTLE);
+        commands.inject(1);
+        commands.host.wait(HIDDEN_TIMEOUT + SETTLE);
+        commands.no_failures();
+        assert_eq!(commands.deadline(), None);
+        assert_eq!(
+            commands.host.layer().census().full.load(Ordering::Relaxed),
+            u64::from(backlog != 0)
+        );
+        let first = commands.drain_events();
+        assert_eq!(first.len(), submitted.len() + usize::from(backlog != 0));
+        for (event, at) in first.iter().zip(submitted) {
+            assert_completion(
+                event
+                    .view::<CommandCompletionEventTrb>()
+                    .unwrap_or_else(|| {
+                        panic!("expected guest command {at:?}, backlog {backlog}, got {event:?}")
+                    }),
+                at,
+                CompletionCode::Success,
+            );
+        }
+        if backlog != 0 {
+            assert_eq!(
+                first
+                    .last()
+                    .and_then(|event| event.view::<HostControllerEventTrb>())
+                    .expect("the guest ring's full error")
+                    .completion_code()
+                    .known(),
+                Some(CompletionCode::EventRingFullError)
+            );
+        }
+        let remaining: Vec<_> = commands
+            .drain_events()
+            .into_iter()
+            .map(|event| event.with_cycle_bit(false))
+            .collect();
+        assert_eq!(remaining, pending);
+        assert!(commands.drain_events().is_empty());
+        commands.clean();
+    }
+}
+
 impl Commands {
     /// Starts a controller with no scratchpad buffers or attached devices.
     fn new(addressing_64: bool) -> Self {
@@ -554,13 +618,7 @@ impl Commands {
 
     /// Consumes and acknowledges the guest's completions.
     fn drain(&mut self) -> Vec<CommandCompletionEventTrb> {
-        let events = self.events.read(self.host.memory(), usize::from(TRBS));
-        self.host.write(
-            self.host.layout().runtime + 0x38,
-            Width::Qword,
-            self.events.dequeue().as_u64() + EHB,
-        );
-        events
+        self.drain_events()
             .into_iter()
             .map(|event| {
                 event
@@ -568,6 +626,17 @@ impl Commands {
                     .expect("a command completion")
             })
             .collect()
+    }
+
+    /// Consumes and acknowledges every event, including full-ring errors.
+    fn drain_events(&mut self) -> Vec<Trb> {
+        let events = self.events.read(self.host.memory(), usize::from(TRBS));
+        self.host.write(
+            self.host.layout().runtime + 0x38,
+            Width::Qword,
+            self.events.dequeue().as_u64() + EHB,
+        );
+        events
     }
 
     /// The layer has kept running without violating the controller's rules.
