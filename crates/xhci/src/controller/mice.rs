@@ -199,8 +199,8 @@ pub(crate) struct Mice<M> {
     style: StopStyle,
     /// Whether an endpoint may be ready to be taken over.
     looking: bool,
-    /// A stop lost its Transfer Event. Takeover stays disabled across guest
-    /// resets for this controller's lifetime, until the hypervisor reboots.
+    /// Hidden work could not be resolved. Takeover stays disabled across
+    /// guest resets until the hypervisor reboots.
     disabled: bool,
 }
 
@@ -219,6 +219,13 @@ impl<M> Mice<M> {
     /// next opportunity.
     pub(crate) const fn look(&mut self) {
         self.looking = true;
+    }
+
+    /// Disables future takeovers for this controller, including after guest
+    /// resets. Existing DMA memory remains owned until controller recovery.
+    pub(super) const fn disable(&mut self) {
+        self.disabled = true;
+        self.looking = false;
     }
 
     /// The place of endpoint `dci` of slot `slot`, if the layer takes it
@@ -1000,8 +1007,7 @@ impl<A: Arena> State<A> {
                 .deadline()
                 .is_some_and(|deadline| deadline <= cx.now)
         {
-            self.mice.disabled = true;
-            self.mice.looking = false;
+            self.mice.disable();
             log::warn!(
                 "xhci: a Stop transfer event is missing; mouse takeover disabled until reboot"
             );

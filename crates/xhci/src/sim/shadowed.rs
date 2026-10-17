@@ -368,6 +368,11 @@ impl TestArena {
     pub(crate) fn span(&self) -> Range<u64> {
         ARENA_BASE..self.next
     }
+
+    /// Runs still owned or retired, which hardware may still reach.
+    pub(crate) const fn outstanding(&self) -> usize {
+        self.handed
+    }
 }
 
 impl Arena for TestArena {
@@ -802,7 +807,7 @@ impl DriverApi for Shadowed {
         {
             let choice = injection.next();
             let probes = usize::try_from(choice % 4).unwrap_or(0);
-            self.layer.inject(&*self.memory, now, probes, choice == 7);
+            self.layer.inject(&*self.memory, now, probes);
         }
         self.settle();
     }

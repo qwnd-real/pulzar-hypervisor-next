@@ -147,9 +147,8 @@ pub enum Completion<T> {
     },
     /// A command of the layer's own completed.
     Hidden(T),
-    /// A copy of a guest command that was abandoned completed, as a No Op, or
-    /// aborted without the guest asking: the guest command is read again, and
-    /// the copy's tag is handed back.
+    /// A No Op that replaced an abandoned guest copy completed: the copy's
+    /// tag is handed back.
     Void(T),
     /// The controller's ring stopped. With `report`, the guest had asked it
     /// to, and is to be shown a Command Ring Stopped event pointing there: at
@@ -184,6 +183,14 @@ pub enum CommandError {
     #[error("a completion names {at:#x}, not the command the controller completes next")]
     Unexpected {
         /// The command the completion names.
+        at: Iova,
+    },
+    /// A guest command was aborted without the guest requesting an abort.
+    /// Its effects are unknown, so the controller must be stopped rather
+    /// than the command silently copied again.
+    #[error("a guest command at {at:#x} was aborted without the guest requesting it")]
+    UnrequestedAbort {
+        /// The command's address in the controller's ring.
         at: Iova,
     },
 }
@@ -285,9 +292,6 @@ pub struct CommandRing<M, T> {
     guest_running: bool,
     /// The next command of the guest's not yet copied.
     cursor: Cursor,
-    /// Where the guest's ring is read again from at the next stop, if the
-    /// controller aborted a guest command the guest did not ask it to.
-    rewind: Option<Cursor>,
     /// Commands of the layer's own not yet placed.
     queued: Deque<(Trb, T), QUEUED_COMMANDS>,
 }
@@ -328,7 +332,6 @@ impl<M: RingMemory, T> CommandRing<M, T> {
             run: Run::Halted,
             guest_running: false,
             cursor: guest,
-            rewind: None,
             queued: Deque::new(),
         };
         ring.write_link(false)?;
@@ -360,6 +363,12 @@ impl<M: RingMemory, T> CommandRing<M, T> {
     #[must_use]
     pub fn executing_hidden(&self) -> bool {
         self.used != 0 && matches!(self.entries[self.dequeue], Entry::Hidden { .. })
+    }
+
+    /// Whether a requested stop or abort still awaits Command Ring Stopped.
+    #[must_use]
+    pub const fn waiting_for_stop(&self) -> bool {
+        matches!(self.run, Run::Stopping { .. })
     }
 
     /// The controller started running (USBSTS.HCH cleared): its ring is
@@ -435,21 +444,6 @@ impl<M: RingMemory, T> CommandRing<M, T> {
                 | Entry::Void { tag } => Some(tag),
             });
         placed.chain(self.queued.iter().map(|(_, tag)| tag))
-    }
-
-    /// Stops the controller's ring by aborting the command it executes, for
-    /// the layer's own reasons: a command of its own that does not complete.
-    ///
-    /// Returns whether Command Abort is to be written to the controller's
-    /// Command Ring Control Register: only while its ring runs with a command
-    /// in it.
-    #[must_use]
-    pub fn abort(&mut self) -> bool {
-        if self.run != Run::Running || self.used == 0 {
-            return false;
-        }
-        self.run = Run::Stopping { guest: None };
-        true
     }
 
     /// Places the layer's queued commands, then copies the guest's, read from
@@ -569,11 +563,6 @@ impl<M: RingMemory, T> CommandRing<M, T> {
                 if let Run::Stopping { .. } = self.run {
                     self.run = Run::Stopping { guest: None };
                 }
-                // A command the layer's abort undid is the oldest not
-                // executed.
-                if let Some(from) = self.rewind.take() {
-                    self.cursor = from;
-                }
                 self.guest_running = false;
                 Ok(StopAction::Report(self.resting(guest)?))
             }
@@ -587,8 +576,10 @@ impl<M: RingMemory, T> CommandRing<M, T> {
     ///
     /// [`CommandError::Unexpected`] if the event names a command other than
     /// the oldest the controller has not completed, or reports a stop nobody
-    /// asked for; [`CommandError::Memory`] or [`CommandError::Guest`] if, at a
-    /// stop, the ring could not be rewritten or the guest's ring read.
+    /// asked for; [`CommandError::UnrequestedAbort`] if a guest command was
+    /// aborted without the guest requesting it; [`CommandError::Memory`] or
+    /// [`CommandError::Guest`] if, at a stop, the ring could not be rewritten
+    /// or the guest's ring read.
     pub fn complete(
         &mut self,
         guest: &impl DmaSpace,
@@ -602,21 +593,22 @@ impl<M: RingMemory, T> CommandRing<M, T> {
         if self.used == 0 || at != self.address(self.dequeue) {
             return Err(CommandError::Unexpected { at });
         }
-        let entry = mem::replace(&mut self.entries[self.dequeue], Entry::Free);
-        self.dequeue = (self.dequeue + 1) % self.entries.len();
-        self.used -= 1;
         let asked_abort = self.run
             == Run::Stopping {
                 guest: Some(StopKind::Abort),
             };
-        let unasked_abort = code == Some(CompletionCode::CommandAborted) && !asked_abort;
+        if code == Some(CompletionCode::CommandAborted)
+            && !asked_abort
+            && self.entries[self.dequeue].is_guests()
+        {
+            // Aborting need not undo device-side effects, such as the
+            // SET_ADDRESS request of Address Device (xHCI §4.6.1.2).
+            return Err(CommandError::UnrequestedAbort { at });
+        }
+        let entry = mem::replace(&mut self.entries[self.dequeue], Entry::Free);
+        self.dequeue = (self.dequeue + 1) % self.entries.len();
+        self.used -= 1;
         Ok(match entry {
-            Entry::Guest { from, tag } | Entry::Placeholder { from, tag } if unasked_abort => {
-                // Aborted, a command has no effect (xHCI §4.6.1.2): it is
-                // copied again after the stop.
-                self.rewind.get_or_insert(from);
-                Completion::Void(tag)
-            }
             Entry::Guest { from, tag } => Completion::Guest { at: from.at(), tag },
             Entry::Placeholder { from, tag } => Completion::Placeholder { at: from.at(), tag },
             Entry::Hidden { tag } => Completion::Hidden(tag),
@@ -657,9 +649,9 @@ impl<M: RingMemory, T> CommandRing<M, T> {
 
     /// Turns every copy of a guest command the controller has not executed
     /// into a No Op in place, and reads the guest's ring again from the oldest
-    /// of them, or from a command aborted that the guest did not ask to be.
+    /// of them.
     fn abandon(&mut self) -> Result<(), CommandError> {
-        let mut oldest = self.rewind.take();
+        let mut oldest = None;
         for offset in 0..self.used {
             let index = (self.dequeue + offset) % self.entries.len();
             if !self.entries[index].is_guests() {
@@ -760,7 +752,7 @@ mod tests {
     //! asked, and a stop reported once for each it asked for, pointing at its
     //! oldest command not executed.
 
-    use alloc::{collections::BTreeSet, vec, vec::Vec};
+    use alloc::{collections::BTreeSet, vec::Vec};
 
     use proptest::prelude::*;
 
@@ -816,8 +808,6 @@ mod tests {
         Deliver(u8),
         /// The layer queues this many commands of its own.
         Hidden(u8),
-        /// The layer aborts what the controller executes.
-        LayerAbort,
         /// The guest sets or clears Run/Stop.
         RunStop(bool),
         /// The guest grows its ring.
@@ -842,7 +832,6 @@ mod tests {
             5 => (1..=4_u8).prop_map(Action::Step),
             4 => (1..=4_u8).prop_map(Action::Deliver),
             2 => (1..=3_u8).prop_map(Action::Hidden),
-            1 => Just(Action::LayerAbort),
             1 => any::<bool>().prop_map(Action::RunStop),
             1 => (2..=12_u64, 0..=50_u64, any::<bool>()).prop_map(|(trbs, offset, cycle_of_producer)| {
                 Action::Grow { trbs, offset, cycle_of_producer }
@@ -957,11 +946,6 @@ mod tests {
                         }
                     }
                     self.pump();
-                }
-                Action::LayerAbort => {
-                    if self.ring.abort() {
-                        self.controller.stop(StopKind::Abort);
-                    }
                 }
                 Action::RunStop(true) if !self.run_stop => {
                     self.controller.run();
@@ -1253,29 +1237,72 @@ mod tests {
         bench.asked = Some(StopKind::Abort);
         let action = bench.ring.guest_stop(&memory, StopKind::Abort);
         assert_eq!(action, Ok(StopAction::Write(StopKind::Abort)));
+        assert!(bench.ring.waiting_for_stop());
         bench.controller.stop(StopKind::Abort);
         bench.act(&Action::Step(1));
         bench.act(&Action::Deliver(2));
         // Aborted, then stopped at the next command.
         assert_eq!(bench.completed, 1);
         assert!(!bench.ring.guest_running());
+        assert!(!bench.ring.waiting_for_stop());
     }
 
     #[test]
-    fn a_guest_command_aborted_for_the_layer_is_copied_again() {
-        let memory = TestMemory::new();
-        let mut bench = bench(&memory, 8);
-        bench.act(&Action::Publish(1));
-        bench.act(&Action::Doorbell);
-        bench.act(&Action::Step(1));
-        bench.act(&Action::LayerAbort);
-        bench.act(&Action::Step(1));
-        // Command Aborted, then Command Ring Stopped: neither reaches the guest.
-        bench.act(&Action::Deliver(2));
-        assert_eq!(bench.completed, 0);
-        assert!(bench.ring.guest_running());
-        bench.finish();
-        assert_eq!(bench.completed, 1);
+    fn an_unrequested_abort_keeps_the_guest_entry_for_controller_recovery() {
+        for placeholder in [false, true] {
+            for stop_requested in [false, true] {
+                let memory = TestMemory::new();
+                let mut bench = bench(&memory, 8);
+                bench.act(&Action::Publish(1));
+                bench.ring.guest_doorbell();
+                assert!(
+                    bench
+                        .ring
+                        .pump(&memory, |_, trb, _| {
+                            let tag = Tag::Guest(trb.parameter());
+                            if placeholder {
+                                Placement::Placeholder(tag)
+                            } else {
+                                Placement::Command(trb, tag)
+                            }
+                        })
+                        .expect("a command placed")
+                );
+                bench.controller.doorbell();
+                bench.controller.step(&memory);
+                if stop_requested {
+                    assert_eq!(
+                        bench.ring.guest_stop(&memory, StopKind::Stop),
+                        Ok(StopAction::Write(StopKind::Stop))
+                    );
+                }
+                // Hardware aborted a command the guest never asked to abort.
+                bench.controller.stop(StopKind::Abort);
+                bench.controller.step(&memory);
+                let event = bench.controller.event().expect("an aborted command");
+                assert_eq!(
+                    event.completion_code().known(),
+                    Some(CompletionCode::CommandAborted)
+                );
+                let before = memory.read_trb(Iova::new(SHADOW)).expect("ring memory");
+                for _ in 0..2 {
+                    assert_eq!(
+                        bench.ring.complete(&memory, event),
+                        Err(CommandError::UnrequestedAbort {
+                            at: Iova::new(SHADOW)
+                        })
+                    );
+                    assert_eq!(
+                        bench.ring.pending().copied().collect::<Vec<_>>(),
+                        [Tag::Guest(1)]
+                    );
+                    assert_eq!(
+                        memory.read_trb(Iova::new(SHADOW)).expect("ring memory"),
+                        before
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1285,13 +1312,13 @@ mod tests {
         bench.act(&Action::Publish(4));
         bench.act(&Action::Doorbell);
         bench.act(&Action::Step(3));
-        bench.act(&Action::LayerAbort);
+        bench.act(&Action::Stop(StopKind::Stop));
         bench.act(&Action::Step(1));
         bench.act(&Action::Deliver(3));
-        // The first command completed, the second was aborted for the layer,
-        // and the copy of the fourth is a No Op now (the third, which the
-        // layer answers, was one already).
-        assert_eq!(bench.completed, 1);
+        // The first two commands completed before the stop. The fourth's
+        // copy is a No Op now; the third, which the layer answers, already
+        // was one.
+        assert_eq!(bench.completed, 2);
         let fourth = memory
             .read_trb(Iova::new(SHADOW + 3 * 16))
             .expect("ring memory");
@@ -1339,12 +1366,14 @@ mod tests {
             bench.act(&Action::Deliver(1));
         }
         bench.act(&Action::Hidden(1));
-        bench.act(&Action::LayerAbort);
+        bench.act(&Action::Publish(1));
+        bench.act(&Action::Doorbell);
+        bench.act(&Action::Stop(StopKind::Stop));
         // Command Ring Stopped, pointing at the Link TRB.
         bench.act(&Action::Step(1));
         bench.act(&Action::Deliver(1));
         bench.finish();
-        assert_eq!(bench.completed, 3);
+        assert_eq!(bench.completed, 4);
     }
 
     #[test]
@@ -1389,7 +1418,7 @@ mod tests {
         let mut bench = bench(&memory, 8);
         bench.act(&Action::Publish(1));
         bench.act(&Action::Doorbell);
-        assert!(bench.ring.abort());
+        bench.act(&Action::Stop(StopKind::Stop));
         bench.act(&Action::Publish(1));
         bench.act(&Action::Hidden(1));
         assert!(!bench.pump());

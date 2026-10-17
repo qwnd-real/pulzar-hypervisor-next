@@ -32,8 +32,8 @@ use super::{
 use crate::{
     iova::TestMemory,
     layout::{
-        CommandRingControlWrite, CompletionCode, Config, Doorbell, PortStatusChangeEventTrb,
-        TransferEventTrb, Trb, TrbView, UsbCommand, UsbStatusClear,
+        CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode, Config, Doorbell,
+        PortStatusChangeEventTrb, TransferEventTrb, Trb, TrbView, UsbCommand, UsbStatusClear,
     },
 };
 
@@ -261,6 +261,10 @@ struct State {
     withhold_stop: bool,
     /// A Stop transfer event withheld while its command completed normally.
     withheld_stop: Option<(u16, Trb)>,
+    /// The next command event with this code is withheld for a test.
+    withhold_command: Option<CompletionCode>,
+    /// A withheld command event whose hardware effects already happened.
+    withheld_command: Option<(u16, Trb)>,
 }
 
 impl SimHc {
@@ -363,6 +367,16 @@ impl SimHc {
     /// post it later or leave it missing.
     pub(crate) fn take_withheld_stop_event(&self) -> Option<(u16, Trb)> {
         self.lock().withheld_stop.take()
+    }
+
+    /// Withholds the next command event with `code`, preserving its effects.
+    pub(crate) fn withhold_next_command_completion(&self, code: CompletionCode) {
+        self.lock().withhold_command = Some(code);
+    }
+
+    /// Takes a withheld command event so a test can delay or alter its report.
+    pub(crate) fn take_withheld_command_completion(&self) -> Option<(u16, Trb)> {
+        self.lock().withheld_command.take()
     }
 
     /// Fails the controller as a serious error would (xHCI Table 5-21, HSE):
@@ -543,6 +557,8 @@ impl State {
             violations: Vec::new(),
             withhold_stop: false,
             withheld_stop: None,
+            withhold_command: None,
+            withheld_command: None,
             config,
         }
     }
@@ -677,6 +693,15 @@ impl State {
         interrupts: bool,
         explains: Option<(u8, u8)>,
     ) {
+        if self.withhold_command.is_some_and(|code| {
+            event
+                .view::<CommandCompletionEventTrb>()
+                .is_some_and(|event| event.completion_code().known() == Some(code))
+        }) {
+            self.withhold_command = None;
+            self.withheld_command = Some((interrupter, event));
+            return;
+        }
         if self.withhold_stop
             && event.view::<TransferEventTrb>().is_some_and(|event| {
                 matches!(

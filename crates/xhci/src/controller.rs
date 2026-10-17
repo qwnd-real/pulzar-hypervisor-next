@@ -613,6 +613,7 @@ impl<A: Arena> State<A> {
     /// Moves the controller to `phase`.
     pub(crate) fn set_phase<G>(&mut self, cx: &Cx<'_, G>, phase: Phase) {
         self.phase = phase;
+        self.time_command_head(cx.now);
         cx.shared.set_phase(phase);
     }
 
@@ -798,14 +799,20 @@ impl<A: Arena> State<A> {
     /// again and a controller that halted noticed, events the shadow rings
     /// hold taken, and what falls due at a moment done — interrupts whose
     /// moderation expired delivered, copies waiting for the controller made,
-    /// and the commands of the layer's own that take too long aborted.
+    /// and hidden command work that takes too long recovered.
     fn tick<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, duties: Duties) {
+        if self.phase == Phase::FailStopped {
+            return;
+        }
         if duties.contains(Duties::WATCHDOG) {
             self.check_config(cx);
             self.observe_halt(cx);
         }
         if duties.contains(Duties::SWEEP) {
             self.pump_all(cx);
+        }
+        if self.phase == Phase::FailStopped {
+            return;
         }
         if duties.contains(Duties::EMIT) {
             self.serve_mice(cx);
@@ -817,6 +824,9 @@ impl<A: Arena> State<A> {
         self.copy_deferred(cx, true);
         self.time_commands(cx);
         self.time_mice(cx);
+        if self.phase == Phase::FailStopped {
+            return;
+        }
         for index in 0..self.interrupters.len() {
             self.maybe_interrupt(cx, index);
         }
@@ -838,6 +848,11 @@ impl<A: Arena> State<A> {
     /// `now`, published as it is worked out so that a reader that must not
     /// take the lock has it.
     fn standing(&self, shared: &Shared, registers: &impl Registers, now: Nanos) -> Standing {
+        if self.phase == Phase::FailStopped {
+            let standing = Standing::default();
+            shared.publish_standing(standing, now);
+            return standing;
+        }
         // A shadow ring holding events while the controller's EHB is set has
         // no interrupt of the guest's coming to fetch them: the controller
         // raises no more for that interrupter until EHB is cleared. Its
@@ -896,6 +911,9 @@ impl<A: Arena> State<A> {
     /// guest sees Host Controller Error and is to reset it (xHCI §4.24.1).
     #[track_caller]
     pub(crate) fn fail_stop<G>(&mut self, cx: &Cx<'_, G>) {
+        if self.phase == Phase::FailStopped {
+            return;
+        }
         cx.shared.note(
             cx.now,
             Kind::FailStop,
@@ -906,6 +924,8 @@ impl<A: Arena> State<A> {
         log::warn!("xhci: the controller is stopped, its state being inconsistent");
         cx.hc.set_usbcmd(cx.hc.usbcmd().with_run_stop(false));
         self.virt.failed = true;
+        self.owed = Owed::default();
+        cx.shared.held.clear();
         cx.shared.watch_none();
         self.set_phase(cx, Phase::FailStopped);
     }
@@ -1401,11 +1421,10 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     }
 
     /// Test hook: places `probes` commands of the layer's own, No Ops the
-    /// guest never sees, among the guest's, and aborts the controller's ring
-    /// for the layer's own reasons if `abort`.
+    /// guest never sees, among the guest's.
     #[cfg(test)]
-    pub(crate) fn inject(&self, guest: &impl DmaSpace, now: Nanos, probes: usize, abort: bool) {
-        self.locked(guest, now, |state, cx| state.inject(cx, probes, abort));
+    pub(crate) fn inject(&self, guest: &impl DmaSpace, now: Nanos, probes: usize) {
+        self.locked(guest, now, |state, cx| state.inject(cx, probes));
     }
 }
 

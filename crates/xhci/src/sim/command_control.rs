@@ -1,11 +1,12 @@
-//! Command Stop and Abort through the layer, including low-Dword-only
-//! requests and high Dwords arriving after the ring has stopped or restarted.
+//! Guest command control and bounded recovery of the layer's hidden work,
+//! including delayed completions and Stop requests racing hidden commands.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use super::{
     EventReader, SimConfig, Width,
-    bench::{CONFIG, CRCR, DCBAAP, EHB, IE, INTE, RUN, USBCMD},
+    bench::{CONFIG, CRCR, DCBAAP, EHB, HCRST, IE, INTE, RUN, USBCMD},
     driver::DriverApi,
     guest,
     producer::Producer,
@@ -17,6 +18,7 @@ use crate::{
     layout::{
         CommandCompletionEventTrb, CommandRingControl, CommandRingControlWrite, CompletionCode, Trb,
     },
+    tick::Duties,
 };
 
 /// Long enough for the test's queued commands to finish.
@@ -27,6 +29,9 @@ const PAGE: u64 = 4096;
 
 /// The number of TRBs in each test ring.
 const TRBS: u16 = 256;
+
+/// The bounded wait for one hidden command or its outstanding Stop request.
+const HIDDEN_TIMEOUT: u64 = 1_000_000_000;
 
 /// A controller behind the layer with guest command and event rings.
 struct Commands {
@@ -111,6 +116,275 @@ fn a_new_pointer_write_replaces_an_unpaired_control_low_dword() {
     }
 }
 
+#[test]
+fn a_hidden_command_arms_its_timeout_without_an_unrelated_timer() {
+    let mut commands = Commands::scheduled(4 * HIDDEN_TIMEOUT);
+    let start = commands.host.now();
+    commands.inject(1);
+    commands.wakes_by(start + HIDDEN_TIMEOUT);
+
+    commands.host.wait(HIDDEN_TIMEOUT - 1);
+    commands.no_failures();
+    commands.host.wait(1);
+    commands.failed_once();
+    commands.host.wait(2 * HIDDEN_TIMEOUT);
+    commands.failed_once();
+}
+
+#[test]
+fn repeated_pumping_does_not_extend_the_current_hidden_commands_budget() {
+    let mut commands = Commands::scheduled(4 * HIDDEN_TIMEOUT);
+    let start = commands.host.now();
+    commands.inject(1);
+    for _ in 0..3 {
+        commands.host.wait(HIDDEN_TIMEOUT / 4);
+        commands.inject(1);
+        commands.wakes_by(start + HIDDEN_TIMEOUT);
+        commands.no_failures();
+    }
+    commands.host.wait(HIDDEN_TIMEOUT / 4);
+    commands.failed_once();
+}
+
+#[test]
+fn a_new_hidden_head_receives_a_fresh_timeout() {
+    let duration = 3 * HIDDEN_TIMEOUT / 4;
+    let mut commands = Commands::scheduled(duration);
+    let start = commands.host.now();
+    commands.inject(2);
+    commands.wakes_by(start + HIDDEN_TIMEOUT);
+
+    commands.host.wait(duration);
+    commands.wakes_by(start + duration + HIDDEN_TIMEOUT);
+    commands.host.wait(HIDDEN_TIMEOUT - duration);
+    commands.no_failures();
+    commands.host.wait(2 * duration - HIDDEN_TIMEOUT);
+    assert_eq!(commands.deadline(), None);
+    assert!(commands.drain().is_empty());
+    commands.no_failures();
+    commands.clean();
+}
+
+#[test]
+fn guest_work_ahead_of_a_hidden_command_does_not_start_its_timeout() {
+    let duration = 3 * HIDDEN_TIMEOUT / 4;
+    let mut commands = Commands::scheduled(duration);
+    let first = commands.submit(guest::enable_slot());
+    commands.inject(1);
+    assert_eq!(commands.deadline(), None);
+
+    commands.host.wait(duration);
+    commands.wakes_by(commands.host.now() + HIDDEN_TIMEOUT);
+    let events = commands.drain();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_completion(events[0], first, CompletionCode::Success);
+    assert_eq!(events[0].slot_id(), 1);
+    commands.host.wait(duration);
+    assert_eq!(commands.deadline(), None);
+    assert!(commands.drain().is_empty());
+    commands.no_failures();
+    commands.clean();
+}
+
+#[test]
+fn a_pending_hidden_completion_prevents_a_false_timeout_and_guest_replay() {
+    let duration = 3 * HIDDEN_TIMEOUT / 4;
+    let mut commands = Commands::scheduled(duration);
+    commands.inject(1);
+    let first = commands.submit(guest::enable_slot());
+
+    // The hidden command has finished, but the layer has not observed its
+    // completion. The following guest command is already executing.
+    commands.host.hc().advance(HIDDEN_TIMEOUT);
+    commands
+        .host
+        .layer()
+        .tick(commands.host.memory(), commands.host.now(), Duties::TIMERS);
+    assert_eq!(commands.deadline(), None);
+    commands.no_failures();
+    commands.clean();
+
+    commands.host.wait(2 * duration - HIDDEN_TIMEOUT);
+    let events = commands.drain();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_completion(events[0], first, CompletionCode::Success);
+    assert_eq!(events[0].slot_id(), 1);
+    let second = commands.submit(guest::enable_slot());
+    commands.host.wait(duration);
+    let events = commands.drain();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_completion(events[0], second, CompletionCode::Success);
+    assert_eq!(events[0].slot_id(), 2);
+    commands.no_failures();
+    commands.clean();
+}
+
+#[test]
+fn guest_stop_and_abort_cannot_leave_hidden_work_waiting_forever() {
+    for abort in [false, true] {
+        let mut commands = Commands::scheduled(4 * HIDDEN_TIMEOUT);
+        let start = commands.host.now();
+        commands.inject(1);
+        commands.submit(guest::enable_slot());
+        let request = CommandRingControlWrite::new()
+            .with_command_stop(!abort)
+            .with_command_abort(abort);
+        commands.write(Width::Qword, request.into_bits());
+        commands.wakes_by(start + HIDDEN_TIMEOUT);
+        commands.host.wait(HIDDEN_TIMEOUT);
+        commands.failed_once();
+        commands.host.wait(HIDDEN_TIMEOUT);
+        commands.failed_once();
+    }
+}
+
+#[test]
+fn guest_ring_stop_without_guest_work_preserves_the_hidden_timeout() {
+    for abort in [false, true] {
+        let mut commands = Commands::scheduled(4 * HIDDEN_TIMEOUT);
+        let start = commands.host.now();
+        commands.inject(1);
+        let request = CommandRingControlWrite::new()
+            .with_command_stop(!abort)
+            .with_command_abort(abort);
+        commands.write(Width::Qword, request.into_bits());
+        let events = commands.drain();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_completion(
+            events[0],
+            commands.ring.start().0,
+            CompletionCode::CommandRingStopped,
+        );
+        commands.wakes_by(start + HIDDEN_TIMEOUT);
+        commands.host.wait(HIDDEN_TIMEOUT);
+        commands.failed_once();
+    }
+}
+
+#[test]
+fn a_stop_deadline_survives_the_hidden_completion_until_acknowledged() {
+    for deliver in [false, true] {
+        let duration = 3 * HIDDEN_TIMEOUT / 4;
+        let mut commands = Commands::scheduled(duration);
+        let start = commands.host.now();
+        commands.inject(1);
+        let guest = commands.submit(guest::enable_slot());
+        commands
+            .host
+            .hc()
+            .withhold_next_command_completion(CompletionCode::CommandRingStopped);
+        commands.write(
+            Width::Qword,
+            CommandRingControlWrite::new()
+                .with_command_stop(true)
+                .into_bits(),
+        );
+        commands.host.wait(duration);
+        let (target, stopped) = commands
+            .host
+            .hc()
+            .take_withheld_command_completion()
+            .expect("the ring stopped after the hidden command completed");
+        commands.wakes_by(start + HIDDEN_TIMEOUT);
+        commands.no_failures();
+        assert!(commands.drain().is_empty());
+        commands.host.wait(HIDDEN_TIMEOUT - duration - 1);
+        commands.no_failures();
+        if deliver {
+            commands.host.hc().inject_event(target, stopped, true);
+        }
+        commands.host.wait(1);
+        if deliver {
+            assert_eq!(commands.deadline(), None);
+            commands.no_failures();
+            let events = commands.drain();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_completion(events[0], guest, CompletionCode::CommandRingStopped);
+            commands.doorbell();
+            // The abandoned copy runs as a No Op before the guest's command.
+            commands.host.wait(2 * duration);
+            let events = commands.drain();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_completion(events[0], guest, CompletionCode::Success);
+            assert_eq!(events[0].slot_id(), 1);
+            commands.no_failures();
+            commands.clean();
+        } else {
+            commands.failed_once();
+            commands.host.hc().inject_event(target, stopped, true);
+            commands.host.wait(HIDDEN_TIMEOUT);
+            commands.failed_once();
+        }
+    }
+}
+
+#[test]
+fn a_stop_for_guest_work_alone_does_not_acquire_a_hidden_timeout() {
+    let mut commands = Commands::scheduled(2 * HIDDEN_TIMEOUT);
+    let first = commands.submit(guest::enable_slot());
+    let second = commands.submit(guest::no_op());
+    commands.write(
+        Width::Qword,
+        CommandRingControlWrite::new()
+            .with_command_stop(true)
+            .into_bits(),
+    );
+    assert_eq!(commands.deadline(), None);
+    commands.host.wait(HIDDEN_TIMEOUT);
+    commands.no_failures();
+    assert_eq!(commands.deadline(), None);
+    commands.host.wait(HIDDEN_TIMEOUT);
+    let events = commands.drain();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_completion(events[0], first, CompletionCode::Success);
+    assert_completion(events[1], second, CompletionCode::CommandRingStopped);
+    commands.no_failures();
+    commands.clean();
+}
+
+#[test]
+fn halt_disarms_the_hidden_timer_and_restart_arms_a_fresh_one() {
+    let mut commands = Commands::scheduled(4 * HIDDEN_TIMEOUT);
+    commands.inject(1);
+    commands.host.wait(HIDDEN_TIMEOUT / 4);
+    commands.host.write(
+        commands.host.layout().operational + USBCMD,
+        Width::Dword,
+        u64::from(INTE),
+    );
+    commands.host.wait(HIDDEN_TIMEOUT / 10);
+    assert_eq!(commands.host.layer().phase(), Phase::Halted);
+    assert_eq!(commands.deadline(), None);
+    commands.no_failures();
+
+    let restart = commands.host.now();
+    commands.host.write(
+        commands.host.layout().operational + USBCMD,
+        Width::Dword,
+        u64::from(RUN + INTE),
+    );
+    commands.doorbell();
+    commands.wakes_by(restart + HIDDEN_TIMEOUT);
+    commands.host.wait(HIDDEN_TIMEOUT / 4);
+    commands.host.write(
+        commands.host.layout().operational + USBCMD,
+        Width::Dword,
+        u64::from(INTE),
+    );
+    commands.host.wait(HIDDEN_TIMEOUT / 10);
+    assert_eq!(commands.host.layer().phase(), Phase::Halted);
+    commands.host.write(
+        commands.host.layout().operational + USBCMD,
+        Width::Dword,
+        u64::from(HCRST),
+    );
+    commands.host.wait(HIDDEN_TIMEOUT);
+    assert_eq!(commands.host.layer().phase(), Phase::Configuring);
+    assert_eq!(commands.deadline(), None);
+    commands.no_failures();
+    assert!(commands.host.violations().is_empty());
+}
+
 impl Commands {
     /// Starts a controller with no scratchpad buffers or attached devices.
     fn new(addressing_64: bool) -> Self {
@@ -119,14 +393,30 @@ impl Commands {
             scratchpad_buffers: 0,
             ..SimConfig::default()
         };
-        let mut host = Shadowed::new(&config);
+        Self::start(Shadowed::new(&config))
+    }
+
+    /// Starts a controller whose commands last `duration`, using real
+    /// scheduling.
+    fn scheduled(duration: u64) -> Self {
+        let config = SimConfig {
+            command: duration,
+            scratchpad_buffers: 0,
+            ..SimConfig::default()
+        };
+        Self::start(Shadowed::scheduled(&config))
+    }
+
+    /// Programs the guest's rings and starts its controller.
+    fn start(mut host: Shadowed) -> Self {
         let layout = host.layout();
+        let max_slots = host.hc().config().max_slots;
         host.write(
             layout.operational + CONFIG,
             Width::Dword,
-            u64::from(config.max_slots),
+            u64::from(max_slots),
         );
-        let dcbaa = host.allocate(8 * (u64::from(config.max_slots) + 1), 64);
+        let dcbaa = host.allocate(8 * (u64::from(max_slots) + 1), 64);
         host.write(layout.operational + DCBAAP, Width::Qword, dcbaa.as_u64());
         let base = host.allocate(PAGE, PAGE);
         let ring = Producer::new(host.memory(), base, &[TRBS]);
@@ -220,6 +510,46 @@ impl Commands {
     fn doorbell(&mut self) {
         self.host
             .write(self.host.layout().doorbells, Width::Dword, 0);
+    }
+
+    /// Queues hidden commands and lets the scheduler observe their deadline.
+    fn inject(&mut self, probes: usize) {
+        self.host
+            .layer()
+            .inject(self.host.memory(), self.host.now(), probes);
+        self.doorbell();
+    }
+
+    /// The layer's earliest command or mouse deadline, without the watchdog.
+    fn deadline(&self) -> Option<u64> {
+        self.host.layer().standing(self.host.now()).timers
+    }
+
+    /// A timer is armed no later than `at`; packed deadlines may wake early.
+    fn wakes_by(&self, at: u64) {
+        let now = self.host.now();
+        let deadline = self.deadline().expect("an armed timer");
+        assert!(
+            deadline > now && deadline <= at,
+            "{now} < {deadline} <= {at}"
+        );
+    }
+
+    /// No hidden-command timeout or controller failure has been recorded.
+    fn no_failures(&self) {
+        let census = self.host.layer().census();
+        assert_eq!(census.timeouts.load(Ordering::Relaxed), 0);
+        assert_eq!(census.fail_stops.load(Ordering::Relaxed), 0);
+    }
+
+    /// One timeout has stopped the controller and disarmed further recovery.
+    fn failed_once(&self) {
+        let census = self.host.layer().census();
+        assert_eq!(self.host.layer().phase(), Phase::FailStopped);
+        assert_eq!(census.timeouts.load(Ordering::Relaxed), 1);
+        assert_eq!(census.fail_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(self.deadline(), None);
+        assert!(self.host.violations().is_empty());
     }
 
     /// Consumes and acknowledges the guest's completions.

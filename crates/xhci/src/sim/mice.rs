@@ -15,13 +15,13 @@ use super::{
     drivers::linux::{Hid, INTERRUPT, Linux},
     guest,
     recorder::Recorded,
-    shadowed::Shadowed,
+    shadowed::{Shadowed, TestArena},
 };
 use crate::{
     DmaSpace, Iova,
     layout::{
         CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode, EndpointId,
-        TransferEventTrb, TrbView,
+        TransferEventTrb, TrbType, TrbView,
     },
     mouse::{
         api::Status,
@@ -379,6 +379,100 @@ fn a_missing_stop_event_recovers_once_and_disables_takeover_across_resets() {
         );
     }
     clean(&linux);
+}
+
+#[test]
+fn unresolved_rehoming_keeps_dma_memory_until_reset_and_disables_takeover() {
+    for aborted in [false, true] {
+        let (mut linux, handle, _) = stopping();
+        let shadowed = linux.api().inner();
+        let (target, stopped) = shadowed
+            .hc()
+            .take_withheld_stop_event()
+            .expect("the hidden Stop event");
+        shadowed.hc().inject_event(target, stopped, true);
+        shadowed
+            .layer()
+            .tick(linux.api().memory(), linux.api().now(), Duties::SWEEP);
+        shadowed
+            .hc()
+            .withhold_next_command_completion(CompletionCode::Success);
+        let held = shadowed.layer().with_arena(TestArena::outstanding);
+        linux.api_mut().wait(1_000_000);
+        let shadowed = linux.api().inner();
+        let (target, event) = shadowed
+            .hc()
+            .take_withheld_command_completion()
+            .expect("the hidden rehome completion");
+        let completion = CommandCompletionEventTrb::from_trb(event);
+        let command = linux
+            .api()
+            .memory()
+            .read_trb(completion.command_trb_pointer().iova())
+            .expect("the completed command");
+        assert_eq!(
+            command.trb_type().known(),
+            Some(TrbType::SetTrDequeuePointerCommand)
+        );
+        assert_eq!(attached(&linux), 0);
+        if aborted {
+            // Hardware already installed the private ring. An abort report
+            // cannot prove that its device-side effects were rolled back.
+            let aborted = completion.with_completion_code(CompletionCode::CommandAborted.into());
+            shadowed.hc().inject_event(target, aborted.into_trb(), true);
+            linux.api_mut().wait(1_000_000);
+        } else {
+            linux.api_mut().wait(1_000_000_000);
+        }
+        assert!(linux.status().host_controller_error());
+        linux.api_mut().wait(2_000_000_000);
+        let layer = linux.api().inner().layer();
+        assert_eq!(
+            layer.census().timeouts.load(Ordering::Relaxed),
+            u64::from(!aborted)
+        );
+        assert_eq!(layer.census().fail_stops.load(Ordering::Relaxed), 1);
+        assert_eq!(layer.with_arena(TestArena::outstanding), held);
+        assert!(!layer.arena_idle());
+        assert!(layer.watches_no_doorbell());
+        let layout = linux.api().layout();
+        linux
+            .api_mut()
+            .write(layout.operational + USBCMD, Width::Dword, u64::from(HCRST));
+        assert_eq!(
+            linux
+                .api()
+                .inner()
+                .layer()
+                .with_arena(TestArena::outstanding),
+            held
+        );
+        linux.api_mut().wait(1_000_000);
+        assert!(linux.api().inner().layer().arena_idle());
+
+        for _ in 0..2 {
+            let api = linux.shutdown().expect("a halted controller");
+            linux = Linux::new(api).expect("a reset controller");
+            let mut hid = linux.enumerate(1).expect("the mouse enumerated again");
+            for _ in 0..4 {
+                linux.submit(&mut hid);
+            }
+            let expected = sent(&handle, 2);
+            assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+            assert_eq!(attached(&linux), 0);
+            assert_eq!(
+                linux
+                    .api()
+                    .inner()
+                    .layer()
+                    .census()
+                    .fail_stops
+                    .load(Ordering::Relaxed),
+                1
+            );
+        }
+        clean(&linux);
+    }
 }
 
 #[test]

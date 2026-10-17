@@ -31,16 +31,14 @@ use crate::{
         TrDequeuePointer, Trb, TrbType, TrbView,
     },
     mmio::{Half, low},
-    ring::{Before, CommandRing, Completion, Cursor, Placement, StopAction, StopKind},
+    ring::{
+        Before, CommandError, CommandRing, Completion, Cursor, Placement, StopAction, StopKind,
+    },
 };
 
-/// How long a command of the layer's own may take before the layer aborts it:
-/// well below the five seconds software is advised to wait (xHCI §4.6.1.2).
+/// How long hidden command work may remain unresolved before controller
+/// recovery, below the guest's command timeout (xHCI §4.6.1.2).
 const HIDDEN_TIMEOUT: Nanos = 1_000_000_000;
-
-/// Times in a row a command of the layer's own may time out before the layer
-/// gives the controller up.
-const TIMEOUTS: u8 = 3;
 
 /// Bytes of the command ring: a page, 255 commands and a Link TRB.
 const RING_BYTES: u64 = 4096;
@@ -100,8 +98,9 @@ pub(crate) struct CommandShadow<M> {
     pub(crate) ring: CommandRing<M, Tag>,
     /// Since when a command of the layer's own is the oldest not completed.
     hidden_since: Option<Nanos>,
-    /// Times in a row a command of the layer's own timed out.
-    timeouts: u8,
+    /// Since when a ring stop has waited on hidden work. This survives the
+    /// hidden completion until the controller acknowledges the ring stop.
+    stopping_since: Option<Nanos>,
 }
 
 impl<A: Arena> State<A> {
@@ -180,7 +179,7 @@ impl<A: Arena> State<A> {
         self.commands = Some(CommandShadow {
             ring,
             hidden_since: None,
-            timeouts: 0,
+            stopping_since: None,
         });
         self.virt.crcr_written = true;
     }
@@ -202,6 +201,7 @@ impl<A: Arena> State<A> {
             Ok(StopAction::Report(at)) => self.report_stopped(cx, at),
             Err(_) => self.fail_stop(cx),
         }
+        self.time_command_head(cx.now);
     }
 
     /// Shows the guest a Command Ring Stopped event pointing at `at`, slot 0
@@ -234,6 +234,9 @@ impl<A: Arena> State<A> {
     /// controller's ring, and rings the controller's doorbell if there is
     /// something for it.
     pub(crate) fn pump_commands<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        if !self.shadowing() {
+            return;
+        }
         let Self {
             commands,
             slots,
@@ -282,6 +285,7 @@ impl<A: Arena> State<A> {
             Ok(false) => {}
             Err(_) => self.fail_stop(cx),
         }
+        self.time_command_head(cx.now);
     }
 
     /// What `event`, a Command Completion Event the controller wrote, comes
@@ -293,8 +297,9 @@ impl<A: Arena> State<A> {
             return Fate::Hide;
         };
         let completed = commands.ring.complete(cx.guest, completion);
-        commands.timeouts = 0;
-        commands.hidden_since = None;
+        if !matches!(&completed, Ok(Completion::Stopped { .. })) {
+            commands.hidden_since = None;
+        }
         let fate = match completed {
             Ok(Completion::Placeholder {
                 at,
@@ -307,6 +312,14 @@ impl<A: Arena> State<A> {
                 translated(completion, at)
             }
             Ok(Completion::Hidden(Tag::Mouse(hidden))) => {
+                if completion.completion_code().known() == Some(CompletionCode::CommandAborted) {
+                    // The command may have changed an endpoint's DMA pointer.
+                    // Keep its memory until reset proves the controller no
+                    // longer reaches it, rather than guessing its outcome.
+                    self.mice.disable();
+                    self.fail_stop(cx);
+                    return Fate::Hide;
+                }
                 self.mouse_completed(cx, hidden, completion);
                 Fate::Hide
             }
@@ -314,7 +327,10 @@ impl<A: Arena> State<A> {
             Ok(Completion::Stopped { report }) => {
                 report.map_or(Fate::Hide, |at| translated(completion, at))
             }
-            Err(_) => {
+            Err(error) => {
+                if matches!(error, CommandError::UnrequestedAbort { .. }) {
+                    self.mice.disable();
+                }
                 self.fail_stop(cx);
                 return Fate::Hide;
             }
@@ -399,6 +415,9 @@ impl<A: Arena> State<A> {
     pub(super) fn halted<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
         // Events written before the halt are the guest's still.
         self.pump_all(cx);
+        if !self.shadowing() {
+            return;
+        }
         if let Some(commands) = &mut self.commands {
             match commands.ring.halted(cx.guest) {
                 Ok(Some(at)) => self.report_stopped(cx, at),
@@ -413,39 +432,61 @@ impl<A: Arena> State<A> {
         self.set_phase(cx, Phase::Halted);
     }
 
-    /// Aborts the controller's ring if a command of the layer's own has taken
-    /// too long; gives the controller up if that keeps happening.
-    pub(super) fn time_commands<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+    /// Tracks the current hidden head and any stop waiting on hidden work.
+    /// Placement and retirement call this; no timer tick is needed to arm it.
+    pub(super) fn time_command_head(&mut self, now: Nanos) {
+        let active = matches!(self.phase, Phase::Running | Phase::Halting);
         let Some(commands) = &mut self.commands else {
             return;
         };
-        if !commands.ring.executing_hidden() {
+        if active && commands.ring.executing_hidden() {
+            commands.hidden_since.get_or_insert(now);
+        } else {
             commands.hidden_since = None;
-            return;
         }
-        let since = *commands.hidden_since.get_or_insert(cx.now);
-        if cx.now.saturating_sub(since) < HIDDEN_TIMEOUT {
-            return;
-        }
-        commands.hidden_since = Some(cx.now);
-        if commands.ring.abort() {
-            Census::count(&cx.shared.census().timeouts);
-            commands.timeouts += 1;
-            cx.hc.set_crcr(
-                CommandRingControlWrite::from_read(cx.hc.crcr()).with_command_abort(true),
-            );
-            if commands.timeouts >= TIMEOUTS {
-                self.fail_stop(cx);
+        if active && commands.ring.waiting_for_stop() {
+            if commands.hidden_since.is_some() {
+                commands.stopping_since.get_or_insert(now);
             }
+        } else {
+            commands.stopping_since = None;
+        }
+    }
+
+    /// Recovers the controller when hidden command work remains unresolved.
+    /// The observed head is the oldest unretired completion, so aborting it
+    /// could instead abort a guest command hardware has already started.
+    pub(super) fn time_commands<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        if self.command_deadline().is_none_or(|at| at > cx.now) {
+            return;
+        }
+        // A halt or completion may already have happened without an arrival
+        // being serviced. Give the rings one bounded chance to prove progress.
+        self.observe_halt(cx);
+        self.pump_all(cx);
+        if self.command_deadline().is_some_and(|at| at <= cx.now) {
+            Census::count(&cx.shared.census().timeouts);
+            self.mice.disable();
+            log::warn!("xhci: hidden command work timed out; mouse takeover disabled until reboot");
+            self.fail_stop(cx);
         }
     }
 
     /// When a command of the layer's own times out, if one is in flight.
     pub(super) fn command_deadline(&self) -> Option<Nanos> {
+        if !matches!(self.phase, Phase::Running | Phase::Halting) {
+            return None;
+        }
         self.commands
             .as_ref()
-            .and_then(|commands| commands.hidden_since)
-            .map(|since| since + HIDDEN_TIMEOUT)
+            .and_then(|commands| {
+                commands
+                    .hidden_since
+                    .into_iter()
+                    .chain(commands.stopping_since)
+                    .min()
+            })
+            .map(|since| since.saturating_add(HIDDEN_TIMEOUT))
     }
 
     /// The slot `id`, numbered from 1.
@@ -453,10 +494,9 @@ impl<A: Arena> State<A> {
         self.slots.get_mut(usize::from(id).checked_sub(1)?)
     }
 
-    /// Test hook: places `probes` No Ops of the layer's own, and aborts the
-    /// controller's ring for the layer's own reasons if `abort`.
+    /// Test hook: places `probes` No Ops of the layer's own.
     #[cfg(test)]
-    pub(super) fn inject<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, probes: usize, abort: bool) {
+    pub(super) fn inject<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, probes: usize) {
         use crate::layout::NoOpCommandTrb;
 
         let Some(commands) = &mut self.commands else {
@@ -470,11 +510,6 @@ impl<A: Arena> State<A> {
             {
                 break;
             }
-        }
-        if abort && commands.ring.abort() {
-            cx.hc.set_crcr(
-                CommandRingControlWrite::from_read(cx.hc.crcr()).with_command_abort(true),
-            );
         }
         self.pump_commands(cx);
     }
