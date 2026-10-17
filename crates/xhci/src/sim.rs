@@ -29,6 +29,7 @@
 
 #[cfg(test)]
 mod bench;
+mod command_control;
 mod config;
 mod context;
 mod device;
@@ -61,6 +62,7 @@ pub(crate) use self::{
     device::Device,
     mmio::{Mmio, Width},
     reader::EventReader,
+    shadowed::Shadowed,
 };
 
 /// Nanoseconds of virtual time.

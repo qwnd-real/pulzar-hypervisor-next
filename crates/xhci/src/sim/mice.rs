@@ -3,6 +3,7 @@
 //! layer from the device's own and from movement injected.
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use usb::hid::{Buttons, Motion};
 
@@ -17,11 +18,16 @@ use super::{
     shadowed::Shadowed,
 };
 use crate::{
-    layout::{CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode},
+    DmaSpace, Iova,
+    layout::{
+        CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode, EndpointId,
+        TransferEventTrb, TrbView,
+    },
     mouse::{
         api::Status,
         target::{Injection, TargetId},
     },
+    tick::Duties,
 };
 
 /// The driver, on a controller behind the layer with the mouse on port 1.
@@ -44,6 +50,15 @@ fn polling() -> (Host, Handle, Hid) {
     for _ in 0..4 {
         linux.submit(&mut hid);
     }
+    (linux, handle, hid)
+}
+
+/// An enumerated mouse whose hidden Stop completed without its Transfer Event.
+fn stopping() -> (Host, Handle, Hid) {
+    let (mut linux, handle) = host();
+    linux.api().inner().hc().withhold_next_stop_event();
+    let hid = linux.enumerate(1).expect("an enumerated device");
+    assert_eq!(attached(&linux), 0);
     (linux, handle, hid)
 }
 
@@ -311,5 +326,196 @@ fn a_command_abort_written_as_two_dwords_leaves_the_command_cursor_alone() {
         );
         seen.push(*at);
     }
+    clean(&linux);
+}
+
+#[test]
+fn a_missing_stop_event_recovers_once_and_disables_takeover_across_resets() {
+    let (mut linux, handle, mut hid) = stopping();
+    let _missing = linux
+        .api()
+        .inner()
+        .hc()
+        .take_withheld_stop_event()
+        .expect("the hidden Stop event");
+    for _ in 0..4 {
+        linux.submit(&mut hid);
+    }
+    linux.api_mut().wait(100_000_000);
+    assert!(!linux.status().host_controller_error());
+    assert_eq!(attached(&linux), 0);
+    linux.api_mut().wait(500_000_000);
+    assert!(linux.status().host_controller_error());
+    linux.api_mut().wait(1_000_000_000);
+    assert_eq!(
+        linux
+            .api()
+            .inner()
+            .layer()
+            .census()
+            .fail_stops
+            .load(Ordering::Relaxed),
+        1
+    );
+    for _ in 0..2 {
+        let api = linux.shutdown().expect("a halted controller");
+        linux = Linux::new(api).expect("a reset controller");
+        hid = linux.enumerate(1).expect("the mouse enumerated again");
+        for _ in 0..4 {
+            linux.submit(&mut hid);
+        }
+        let expected = sent(&handle, 2);
+        assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+        assert_eq!(attached(&linux), 0);
+        assert_eq!(
+            linux
+                .api()
+                .inner()
+                .layer()
+                .census()
+                .fail_stops
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+    clean(&linux);
+}
+
+#[test]
+fn a_delayed_stop_event_keeps_takeover_waiting_and_then_completes_it() {
+    let (mut linux, handle, mut hid) = stopping();
+    let (target, stopped) = linux
+        .api()
+        .inner()
+        .hc()
+        .take_withheld_stop_event()
+        .expect("the hidden Stop event");
+    for _ in 0..4 {
+        linux.submit(&mut hid);
+    }
+    linux.api_mut().wait(100_000_000);
+    assert_eq!(attached(&linux), 0);
+    linux.api().inner().hc().inject_event(target, stopped, true);
+    linux.api_mut().wait(1_000_000);
+    assert_eq!(attached(&linux), 1);
+    let expected = sent(&handle, 2);
+    assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+    clean(&linux);
+}
+
+#[test]
+fn old_guest_completions_pass_while_rehoming_and_after_takeover() {
+    let (mut linux, _handle, hid) = stopping();
+    let (target, stopped) = linux
+        .api()
+        .inner()
+        .hc()
+        .take_withheld_stop_event()
+        .expect("the hidden Stop event");
+    let pointer = linux.api_mut().allocate(0x1000, 0x1000);
+    let old = TransferEventTrb::typed()
+        .with_slot_id(hid.slot)
+        .with_endpoint_id(EndpointId::new(INTERRUPT).unwrap())
+        .with_trb_pointer(pointer.as_u64())
+        .with_completion_code(CompletionCode::Success.into());
+    let shadowed = linux.api().inner();
+    shadowed.hc().inject_event(target, stopped, true);
+    shadowed
+        .layer()
+        .tick(linux.api().memory(), linux.api().now(), Duties::SWEEP);
+    // The rehome command is queued but has not had hardware execution time.
+    assert_eq!(attached(&linux), 0);
+    shadowed.hc().inject_event(target, old.into_trb(), true);
+    shadowed
+        .layer()
+        .tick(linux.api().memory(), linux.api().now(), Duties::SWEEP);
+    linux.poll();
+    linux.api_mut().wait(1_000_000);
+    assert_eq!(attached(&linux), 1);
+    for later in [old, old.with_event_data(true)] {
+        linux
+            .api()
+            .inner()
+            .hc()
+            .inject_event(target, later.into_trb(), true);
+    }
+    linux.api_mut().wait(1_000_000);
+    linux.poll();
+    let seen: Vec<_> = linux.api().recording().events[&target]
+        .iter()
+        .filter_map(|event| event.view::<TransferEventTrb>())
+        .filter(|event| event.trb_pointer() == pointer.as_u64())
+        .map(|event| event.event_data())
+        .collect();
+    assert_eq!(seen, [false, false, true]);
+    assert!(!linux.status().host_controller_error());
+    clean(&linux);
+}
+
+#[test]
+fn a_stop_event_that_gives_back_the_endpoint_resumes_held_guest_commands() {
+    let (mut linux, _handle, hid) = stopping();
+    let (target, stopped) = linux
+        .api()
+        .inner()
+        .hc()
+        .take_withheld_stop_event()
+        .expect("the hidden Stop event");
+    let last = linux.api().recording().events[&0]
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .next_back()
+        .expect("enumeration commands completed")
+        .command_trb_pointer()
+        .iova();
+    let first = Iova::new(last.as_u64() + 16);
+    let second = Iova::new(first.as_u64() + 16);
+    for (at, command) in [
+        (first, guest::stop_endpoint(hid.slot, INTERRUPT)),
+        (second, guest::no_op()),
+    ] {
+        linux
+            .api()
+            .memory()
+            .publish_trb(at, command.with_cycle_bit(true))
+            .unwrap();
+    }
+    let doorbell = linux.api().layout().doorbells;
+    linux.api_mut().write(doorbell, Width::Dword, 0);
+    linux.api_mut().wait(1_000_000);
+    // A partial transfer cannot be rehomed; the endpoint resumes from its
+    // saved hardware state before the guest's own Stop is copied.
+    let stopped = TransferEventTrb::from_trb(stopped)
+        .with_completion_code(CompletionCode::StoppedShortPacket.into());
+    linux.api().inner().hc().advance(500_000_000);
+    linux
+        .api()
+        .inner()
+        .hc()
+        .inject_event(target, stopped.into_trb(), true);
+    let shadowed = linux.api().inner();
+    shadowed
+        .layer()
+        .tick(linux.api().memory(), linux.api().now(), Duties::TIMERS);
+    linux.api_mut().wait(1_000_000);
+    linux.poll();
+    let completed: Vec<_> = linux.api().recording().events[&0]
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .filter(|event| [first, second].contains(&event.command_trb_pointer().iova()))
+        .map(|event| {
+            (
+                event.command_trb_pointer().iova(),
+                event.completion_code().known(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        completed,
+        [
+            (first, Some(CompletionCode::Success)),
+            (second, Some(CompletionCode::Success))
+        ]
+    );
     clean(&linux);
 }

@@ -119,22 +119,6 @@ fn flag(flags: Flags, set: bool) -> Flags {
     if set { flags } else { Flags::empty() }
 }
 
-impl<A: Arena> State<A> {
-    /// What the controller is to hold as the moderation of an interrupter
-    /// whose interval the layer keeps: none.
-    ///
-    /// The guest's interval is applied once, by the layer, at the moment it
-    /// decides the guest is due an interrupt (Figures 4-22 and 4-23). Letting
-    /// the controller moderate as well would apply it twice, once from the
-    /// moment the controller raised its own interrupt and once from the moment
-    /// the layer saw it, so a request the guest made just inside its window
-    /// would wait for a second one. With the controller at 0 the layer's
-    /// interrupt is the only one, and it is the one the guest asked for.
-    fn no_moderation() -> InterrupterModeration {
-        InterrupterModeration::new()
-    }
-}
-
 /// One interrupter, its two rings and its state as the guest sees it.
 pub(crate) struct Interrupter<M> {
     /// IE, IP, IPE and EHB, and the pump's own flags.
@@ -234,6 +218,13 @@ impl<M> Interrupter<M> {
         u16::try_from(left).unwrap_or(u16::MAX)
     }
 
+    /// The guest's interval and remaining counter at `now`.
+    fn moderation(&self, now: Nanos) -> InterrupterModeration {
+        InterrupterModeration::new()
+            .with_interrupt_moderation_interval(self.interval)
+            .with_interrupt_moderation_counter(self.counter(now))
+    }
+
     /// When an interrupt this interrupter owed from an earlier moment is to
     /// be raised, whether or not that moment has passed.
     ///
@@ -295,12 +286,9 @@ impl<A: Arena> State<A> {
                         .into_bits(),
                 )
             }
-            InterrupterRegister::Moderation => u64::from(
-                InterrupterModeration::new()
-                    .with_interrupt_moderation_interval(interrupter.interval)
-                    .with_interrupt_moderation_counter(interrupter.counter(cx.now))
-                    .into_bits(),
-            ),
+            InterrupterRegister::Moderation => {
+                u64::from(interrupter.moderation(cx.now).into_bits())
+            }
             InterrupterRegister::TableSize => u64::from(interrupter.erstsz),
             InterrupterRegister::TableBase(half) => part(interrupter.erstba, half),
             InterrupterRegister::Dequeue(half) => part(
@@ -362,9 +350,7 @@ impl<A: Arena> State<A> {
                 } else {
                     cx.now
                 };
-                // The counter is the layer's: the controller's moderation is
-                // off, so that the interval the guest set is applied once.
-                let _ = cx.hc.set_imod(index, Self::no_moderation());
+                let _ = cx.hc.set_imod(index, interrupter.moderation(cx.now));
                 self.maybe_interrupt(cx, slot);
             }
             InterrupterRegister::TableSize => {
@@ -537,13 +523,13 @@ impl<A: Arena> State<A> {
             EventRingSegmentTableBaseAddress::new()
                 .with_event_ring_segment_table_base_address(shadow.table()),
         );
-        // The interval the guest wrote is the layer's from here on; see
-        // [`State::no_moderation`].
-        let _ = cx.hc.set_imod(index, State::<A>::no_moderation());
         if let Some(interrupter) = self.interrupters.get_mut(slot) {
             interrupter.guest = Some(guest);
             interrupter.shadow = Some(shadow);
             interrupter.capacity = held;
+            // Shared vectors or uncertain attribution may require forwarding
+            // a raw arrival, so hardware keeps the guest's moderation too.
+            let _ = cx.hc.set_imod(index, interrupter.moderation(cx.now));
         }
     }
 
@@ -666,13 +652,11 @@ impl<A: Arena> State<A> {
     /// lasts.
     ///
     /// The controller's ERDP is written once per pump, with EHB, whenever the
-    /// controller raised an interrupt for this interrupter: writing ERDP with
-    /// EHB set clears it, and the controller raises no more interrupts for an
-    /// interrupter whose EHB is set (xHCI §4.9.4, Figure 4-22). That must not
-    /// wait for events to move — a pump that finds the shadow ring empty is
-    /// exactly the case where the controller's interrupt was raised for
-    /// events moved before it arrived, and leaving EHB set would silence the
-    /// interrupter for good, with nothing of the guest's left to look at.
+    /// controller raised an interrupt and the guest ring is not stalled.
+    /// Writing EHB clears it (xHCI §4.9.4, Figure 4-22): a delayed arrival
+    /// whose events were already moved must release it even if the shadow is
+    /// empty. A full guest ring instead keeps EHB set until the guest makes
+    /// room, so the same blocked events cannot repeatedly raise interrupts.
     pub(crate) fn pump<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) {
         if !self.shadowing() {
             return;
@@ -764,18 +748,37 @@ impl<A: Arena> State<A> {
                 return;
             }
         }
-        if moved > 0 || asserted {
-            self.write_dequeue(cx, slot, index);
+        let clear = self
+            .interrupters
+            .get(slot)
+            .is_some_and(|interrupter| !interrupter.flags.contains(Flags::STALLED));
+        if moved > 0 || (asserted && clear) {
+            self.write_dequeue(cx, slot, index, clear);
+        }
+        if (moved > 0 || asserted) && self.signalling == Signalling::Pin && slot == 0 {
+            // The pin follows IP, independently of EHB (xHCI §4.17.3).
+            // Deassert it even while a full guest ring keeps EHB set.
+            let _ = cx.hc.set_iman(
+                index,
+                InterrupterManagementWrite::new()
+                    .with_interrupt_enable(self.interrupters[slot].flags.contains(Flags::IE))
+                    .with_interrupt_pending(true),
+            );
         }
         self.copy_deferred(cx, false);
         self.look_for_mice(cx);
     }
 
     /// Writes what interrupter `slot`'s shadow ring holds as its dequeue to
-    /// the controller's Event Ring Dequeue Pointer, with Event Handler Busy
-    /// set, and its IMAN where the pin follows the controller's IP (xHCI
-    /// §4.17.3).
-    fn write_dequeue<G: DmaSpace>(&self, cx: &Cx<'_, G>, slot: usize, index: InterrupterTarget) {
+    /// the controller's Event Ring Dequeue Pointer, releasing EHB only if
+    /// `clear`: a stalled guest ring keeps backpressure.
+    fn write_dequeue<G: DmaSpace>(
+        &self,
+        cx: &Cx<'_, G>,
+        slot: usize,
+        index: InterrupterTarget,
+        clear: bool,
+    ) {
         let Some(shadow) = self
             .interrupters
             .get(slot)
@@ -789,17 +792,8 @@ impl<A: Arena> State<A> {
             EventRingDequeuePointerWrite::new()
                 .with_event_ring_dequeue_pointer(dequeue)
                 .with_dequeue_erst_segment_index(segment)
-                .with_event_handler_busy(true),
+                .with_event_handler_busy(clear),
         );
-        if self.signalling == Signalling::Pin && slot == 0 {
-            // The pin follows the controller's IP (xHCI §4.17.3).
-            let _ = cx.hc.set_iman(
-                index,
-                InterrupterManagementWrite::new()
-                    .with_interrupt_enable(self.interrupters[0].flags.contains(Flags::IE))
-                    .with_interrupt_pending(true),
-            );
-        }
     }
 
     /// What becomes of `event`, which interrupter `slot`'s shadow ring holds.
@@ -970,6 +964,12 @@ impl<A: Arena> State<A> {
         interrupter.flags.insert(Flags::IP);
         interrupter.flags.insert(Flags::EHB);
         interrupter.expiry = cx.now + Nanos::from(interrupter.interval) * MODERATION_TICK;
+        if let Some(index) = u16::try_from(slot).ok().and_then(InterrupterTarget::new) {
+            // Both counters restart at the guest interrupt, including one
+            // found by a sweep or MMIO. The next hardware arrival then sees
+            // an expired virtual window instead of waiting a second time.
+            let _ = cx.hc.set_imod(index, interrupter.moderation(cx.now));
+        }
         if rose {
             self.virt.eint = true;
         }
@@ -998,8 +998,6 @@ impl<A: Arena> State<A> {
                 continue;
             };
             let interrupter = &self.interrupters[slot];
-            // The controller's own moderation was turned off while the layer
-            // kept the guest's interval; it is the guest's again.
             let _ = cx.hc.set_imod(
                 index,
                 InterrupterModeration::new()

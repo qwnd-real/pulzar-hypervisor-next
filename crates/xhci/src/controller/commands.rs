@@ -123,19 +123,19 @@ impl<A: Arena> State<A> {
     ) {
         self.check_config(cx);
         let old = self.virt.crcr;
-        let Some(written) =
-            self.virt
-                .crcr_pair
-                .write(old, half, value, self.geometry.addressing_64)
-        else {
-            return;
+        let written = self
+            .virt
+            .crcr_pair
+            .write(old, half, value, self.geometry.addressing_64);
+        // Stop and Abort take effect with the low Dword alone. Retain it in
+        // the pair so its companion high Dword cannot become a pointer
+        // write: a control request ignores the pointer (xHCI §5.4.5).
+        let control = if half == Some(Half::High) {
+            written.unwrap_or(0)
+        } else {
+            value
         };
-        // Command Stop and Command Abort lie in the low half of the write,
-        // whatever the controller addresses. The Command Ring Pointer is
-        // ignored where one is set (xHCI §5.4.5): such a write acts as a stop
-        // or abort alone, and the halves that pair up to it never move the
-        // guest's cursor.
-        let flags = CommandRingControlWrite::from_bits(u64::from(low(written)));
+        let flags = CommandRingControlWrite::from_bits(u64::from(low(control)));
         let kind = if flags.command_abort() {
             Some(StopKind::Abort)
         } else if flags.command_stop() {
@@ -144,9 +144,14 @@ impl<A: Arena> State<A> {
             None
         };
         if let Some(kind) = kind {
-            self.guest_stop(cx, kind);
+            if half != Some(Half::High) {
+                self.guest_stop(cx, kind);
+            }
             return;
         }
+        let Some(written) = written else {
+            return;
+        };
         self.virt.crcr = written;
         let written = CommandRingControlWrite::from_bits(written);
         let (pointer, rcs) = (written.command_ring_pointer(), written.ring_cycle_state());

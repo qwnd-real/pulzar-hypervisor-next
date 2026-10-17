@@ -20,7 +20,7 @@ use super::{
     MICROFRAME, Nanos,
     config::SimConfig,
     device::Device,
-    events::Fault,
+    events::{Fault, Written},
     image::{self, StatusImage},
     interrupter::Interrupter,
     map::{self, Half, InterrupterRegister, Part, PortRegister, Register, high, low, merge},
@@ -32,8 +32,8 @@ use super::{
 use crate::{
     iova::TestMemory,
     layout::{
-        CommandRingControlWrite, CompletionCode, Config, Doorbell, PortStatusChangeEventTrb, Trb,
-        TrbView, UsbCommand, UsbStatusClear,
+        CommandRingControlWrite, CompletionCode, Config, Doorbell, PortStatusChangeEventTrb,
+        TransferEventTrb, Trb, TrbView, UsbCommand, UsbStatusClear,
     },
 };
 
@@ -257,6 +257,10 @@ struct State {
     rung: Vec<Ring>,
     /// Rules software broke.
     violations: Vec<Violation>,
+    /// Whether the next forced Stop transfer event is withheld for a test.
+    withhold_stop: bool,
+    /// A Stop transfer event withheld while its command completed normally.
+    withheld_stop: Option<(u16, Trb)>,
 }
 
 impl SimHc {
@@ -349,6 +353,18 @@ impl SimHc {
         core::mem::take(&mut self.lock().rung)
     }
 
+    /// Withholds the next Stop transfer event while allowing its command
+    /// completion through, modelling a delayed or missing event.
+    pub(crate) fn withhold_next_stop_event(&self) {
+        self.lock().withhold_stop = true;
+    }
+
+    /// Takes the withheld event and its target interrupter, so a test can
+    /// post it later or leave it missing.
+    pub(crate) fn take_withheld_stop_event(&self) -> Option<(u16, Trb)> {
+        self.lock().withheld_stop.take()
+    }
+
     /// Fails the controller as a serious error would (xHCI Table 5-21, HSE):
     /// HSE is set and Run/Stop is cleared by the controller.
     pub(crate) fn inject_host_system_error(&self) {
@@ -371,6 +387,19 @@ impl SimHc {
     /// controller had a reason to; `interrupts` if it is a Non-blocking Event.
     pub(crate) fn inject_event(&self, interrupter: u16, event: Trb, interrupts: bool) {
         self.with(|state| state.post(interrupter, event, interrupts));
+    }
+
+    /// Signals an earlier Non-blocking Event after its DMA write has already
+    /// been consumed, modelling an interrupt delayed behind the event ring.
+    pub(crate) fn inject_delayed_interrupt(&self, interrupter: u16) {
+        self.with(|state| {
+            if let Some(interrupter) = state.interrupters.get_mut(usize::from(interrupter)) {
+                interrupter.written(&Written {
+                    interrupts: true,
+                    ..Written::default()
+                });
+            }
+        });
     }
 
     /// Events posted to interrupter `interrupter` that wait for room on its
@@ -512,6 +541,8 @@ impl State {
             ports,
             rung: Vec::new(),
             violations: Vec::new(),
+            withhold_stop: false,
+            withheld_stop: None,
             config,
         }
     }
@@ -646,6 +677,22 @@ impl State {
         interrupts: bool,
         explains: Option<(u8, u8)>,
     ) {
+        if self.withhold_stop
+            && event.view::<TransferEventTrb>().is_some_and(|event| {
+                matches!(
+                    event.completion_code().known(),
+                    Some(
+                        CompletionCode::Stopped
+                            | CompletionCode::StoppedLengthInvalid
+                            | CompletionCode::StoppedShortPacket
+                    )
+                )
+            })
+        {
+            self.withhold_stop = false;
+            self.withheld_stop = Some((interrupter, event));
+            return;
+        }
         if let Some(interrupter) = self.interrupters.get_mut(usize::from(interrupter)) {
             interrupter.ring().post(event, interrupts, explains);
         }

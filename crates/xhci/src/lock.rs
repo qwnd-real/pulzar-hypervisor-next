@@ -10,16 +10,17 @@
 //!
 //! An interrupt handler must not wait for a holder on another processor
 //! either. It [signals](IrqLock::signal) its work through a [`Handoff`]
-//! instead and takes the lock only if it is free; whoever holds the lock
-//! takes the work over before it leaves.
+//! instead and takes the lock only if it is free. A [`IrqLock::run`] holder
+//! drains the work on release; users of plain guards must arrange another
+//! draining entry while [`Handoff::is_pending`] reports work.
 //!
 //! # Invariants
 //!
 //! - Interrupts stay masked from before the lock is taken until after it is
 //!   released, and come back as they were found.
 //! - A signal is never lost: once [`IrqLock::signal`] returns, the work it
-//!   signalled has been done, is being done, or will be done by the holder of
-//!   the lock before that holder leaves.
+//!   signalled has been done, is being done, or remains pending for a draining
+//!   entry. Plain guard users must schedule that entry.
 
 use core::{
     ops::{Deref, DerefMut},
@@ -104,6 +105,13 @@ impl Handoff {
             pending: AtomicU64::new(0),
         }
     }
+
+    /// Whether signalled work still needs a draining entry. A plain guard
+    /// does not drain it on release; its owner must arrange that entry.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
+    }
 }
 
 impl<T> IrqLock<T> {
@@ -149,8 +157,8 @@ impl<T> IrqLock<T> {
     }
 
     /// From a context that must not wait: leaves `bits` in `handoff`, then
-    /// does the work left there by `drain` if the lock is free. If it is not,
-    /// its holder does the work before it leaves.
+    /// does the work left there by `drain` if the lock is free. Otherwise it
+    /// stays pending for a draining holder or an explicitly scheduled entry.
     pub fn signal(&self, handoff: &Handoff, bits: u64, mut drain: impl FnMut(&mut T, u64)) {
         handoff.pending.fetch_or(bits, Ordering::Release);
         self.drain(handoff, &mut drain);

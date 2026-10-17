@@ -1,7 +1,6 @@
 //! Taking an endpoint over from the guest: where a Stop Endpoint Command of
-//! the layer's own left it, read from the Transfer Event the stop generated,
-//! or from the TR Dequeue Pointer the stop wrote where the controller posts
-//! no event (xHCI §4.6.9, Table 4-2).
+//! the layer's own left it, read from the Transfer Event the stop generated
+//! (xHCI §4.6.9, Table 4-2).
 //!
 //! An endpoint can change hands only between TDs: a TD the controller has
 //! begun on the guest's ring, with data moved, ends there, or the report it
@@ -11,9 +10,8 @@
 //!
 //! # Invariants
 //!
-//! - A stop is taken to be between TDs only when the event proves it, or —
-//!   where the controller posts none — when the TR Dequeue Pointer begins a TD.
-//!   Any other doubt, a ring that cannot be walked, makes it one inside a TD.
+//! - A stop is taken to be between TDs only when the event proves it. Any other
+//!   doubt, a ring that cannot be walked, makes it one inside a TD.
 
 use crate::{
     DmaSpace, Iova,
@@ -50,23 +48,15 @@ pub enum Stopped {
 /// Packet, a TRB with some of its bytes moved, a TRB in the middle of a TD,
 /// an Event Data event — is a stop inside a TD.
 ///
-/// Some controllers post no event at all for a stop. Only `dequeue` says
-/// where it left the endpoint then: between TDs where it begins a TD, and
-/// inside one — or on a ring that cannot be walked — otherwise.
+/// Without the event, even a dequeue at a TD's first TRB may have transferred
+/// some of its data. It cannot prove a boundary and is classified as inside.
 pub fn classify(
     guest: &impl DmaSpace,
     event: Option<TransferEventTrb>,
     dequeue: Cursor,
 ) -> Stopped {
     let Some(event) = event else {
-        return if starts_td(guest, dequeue.at()).unwrap_or(false) {
-            Stopped::Between {
-                at: dequeue,
-                style: None,
-            }
-        } else {
-            Stopped::Inside
-        };
+        return Stopped::Inside;
     };
     match event.completion_code().known() {
         Some(CompletionCode::StoppedLengthInvalid) => Stopped::Between {
@@ -180,14 +170,11 @@ mod tests {
     }
 
     #[test]
-    fn no_event_is_between_tds_where_the_dequeue_begins_one() {
+    fn a_dequeue_at_the_first_trb_cannot_prove_no_data_moved_without_an_event() {
         let memory = memory();
         for index in [0, 1] {
             let at = Cursor::new(Ptr16::new(Iova::new(at(index))).unwrap(), true);
-            assert_eq!(
-                classify(&memory, None, at),
-                Stopped::Between { at, style: None }
-            );
+            assert_eq!(classify(&memory, None, at), Stopped::Inside);
         }
     }
 

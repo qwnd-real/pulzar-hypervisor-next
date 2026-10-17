@@ -376,6 +376,11 @@ impl Shared {
 
     /// Publishes what the controller stands in need of, as of `now`.
     fn publish_standing(&self, standing: Standing, now: Nanos) {
+        // Writers hold the state lock, but sample their time before taking
+        // it. Keep publication stamps monotonic even if those calls acquired
+        // the lock in reverse order: an older stamp with a newer word must
+        // reconstruct an earlier deadline, never a later one.
+        let now = now.max(self.standing_at.load(Ordering::Relaxed));
         self.standing
             .store(StandingWord::pack(standing, now).0, Ordering::Release);
         self.standing_at.store(now, Ordering::Release);
@@ -384,11 +389,10 @@ impl Shared {
     /// What the controller stood in need of when the standing was last
     /// published.
     ///
-    /// The stamp is read before the word it stamps: a reader that sees a new
-    /// word then always sees the stamp it was published under, and the one
-    /// tear left — an old word under a new stamp — puts the word's moments
-    /// behind the ones they stand for. A deadline read here is never armed
-    /// after its moment; the tick wakes early and works the moment out again.
+    /// Reading the stamp first acquires the word published before it. The
+    /// word may be newer, but its publication stamp cannot be earlier: such
+    /// a torn read reconstructs deadlines early. The tick then works the
+    /// moments out again under the state lock.
     fn published_standing(&self) -> Standing {
         let at = self.standing_at.load(Ordering::Acquire);
         let word = StandingWord(self.standing.load(Ordering::Acquire));
@@ -1248,7 +1252,7 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     /// and a read that tears across a publish wakes the tick early rather
     /// than late, each moment being kept as its distance from when the
     /// standing was published.
-    pub fn standing(&self, _now: Nanos) -> Standing {
+    pub fn standing(&self, now: Nanos) -> Standing {
         if self.shared.detached() {
             return Standing::default();
         }
@@ -1260,6 +1264,10 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
             .timers
             .into_iter()
             .chain(self.shared.held_moment())
+            // Plain diagnostic guards cannot drain arrivals. Schedule an
+            // entry through `locked` even if the guest treats the forwarded
+            // arrival as spurious and never accesses a register.
+            .chain(self.handoff.is_pending().then_some(now))
             .min();
         standing
     }
@@ -1403,8 +1411,51 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
 #[cfg(test)]
 mod tests {
-    use super::{MOMENT_BITS, MOMENT_CAP, StandingWord};
-    use crate::tick::Standing;
+    use core::sync::atomic::Ordering;
+
+    use super::{MOMENT_BITS, MOMENT_CAP, Shared, StandingWord};
+    use crate::{
+        iova::TestMemory,
+        layout::InterrupterTarget,
+        sim::{Shadowed, SimConfig},
+        tick::{Cadence, Duties, Standing},
+    };
+
+    #[test]
+    fn an_arrival_behind_a_plain_guard_is_scheduled_until_drained() {
+        let host = Shadowed::new(&SimConfig::default());
+        let controller = host.layer();
+        let memory = TestMemory::new();
+        let now = 1_000_000;
+        let guard = controller.state.lock();
+        let arrival = controller.arrived(&memory, InterrupterTarget::default(), now);
+        assert!(arrival.contended);
+        assert_eq!(controller.standing(now).timers, Some(now));
+        drop(guard);
+        let standing = controller.standing(now);
+        let duties = Cadence::default().due(now, standing);
+        assert!(duties.contains(Duties::TIMERS));
+        controller.tick(&memory, now, duties);
+        assert!(!controller.handoff.is_pending());
+        assert_eq!(controller.standing(now).timers, None);
+    }
+
+    #[test]
+    fn a_delayed_caller_cannot_make_a_torn_deadline_late() {
+        let shared = Shared::new(0);
+        let standing = Standing {
+            timers: Some(1_000_000),
+            ..Standing::default()
+        };
+        shared.publish_standing(standing, 200_000);
+        // The reader acquires the stamp before an earlier caller finally
+        // obtains the writer lock and publishes the same absolute deadline.
+        let at = shared.standing_at.load(Ordering::Acquire);
+        shared.publish_standing(standing, 100_000);
+        let word = StandingWord(shared.standing.load(Ordering::Acquire));
+        assert_eq!(word.unpack(at).timers, standing.timers);
+        assert_eq!(shared.published_standing().timers, standing.timers);
+    }
 
     /// What one packed moment takes is the width of the place it lies in.
     #[test]

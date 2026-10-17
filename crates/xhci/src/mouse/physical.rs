@@ -16,6 +16,7 @@
 //!   pointed at again: the TD the device failed is not retried, a fresh one is.
 
 use crate::{
+    Iova,
     layout::{CompletionCode, InterrupterTarget, Ptr16, TransferEventTrb, TransferLength},
     ring::{Delivery, PrivateError, PrivateRing, RingMemory},
 };
@@ -114,6 +115,13 @@ impl<M: RingMemory> Physical<M> {
     #[must_use]
     pub const fn start(&self) -> Ptr16 {
         self.ring.start()
+    }
+
+    /// Whether `event` names this endpoint's private ring. Its TDs have no
+    /// Event Data TRBs, so an event carrying Event Data is earlier guest work.
+    #[must_use]
+    pub fn owns(&self, event: TransferEventTrb) -> bool {
+        !event.event_data() && self.ring.contains(Iova::new(event.trb_pointer()))
     }
 
     /// The ring's memory and its buffers', to be retired once the controller
@@ -268,6 +276,18 @@ mod tests {
         )
         .unwrap();
         Physical::new(ring, behind_tt)
+    }
+
+    #[test]
+    fn only_non_event_data_pointers_in_the_private_ring_belong_to_it() {
+        let memory = TestMemory::new();
+        let physical = physical(&memory, false);
+        let event = TransferEventTrb::typed().with_trb_pointer(RING);
+        assert!(physical.owns(event));
+        assert!(physical.owns(event.with_trb_pointer(RING + 0xff0)));
+        assert!(!physical.owns(event.with_trb_pointer(RING - 16)));
+        assert!(!physical.owns(event.with_trb_pointer(RING + 0x1000)));
+        assert!(!physical.owns(event.with_event_data(true)));
     }
 
     /// The device's next report, through the controller's endpoint, taken.

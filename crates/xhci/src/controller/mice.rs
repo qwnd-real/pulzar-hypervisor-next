@@ -64,10 +64,10 @@ const ENDPOINT_TARGETS: usize = 4;
 /// guest for as long as it is configured.
 const ATTEMPTS: u8 = 8;
 
-/// How long the layer waits for the Transfer Event a Stop Endpoint Command of
-/// its own generates before it decides where the stop left the endpoint from
-/// the endpoint's context alone: some controllers post no such event.
-const STOP_EVENT_GRACE: Nanos = 5_000_000;
+/// How long a completed stop may wait for its Transfer Event before recovery.
+/// Half a second allows delayed event-ring service without holding the guest's
+/// command ring until its multi-second command timeout.
+const STOP_EVENT_GRACE: Nanos = 500_000_000;
 
 /// Bytes of a private ring: a page.
 const RING_BYTES: u64 = 4096;
@@ -199,6 +199,9 @@ pub(crate) struct Mice<M> {
     style: StopStyle,
     /// Whether an endpoint may be ready to be taken over.
     looking: bool,
+    /// A stop lost its Transfer Event. Takeover stays disabled across guest
+    /// resets for this controller's lifetime, until the hypervisor reboots.
+    disabled: bool,
 }
 
 impl<M> Mice<M> {
@@ -208,6 +211,7 @@ impl<M> Mice<M> {
             owned: Vec::new(),
             style: StopStyle::LengthInvalid,
             looking: false,
+            disabled: false,
         }
     }
 
@@ -272,6 +276,9 @@ impl<M> Mice<M> {
     /// When the layer next has to look at a takeover: the grace for the
     /// Transfer Event of a stop that completed, while one is still in it.
     pub(crate) fn deadline(&self) -> Option<Nanos> {
+        if self.disabled {
+            return None;
+        }
         self.owned
             .iter()
             .filter(|owned| {
@@ -444,10 +451,22 @@ impl<A: Arena> State<A> {
                 }
                 owned.stopped_event = Some(event);
                 self.join(cx, index);
+                if matches!(self.mice.owned[index].hold, Hold::Waiting | Hold::Refused) {
+                    self.pump_commands(cx);
+                }
                 Some(Fate::Hide)
             }
-            Hold::Rehoming => Some(Fate::Hide),
-            Hold::Emulated => {
+            Hold::Rehoming | Hold::Emulated => {
+                // Events on different interrupters need not arrive in order
+                // (xHCI §4.17). Older guest TDs still complete on their rings
+                // after the endpoint has switched to the private ring.
+                if !owned
+                    .mouse
+                    .as_ref()
+                    .is_some_and(|mouse| mouse.physical.owns(event))
+                {
+                    return None;
+                }
                 self.device_event(cx, index, event);
                 Some(Fate::Hide)
             }
@@ -653,7 +672,8 @@ impl<A: Arena> State<A> {
 
     /// Takes over the endpoints of mice that are ready to be, if any may be.
     pub(super) fn look_for_mice<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
-        if !self.mice.looking
+        if self.mice.disabled
+            || !self.mice.looking
             || self.phase != Phase::Running
             || self.commands.is_none()
             || cx.shared.herd.get().is_none()
@@ -921,23 +941,13 @@ impl<A: Arena> State<A> {
     }
 
     /// The stop of a takeover completed: the takeover goes on where the stop
-    /// left the endpoint, once the Transfer Event the stop generated is in —
-    /// it proves more of where that is — or the grace for one is over. Some
-    /// controllers post no such event (xHCI §4.6.9, Table 4-2).
+    /// left the endpoint, once the Transfer Event the stop generated proves
+    /// that none of a guest TD's data has moved (xHCI §4.6.9, Table 4-2).
     fn join<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize) {
         let owned = &self.mice.owned[index];
         let (slot, dci) = (owned.slot, owned.dci);
         match (owned.stopped_command, owned.stopped_event) {
-            (Some(CompletionCode::Success), event) => {
-                let settled = event.is_some()
-                    || owned
-                        .stopped_at
-                        .is_some_and(|at| cx.now.saturating_sub(at) >= STOP_EVENT_GRACE);
-                if !settled {
-                    // The event may still be on its way; the grace for it
-                    // brings the layer back here when it ends.
-                    return;
-                }
+            (Some(CompletionCode::Success), Some(event)) => {
                 let Some(dequeue) = self.endpoint_context(slot, dci).map(|context| {
                     Cursor::new(
                         context.tr_dequeue.tr_dequeue_pointer(),
@@ -947,7 +957,7 @@ impl<A: Arena> State<A> {
                     self.failed(cx, index, true);
                     return;
                 };
-                match classify(cx.guest, event, dequeue) {
+                match classify(cx.guest, Some(event), dequeue) {
                     Stopped::Between { at, style } => {
                         if let Some(style) = style {
                             self.mice.style = style;
@@ -969,13 +979,33 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// Lets the takeovers time has to do with go on: those whose stop
-    /// completed, the grace for its Transfer Event being over.
+    /// Recovers once when a completed stop lost its Transfer Event. Without
+    /// it, neither rehoming nor restarting can identify a later Stop event
+    /// as the layer's instead of the guest's, so the guest must reset the
+    /// controller before using it again.
     pub(super) fn time_mice<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
-        for index in 0..self.mice.owned.len() {
-            if self.mice.owned[index].hold == Hold::Quiescing {
-                self.join(cx, index);
-            }
+        if self
+            .mice
+            .deadline()
+            .is_none_or(|deadline| deadline > cx.now)
+        {
+            return;
+        }
+        // Give every ring its bounded pump budget before deciding that the
+        // event is missing. A full guest ring still cannot authorize takeover.
+        self.pump_all(cx);
+        if self.shadowing()
+            && self
+                .mice
+                .deadline()
+                .is_some_and(|deadline| deadline <= cx.now)
+        {
+            self.mice.disabled = true;
+            self.mice.looking = false;
+            log::warn!(
+                "xhci: a Stop transfer event is missing; mouse takeover disabled until reboot"
+            );
+            self.fail_stop(cx);
         }
     }
 

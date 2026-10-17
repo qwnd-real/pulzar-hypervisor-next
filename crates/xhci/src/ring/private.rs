@@ -183,6 +183,16 @@ impl<M: RingMemory> PrivateRing<M> {
         self.first
     }
 
+    /// Whether `at` lies in this ring's private storage, including its Link
+    /// TRB. This identifies the source of an event, not whether it is valid
+    /// for the TD currently in flight.
+    #[must_use]
+    pub fn contains(&self, at: Iova) -> bool {
+        at.as_u64()
+            .checked_sub(self.ring.iova().as_u64())
+            .is_some_and(|offset| offset < self.ring.bytes())
+    }
+
     /// The length and interrupter of the TDs queued from now on.
     ///
     /// # Errors
