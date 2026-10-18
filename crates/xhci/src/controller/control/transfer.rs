@@ -7,6 +7,8 @@
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
+
 use heapless::Vec;
 use usb::{
     DescriptorRequest, DescriptorType, Direction, Request, SetupPacket, hid::ReportDescriptor,
@@ -16,7 +18,8 @@ use crate::{
     DmaSpace, Iova,
     device::{Device, Seen},
     layout::{
-        CompletionCode, EventDataTrb, NormalTrb, Ptr16, SetupStageTrb, Trb, TrbType, TrbView,
+        CompletionCode, EventDataTrb, NormalTrb, Ptr16, SetupStageTrb, TransferEventTrb, Trb,
+        TrbType, TrbView,
     },
     ring::Cursor,
 };
@@ -46,6 +49,50 @@ struct Transfer {
     patched: usize,
     finished: bool,
     failed: bool,
+}
+
+/// The buffer fields Data Stage and continuation Normal TRBs share.
+#[derive(Clone, Copy, Debug)]
+struct Buffer {
+    /// Where the transfer's bytes live: somewhere in guest memory, or the
+    /// bytes themselves where the data is immediate.
+    pointer: u64,
+    /// How many bytes move through it.
+    bytes: usize,
+    /// Whether the pointer is the data itself, not where it lives.
+    immediate: bool,
+}
+
+impl Buffer {
+    /// The buffer `trb` moves bytes through, or none for a TRB whose type
+    /// carries no data.
+    fn of(trb: Trb) -> Option<Self> {
+        if !matches!(
+            trb.trb_type().known(),
+            Some(TrbType::DataStage | TrbType::Normal)
+        ) {
+            return None;
+        }
+        let buffer = NormalTrb::from_trb(trb);
+        Some(Self {
+            pointer: buffer.data_buffer_pointer(),
+            bytes: usize::try_from(buffer.trb_transfer_length().get()).unwrap_or(0),
+            immediate: buffer.immediate_data(),
+        })
+    }
+}
+
+/// One buffer within a request's payload: where its bytes live and how far
+/// into the payload they lie.
+#[derive(Clone, Copy, Debug)]
+struct Span {
+    pointer: u64,
+    /// Bytes of the payload before this buffer's.
+    offset: usize,
+    /// Bytes this buffer holds.
+    bytes: usize,
+    /// Whether the pointer is the data itself, not where it lives.
+    immediate: bool,
 }
 
 /// Why forwarding a control completion is unsafe.
@@ -78,7 +125,7 @@ impl Ep0 {
 }
 
 /// Bounded snapshots shared by every endpoint of one controller.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Transfers {
     entries: Vec<Entry, TRBS>,
     requests: Vec<Transfer, REQUESTS>,
@@ -86,8 +133,17 @@ pub(crate) struct Transfers {
 
 impl Transfers {
     /// Empty snapshots allocated once with the controller.
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new() -> Box<Self> {
+        // Construct the empty backing arrays at compile time so setup does
+        // not stack their temporaries on top of the controller's state.
+        Box::new(
+            const {
+                Self {
+                    entries: Vec::new(),
+                    requests: Vec::new(),
+                }
+            },
+        )
     }
 
     /// Forgets every snapshot after controller teardown.
@@ -177,13 +233,15 @@ impl Transfers {
 
     /// Adds one snapshot, beginning a request at each Setup Stage.
     fn feed(&mut self, slot: u8, at: Iova, trb: Trb) -> Result<(), Error> {
+        let start = self.entries.len();
         if trb.trb_type().known() == Some(TrbType::SetupStage) {
+            let setup = SetupStageTrb::from_trb(trb).setup_packet();
             self.requests
                 .push(Transfer {
                     slot,
-                    setup: SetupStageTrb::from_trb(trb).setup_packet(),
-                    start: self.entries.len(),
-                    end: self.entries.len(),
+                    setup,
+                    start,
+                    end: start,
                     moved: None,
                     patched: 0,
                     finished: false,
@@ -205,74 +263,35 @@ impl Transfers {
                 at,
                 trb,
                 waiting: flags.interrupt_on_completion()
-                    || (buffer(trb).is_some() && flags.interrupt_on_short_packet()),
+                    || (Buffer::of(trb).is_some() && flags.interrupt_on_short_packet()),
             })
             .map_err(|_| Error::Capacity)?;
         request.end = self.entries.len();
         Ok(())
     }
 
-    /// Processes a completion before its event can be published to the guest.
+    /// Processes a completion before its event can be published to the guest:
+    /// requests the events ahead of it on the interrupter completed are
+    /// observed and reported first, then the request this event names.
     pub(super) fn event(
         &mut self,
         guest: &impl DmaSpace,
-        event: crate::layout::TransferEventTrb,
+        event: TransferEventTrb,
         device: &mut Device,
         data: &mut [u8],
         scratch: &mut ReportDescriptor,
     ) -> Result<Vec<Seen, REQUESTS>, Error> {
         let mut seen = Vec::new();
-        let slot = event.slot_id();
-        let position = self.entries.iter().position(|entry| {
-            if entry.slot != slot {
-                return false;
-            }
-            if event.event_data() {
-                entry.waiting
-                    && entry
-                        .trb
-                        .view::<EventDataTrb>()
-                        .is_some_and(|trb| trb.event_data() == event.trb_pointer())
-            } else {
-                entry.at.as_u64() == event.trb_pointer()
-            }
-        });
-        let Some(position) = position else {
-            // A stop between TDs names the unconsumed dequeue pointer.
-            if event.completion_code().known() == Some(CompletionCode::StoppedLengthInvalid) {
-                return Ok(seen);
-            }
-            let harmless = !event.event_data()
-                && guest
-                    .read_trb(Iova::new(event.trb_pointer()))
-                    .is_ok_and(|trb| {
-                        matches!(trb.trb_type().known(), Some(TrbType::NoOp | TrbType::Link))
-                    });
-            return if harmless {
-                Ok(seen)
-            } else {
-                Err(Error::Invalid)
-            };
+        let Some(position) = self.locate(guest, event)? else {
+            return Ok(seen);
         };
-        let owner = self
-            .requests
-            .iter()
-            .position(|request| {
-                request.slot == slot && (request.start..request.end).contains(&position)
-            })
-            .ok_or(Error::Invalid)?;
-        let target = NormalTrb::from_trb(self.entries[position].trb).interrupter_target();
-        // Events on one interrupter are ordered even when other interrupters
-        // are pumped in a different order. Earlier missing events were skipped.
-        for entry in &mut self.entries[..=position] {
-            if entry.slot == slot && NormalTrb::from_trb(entry.trb).interrupter_target() == target {
-                entry.waiting = false;
-            }
-        }
+        let slot = event.slot_id();
+        let owner = self.owning(slot, position)?;
+        self.swept(slot, position);
         for earlier in 0..owner {
             if self.requests[earlier].slot == slot && !self.requests[earlier].finished {
-                let observation = self.finish(guest, earlier, device, data, scratch)?;
-                seen.push(observation).map_err(|_| Error::Capacity)?;
+                let observed = self.finish(guest, earlier, device, data, scratch)?;
+                seen.push(observed).map_err(|_| Error::Capacity)?;
             }
         }
         if self.requests[owner].finished {
@@ -305,12 +324,11 @@ impl Transfers {
                 ))
         {
             let request = &mut self.requests[owner];
-            request.moved = Some(request.moved.map_or(moved, |old| old.min(moved)));
+            request.moved = Some(request.moved.map_or(moved, |stale| stale.min(moved)));
         }
-        let terminal = status && code == Some(CompletionCode::Success);
-        if terminal {
-            let observation = self.finish(guest, owner, device, data, scratch)?;
-            seen.push(observation).map_err(|_| Error::Capacity)?;
+        if status && code == Some(CompletionCode::Success) {
+            let observed = self.finish(guest, owner, device, data, scratch)?;
+            seen.push(observed).map_err(|_| Error::Capacity)?;
         } else {
             let length = moved.unwrap_or_else(|| self.before(owner, position));
             let length = self.requests[owner]
@@ -321,13 +339,82 @@ impl Transfers {
         Ok(seen)
     }
 
+    /// The snapshot entry `event` completes, if one. Events of none may
+    /// stand alone: a stop between TDs names the unconsumed dequeue pointer,
+    /// and the completions of the `NoOp` and `Link` TRBs are watched by no
+    /// request. Anything else is unverifiable.
+    fn locate(
+        &self,
+        guest: &impl DmaSpace,
+        event: TransferEventTrb,
+    ) -> Result<Option<usize>, Error> {
+        let slot = event.slot_id();
+        let event_data = event.event_data();
+        let pointer = event.trb_pointer();
+        let reached = self.entries.iter().position(|entry| {
+            if entry.slot != slot {
+                return false;
+            }
+            if event_data {
+                entry.waiting
+                    && entry
+                        .trb
+                        .view::<EventDataTrb>()
+                        .is_some_and(|trb| trb.event_data() == pointer)
+            } else {
+                entry.at.as_u64() == pointer
+            }
+        });
+        if let Some(position) = reached {
+            return Ok(Some(position));
+        }
+        // A stop between TDs names the unconsumed dequeue pointer.
+        if event.completion_code().known() == Some(CompletionCode::StoppedLengthInvalid) {
+            return Ok(None);
+        }
+        let harmless = !event_data
+            && guest.read_trb(Iova::new(pointer)).is_ok_and(|trb| {
+                matches!(trb.trb_type().known(), Some(TrbType::NoOp | TrbType::Link))
+            });
+        if harmless {
+            Ok(None)
+        } else {
+            Err(Error::Invalid)
+        }
+    }
+
+    /// The request that the snapshot entry at `position` is a part of.
+    fn owning(&self, slot: u8, position: usize) -> Result<usize, Error> {
+        self.requests
+            .iter()
+            .position(|request| {
+                request.slot == slot && (request.start..request.end).contains(&position)
+            })
+            .ok_or(Error::Invalid)
+    }
+
+    /// Marks the events of slot `slot`'s transfers that the controller
+    /// published ahead of the one at `position` as no longer waiting.
+    /// Events on one interrupter are ordered even when other interrupters
+    /// are pumped in a different order, so events the snapshot had missed
+    /// were skipped long since.
+    fn swept(&mut self, slot: u8, position: usize) {
+        let target = NormalTrb::from_trb(self.entries[position].trb).interrupter_target();
+        for entry in &mut self.entries[..=position] {
+            if entry.slot == slot && NormalTrb::from_trb(entry.trb).interrupter_target() == target {
+                entry.waiting = false;
+            }
+        }
+    }
+
     /// Bytes preceding one TRB in its request's data stage.
     fn before(&self, owner: usize, position: usize) -> usize {
-        self.entries[self.requests[owner].start..position]
+        let request = &self.requests[owner];
+        self.entries[request.start..position]
             .iter()
-            .filter(|entry| entry.slot == self.requests[owner].slot)
-            .filter_map(|entry| buffer(entry.trb))
-            .map(|(_, length, _)| length)
+            .filter(|entry| entry.slot == request.slot)
+            .filter_map(|entry| Buffer::of(entry.trb))
+            .map(|buffer| buffer.bytes)
             .sum()
     }
 
@@ -336,28 +423,27 @@ impl Transfers {
         &self,
         owner: usize,
         position: usize,
-        event: crate::layout::TransferEventTrb,
+        event: TransferEventTrb,
     ) -> Result<Option<usize>, Error> {
-        let entry = self.entries[position];
+        let request = &self.requests[owner];
         let residual =
             usize::try_from(event.trb_transfer_length().get()).map_err(|_| Error::Invalid)?;
         if event.event_data() {
-            let request = &self.requests[owner];
             if self.entries[request.start..position].iter().any(|entry| {
-                entry.slot == self.requests[owner].slot
+                entry.slot == request.slot
                     && entry.trb.trb_type().known() == Some(TrbType::StatusStage)
             }) {
                 return Ok(None);
             }
             // EDTLA restarts at each Event Data TRB, not at the request.
-            let previous = (request.start..position).rev().find(|&index| {
+            let earlier = (request.start..position).rev().find(|&index| {
                 self.entries[index].slot == request.slot
                     && self.entries[index].trb.trb_type().known() == Some(TrbType::EventData)
             });
-            let base = previous.map_or(0, |index| self.before(owner, index));
+            let base = earlier.map_or(0, |index| self.before(owner, index));
             return Ok(Some(base + residual));
         }
-        let Some((_, length, _)) = buffer(entry.trb) else {
+        let Some(Buffer { bytes: length, .. }) = Buffer::of(self.entries[position].trb) else {
             return Ok(None);
         };
         if event.completion_code().known() == Some(CompletionCode::StoppedLengthInvalid) {
@@ -384,7 +470,7 @@ impl Transfers {
             .unwrap_or(held)
             .min(held)
             .min(usize::from(request.setup.w_length.get()));
-        let setup = self.requests[owner].setup;
+        let setup = request.setup;
         self.patch(guest, owner, length, device, data)?;
         let length = self.read_data(guest, owner, length, data)?;
         // A device can reuse one string index for its product and serial.
@@ -411,30 +497,48 @@ impl Transfers {
             .min(data.len())
             .min(usize::from(request.setup.w_length.get()));
         let mut done = 0;
-        for entry in &self.entries[request.start..request.end] {
-            if entry.slot != request.slot {
-                continue;
-            }
-            let Some((pointer, bytes, immediate)) = buffer(entry.trb) else {
-                continue;
-            };
-            let take = bytes.min(length - done);
+        for span in self.spans(owner) {
+            let take = span.bytes.min(length - done);
             if take == 0 {
                 continue;
             }
-            if immediate {
+            if span.immediate {
                 if request.setup.bm_request_type.direction() == Direction::In || take > 8 {
                     return Err(Error::Invalid);
                 }
-                data[done..done + take].copy_from_slice(&pointer.to_le_bytes()[..take]);
+                data[done..done + take].copy_from_slice(&span.pointer.to_le_bytes()[..take]);
             } else {
                 guest
-                    .read(Iova::new(pointer), &mut data[done..done + take])
+                    .read(Iova::new(span.pointer), &mut data[done..done + take])
                     .map_err(|_| Error::Memory)?;
             }
             done += take;
         }
         Ok(done)
+    }
+
+    /// The data buffers of the request at `owner`, in ring order, each
+    /// telling where its bytes live and where they lie within the payload.
+    fn spans(&self, owner: usize) -> impl Iterator<Item = Span> + '_ {
+        let (start, end, slot) = (
+            self.requests[owner].start,
+            self.requests[owner].end,
+            self.requests[owner].slot,
+        );
+        self.entries[start..end]
+            .iter()
+            .filter(move |entry| entry.slot == slot)
+            .filter_map(|entry| Buffer::of(entry.trb))
+            .scan(0usize, |offset, buffer| {
+                let span = Span {
+                    pointer: buffer.pointer,
+                    offset: *offset,
+                    bytes: buffer.bytes,
+                    immediate: buffer.immediate,
+                };
+                *offset += buffer.bytes;
+                Some(span)
+            })
     }
 
     /// Replaces only the newly completed payload bytes of a serial descriptor.
@@ -468,31 +572,28 @@ impl Transfers {
             return Err(Error::Invalid);
         }
         let end = length.min(declared);
-        let start = self.requests[owner].patched.max(2).min(end);
-        spoof::serial_fragment(&mut data[start..end], start - 2, &config::serial_seed());
-        let mut offset = 0;
-        let request = &self.requests[owner];
-        for entry in &self.entries[request.start..request.end] {
-            if entry.slot != request.slot {
+        let sanitized = self.requests[owner].patched.max(2).min(end);
+        spoof::serial_fragment(
+            &mut data[sanitized..end],
+            sanitized - 2,
+            &config::serial_seed(),
+        );
+        for span in self.spans(owner) {
+            let from = sanitized.max(span.offset);
+            let to = end.min(span.offset + span.bytes);
+            if from >= to {
                 continue;
             }
-            let Some((pointer, bytes, immediate)) = buffer(entry.trb) else {
-                continue;
+            if span.immediate {
+                return Err(Error::Invalid);
+            }
+            let within = u64::try_from(from - span.offset).map_err(|_| Error::Invalid)?;
+            let Some(at) = Iova::new(span.pointer).checked_add(within) else {
+                return Err(Error::Invalid);
             };
-            let from = start.max(offset);
-            let to = end.min(offset + bytes);
-            if from < to {
-                if immediate {
-                    return Err(Error::Invalid);
-                }
-                let at = Iova::new(pointer)
-                    .checked_add(u64::try_from(from - offset).map_err(|_| Error::Invalid)?)
-                    .ok_or(Error::Invalid)?;
-                guest
-                    .write(at, &data[from..to])
-                    .map_err(|_| Error::Memory)?;
-            }
-            offset += bytes;
+            guest
+                .write(at, &data[from..to])
+                .map_err(|_| Error::Memory)?;
         }
         self.requests[owner].patched = self.requests[owner].patched.max(end);
         Ok(())
@@ -524,7 +625,7 @@ impl Transfers {
         let discard =
             |index: usize, entry: &Entry| (start..end).contains(&index) && entry.slot == slot;
         for request in &mut self.requests {
-            let preceding = |bound| {
+            let preceding = |bound: usize| {
                 self.entries[..bound]
                     .iter()
                     .enumerate()
@@ -541,20 +642,4 @@ impl Transfers {
             keep
         });
     }
-}
-
-/// The common buffer fields of Data Stage and continuation Normal TRBs.
-fn buffer(trb: Trb) -> Option<(u64, usize, bool)> {
-    if !matches!(
-        trb.trb_type().known(),
-        Some(TrbType::DataStage | TrbType::Normal)
-    ) {
-        return None;
-    }
-    let normal = NormalTrb::from_trb(trb);
-    Some((
-        normal.data_buffer_pointer(),
-        usize::try_from(normal.trb_transfer_length().get()).unwrap_or(0),
-        normal.immediate_data(),
-    ))
 }

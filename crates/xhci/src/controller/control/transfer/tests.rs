@@ -83,7 +83,7 @@ impl Case {
         let memory = TestMemory::new();
         memory.ram(Iova::new(RING), 0x2_0000);
         let mut ep0 = Box::new(Ep0::new());
-        let mut transfers = Box::new(Transfers::new());
+        let mut transfers = Transfers::new();
         transfers.re_seat(1, &mut ep0, ptr(RING), true);
         let mut device = Device::new();
         let mut scratch = Box::new(ReportDescriptor::new());

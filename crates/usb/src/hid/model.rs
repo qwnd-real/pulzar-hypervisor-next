@@ -175,7 +175,8 @@ impl ReportDescriptor {
 
 impl Default for ReportDescriptor {
     fn default() -> Self {
-        Self::new()
+        // Keep the empty backing arrays out of nested runtime constructors.
+        const { Self::new() }
     }
 }
 

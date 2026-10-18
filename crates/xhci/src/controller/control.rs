@@ -12,10 +12,18 @@ use super::{Census, Cx, State};
 use crate::{
     DmaSpace,
     backend::Arena,
-    layout::{Doorbell, EndpointId, Ptr16, TrDequeuePointer, TransferEventTrb},
+    device::MouseCandidate,
+    layout::{Doorbell, Ptr16, TrDequeuePointer, TransferEventTrb},
     mmio::Commit,
     ring::RingMemory,
 };
+
+/// Contexts ahead of the Default Control Endpoint's within a Device Context:
+/// the Slot Context is (xHCI §6.2.1).
+const EP0_INDEX: u64 = 1;
+/// Bytes into the Default Control Endpoint's context where the TR Dequeue
+/// Pointer that a halt leaves behind lies (xHCI §6.2.1).
+const TR_DEQUEUE_OFFSET: u64 = 8;
 
 impl<A: Arena> State<A> {
     /// The guest rings doorbell `slot` with `doorbell`: before the controller
@@ -36,22 +44,6 @@ impl<A: Arena> State<A> {
                 .mouse_doorbell(cx, slot, target)
                 .unwrap_or(Commit::Hardware),
         }
-    }
-
-    /// Snapshots a slot's control ring; failures stop the controller.
-    fn observe<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: u8) -> Option<()> {
-        let Some(record) = self.slots.get_mut(usize::from(slot).wrapping_sub(1)) else {
-            return Some(());
-        };
-        if !record.ep0.observing() {
-            return Some(());
-        }
-        if self.controls.read(cx.guest, slot, &mut record.ep0).is_err() {
-            Census::count(&cx.shared.census().unobserved);
-            self.fail_stop(cx);
-            return None;
-        }
-        Some(())
     }
 
     /// Sanitizes a control completion before its event reaches the guest.
@@ -77,8 +69,8 @@ impl<A: Arena> State<A> {
         if !record.ep0.observing() {
             return true;
         }
-        let result = controls.event(cx.guest, event, &mut record.device, data, scratch);
-        if let Ok(observations) = result {
+        if let Ok(observations) = controls.event(cx.guest, event, &mut record.device, data, scratch)
+        {
             for observed in observations {
                 self.seen(cx, slot, observed);
             }
@@ -114,13 +106,10 @@ impl<A: Arena> State<A> {
         else {
             return;
         };
-        let Some(first) = EndpointId::new(1) else {
-            return;
-        };
         let at = output
             .shadow
             .iova()
-            .checked_add(u64::from(first.get()) * stride + 8);
+            .checked_add(EP0_INDEX * stride + TR_DEQUEUE_OFFSET);
         let mut bytes = [0; 8];
         let read = at.and_then(|at| output.shadow.read(at, &mut bytes).ok());
         if read.is_none() {
@@ -138,10 +127,26 @@ impl<A: Arena> State<A> {
     }
 
     /// The interfaces of slot `slot`'s device that could be mice.
-    pub(crate) fn candidates(&self, slot: u8) -> heapless::Vec<crate::device::MouseCandidate, 8> {
+    pub(crate) fn candidates(&self, slot: u8) -> heapless::Vec<MouseCandidate, 8> {
         self.slots
             .get(usize::from(slot).wrapping_sub(1))
             .map(|record| record.device.candidates())
             .unwrap_or_default()
+    }
+
+    /// Snapshots a slot's control ring; failures stop the controller.
+    fn observe<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: u8) -> Option<()> {
+        let Some(record) = self.slots.get_mut(usize::from(slot).wrapping_sub(1)) else {
+            return Some(());
+        };
+        if !record.ep0.observing() {
+            return Some(());
+        }
+        if self.controls.read(cx.guest, slot, &mut record.ep0).is_err() {
+            Census::count(&cx.shared.census().unobserved);
+            self.fail_stop(cx);
+            return None;
+        }
+        Some(())
     }
 }

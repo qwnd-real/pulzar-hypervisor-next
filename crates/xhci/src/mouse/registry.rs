@@ -62,12 +62,18 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         let entries: Vec<Entry> = (0..TARGETS)
-            .map(|_| Entry {
-                taken: AtomicBool::new(false),
-                held: IrqLock::new(Held {
-                    generation: 0,
-                    target: None,
-                }),
+            .map(|_| {
+                // Empty target storage must not pass through nested lock
+                // constructors on the small host stack.
+                const {
+                    Entry {
+                        taken: AtomicBool::new(false),
+                        held: IrqLock::new(Held {
+                            generation: 0,
+                            target: None,
+                        }),
+                    }
+                }
             })
             .collect();
         Self {
