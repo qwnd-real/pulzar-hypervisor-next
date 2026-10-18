@@ -371,6 +371,12 @@ impl<M: RingMemory, T> CommandRing<M, T> {
         matches!(self.run, Run::Stopping { .. })
     }
 
+    /// Whether the guest still needs the reply to a stop awaiting hardware.
+    #[must_use]
+    pub const fn guest_stop_pending(&self) -> bool {
+        matches!(self.run, Run::Stopping { guest: Some(_) })
+    }
+
     /// The controller started running (USBSTS.HCH cleared): its ring is
     /// stopped until a doorbell.
     pub fn started(&mut self) {
@@ -392,7 +398,7 @@ impl<M: RingMemory, T> CommandRing<M, T> {
     /// [`CommandError::Memory`] if the ring could not be rewritten, or
     /// [`CommandError::Guest`] if the guest's ring could not be read.
     pub fn halted(&mut self, guest: &impl DmaSpace) -> Result<Option<Iova>, CommandError> {
-        let asked = matches!(self.run, Run::Stopping { guest: Some(_) });
+        let asked = self.guest_stop_pending();
         self.run = Run::Halted;
         self.guest_running = false;
         self.abandon()?;

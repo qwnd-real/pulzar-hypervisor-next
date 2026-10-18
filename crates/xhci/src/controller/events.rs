@@ -704,6 +704,12 @@ impl<A: Arena> State<A> {
             if !self.shadowing() {
                 return;
             }
+            // A pending stop gets the newly freed retention space before
+            // unrelated physical events can fill it again.
+            self.retry_guest_stop(cx);
+            if !self.shadowing() {
+                return;
+            }
             let Some(interrupter) = self.interrupters.get_mut(slot) else {
                 return;
             };
@@ -838,29 +844,26 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// Writes `event` to interrupter `slot`'s guest ring, and lets the
-    /// interrupter see it (xHCI §4.17.5): after the events the layer made for
-    /// it that wait for room.
-    pub(crate) fn push_guest_event<G: DmaSpace>(
-        &mut self,
-        cx: &Cx<'_, G>,
-        slot: usize,
-        event: Trb,
-    ) {
-        if self
-            .made
-            .iter()
-            .any(|(target, _)| usize::from(*target) == slot)
-        {
-            self.make_event(cx, slot, event);
-        } else {
-            self.write_guest_event(cx, slot, event);
-        }
-    }
-
     /// Whether the layer can make `count` more events now.
     pub(crate) fn can_make(&self, count: usize) -> bool {
         self.made.len() + count <= MADE
+    }
+
+    /// Whether one event can be retained or written directly without waiting
+    /// for a different interrupter's deferred events to drain.
+    pub(super) fn can_publish_event<G: DmaSpace>(&self, cx: &Cx<'_, G>, slot: usize) -> bool {
+        self.can_make(1)
+            || (!self
+                .made
+                .iter()
+                .any(|(target, _)| usize::from(*target) == slot)
+                && self.interrupters.get(slot).is_some_and(|interrupter| {
+                    !interrupter.flags.contains(Flags::STALLED)
+                        && interrupter
+                            .guest
+                            .as_ref()
+                            .is_none_or(|guest| matches!(guest.room(cx.guest), Ok(Room::Yes)))
+                }))
     }
 
     /// Makes `event` for interrupter `slot`: it reaches the guest's ring
@@ -878,6 +881,12 @@ impl<A: Arena> State<A> {
         };
         if !ringed {
             Census::count(&cx.shared.census().hidden);
+            return;
+        }
+        if !self.can_make(1) && self.can_publish_event(cx, slot) {
+            if !self.write_guest_event(cx, slot, event) {
+                self.fail_stop(cx);
+            }
             return;
         }
         if self.made.push((index, event)).is_err() {
@@ -938,17 +947,18 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// Writes `event` to interrupter `slot`'s guest ring at once.
-    fn write_guest_event<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize, event: Trb) {
+    /// Writes `event` to interrupter `slot`'s guest ring at once, returning
+    /// whether the event reached it.
+    fn write_guest_event<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize, event: Trb) -> bool {
         let blocking = blocks(cx.guest, event);
 
         let Some(interrupter) = self.interrupters.get_mut(slot) else {
-            return;
+            return false;
         };
         let Some(guest) = &mut interrupter.guest else {
-            return;
+            return false;
         };
-        match guest.push(cx.guest, event) {
+        let written = match guest.push(cx.guest, event) {
             Ok(Pushed::Written) => {
                 Census::count(&cx.shared.census().forwarded);
                 cx.shared.note(
@@ -960,19 +970,25 @@ impl<A: Arena> State<A> {
                 if !blocking {
                     interrupter.flags.insert(Flags::IPE);
                 }
+                true
             }
             Ok(Pushed::Full) => {
                 Census::count(&cx.shared.census().full);
                 interrupter.flags.insert(Flags::IPE);
                 interrupter.flags.insert(Flags::STALLED);
+                false
             }
-            Ok(Pushed::Stalled) => interrupter.flags.insert(Flags::STALLED),
+            Ok(Pushed::Stalled) => {
+                interrupter.flags.insert(Flags::STALLED);
+                false
+            }
             Err(_) => {
                 self.fail_stop(cx);
-                return;
+                return false;
             }
-        }
+        };
         self.maybe_interrupt(cx, slot);
+        written
     }
 
     /// Asserts interrupter `slot`'s interrupt if Figure 4-22 says it is due:

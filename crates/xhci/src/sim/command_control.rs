@@ -17,8 +17,8 @@ use crate::{
     controller::{Phase, events::MADE},
     layout::{
         CommandCompletionEventTrb, CommandRingControl, CommandRingControlWrite, CompletionCode,
-        HostControllerEventTrb, PortStatusChangeEventTrb, Trb, TrbView, UsbCommand, UsbStatus,
-        UsbStatusClear,
+        EventRingDequeuePointer, HostControllerEventTrb, PortStatusChangeEventTrb, Trb, TrbView,
+        UsbCommand, UsbStatus, UsbStatusClear,
     },
     tick::Duties,
 };
@@ -264,6 +264,364 @@ fn physical_event_rings_respect_segment_limits_through_growth_and_backpressure()
         commands.no_failures();
         commands.clean();
     }
+}
+
+#[test]
+fn immediate_command_stops_survive_full_and_stalled_event_rings() {
+    for abort in [false, true] {
+        for backlog in [0, 1, MADE] {
+            let mut commands = Commands::new(true);
+            let submitted = commands.fill_guest_events();
+            let stopped_at = Iova::new(
+                submitted.last().expect("a completed command").as_u64() + PAGE / u64::from(TRBS),
+            );
+            commands.backlog(backlog);
+            let request = CommandRingControlWrite::new()
+                .with_command_stop(!abort)
+                .with_command_abort(abort);
+            commands.write(Width::Dword, request.into_bits());
+            assert_eq!(commands.guest_running(), backlog == MADE);
+            // Repeated control writes must not create duplicate replies.
+            commands.write(Width::Qword, request.into_bits());
+            let mut events = commands.drain_events();
+            for _ in 0..3 {
+                events.extend(commands.drain_events());
+            }
+            let replies: Vec<_> = events
+                .iter()
+                .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+                .collect();
+            assert_eq!(replies.len(), submitted.len() + 1);
+            for (event, at) in replies.iter().zip(submitted) {
+                assert_completion(*event, at, CompletionCode::Success);
+            }
+            assert_completion(
+                *replies.last().expect("the stop reply"),
+                stopped_at,
+                CompletionCode::CommandRingStopped,
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.view::<PortStatusChangeEventTrb>().is_some())
+                    .count(),
+                backlog
+            );
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| event.view::<HostControllerEventTrb>().is_some())
+                    .count(),
+                1
+            );
+            assert!(!commands.guest_running());
+            let next = commands.submit(guest::no_op());
+            commands.host.wait(SETTLE);
+            let replies = commands.drain();
+            assert_eq!(replies.len(), 1);
+            assert_completion(replies[0], next, CompletionCode::Success);
+            assert!(commands.drain_events().is_empty());
+            commands.no_failures();
+            commands.clean();
+        }
+    }
+}
+
+#[test]
+fn a_stop_waiting_for_event_storage_holds_guest_copies_but_retires_hidden_work() {
+    let mut commands = Commands::new(true);
+    commands.fill_guest_events();
+    commands.backlog(MADE);
+    for abort in [false, true, false] {
+        commands.write(
+            Width::Qword,
+            CommandRingControlWrite::new()
+                .with_command_stop(!abort)
+                .with_command_abort(abort)
+                .into_bits(),
+        );
+    }
+    assert!(commands.guest_running());
+    let next = commands
+        .ring
+        .push(commands.host.memory(), guest::enable_slot());
+    let unused = commands.host.allocate(PAGE, PAGE);
+    commands.write(Width::Qword, unused.as_u64() + 1);
+    let copied = commands
+        .host
+        .layer()
+        .census()
+        .commands
+        .load(Ordering::Relaxed);
+    commands.inject(1);
+    commands.host.wait(HIDDEN_TIMEOUT + SETTLE);
+    assert_eq!(
+        commands
+            .host
+            .layer()
+            .census()
+            .commands
+            .load(Ordering::Relaxed),
+        copied
+    );
+    assert_eq!(commands.deadline(), None);
+    commands.no_failures();
+    commands.drain_events();
+    let events: Vec<_> = commands
+        .drain_events()
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_completion(events[0], next, CompletionCode::CommandRingStopped);
+    commands.doorbell();
+    commands.host.wait(SETTLE);
+    let events = commands.drain();
+    assert_eq!(events.len(), 1);
+    assert_completion(events[0], next, CompletionCode::Success);
+    commands.clean();
+}
+
+#[test]
+fn reset_discards_a_stop_waiting_for_event_storage() {
+    let mut commands = Commands::new(true);
+    commands.fill_guest_events();
+    commands.backlog(MADE);
+    commands.write(
+        Width::Qword,
+        CommandRingControlWrite::new()
+            .with_command_stop(true)
+            .into_bits(),
+    );
+    assert!(commands.guest_running());
+    let mut host = commands.host;
+    let command = host.layout().operational + USBCMD;
+    host.write(command, Width::Dword, 0);
+    host.wait(SETTLE);
+    assert_eq!(host.layer().phase(), Phase::FailStopped);
+    assert!(save_restore_status(&mut host).host_controller_error());
+    host.write(command, Width::Dword, u64::from(HCRST));
+    host.wait(SimConfig::default().reset);
+    let mut commands = Commands::start(host);
+    let next = commands.submit(guest::no_op());
+    commands.host.wait(SETTLE);
+    let events = commands.drain();
+    assert_eq!(events.len(), 1);
+    assert_completion(events[0], next, CompletionCode::Success);
+    assert!(!save_restore_status(&mut commands.host).host_controller_error());
+    commands.clean();
+}
+
+#[test]
+fn a_halt_retains_the_stop_reply_after_a_withheld_hardware_acknowledgment() {
+    let mut commands = Commands::new(true);
+    commands.fill_guest_events();
+    commands.submit(guest::no_op());
+    commands
+        .host
+        .hc()
+        .withhold_next_command_completion(CompletionCode::CommandRingStopped);
+    commands.write(
+        Width::Qword,
+        CommandRingControlWrite::new()
+            .with_command_stop(true)
+            .into_bits(),
+    );
+    commands.host.wait(SETTLE);
+    assert!(
+        commands
+            .host
+            .hc()
+            .take_withheld_command_completion()
+            .is_some()
+    );
+    let command = commands.host.layout().operational + USBCMD;
+    commands.host.write(command, Width::Dword, 0);
+    commands.host.wait(SETTLE);
+    assert_eq!(commands.host.layer().phase(), Phase::Halted);
+    let mut drained = commands.drain_events();
+    drained.extend(commands.drain_events());
+    let events: Vec<_> = drained
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .collect();
+    assert_eq!(events.len(), usize::from(TRBS) + 1);
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |event| event.completion_code().known() == Some(CompletionCode::CommandRingStopped)
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .last()
+            .expect("the stop reply")
+            .completion_code()
+            .known(),
+        Some(CompletionCode::CommandRingStopped)
+    );
+    assert!(commands.drain().is_empty());
+    commands.no_failures();
+    assert!(commands.host.violations().is_empty());
+}
+
+#[test]
+fn a_pending_command_stop_gets_space_before_unrelated_shadow_events() {
+    let mut commands = Commands::new(true);
+    commands.fill_guest_events();
+    commands.backlog(MADE * 2);
+    commands.write(
+        Width::Qword,
+        CommandRingControlWrite::new()
+            .with_command_stop(true)
+            .into_bits(),
+    );
+    assert!(commands.guest_running());
+    assert_eq!(commands.events.read(commands.host.memory(), 8).len(), 8);
+    commands.host.write(
+        commands.host.layout().runtime + 0x38,
+        Width::Qword,
+        commands.events.dequeue().as_u64() + EHB,
+    );
+    assert!(!commands.guest_running());
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        received.extend(commands.drain_events());
+    }
+    let stopped: Vec<_> = received
+        .iter()
+        .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+        .filter(|event| event.completion_code().known() == Some(CompletionCode::CommandRingStopped))
+        .collect();
+    assert_eq!(stopped.len(), 1);
+    commands.no_failures();
+    commands.clean();
+}
+
+#[test]
+fn a_blocked_secondary_ring_does_not_delay_stops_on_a_writable_primary() {
+    let mut commands = Commands::new(true);
+    let table = commands.host.allocate(PAGE, PAGE);
+    let pages = commands.host.allocate(PAGE, PAGE);
+    let secondary = EventReader::new(commands.host.memory(), table, pages, &[16]);
+    let interrupter = commands.host.layout().runtime + 0x40;
+    commands.host.write(interrupter + 8, Width::Dword, 1);
+    commands
+        .host
+        .write(interrupter + 24, Width::Qword, secondary.start().as_u64());
+    commands
+        .host
+        .write(interrupter + 16, Width::Qword, secondary.table().as_u64());
+    let physical_start =
+        EventRingDequeuePointer::from_bits(commands.host.hc().read(interrupter + 24, Width::Qword))
+            .event_ring_dequeue_pointer()
+            .iova();
+    for _ in 0..15 + MADE {
+        commands.host.hc().inject_event(
+            1,
+            PortStatusChangeEventTrb::typed()
+                .with_port_id(1)
+                .with_completion_code(CompletionCode::Success.into())
+                .into_trb(),
+            true,
+        );
+    }
+    commands.host.wait(SETTLE);
+    let physical_end =
+        EventRingDequeuePointer::from_bits(commands.host.hc().read(interrupter + 24, Width::Qword))
+            .event_ring_dequeue_pointer()
+            .iova();
+    assert_eq!(
+        physical_end.as_u64() - physical_start.as_u64(),
+        u64::try_from(15 + MADE).expect("the bounded event count") * PAGE / u64::from(TRBS)
+    );
+    assert_eq!(
+        commands
+            .host
+            .layer()
+            .census()
+            .forwarded
+            .load(Ordering::Relaxed),
+        15
+    );
+    // Leave the secondary's full ring and all its deferred entries untouched.
+    for abort in [false, true, false, true] {
+        commands.doorbell();
+        assert!(commands.guest_running());
+        commands.write(
+            Width::Qword,
+            CommandRingControlWrite::new()
+                .with_command_stop(!abort)
+                .with_command_abort(abort)
+                .into_bits(),
+        );
+        assert!(!commands.guest_running());
+        let replies = commands.drain();
+        assert_eq!(replies.len(), 1);
+        assert_completion(
+            replies[0],
+            commands.ring.start().0,
+            CompletionCode::CommandRingStopped,
+        );
+    }
+    commands.no_failures();
+    commands.clean();
+}
+
+#[test]
+fn repeated_stops_during_a_hardware_stop_do_not_stop_the_next_command_ring() {
+    let mut commands = Commands::new(true);
+    commands.fill_guest_events();
+    commands.submit(guest::no_op());
+    commands
+        .host
+        .hc()
+        .withhold_next_command_completion(CompletionCode::CommandRingStopped);
+    commands.write(
+        Width::Qword,
+        CommandRingControlWrite::new()
+            .with_command_stop(true)
+            .into_bits(),
+    );
+    commands.backlog(MADE);
+    assert!(commands.guest_running());
+    commands.write(
+        Width::Qword,
+        CommandRingControlWrite::new()
+            .with_command_abort(true)
+            .into_bits(),
+    );
+    let (target, stopped) = commands
+        .host
+        .hc()
+        .take_withheld_command_completion()
+        .expect("the hardware stop acknowledgment");
+    commands.host.hc().inject_event(target, stopped, true);
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        received.extend(commands.drain_events());
+    }
+    assert_eq!(
+        received
+            .iter()
+            .filter_map(|event| event.view::<CommandCompletionEventTrb>())
+            .filter(
+                |event| event.completion_code().known() == Some(CompletionCode::CommandRingStopped)
+            )
+            .count(),
+        1
+    );
+    assert!(!commands.guest_running());
+    let next = commands.submit(guest::no_op());
+    commands.host.wait(SETTLE);
+    let replies = commands.drain();
+    assert_eq!(replies.len(), 1);
+    assert_completion(replies[0], next, CompletionCode::Success);
+    commands.no_failures();
+    commands.clean();
 }
 
 #[test]
@@ -678,6 +1036,45 @@ fn save_restore_status(host: &mut Shadowed) -> UsbStatus {
 }
 
 impl Commands {
+    /// Fills the guest ring's ordinary slots with already-classified replies.
+    fn fill_guest_events(&mut self) -> Vec<Iova> {
+        let submitted: Vec<_> = (1..TRBS).map(|_| self.submit(guest::no_op())).collect();
+        self.host
+            .wait(SimConfig::default().command * u64::from(TRBS));
+        self.host
+            .layer()
+            .tick(self.host.memory(), self.host.now(), Duties::all());
+        assert_eq!(
+            self.host.layer().census().forwarded.load(Ordering::Relaxed),
+            u64::from(TRBS - 1)
+        );
+        submitted
+    }
+
+    /// Adds `count` events that must wait behind the full guest ring.
+    fn backlog(&mut self, count: usize) {
+        for _ in 0..count {
+            self.host.hc().inject_event(
+                0,
+                PortStatusChangeEventTrb::typed()
+                    .with_port_id(1)
+                    .with_completion_code(CompletionCode::Success.into())
+                    .into_trb(),
+                true,
+            );
+        }
+        self.host.wait(SETTLE);
+    }
+
+    /// Whether CRCR still tells the guest its command ring is running.
+    fn guest_running(&mut self) -> bool {
+        CommandRingControl::from_bits(
+            self.host
+                .read(self.host.layout().operational + CRCR, Width::Qword),
+        )
+        .command_ring_running()
+    }
+
     /// Starts a controller with no scratchpad buffers or attached devices.
     fn new(addressing_64: bool) -> Self {
         let config = SimConfig {

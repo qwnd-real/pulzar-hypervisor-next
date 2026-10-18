@@ -96,6 +96,8 @@ pub(crate) enum Tag {
 pub(crate) struct CommandShadow<M> {
     /// The ring.
     pub(crate) ring: CommandRing<M, Tag>,
+    /// A guest stop waiting for space to retain its possible immediate reply.
+    pending_stop: Option<StopKind>,
     /// Since when a command of the layer's own is the oldest not completed.
     hidden_since: Option<Nanos>,
     /// Since when a ring stop has waited on hidden work. This survives the
@@ -178,6 +180,7 @@ impl<A: Arena> State<A> {
         );
         self.commands = Some(CommandShadow {
             ring,
+            pending_stop: None,
             hidden_since: None,
             stopping_since: None,
         });
@@ -186,9 +189,24 @@ impl<A: Arena> State<A> {
 
     /// The guest writes Command Stop or Command Abort.
     fn guest_stop<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, kind: StopKind) {
+        let room = self.can_publish_event(cx, 0);
         let Some(commands) = &mut self.commands else {
             return;
         };
+        let kind = if commands.pending_stop.take() == Some(StopKind::Abort) {
+            StopKind::Abort
+        } else {
+            kind
+        };
+        if !commands.ring.guest_running() {
+            return;
+        }
+        if !room {
+            // Keep CRR and the cursor until a reply can be retained. Guest
+            // copies pause, but hidden commands may still retire.
+            commands.pending_stop = Some(kind);
+            return;
+        }
         match commands.ring.guest_stop(cx.guest, kind) {
             Ok(StopAction::None) => {}
             Ok(StopAction::Write(kind)) => {
@@ -204,6 +222,18 @@ impl<A: Arena> State<A> {
         self.time_command_head(cx.now);
     }
 
+    /// Retries a guest stop after older events have been published or retained.
+    pub(super) fn retry_guest_stop<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
+        if let Some(kind) = self
+            .commands
+            .as_ref()
+            .and_then(|commands| commands.pending_stop)
+            && self.can_publish_event(cx, 0)
+        {
+            self.guest_stop(cx, kind);
+        }
+    }
+
     /// Shows the guest a Command Ring Stopped event pointing at `at`, slot 0
     /// (xHCI §4.6.1.1).
     fn report_stopped<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, at: Iova) {
@@ -214,7 +244,7 @@ impl<A: Arena> State<A> {
         let event = CommandCompletionEventTrb::typed()
             .with_command_trb_pointer(pointer)
             .with_completion_code(CompletionCode::CommandRingStopped.into());
-        self.push_guest_event(cx, 0, event.into_trb());
+        self.make_event(cx, 0, event.into_trb());
     }
 
     /// The guest rings the Host Controller doorbell: its ring runs, unless the
@@ -251,8 +281,12 @@ impl<A: Arena> State<A> {
         let Some(shadow) = commands else {
             return;
         };
+        let stopping = shadow.pending_stop.is_some();
         let mut lost = false;
         let pumped = shadow.ring.pump(cx.guest, |_, command, before| {
+            if stopping {
+                return Placement::Hold;
+            }
             let mut parts = Parts {
                 slots: &mut slots[..],
                 arena: &mut *arena,
@@ -297,6 +331,9 @@ impl<A: Arena> State<A> {
             return Fate::Hide;
         };
         let completed = commands.ring.complete(cx.guest, completion);
+        if !commands.ring.guest_running() {
+            commands.pending_stop = None;
+        }
         if !matches!(&completed, Ok(Completion::Stopped { .. })) {
             commands.hidden_since = None;
         }
@@ -419,6 +456,15 @@ impl<A: Arena> State<A> {
         if !self.shadowing() {
             return;
         }
+        let owes_stop = self.commands.as_ref().is_some_and(|commands| {
+            commands.pending_stop.is_some() || commands.ring.guest_stop_pending()
+        });
+        if owes_stop && !self.can_publish_event(cx, 0) {
+            // Halting with full event storage cannot preserve another stop
+            // reply. Require reset rather than silently losing that reply.
+            self.fail_stop(cx);
+            return;
+        }
         if let Some(commands) = &mut self.commands {
             match commands.ring.halted(cx.guest) {
                 Ok(Some(at)) => self.report_stopped(cx, at),
@@ -428,6 +474,9 @@ impl<A: Arena> State<A> {
                     return;
                 }
             }
+        }
+        if !self.shadowing() {
+            return;
         }
         self.arena.reclaim(crate::arena::Quiescence::Halted);
         self.set_phase(cx, Phase::Halted);
