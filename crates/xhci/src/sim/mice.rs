@@ -181,6 +181,7 @@ fn physical_polling_resumes_after_the_guest_drains_forwarded_reports() {
     let (device, handle) = devices::scripted(CompanionMouse {
         descriptors,
         features,
+        speed: usb::Speed::Full,
     });
     shadowed.attach(1, device).expect("a free port");
     let mut linux = Linux::new(Recorded::new(shadowed)).expect("a started driver");
@@ -220,11 +221,13 @@ struct CompanionMouse {
     descriptors: devices::Descriptors,
     /// The feature reports that the driver model probes unconditionally.
     features: ReportMouse,
+    /// The bus speed used by the interrupt endpoint.
+    speed: usb::Speed,
 }
 
 impl ScriptedDevice for CompanionMouse {
     fn speed(&self) -> usb::Speed {
-        usb::Speed::Full
+        self.speed
     }
 
     fn descriptors(&self) -> &devices::Descriptors {
@@ -241,6 +244,93 @@ impl ScriptedDevice for CompanionMouse {
 
     fn reset(&mut self) {
         self.features.reset();
+    }
+}
+
+/// A high-speed mouse with a vendor input report of `bytes` wire bytes.
+fn large_companion(bytes: u16) -> CompanionMouse {
+    let features = ReportMouse::new();
+    let mut descriptors = features.descriptors().clone();
+    descriptors.report = usb::hid::corpus::C11_MOUSE_AND_KEYBOARD.to_vec();
+    // A vendor collection with Report ID 3 and byte-sized fields. Report
+    // Count excludes the ID byte on the wire.
+    descriptors.report.extend_from_slice(&[
+        0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x03, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75,
+        0x08, 0x96,
+    ]);
+    descriptors
+        .report
+        .extend_from_slice(&(bytes - 1).to_le_bytes());
+    descriptors
+        .report
+        .extend_from_slice(&[0x09, 0x02, 0x81, 0x02, 0xC0]);
+    let length = u16::try_from(descriptors.report.len())
+        .expect("a bounded report descriptor")
+        .to_le_bytes();
+    descriptors.hid[7..9].copy_from_slice(&length);
+    descriptors.configuration[25..27].copy_from_slice(&length);
+    descriptors.configuration[31..33].copy_from_slice(&bytes.to_le_bytes());
+    descriptors.configuration[33] = 4;
+    descriptors.device[7] = 64;
+    CompanionMouse {
+        descriptors,
+        features,
+        speed: usb::Speed::High,
+    }
+}
+
+#[test]
+fn large_companion_reports_survive_backpressure_and_reset() {
+    for bytes in [128, 1024] {
+        let shadowed = Shadowed::with_mice(&SimConfig::default());
+        let (device, handle) = devices::scripted(large_companion(bytes));
+        shadowed.attach(1, device).expect("a free port");
+        let mut linux = Linux::new(Recorded::new(shadowed)).expect("a started driver");
+        // More lifetimes than available endpoints exercise storage recycling.
+        for _ in 0..10 {
+            let mut hid = linux.enumerate(1).expect("an enumerated device");
+            for _ in 0..4 {
+                linux.submit(&mut hid);
+            }
+            assert_eq!(attached(&linux), 1);
+            let movement = [1, 0, 1, 0];
+            handle.send(&movement);
+            assert_eq!(collect(&mut linux, &mut hid, 1), [movement.to_vec()]);
+            let before = handle.observed().delivered;
+            let expected: Vec<_> = (0_u8..40)
+                .map(|index| {
+                    let mut report: Vec<_> = (0..bytes)
+                        .map(|offset| offset.to_le_bytes()[0].wrapping_add(index))
+                        .collect();
+                    report[0] = 3;
+                    report
+                })
+                .collect();
+            for report in &expected {
+                handle.send(report);
+            }
+            for _ in 0..1000 {
+                linux.api_mut().wait(1_000_000);
+            }
+            assert!(handle.observed().delivered - before < 40);
+            assert_eq!(collect(&mut linux, &mut hid, expected.len()), expected);
+            assert_eq!(handle.observed().delivered - before, 40);
+            assert!(collect(&mut linux, &mut hid, 1).is_empty());
+            handle.send(&expected[0]);
+            handle.send(&movement);
+            assert_eq!(
+                collect(&mut linux, &mut hid, 2),
+                [expected[0].clone(), movement.to_vec()]
+            );
+            clean(&linux);
+            let mut host = linux.shutdown().expect("a halted controller");
+            let command = host.layout().operational + USBCMD;
+            host.write(command, Width::Dword, u64::from(HCRST));
+            host.wait(SimConfig::default().reset);
+            assert!(host.inner().layer().arena_idle());
+            linux = Linux::new(host).expect("a restarted driver");
+        }
+        released(linux);
     }
 }
 

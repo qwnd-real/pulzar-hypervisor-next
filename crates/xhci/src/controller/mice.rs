@@ -19,10 +19,10 @@
 //! - The guest's context of an endpoint the layer emulates shows the endpoint
 //!   as the guest sees it, never the private ring.
 
-use alloc::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
 
 use heapless::Vec;
-use usb::hid::{FieldPlan, MouseSpec, Movement, ReportDescriptor, SYNTHESIZED_BYTES};
+use usb::hid::{FieldPlan, MouseSpec, Movement, ReportDescriptor};
 use zerocopy::{FromBytes, IntoBytes};
 
 use super::{
@@ -45,7 +45,7 @@ use crate::{
     mmio::Commit,
     mouse::{
         complete::{Event, Source, Td},
-        emulate::{Emulated, Report, Side, StopStyle, Virtual},
+        emulate::{Emulated, REPORT_BYTES, Report, ReportStorage, Side, StopStyle, Virtual},
         physical::{PHYSICAL_TDS, Physical, Run, Step, Taken},
         registry::Registry,
         takeover::{Stopped, classify},
@@ -74,9 +74,6 @@ const RING_BYTES: u64 = 4096;
 
 /// Bytes of the buffers of a private ring: a page, shared by its TDs.
 const BUFFER_BYTES: u64 = 4096;
-
-/// The longest TD the private ring reads into: a share of its buffers.
-const LONGEST_TD: u32 = 1024;
 
 /// Nanoseconds in the unit of an endpoint's Interval: 125 µs (xHCI Table
 /// 6-12).
@@ -215,6 +212,9 @@ impl<M: RingMemory> Owned<M> {
 pub(crate) struct Mice<M> {
     /// The endpoints taken over, or tried.
     owned: Vec<Owned<M>, ENDPOINTS>,
+    /// Report storage reserved during controller setup, one per endpoint.
+    /// Taking or retiring an endpoint never allocates this backing storage.
+    reports: Vec<Box<ReportStorage>, ENDPOINTS>,
     /// How the controller reports a stop at a TD it fetched and moved
     /// nothing of.
     style: StopStyle,
@@ -227,9 +227,10 @@ pub(crate) struct Mice<M> {
 
 impl<M> Mice<M> {
     /// No mice.
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             owned: Vec::new(),
+            reports: (0..ENDPOINTS).map(|_| Box::default()).collect(),
             style: StopStyle::LengthInvalid,
             looking: false,
             disabled: false,
@@ -407,7 +408,7 @@ impl<A: Arena, G: DmaSpace> Side for Through<'_, '_, A, G> {
             *self.next = (*self.next + 1) % count;
             let now = self.cx.now;
             if let Some(Some(encoded)) = herd.registry.with(id, |target| target.emit(now)) {
-                return Some(encoded.report);
+                return Report::from_slice(&encoded.report).ok();
             }
         }
         None
@@ -1117,10 +1118,11 @@ impl<A: Arena> State<A> {
                 .max()
                 .unwrap_or(usize::from(max_packet));
             let packet = usize::from(max_packet.max(1));
-            let length = u32::try_from(longest.next_multiple_of(packet)).unwrap_or(LONGEST_TD);
+            let length =
+                u32::try_from(longest.next_multiple_of(packet)).unwrap_or(u32::from(REPORT_BYTES));
             (length, InterrupterTarget::default())
         };
-        let length = TransferLength::new(length.clamp(1, LONGEST_TD))?;
+        let length = TransferLength::new(length.clamp(1, u32::from(REPORT_BYTES)))?;
         let ring = self.arena.alloc(Class::PrivateRing, RING_BYTES).ok()?;
         let Ok(buffers) = self.arena.alloc(Class::PrivateRing, BUFFER_BYTES) else {
             self.discard(ring);
@@ -1134,8 +1136,14 @@ impl<A: Arena> State<A> {
             dci: EndpointId::new(dci)?,
         };
         let parse_all = cx.hc.capabilities().parameters1.parse_all_event_data();
+        let Some(storage) = self.mice.reports.pop() else {
+            let (ring, buffers) = ring.into_memory();
+            self.discard(ring);
+            self.discard(buffers);
+            return None;
+        };
         Some(Mouse {
-            emulated: Emulated::new(source, at, max_packet, parse_all),
+            emulated: Emulated::new(source, at, max_packet, parse_all, storage),
             physical: Physical::new(ring, behind_tt),
             targets,
             next: 0,
@@ -1164,7 +1172,7 @@ impl<A: Arena> State<A> {
 
     /// Endpoint `index`'s device took `event`.
     fn device_event<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize, event: TransferEventTrb) {
-        let mut report = [0; SYNTHESIZED_BYTES];
+        let mut report = [0; REPORT_BYTES as usize];
         let Some(mouse) = self.mice.owned[index].mouse.as_mut() else {
             return;
         };
@@ -1334,6 +1342,7 @@ impl<A: Arena> State<A> {
     /// Retires the memory of `mouse`'s private ring, to be handed out again
     /// once `until` has happened.
     fn retire_mouse(&mut self, mouse: Mouse<A::Memory>, until: Quiescence) {
+        let _ = self.mice.reports.push(mouse.emulated.into_storage());
         let (ring, buffers) = mouse.physical.into_memory();
         self.arena.retire(ring, until);
         self.arena.retire(buffers, until);

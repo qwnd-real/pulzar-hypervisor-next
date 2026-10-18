@@ -17,8 +17,9 @@
 //! - An error that halts the endpoint is the last thing it reports until the
 //!   guest resets it.
 
-use heapless::{Deque, Vec};
-use usb::hid::SYNTHESIZED_BYTES;
+use alloc::{boxed::Box, collections::VecDeque};
+
+use heapless::Vec;
 
 use super::complete::{self, Event, Source, Td, TdError, TdTrb};
 use crate::{
@@ -37,8 +38,29 @@ pub const FORWARDED: usize = 16;
 /// takes is bounded.
 const SERVE_BUDGET: usize = 8;
 
-/// A report for the guest.
-pub type Report = Vec<u8, SYNTHESIZED_BYTES>;
+/// Bytes a private interrupt TD can receive and retain for the guest.
+pub const REPORT_BYTES: u16 = 1024;
+
+/// A complete report received by a private interrupt TD, or synthesized.
+pub type Report = Vec<u8, { REPORT_BYTES as usize }>;
+
+/// Preallocated report storage, kept off the stack when an endpoint moves.
+#[derive(Debug)]
+pub struct ReportStorage {
+    /// Reports belonging to other collections, oldest first.
+    forwarded: VecDeque<Report>,
+    /// A report waiting for its TD's events to have room.
+    stash: Option<Report>,
+}
+
+impl Default for ReportStorage {
+    fn default() -> Self {
+        Self {
+            forwarded: VecDeque::with_capacity(FORWARDED),
+            stash: None,
+        }
+    }
+}
 
 /// An endpoint's state as the guest sees it (xHCI Figure 4-5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,10 +135,9 @@ pub struct Emulated {
     /// An error the device answered with while no TD was there to take it:
     /// the next TD ends with it.
     pending: Option<CompletionCode>,
-    /// Reports that are no mouse's, oldest first.
-    forwarded: Deque<Report, FORWARDED>,
-    /// A report taken for a TD whose events had no room, to go first.
-    stash: Option<Report>,
+    /// Report backing allocated during controller setup, so endpoint moves
+    /// copy neither the forwarding queue nor a stashed large report.
+    storage: Box<ReportStorage>,
     /// The endpoint's Max Packet Size.
     max_packet: u16,
     /// Whether the controller parses every Event Data TRB (PAE).
@@ -128,20 +149,34 @@ pub struct Emulated {
 impl Emulated {
     /// An endpoint `source` the guest sees Running, its next TD at
     /// `cursor`, of packets of `max_packet` bytes, on a controller that parses
-    /// all Event Data TRBs if `parse_all`.
+    /// all Event Data TRBs if `parse_all`. `storage` is empty report storage
+    /// reserved during controller setup for up to [`FORWARDED`] reports.
     #[must_use]
-    pub const fn new(source: Source, cursor: Cursor, max_packet: u16, parse_all: bool) -> Self {
+    pub const fn new(
+        source: Source,
+        cursor: Cursor,
+        max_packet: u16,
+        parse_all: bool,
+        storage: Box<ReportStorage>,
+    ) -> Self {
         Self {
             source,
             virt: Virtual::Running,
             cursor,
             pending: None,
-            forwarded: Deque::new(),
-            stash: None,
+            storage,
             max_packet,
             parse_all,
             ready: true,
         }
+    }
+
+    /// Empties and returns the retained-report storage for another endpoint.
+    #[must_use]
+    pub fn into_storage(mut self) -> Box<ReportStorage> {
+        self.storage.forwarded.clear();
+        self.storage.stash = None;
+        self.storage
     }
 
     /// Its state.
@@ -167,7 +202,7 @@ impl Emulated {
     /// Whether a report waits that is no mouse's.
     #[must_use]
     pub fn holds_reports(&self) -> bool {
-        self.stash.is_some() || !self.forwarded.is_empty()
+        self.storage.stash.is_some() || !self.storage.forwarded.is_empty()
     }
 
     /// Whether the device is to be polled for the endpoint: it runs, and no
@@ -189,16 +224,23 @@ impl Emulated {
     /// How many more reports that are no mouse's it takes.
     #[must_use]
     pub fn room(&self) -> usize {
-        FORWARDED - self.forwarded.len()
+        FORWARDED
+            .min(self.storage.forwarded.capacity())
+            .saturating_sub(self.storage.forwarded.len())
     }
 
     /// Keeps `report`, which is no mouse's, for the guest's next TD; `false`
     /// if it has no room left for it.
     pub fn forward(&mut self, report: &[u8]) -> bool {
+        // Never grow the backing storage while handling device input.
+        if self.room() == 0 {
+            return false;
+        }
         let Ok(report) = Report::from_slice(report) else {
             return false;
         };
-        self.forwarded.push_back(report).is_ok()
+        self.storage.forwarded.push_back(report);
+        true
     }
 
     /// The device answered with `code` while no TD of the guest's took it:
@@ -295,7 +337,7 @@ impl Emulated {
             Virtual::Stopped | Virtual::Error => {
                 self.cursor = Cursor::new(pointer, dcs);
                 self.virt = Virtual::Stopped;
-                self.stash = None;
+                self.storage.stash = None;
                 CompletionCode::Success
             }
             Virtual::Running | Virtual::Halted => CompletionCode::ContextStateError,
@@ -397,15 +439,16 @@ impl Emulated {
                 break;
             }
             let Some(report) = self
+                .storage
                 .stash
                 .take()
-                .or_else(|| self.forwarded.pop_front())
+                .or_else(|| self.storage.forwarded.pop_front())
                 .or_else(|| side.report())
             else {
                 break;
             };
             if !self.finish(guest, side, &td, &report) {
-                self.stash = Some(report);
+                self.storage.stash = Some(report);
                 break;
             }
             served.completed += 1;
@@ -473,9 +516,9 @@ impl Emulated {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{collections::VecDeque, vec::Vec};
+    use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 
-    use super::{Emulated, Report, Side, StopStyle, Virtual};
+    use super::{Emulated, FORWARDED, Report, Side, StopStyle, Virtual};
     use crate::{
         DmaSpace, Iova,
         iova::TestMemory,
@@ -563,7 +606,7 @@ mod tests {
             dci: EndpointId::new(3).unwrap(),
         };
         let cursor = Cursor::new(Ptr16::new(at(0)).unwrap(), true);
-        Emulated::new(source, cursor, 8, false)
+        Emulated::new(source, cursor, 8, false, Box::default())
     }
 
     fn fallback() -> InterrupterTarget {
@@ -629,6 +672,82 @@ mod tests {
         assert_eq!(bytes, [1]);
         memory.read(Iova::new(BUFFERS + 0x40), &mut bytes).unwrap();
         assert_eq!(bytes, [2]);
+    }
+
+    #[test]
+    fn a_large_forwarded_report_waits_intact_for_event_space() {
+        let memory = memory();
+        let mut endpoint = endpoint();
+        let report: Vec<_> = (0_u16..1024).map(|byte| byte.to_le_bytes()[0]).collect();
+        assert!(endpoint.forward(&report));
+        let trb = urb(0)
+            .view::<NormalTrb>()
+            .unwrap()
+            .with_trb_transfer_length(TransferLength::new(1024).unwrap());
+        queue(&memory, 0, trb.into_trb());
+        let mut side = fake(&[]);
+        side.room = 0;
+        assert_eq!(endpoint.serve(&memory, &mut side).unwrap().completed, 0);
+        assert!(endpoint.storage.forwarded.is_empty());
+        assert!(endpoint.holds_reports());
+        assert_eq!(endpoint.cursor().at(), at(0));
+        side.room = 1;
+        assert_eq!(endpoint.serve(&memory, &mut side).unwrap().completed, 1);
+        let mut received = [0; 1024];
+        memory.read(Iova::new(BUFFERS), &mut received).unwrap();
+        assert_eq!(received.as_slice(), report);
+        assert_eq!(
+            said(&side.events[0]),
+            (CompletionCode::Success, at(0).as_u64(), 0)
+        );
+        assert!(!endpoint.holds_reports());
+        assert_eq!(endpoint.serve(&memory, &mut side).unwrap().completed, 0);
+    }
+
+    #[test]
+    fn recycled_forwarding_storage_retains_no_previous_endpoint_reports() {
+        let memory = memory();
+        let mut endpoint = endpoint();
+        assert!(endpoint.forward(&[1; 1024]));
+        assert!(endpoint.forward(&[2; 1024]));
+        queue(&memory, 0, urb(0));
+        let mut side = fake(&[]);
+        side.room = 0;
+        assert_eq!(endpoint.serve(&memory, &mut side).unwrap().completed, 0);
+        assert!(endpoint.storage.stash.is_some());
+        assert_eq!(endpoint.storage.forwarded.len(), 1);
+        let capacity = endpoint.storage.forwarded.capacity();
+        let storage = endpoint.into_storage();
+        assert_eq!(storage.forwarded.capacity(), capacity);
+        assert!(storage.forwarded.is_empty());
+        let mut next = self::endpoint();
+        next.storage = storage;
+        assert!(!next.holds_reports());
+        side.room = 1;
+        assert_eq!(next.serve(&memory, &mut side).unwrap().completed, 0);
+    }
+
+    #[test]
+    fn forwarding_never_grows_its_reserved_storage_or_exceeds_the_report_limit() {
+        for capacity in [0, 4, FORWARDED, FORWARDED * 2] {
+            let mut endpoint = endpoint();
+            endpoint.storage.forwarded = VecDeque::with_capacity(capacity);
+            let allocated = endpoint.storage.forwarded.capacity();
+            let limit = allocated.min(FORWARDED);
+            for _ in 0..3 {
+                for index in 0..limit {
+                    assert_eq!(endpoint.room(), limit - index);
+                    assert!(endpoint.forward(&[1; 1024]));
+                }
+                assert_eq!(endpoint.room(), 0);
+                assert!(!endpoint.forward(&[2; 1024]));
+                assert_eq!(endpoint.storage.forwarded.len(), limit);
+                endpoint.storage.forwarded.clear();
+                assert!(!endpoint.forward(&[3; 1025]));
+                assert!(endpoint.storage.forwarded.is_empty());
+                assert_eq!(endpoint.storage.forwarded.capacity(), allocated);
+            }
+        }
     }
 
     #[test]
