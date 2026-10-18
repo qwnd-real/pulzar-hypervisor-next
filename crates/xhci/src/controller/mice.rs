@@ -1165,7 +1165,6 @@ impl<A: Arena> State<A> {
     /// Endpoint `index`'s device took `event`.
     fn device_event<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, index: usize, event: TransferEventTrb) {
         let mut report = [0; SYNTHESIZED_BYTES];
-        let (slot, dci) = (self.mice.owned[index].slot, self.mice.owned[index].dci);
         let Some(mouse) = self.mice.owned[index].mouse.as_mut() else {
             return;
         };
@@ -1179,20 +1178,6 @@ impl<A: Arena> State<A> {
                 if let Some(report) = report.get(..bytes) {
                     deliver(cx, mouse, report);
                 }
-                let room = room_for_reports(cx, mouse);
-                if room {
-                    match mouse.physical.refill() {
-                        Ok(true) => {
-                            let _ = cx.hc.ring(slot, Doorbell::new().with_db_target(dci));
-                        }
-                        Ok(false) => {}
-                        Err(_) => {
-                            self.fail_stop(cx);
-                            return;
-                        }
-                    }
-                }
-
                 self.serve(cx, index);
             }
             Taken::Stopped => {}
@@ -1237,7 +1222,23 @@ impl<A: Arena> State<A> {
                 self.publish(cx, slot, unit(dci));
                 self.drive(cx, index);
             }
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(mouse) = self.mice.owned[index].mouse.as_mut()
+                    && self.phase == Phase::Running
+                    && mouse.emulated.wants_device()
+                    && room_for_reports(cx, mouse)
+                {
+                    // Servicing the guest may make room after all private
+                    // TDs drained, leaving no device event to refill them.
+                    match mouse.physical.refill() {
+                        Ok(true) => {
+                            let _ = cx.hc.ring(slot, Doorbell::new().with_db_target(dci));
+                        }
+                        Ok(false) => {}
+                        Err(_) => self.fail_stop(cx),
+                    }
+                }
+            }
             Err(error) => {
                 log::warn!("xhci: a mouse's ring cannot be read: {error}");
                 self.fail_stop(cx);

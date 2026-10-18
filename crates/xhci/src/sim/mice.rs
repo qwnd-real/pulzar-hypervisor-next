@@ -10,7 +10,7 @@ use usb::hid::{Buttons, Motion};
 use super::{
     SimConfig, Width,
     bench::{CRCR, HCRST, INTE, RUN, USBCMD},
-    devices::{self, Handle, ReportMouse},
+    devices::{self, Handle, ReportMouse, ScriptedDevice},
     driver::DriverApi,
     drivers::linux::{Hid, INTERRUPT, Linux},
     guest,
@@ -141,6 +141,107 @@ fn the_mouse_is_taken_over_and_its_reports_reach_the_guest_as_it_sent_them() {
     assert_eq!(collect(&mut linux, &mut hid, 5), expected);
     assert_eq!(handle.observed().delivered, 5);
     clean(&linux);
+}
+
+#[test]
+fn physical_polling_resumes_after_the_guest_drains_button_backpressure() {
+    let (mut linux, handle, mut hid) = polling();
+    let expected: Vec<_> = (0..300)
+        .map(|index| ReportMouse::report(u8::from(index % 2 != 0), 1, 0, 0, 0))
+        .collect();
+    for report in &expected {
+        handle.send(report);
+    }
+    for _ in 0..5000 {
+        linux.api_mut().wait(1_000_000);
+    }
+    let count = u32::try_from(expected.len()).expect("the bounded report sequence");
+    assert!(handle.observed().delivered < count);
+    assert_eq!(collect(&mut linux, &mut hid, expected.len()), expected);
+    assert_eq!(handle.observed().delivered, count);
+    assert!(collect(&mut linux, &mut hid, 1).is_empty());
+    let next = sent(&handle, 1);
+    assert_eq!(collect(&mut linux, &mut hid, 1), next);
+    clean(&linux);
+}
+
+#[test]
+fn physical_polling_resumes_after_the_guest_drains_forwarded_reports() {
+    let features = ReportMouse::new();
+    let mut descriptors = features.descriptors().clone();
+    descriptors.report = usb::hid::corpus::C12_VENDOR_BEFORE_MOUSE.to_vec();
+    let length = u16::try_from(descriptors.report.len())
+        .expect("a bounded report descriptor")
+        .to_le_bytes();
+    // wDescriptorLength is at byte 7 of the HID descriptor, which follows
+    // the nine-byte Configuration and Interface descriptors.
+    descriptors.hid[7..9].copy_from_slice(&length);
+    descriptors.configuration[25..27].copy_from_slice(&length);
+    let shadowed = Shadowed::with_mice(&SimConfig::default());
+    let (device, handle) = devices::scripted(CompanionMouse {
+        descriptors,
+        features,
+    });
+    shadowed.attach(1, device).expect("a free port");
+    let mut linux = Linux::new(Recorded::new(shadowed)).expect("a started driver");
+    let mut hid = linux.enumerate(1).expect("an enumerated device");
+    for _ in 0..4 {
+        linux.submit(&mut hid);
+    }
+    assert_eq!(attached(&linux), 1);
+    // Report 2's four vendor bytes must be forwarded intact, in order.
+    let expected: Vec<_> = (0..40)
+        .map(|index| alloc::vec![2, index, 1, 2, 3])
+        .collect();
+    for report in &expected {
+        handle.send(report);
+    }
+    for _ in 0..1000 {
+        linux.api_mut().wait(1_000_000);
+    }
+    let count = u32::try_from(expected.len()).expect("the bounded report sequence");
+    assert!(handle.observed().delivered < count);
+    assert_eq!(collect(&mut linux, &mut hid, expected.len()), expected);
+    assert_eq!(handle.observed().delivered, count);
+    assert!(collect(&mut linux, &mut hid, 1).is_empty());
+    let next = [2, 40, 1, 2, 3];
+    handle.send(&next);
+    assert_eq!(collect(&mut linux, &mut hid, 1), [next.to_vec()]);
+    let movement = [1, 1, 0];
+    handle.send(&movement);
+    assert_eq!(collect(&mut linux, &mut hid, 1), [movement.to_vec()]);
+    clean(&linux);
+    released(linux);
+}
+
+/// A mouse sharing its interrupt endpoint with a vendor report collection.
+struct CompanionMouse {
+    /// The shared interface and its report descriptor.
+    descriptors: devices::Descriptors,
+    /// The feature reports that the driver model probes unconditionally.
+    features: ReportMouse,
+}
+
+impl ScriptedDevice for CompanionMouse {
+    fn speed(&self) -> usb::Speed {
+        usb::Speed::Full
+    }
+
+    fn descriptors(&self) -> &devices::Descriptors {
+        &self.descriptors
+    }
+
+    fn get_feature(&self, id: u8) -> Option<Vec<u8>> {
+        self.features.get_feature(id)
+    }
+
+    fn set_feature(&mut self, id: u8, data: &[u8]) -> bool {
+        self.features.set_feature(id, data)
+    }
+
+    fn reset(&mut self) {
+        self.features.reset();
+    }
 }
 
 #[test]
