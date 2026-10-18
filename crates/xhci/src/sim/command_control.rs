@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use super::{
-    EventReader, SimConfig, Width,
-    bench::{CONFIG, CRCR, DCBAAP, EHB, HCRST, IE, INTE, RUN, USBCMD},
+    EventReader, Mmio, SimConfig, Width,
+    bench::{CONFIG, CRCR, CRS, CSS, DCBAAP, EHB, HCRST, IE, INTE, LHCRST, RUN, USBCMD, USBSTS},
     driver::DriverApi,
     guest,
     producer::Producer,
@@ -17,7 +17,8 @@ use crate::{
     controller::{Phase, events::MADE},
     layout::{
         CommandCompletionEventTrb, CommandRingControl, CommandRingControlWrite, CompletionCode,
-        HostControllerEventTrb, PortStatusChangeEventTrb, Trb, TrbView,
+        HostControllerEventTrb, PortStatusChangeEventTrb, Trb, TrbView, UsbCommand, UsbStatus,
+        UsbStatusClear,
     },
     tick::Duties,
 };
@@ -42,6 +43,125 @@ struct Commands {
     ring: Producer,
     /// The guest's completion consumer.
     events: EventReader,
+}
+
+#[test]
+fn a_refused_restore_latches_sre_until_acknowledged_saved_or_reset() {
+    let config = SimConfig::default();
+    let mut host = Shadowed::new(&config);
+    let command = host.layout().operational + USBCMD;
+    let status = host.layout().operational + USBSTS;
+    let acknowledge = u64::from(
+        UsbStatusClear::new()
+            .with_save_restore_error(true)
+            .into_bits(),
+    );
+    for clear in [None, Some(CSS), Some(HCRST), Some(LHCRST)] {
+        host.write(command, Width::Dword, u64::from(CRS | INTE));
+        let failed = save_restore_status(&mut host);
+        assert!(failed.hc_halted() && failed.save_restore_error());
+        assert!(!failed.restore_state_status());
+        let physical = UsbStatus::from_bits(
+            u32::try_from(host.hc().read(status, Width::Dword)).expect("a Dword"),
+        );
+        assert!(!physical.restore_state_status());
+        assert!(!physical.save_restore_error());
+        let written = UsbCommand::from_bits(
+            u32::try_from(host.read(command, Width::Dword)).expect("a Dword"),
+        );
+        assert!(written.interrupter_enable());
+        assert!(!written.controller_restore_state());
+        host.write(command, Width::Dword, 0);
+        host.write(status, Width::Dword, 0);
+        host.wait(config.save_restore);
+        assert!(save_restore_status(&mut host).save_restore_error());
+
+        if let Some(clear) = clear {
+            host.write(command, Width::Dword, u64::from(clear));
+            if clear == CSS {
+                assert!(save_restore_status(&mut host).save_state_status());
+            }
+        } else {
+            host.write(status, Width::Dword, acknowledge);
+        }
+        assert!(!save_restore_status(&mut host).save_restore_error());
+        host.wait(
+            config
+                .save_restore
+                .max(config.reset)
+                .max(config.light_reset),
+        );
+        assert!(!save_restore_status(&mut host).save_restore_error());
+    }
+    assert!(host.violations().is_empty());
+}
+
+#[test]
+fn ignored_save_restore_requests_do_not_change_sre_or_stop_commands() {
+    let mut commands = Commands::new(true);
+    let command = commands.host.layout().operational + USBCMD;
+    commands
+        .host
+        .write(command, Width::Dword, u64::from(RUN | CRS | INTE));
+    assert!(!save_restore_status(&mut commands.host).save_restore_error());
+
+    commands.host.write(command, Width::Dword, u64::from(INTE));
+    commands.host.wait(SETTLE);
+    assert!(save_restore_status(&mut commands.host).hc_halted());
+    // Even on a halted controller, CRS together with R/S must be ignored.
+    commands
+        .host
+        .write(command, Width::Dword, u64::from(RUN | CRS | INTE));
+    assert!(!save_restore_status(&mut commands.host).save_restore_error());
+    commands.host.write(command, Width::Dword, u64::from(INTE));
+    commands.host.wait(SETTLE);
+    commands
+        .host
+        .write(command, Width::Dword, u64::from(CRS | INTE));
+    assert!(save_restore_status(&mut commands.host).save_restore_error());
+    commands
+        .host
+        .write(command, Width::Dword, u64::from(RUN | CSS | INTE));
+    let started = save_restore_status(&mut commands.host);
+    assert!(started.save_restore_error());
+    assert!(!started.save_state_status());
+    for ignored in [CSS, CRS] {
+        commands
+            .host
+            .write(command, Width::Dword, u64::from(RUN | ignored | INTE));
+        let status = save_restore_status(&mut commands.host);
+        assert!(status.save_restore_error());
+        assert!(!status.save_state_status() && !status.restore_state_status());
+        assert!(!status.hc_halted());
+    }
+    let at = commands.submit(guest::no_op());
+    commands.host.wait(SETTLE);
+    let events = commands.drain();
+    assert_eq!(events.len(), 1);
+    assert_completion(events[0], at, CompletionCode::Success);
+    commands.clean();
+}
+
+#[test]
+fn legacy_restore_reaches_the_physical_controller() {
+    let config = SimConfig::default();
+    for start in [RUN, RUN | CRS] {
+        let mut host = Shadowed::new(&config);
+        let command = host.layout().operational + USBCMD;
+        host.write(command, Width::Dword, u64::from(start));
+        assert_eq!(host.layer().phase(), Phase::Legacy);
+        let running = save_restore_status(&mut host);
+        assert!(!running.restore_state_status() && !running.save_restore_error());
+        host.write(command, Width::Dword, 0);
+        host.wait(config.halt);
+        assert!(save_restore_status(&mut host).hc_halted());
+        host.write(command, Width::Dword, u64::from(CRS));
+        assert!(save_restore_status(&mut host).restore_state_status());
+        host.wait(config.save_restore);
+        let restored = save_restore_status(&mut host);
+        assert!(!restored.restore_state_status() && !restored.save_restore_error());
+        assert!(host.violations().is_empty());
+    }
 }
 
 #[test]
@@ -447,6 +567,12 @@ fn hidden_completions_progress_with_full_guest_and_deferred_event_queues() {
         assert!(commands.drain_events().is_empty());
         commands.clean();
     }
+}
+
+/// Reads USBSTS through the layer.
+fn save_restore_status(host: &mut Shadowed) -> UsbStatus {
+    let status = host.read(host.layout().operational + USBSTS, Width::Dword);
+    UsbStatus::from_bits(u32::try_from(status).expect("a Dword"))
 }
 
 impl Commands {

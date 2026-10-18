@@ -8,8 +8,8 @@ use core::sync::atomic::Ordering;
 use usb::hid::{Buttons, Motion};
 
 use super::{
-    SimConfig, Width,
-    bench::{CRCR, HCRST, INTE, RUN, USBCMD},
+    Mmio, SimConfig, Width,
+    bench::{CONFIG, CRCR, CRS, CSS, DCBAAP, HCRST, INTE, RUN, USBCMD, USBSTS},
     devices::{self, Handle, ReportMouse, ScriptedDevice},
     driver::DriverApi,
     drivers::linux::{Hid, INTERRUPT, Linux},
@@ -22,7 +22,7 @@ use crate::{
     controller::events::MADE,
     layout::{
         CommandCompletionEventTrb, CommandRingControlWrite, CompletionCode, EndpointId,
-        PortStatusChangeEventTrb, TransferEventTrb, TrbType, TrbView,
+        PortStatusChangeEventTrb, TransferEventTrb, TrbType, TrbView, UsbStatus,
     },
     mouse::{
         api::Status,
@@ -374,6 +374,74 @@ fn a_mouse_enumerated_again_after_a_reset_has_a_new_name() {
     assert_eq!(INTERRUPT, 3);
     clean(&linux);
     released(linux);
+}
+
+#[test]
+fn a_refused_restore_recovers_mouse_and_command_traffic_after_reset() {
+    for lost_registers in [false, true] {
+        let (mut linux, handle, mut hid) = polling();
+        let expected = sent(&handle, 3);
+        assert_eq!(collect(&mut linux, &mut hid, 3), expected);
+        let before = targets(&linux);
+        let mut api = linux.shutdown().expect("a halted controller");
+        let layout = api.layout();
+        let command = layout.operational + USBCMD;
+        let status = layout.operational + USBSTS;
+        let interrupter = layout.runtime + 0x20;
+        // The driver saves the halted register image and rewrites it before
+        // CRS, including the ring pointers that rebuild the layer's rings.
+        let registers = [
+            (layout.operational + DCBAAP, Width::Qword),
+            (layout.operational + CONFIG, Width::Dword),
+            (interrupter + 0x08, Width::Dword),
+            (interrupter + 0x10, Width::Qword),
+            (interrupter + 0x18, Width::Qword),
+            (interrupter, Width::Dword),
+            (interrupter + 0x04, Width::Dword),
+        ]
+        .map(|(at, width)| (at, width, api.read(at, width)));
+        api.write(command, Width::Dword, u64::from(CSS));
+        api.wait(SimConfig::default().save_restore);
+        let saved =
+            UsbStatus::from_bits(u32::try_from(api.read(status, Width::Dword)).expect("a Dword"));
+        assert!(!saved.save_state_status() && !saved.save_restore_error());
+        if lost_registers {
+            api.write(command, Width::Dword, u64::from(HCRST));
+            api.wait(SimConfig::default().reset);
+        }
+        for (at, width, value) in registers {
+            api.write(at, width, value);
+        }
+        api.write(command, Width::Dword, u64::from(CRS));
+        let failed =
+            UsbStatus::from_bits(u32::try_from(api.read(status, Width::Dword)).expect("a Dword"));
+        assert!(failed.save_restore_error() && failed.hc_halted());
+        assert!(!failed.restore_state_status());
+        let physical = UsbStatus::from_bits(
+            u32::try_from(api.inner().hc().read(status, Width::Dword)).expect("a Dword"),
+        );
+        assert!(!physical.restore_state_status());
+
+        let mut linux = Linux::new(api).expect("reset recovery after SRE");
+        assert!(!linux.status().save_restore_error());
+        assert!(linux.command(guest::no_op()).is_ok());
+        let mut hid = linux.enumerate(1).expect("the mouse enumerated again");
+        for _ in 0..4 {
+            linux.submit(&mut hid);
+        }
+        let expected = sent(&handle, 5);
+        assert_eq!(collect(&mut linux, &mut hid, 5), expected);
+        assert_eq!(attached(&linux), 1);
+        assert_ne!(targets(&linux), before);
+        let registry = linux.api().inner().mice().expect("mice taken over");
+        assert_eq!(
+            registry.inject(before[0].index, before[0].generation, &Injection::default()),
+            Status::StaleGeneration
+        );
+        assert!(linux.command(guest::no_op()).is_ok());
+        clean(&linux);
+        released(linux);
+    }
 }
 
 #[test]

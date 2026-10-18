@@ -988,7 +988,7 @@ impl<A: Arena> State<A> {
             let _ = cx.hc.set_imod(index, interrupter.moderation(cx.now));
         }
         if rose {
-            self.virt.eint = true;
+            self.virt.status.set_event_interrupt(true);
         }
         if message {
             // A message clears IP once it is written (xHCI §4.17.5).

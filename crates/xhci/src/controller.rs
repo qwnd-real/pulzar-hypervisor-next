@@ -494,8 +494,8 @@ impl Owed {
 pub(crate) struct Virtual {
     /// USBCMD as the guest last wrote it.
     pub(crate) usbcmd: UsbCommand,
-    /// USBSTS.EINT as the guest sees it.
-    pub(crate) eint: bool,
+    /// The guest's EINT and the SRE latched when a restore is refused.
+    pub(crate) status: UsbStatusImage,
     /// Whether the guest sees Host Controller Error, the layer having stopped
     /// the controller.
     pub(crate) failed: bool,
@@ -660,7 +660,10 @@ impl<A: Arena> State<A> {
             Register::UsbStatus => {
                 let written = UsbStatusClear::from_bits(low(value));
                 if written.event_interrupt() {
-                    self.virt.eint = false;
+                    self.virt.status.set_event_interrupt(false);
+                }
+                if written.save_restore_error() {
+                    self.virt.status.set_save_restore_error(false);
                 }
                 // The controller's EINT is the layer's business alone.
                 cx.hc.clear_usbsts(written.with_event_interrupt(false));
@@ -700,13 +703,17 @@ impl<A: Arena> State<A> {
     }
 
     /// USBSTS as the guest reads it: the controller's, but for EINT, which is
-    /// the guest's own, and HCE and HCH, which a fail-stop sets. Events the
-    /// shadow rings hold are taken first, so that EINT is current.
+    /// the guest's own, SRE, which a refused restore sets, and HCE and HCH,
+    /// which a fail-stop sets. Events the shadow rings hold are taken first,
+    /// so that EINT is current.
     fn read_usbsts<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) -> u32 {
         self.pump_all(cx);
         self.observe_halt(cx);
         let mut image = UsbStatusImage::from_bits(cx.hc.usbsts().into_bits())
-            .with_event_interrupt(self.virt.eint);
+            .with_event_interrupt(self.virt.status.event_interrupt());
+        image = image.with_save_restore_error(
+            image.save_restore_error() || self.virt.status.save_restore_error(),
+        );
         if self.virt.failed {
             image = image.with_halted(true).with_host_controller_error(true);
         }
@@ -719,7 +726,8 @@ impl<A: Arena> State<A> {
         self.virt.usbcmd = written;
         self.check_config(cx);
         if written.host_controller_reset() || written.light_host_controller_reset() {
-            cx.hc.set_usbcmd(written);
+            cx.hc
+                .set_usbcmd(written.with_controller_restore_state(false));
             self.reset(cx);
             return Commit::Done;
         }
@@ -728,8 +736,20 @@ impl<A: Arena> State<A> {
             Phase::FailStopped => return Commit::Done,
             _ => {}
         }
+        let restore = written.controller_restore_state();
+        if (written.controller_save_state() || restore) && cx.hc.usbsts().hc_halted() {
+            if written.controller_save_state() && !written.run_stop() {
+                self.virt.status.set_save_restore_error(false);
+            }
+            if restore && !written.run_stop() {
+                // Rewriting guest ring registers can replace the private
+                // rings. Hardware must not restore their saved cursors into
+                // that new state; SRE directs the driver to reset instead.
+                self.virt.status.set_save_restore_error(true);
+            }
+        }
         if written.run_stop() && !before.run_stop() {
-            return self.start(cx, written);
+            return self.start(cx, written.with_controller_restore_state(false));
         }
         if !written.run_stop() && before.run_stop() && self.phase == Phase::Running {
             self.set_phase(cx, Phase::Halting);
@@ -743,6 +763,11 @@ impl<A: Arena> State<A> {
                 self.maybe_interrupt(cx, index);
             }
         }
+        if restore {
+            cx.hc
+                .set_usbcmd(written.with_controller_restore_state(false));
+            return Commit::Done;
+        }
         Commit::Hardware
     }
 
@@ -752,7 +777,8 @@ impl<A: Arena> State<A> {
     fn start<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, written: UsbCommand) -> Commit {
         if !self.virt.crcr_written {
             self.enter_legacy(cx);
-            return Commit::Hardware;
+            cx.hc.set_usbcmd(written);
+            return Commit::Done;
         }
         self.reconcile(cx);
         if let Some(commands) = &mut self.commands {
