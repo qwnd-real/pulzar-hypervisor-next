@@ -540,16 +540,17 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// A shadow ring of at least `trbs` TRBs, and how many it holds, from the
-    /// arena.
+    /// A shadow ring for `trbs` TRBs within the controller's segment limit,
+    /// and how many it holds, from the arena.
     fn new_shadow(&mut self, trbs: u64) -> Option<(ShadowEventRing<A::Memory>, u64)> {
+        let limit = self.shadow_segment_limit();
         let table = self
             .arena
             .alloc(Class::EventRing, ENTRY_BYTES * SHADOW_SEGMENTS as u64)
             .ok()?;
         let mut segments: heapless::Vec<A::Memory, SHADOW_SEGMENTS> = heapless::Vec::new();
         let mut held = 0;
-        while held < trbs && !segments.is_full() {
+        while held < trbs && segments.len() < limit {
             let bytes = (trbs - held).min(SEGMENT_TRBS) * TRB_BYTES;
             let Ok(segment) = self.arena.alloc(Class::EventRing, bytes) else {
                 break;
@@ -576,6 +577,7 @@ impl<A: Arena> State<A> {
     /// Adds segments to interrupter `slot`'s shadow ring if the guest's ring
     /// grew past it.
     fn grow_shadow<G: DmaSpace>(&mut self, cx: &Cx<'_, G>, slot: usize) {
+        let limit = self.shadow_segment_limit();
         let Some(index) = u16::try_from(slot).ok().and_then(InterrupterTarget::new) else {
             return;
         };
@@ -585,9 +587,13 @@ impl<A: Arena> State<A> {
         let Some((table, _)) = interrupter.table() else {
             return;
         };
+        let Some(shadow) = &interrupter.shadow else {
+            return;
+        };
+        let mut segments = usize::from(shadow.size());
         let needed = guest_capacity(cx.guest, table, interrupter.size()) + HIDDEN_MARGIN;
         let mut held = interrupter.capacity;
-        while held < needed {
+        while held < needed && segments < limit {
             let bytes = (needed - held).min(SEGMENT_TRBS) * TRB_BYTES;
             let Ok(segment) = self.arena.alloc(Class::EventRing, bytes) else {
                 return;
@@ -603,6 +609,7 @@ impl<A: Arena> State<A> {
             };
             match shadow.append(segment) {
                 Ok(size) => {
+                    segments = usize::from(size);
                     held += trbs;
                     let _ = cx.hc.set_erstsz(
                         index,
@@ -615,6 +622,14 @@ impl<A: Arena> State<A> {
         if let Some(interrupter) = self.interrupters.get_mut(slot) {
             interrupter.capacity = held;
         }
+    }
+
+    /// Physical ERST entries both the controller and the layer can address.
+    fn shadow_segment_limit(&self) -> usize {
+        2_usize
+            .checked_pow(u32::from(self.erst_max))
+            .unwrap_or(SHADOW_SEGMENTS)
+            .min(SHADOW_SEGMENTS)
     }
 
     /// Retires interrupter `slot`'s shadow ring, to be handed out again once

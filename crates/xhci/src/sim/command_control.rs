@@ -165,6 +165,108 @@ fn legacy_restore_reaches_the_physical_controller() {
 }
 
 #[test]
+fn physical_event_rings_respect_segment_limits_through_growth_and_backpressure() {
+    const LARGE_SEGMENT: u16 = 4096;
+    const SEGMENT_BYTES: u64 = 65_536;
+    for (erst_max_log2, initial, grow, expected_segments) in [
+        (0, LARGE_SEGMENT, false, 1),
+        (1, LARGE_SEGMENT, true, 2),
+        (1, 16, true, 1),
+    ] {
+        let config = SimConfig {
+            erst_max_log2,
+            scratchpad_buffers: 0,
+            ..SimConfig::default()
+        };
+        let mut commands = Commands::start(Shadowed::new(&config));
+        let command = commands.host.layout().operational + USBCMD;
+        let interrupter = commands.host.layout().runtime + 0x20;
+        commands.host.write(command, Width::Dword, 0);
+        commands.host.wait(SETTLE);
+        assert!(save_restore_status(&mut commands.host).hc_halted());
+        let table = commands.host.allocate(PAGE, PAGE);
+        let pages = commands.host.allocate(4 * SEGMENT_BYTES, SEGMENT_BYTES);
+        commands.events = EventReader::new(commands.host.memory(), table, pages, &[initial]);
+        commands.host.write(interrupter + 8, Width::Dword, 1);
+        commands.host.write(
+            interrupter + 24,
+            Width::Qword,
+            commands.events.start().as_u64(),
+        );
+        commands.host.write(
+            interrupter + 16,
+            Width::Qword,
+            commands.events.table().as_u64(),
+        );
+        commands
+            .host
+            .write(command, Width::Dword, u64::from(RUN | INTE));
+        assert_eq!(
+            commands.host.hc().read(interrupter + 8, Width::Dword),
+            expected_segments
+        );
+        if grow {
+            let size = commands
+                .events
+                .grow(commands.host.memory(), LARGE_SEGMENT)
+                .expect("room to grow");
+            commands
+                .host
+                .write(interrupter + 8, Width::Dword, u64::from(size));
+            assert_eq!(commands.host.hc().read(interrupter + 8, Width::Dword), 2);
+            let held = commands
+                .host
+                .layer()
+                .with_arena(super::shadowed::TestArena::outstanding);
+            for _ in 0..20 {
+                commands
+                    .host
+                    .write(interrupter + 8, Width::Dword, u64::from(size));
+            }
+            assert_eq!(
+                commands
+                    .host
+                    .layer()
+                    .with_arena(super::shadowed::TestArena::outstanding),
+                held
+            );
+        }
+        let expected: Vec<_> = (0..10_000)
+            .map(|index| {
+                PortStatusChangeEventTrb::typed()
+                    .with_port_id(u8::try_from(index % 4 + 1).expect("a port"))
+                    .with_completion_code(CompletionCode::Success.into())
+                    .into_trb()
+            })
+            .collect();
+        for &event in &expected {
+            commands.host.hc().inject_event(0, event, true);
+        }
+        assert!(commands.host.hc().event_ring_full(0));
+        assert!(commands.host.hc().events_waiting(0) > 0);
+        let mut received = Vec::new();
+        for _ in 0..200 {
+            commands.host.wait(SETTLE);
+            received.extend(
+                commands
+                    .drain_events()
+                    .into_iter()
+                    .filter(|event| event.view::<PortStatusChangeEventTrb>().is_some())
+                    .map(|event| event.with_cycle_bit(false)),
+            );
+            if received.len() == expected.len() {
+                break;
+            }
+        }
+        assert_eq!(received, expected);
+        assert_eq!(commands.host.hc().events_waiting(0), 0);
+        assert!(commands.host.hc().read(interrupter + 8, Width::Dword) <= 1 << erst_max_log2);
+        commands.no_failures();
+        commands.clean();
+    }
+}
+
+#[test]
 fn low_only_stop_and_abort_take_effect_and_preserve_the_cursor() {
     for addressing_64 in [true, false] {
         for abort in [false, true] {

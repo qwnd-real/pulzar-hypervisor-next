@@ -13,7 +13,7 @@ use crate::{
     layout::{EventRingSegmentTableEntry, Ptr64, TransferEventTrb, Trb, TrbView},
 };
 
-/// Bytes in a page of memory, which each segment gets one of.
+/// The minimum allocation for an Event Ring segment.
 const PAGE: u64 = 4096;
 
 /// Bytes in a TRB.
@@ -58,7 +58,7 @@ pub(crate) struct EventReader {
     index: u16,
     /// The Consumer Cycle State.
     cycle: bool,
-    /// Where the next segment's page goes.
+    /// The first address available for the next segment.
     next_page: u64,
 }
 
@@ -200,17 +200,18 @@ impl EventReader {
         memory.read_trb(Iova::new(at)).expect("event ring memory")
     }
 
-    /// Adds a zeroed segment of `trbs` TRBs in a page of its own, and its
-    /// table entry.
+    /// Adds a zeroed segment of `trbs` TRBs and its table entry. Power-of-two
+    /// alignment keeps each legal segment within a 64-KiB boundary.
     fn add(&mut self, memory: &TestMemory, trbs: u16, first_pass: bool) {
-        let base = Iova::new(self.next_page);
-        self.next_page += PAGE;
-        memory.ram(base, PAGE);
+        let bytes = (u64::from(trbs) * TRB).max(PAGE).next_power_of_two();
+        let base = Iova::new(self.next_page.next_multiple_of(bytes));
+        self.next_page = base.as_u64() + bytes;
+        memory.ram(base, bytes);
         // The segment is zeroed before the controller uses it.
         memory
             .write(
                 base,
-                &alloc::vec![0; usize::try_from(PAGE).expect("a page")],
+                &alloc::vec![0; usize::try_from(bytes).expect("a bounded segment")],
             )
             .expect("segment memory");
         let entry = EventRingSegmentTableEntry::new()
