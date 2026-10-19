@@ -18,7 +18,7 @@ use clock::{Civil, Wall};
 use log::{info, warn};
 use paging::Ram;
 use uefi::{
-    Handle, Status,
+    Guid, Handle, Status,
     boot::{
         self, AllocateType, LoadImageSource, MemoryDescriptor, MemoryType, OpenProtocolAttributes,
         OpenProtocolParams, ScopedProtocol,
@@ -448,6 +448,35 @@ pub fn acpi_rsdp() -> u64 {
                     .map(|entry| wide(entry.address.addr()))
             })
             .unwrap_or_default()
+    })
+}
+
+/// Physical addresses of the SMBIOS entry points firmware published, either
+/// of them zero where it published none.
+///
+/// The two encodings name separate tables, not generations of one: a machine
+/// that speaks the 3.0 encoding publishes only the newer entry, and a machine
+/// whose firmware predates it publishes only the 2.x one. Both are looked
+/// for regardless of the other, since a machine need have either. What either
+/// entry holds is a physical address, because firmware runs the boot services
+/// phase on an identity map.
+///
+/// A machine whose firmware publishes neither is answered as `(0, 0)` rather
+/// than refused here. Whether a machine's identity is worth editing without
+/// them is the hypervisor's judgement to make, not the loader's.
+pub fn smbios_entry_points() -> (u64, u64) {
+    system::with_config_table(|entries| {
+        let named = |wanted: Guid| {
+            entries
+                .iter()
+                .find(|entry| entry.guid == wanted)
+                .map(|entry| wide(entry.address.addr()))
+                .unwrap_or_default()
+        };
+        (
+            named(ConfigTableEntry::SMBIOS3_GUID),
+            named(ConfigTableEntry::SMBIOS_GUID),
+        )
     })
 }
 

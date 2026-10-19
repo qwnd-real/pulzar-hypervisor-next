@@ -533,6 +533,10 @@ fn publish(
     } = inputs;
     let chunk_base = reserved.chunk;
     let context = chunk_base + chunk::FIRMWARE_CONTEXT_OFFSET;
+    // The configuration table is firmware's to serve: both SMBIOS entry
+    // points are read here, and reached through the hypervisor's own direct
+    // map long after.
+    let (smbios3_entry, legacy_entry) = firmware::smbios_entry_points();
     let handoff = Handoff {
         magic: Handoff::MAGIC,
         version: Handoff::VERSION,
@@ -566,6 +570,8 @@ fn publish(
         ap_trampoline_base: reserved.trampoline.as_u64(),
         firmware_context: direct(space, context)?.as_u64(),
         framebuffer: screen,
+        smbios3_entry,
+        smbios_entry: legacy_entry,
     };
 
     let pointer = identity_ptr::<FirmwareContext>(context)?;
