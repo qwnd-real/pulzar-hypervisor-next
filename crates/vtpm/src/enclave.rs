@@ -333,10 +333,13 @@ impl Enclave {
             },
         };
         let run = || {
-            // SAFETY: the guest is the TPM's, whose control block this crate
-            // built over memory of its own and whose every exit beyond
-            // computing is intercepted.
-            unsafe { service.run(on, &mut answer) }
+            // Nothing of the TPM's is the guest's to count.
+            pmu::quiet(|| {
+                // SAFETY: the guest is the TPM's, whose control block this
+                // crate built over memory of its own and whose every exit
+                // beyond computing is intercepted.
+                unsafe { service.run(on, &mut answer) }
+            })
         };
         // SAFETY: the caller guarantees `enable` ran here. Nothing the slice
         // runs writes `XCR0`: the guest's `XSETBV` exits and is a fault, and

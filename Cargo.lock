@@ -1943,6 +1943,7 @@ dependencies = [
  "npt",
  "paging",
  "partition",
+ "pmu",
  "processor",
  "spin 0.12.2",
  "svm",

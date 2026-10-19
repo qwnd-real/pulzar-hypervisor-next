@@ -28,6 +28,9 @@ paging = { workspace = true }
 # The identifier the TPM's guest's translations are tagged with, which comes
 # from the machine's one supply.
 partition = { workspace = true }
+# The guest's performance counters, which count guest mode and so would count
+# the TPM's guest unless it runs with them quiet.
+pmu = { workspace = true }
 processor = { workspace = true }
 spin = { workspace = true }
 svm = { workspace = true }
