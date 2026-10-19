@@ -138,6 +138,18 @@ pub fn raise_nmi() -> Result<(), VlapicError> {
     current().map(Vlapic::raise_nmi)
 }
 
+/// Raises the performance counters' interrupt in this processor's guest, for
+/// an overflow this hypervisor counted on its behalf rather than one the
+/// counters made themselves.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`], or [`VlapicError::Apic`] if the real controller
+/// could not be programmed or sent to.
+pub fn performance_overflowed() -> Result<(), VlapicError> {
+    Ok(crate::hardware::sources::overflowed(current()?)?)
+}
+
 /// Imports the complete task-priority byte where hardware owned it.
 ///
 /// `accelerated` is the actual state of the primary control block for the run

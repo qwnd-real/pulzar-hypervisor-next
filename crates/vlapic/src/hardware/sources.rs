@@ -133,8 +133,8 @@
 use core::fmt::{self, Display, Formatter};
 
 use apic::{
-    ApicError, Entry as HardwareEntry, LocalApic, LvtDelivery, Polarity, Source,
-    Trigger as HardwareTrigger,
+    ApicError, Command, Delivery as Message, Entry as HardwareEntry, LocalApic, LvtDelivery,
+    Polarity, Source, Target, Trigger as HardwareTrigger,
 };
 use descriptors::Vector;
 use log::{trace, warn};
@@ -229,6 +229,44 @@ pub(crate) fn quiesce(vlapic: &Vlapic) -> bool {
 /// Answers whether it really was stopped.
 pub(crate) fn mask(vlapic: &Vlapic, source: Source) -> bool {
     controller(vlapic).is_some_and(|local| stop(vlapic, local, source))
+}
+
+/// Raises the performance-counter source's interrupt as an overflow of the
+/// counters raises it, for an overflow the hypervisor counted rather than the
+/// hardware.
+///
+/// Through the real controller, so that it arrives exactly as the hardware's
+/// own would: a fixed interrupt is sent to this processor on the guest's
+/// vector and taken like any arrival, and a non-maskable one is owed to the
+/// guest as one the host took is. The real entry is masked first, as the
+/// hardware masks it on an overflow — which is what the guest reads back from
+/// it ([`Vlapic::lvt_readback`]) until it writes the entry again.
+///
+/// Nothing at all for an entry the guest masked, or one this hypervisor
+/// refused to put on hardware and so programmed masked: either way the
+/// hardware's overflow would have delivered nothing.
+///
+/// # Errors
+///
+/// [`ApicError`] if the real controller could not be reached or programmed.
+pub(crate) fn overflowed(vlapic: &Vlapic) -> Result<(), ApicError> {
+    let entry = vlapic.lvt_readback(Entry::Performance);
+    if entry.masked() {
+        return Ok(());
+    }
+    let local = apic::local()?;
+    let real = local.source(Source::Performance)?;
+    local.program(Source::Performance, real.delivering(false))?;
+    match Delivery::from_bits(entry.delivery()) {
+        Some(Delivery::Fixed) => {
+            local.send(Command::new(Message::Fixed(entry.vector()), Target::Myself))?;
+        }
+        Some(Delivery::NonMaskable) => vlapic.raise_nmi(),
+        // The performance entry takes no other mode ([`Entry::allows`]), and
+        // one it refused was programmed masked and is answered above.
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Brings one source into agreement with the guest's entry for it.
