@@ -105,6 +105,10 @@ pub(crate) fn exit(
 ) -> Flow {
     let leaf = low(vcpu.save().rax);
     let subleaf = low(vcpu.registers().rcx);
+    // Before the answer, whose completion counts the instruction retired: what
+    // it costs besides is what the instruction costs run natively, which is
+    // where a machine of the guest's own would have run it.
+    pmu::cpuid(vcpu, leaf, subleaf);
     let mut result = processor::cpuid(leaf, subleaf);
     if leaf == STANDARD_FEATURES {
         result.ecx &= !OSXSAVE;

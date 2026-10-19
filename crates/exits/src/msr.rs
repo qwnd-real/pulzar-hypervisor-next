@@ -165,6 +165,9 @@ impl Virtualization {
         if mtrr::claims(msr) {
             return ranges(vcpu, mtrrs, msr, deliver, completed);
         }
+        if pmu::claims(msr) {
+            return performance(vcpu, msr, deliver, completed);
+        }
         if msr == AVIC_DOORBELL {
             // A write would poke whichever physical processor the guest named,
             // and a read faults on the machine anyway — so both directions
@@ -682,6 +685,32 @@ fn controller(
             Flow::Leave
         }
     }
+}
+
+/// Answers an access to the guest's performance counters' registers.
+///
+/// A write is counted as retired by [`pmu`] itself, against the counters as
+/// they were before it, because what it changes is what counts it.
+fn performance(
+    vcpu: &mut Vcpu,
+    msr: u32,
+    deliver: &mut impl Deliver,
+    completed: Completion,
+) -> Flow {
+    let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
+        MsrAccess::Read => pmu::read_msr(msr)
+            .map(|value| answer(vcpu, value))
+            .map(|()| completed),
+        MsrAccess::Write => {
+            pmu::write_msr(vcpu, msr, written(vcpu)).map(|()| completed.uncounted())
+        }
+    };
+    let Ok(completed) = outcome else {
+        trace!("exits: refusing the guest's access to performance register {msr:#x}");
+        return refuse(vcpu, deliver);
+    };
+    completed.apply(vcpu, deliver);
+    Flow::Resume
 }
 
 /// Answers an access to the guest's own memory-type ranges.

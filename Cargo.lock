@@ -583,6 +583,7 @@ dependencies = [
  "paging",
  "partition",
  "pci",
+ "pmu",
  "portal",
  "probe",
  "processor",

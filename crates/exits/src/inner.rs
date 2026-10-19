@@ -27,10 +27,12 @@ use nested::{
     census::Outcome,
     handle::{Answer, Owed},
     npf::Faulted,
+    recall::Question,
     reflect::ExitInfo,
     route::Routed,
 };
 use partition::Partition;
+use pmu::Site;
 use svm::{Event, ExitCode};
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 
@@ -93,7 +95,18 @@ fn answer(
     routed: Routed,
 ) -> Result<Flow, NestedError> {
     let partition = guest.partition;
-    let owed = nested.answer(vcpu, partition, slot, routed)?;
+    let owed = match nested.answer(vcpu, partition, slot, routed)? {
+        // The guest's handler is spared only where its counters can be given
+        // what it would have cost them; otherwise it runs after all.
+        Owed::Here(Answer::Recalled(_)) if !replayed(nested, vcpu) => Owed::Guest,
+        owed => owed,
+    };
+    // Measured from where the guest is given the exit, where it is one the
+    // guest's answer to may be recalled next time.
+    let site = (code == ExitCode::CPUID)
+        .then(|| nested.question(vcpu))
+        .flatten()
+        .map(site);
     let outcome = match owed {
         Owed::Guest => Outcome::Reflected,
         Owed::Here(_) => Outcome::Answered,
@@ -109,6 +122,9 @@ fn answer(
             // The guest is entered next, as after any exit of its own, and
             // takes whatever it is owed on the way in.
             nested.reflect(vcpu, partition, slot, ExitInfo::reported(vcpu.control()))?;
+            if let Some(site) = site {
+                pmu::open(vcpu, site);
+            }
             return Ok(Flow::Resume);
         }
         Owed::Nobody => {
@@ -194,7 +210,7 @@ fn perform(
             partition,
             running,
             raised,
-            |vcpu, raised, completed| cpuid::answer(vcpu, recalled, raised, completed),
+            |vcpu, raised, completed| cpuid::answer(vcpu, recalled, raised, completed.uncounted()),
         ),
         Answer::Msr => completed(
             vcpu,
@@ -268,6 +284,25 @@ fn composed_fault(
         Faulted::Resolved | Faulted::Reflected => Flow::Resume,
         Faulted::Served(outcome) => npf::served(vcpu, partition, outcome, running, raised),
     })
+}
+
+/// Whether the guest's counters were given what its handler would have cost
+/// for the `CPUID` of its guest `vcpu` runs exited on, which an answer the
+/// guest gave before is about to be given for.
+fn replayed(nested: &Nested, vcpu: &mut Vcpu) -> bool {
+    nested
+        .question(vcpu)
+        .is_none_or(|question| pmu::replay(vcpu, site(question)))
+}
+
+/// Where the guest is spared its handler for a `CPUID` of its guest's.
+const fn site(question: Question) -> Site {
+    Site::Recalled {
+        leaf: question.leaf(),
+        subleaf: question.subleaf(),
+        state: question.state(),
+        privileged: question.privileged(),
+    }
 }
 
 /// Answers the instruction the guest's guest is at with `answer`, once where

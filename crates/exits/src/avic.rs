@@ -210,7 +210,11 @@ fn emulate(
         );
         return Flow::Leave;
     };
-    match partition.dispatch(vcpu, region.tag, gpa, cause, None) {
+    let performed = partition.dispatch(vcpu, region.tag, gpa, cause, None);
+    if let Ok(outcome) = &performed {
+        crate::instruction::performed(vcpu, outcome);
+    }
+    match performed {
         Ok(Outcome::Stepped | Outcome::Repeating) => Flow::Resume,
         Ok(Outcome::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, interrupts),
         Ok(Outcome::Faulted(fault)) => npf::raise(vcpu, fault, interrupts),

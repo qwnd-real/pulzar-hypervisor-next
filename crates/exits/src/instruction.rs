@@ -15,6 +15,9 @@ use crate::deliver::Deliver;
 pub(crate) struct Completion {
     next_rip: u64,
     retirement: emulate::Retirement,
+    /// Whether completing the instruction counts it as retired in the guest's
+    /// performance counters.
+    counted: bool,
 }
 
 impl Completion {
@@ -23,14 +26,43 @@ impl Completion {
         Self {
             next_rip,
             retirement: emulate::Retirement::prepare(vcpu),
+            counted: true,
         }
     }
 
-    /// Advances an instruction only after its emulated operation succeeded.
+    /// The same completion, for an instruction whose retirement the guest's
+    /// performance counters have already been given — or, for an answer the
+    /// guest gave its guest before, never retired at all: the guest's guest's
+    /// instruction is completed by the guest's handler on a machine of the
+    /// guest's own, and what that handler cost is counted for it instead.
+    pub(crate) const fn uncounted(self) -> Self {
+        Self {
+            counted: false,
+            ..self
+        }
+    }
+
+    /// Advances an instruction only after its emulated operation succeeded,
+    /// and counts it as having retired where it ran.
     pub(crate) fn apply(self, vcpu: &mut Vcpu, deliver: &mut impl Deliver) {
+        if self.counted {
+            pmu::retired(vcpu);
+        }
         if self.retirement.complete(vcpu, self.next_rip) {
             debug_trap(vcpu, deliver);
         }
+    }
+}
+
+/// Counts an instruction the emulator performed for the guest that exited as
+/// retired there, where `outcome` says it completed: a repeated one with
+/// repetitions left retires when the last of them is done.
+pub(crate) fn performed(vcpu: &mut Vcpu, outcome: &emulate::Outcome) {
+    if matches!(
+        outcome,
+        emulate::Outcome::Stepped | emulate::Outcome::DebugTrap { completed: true }
+    ) {
+        pmu::retired(vcpu);
     }
 }
 

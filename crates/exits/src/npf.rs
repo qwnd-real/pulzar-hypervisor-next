@@ -133,6 +133,7 @@ fn watched(
                     "exits: the guest's nested table at {page:#x} is written too often to watch"
                 );
             }
+            crate::instruction::performed(vcpu, &outcome);
             match outcome {
                 Performed::DebugTrap { .. } => crate::instruction::debug_trap(vcpu, deliver),
                 Performed::Stepped | Performed::Repeating | Performed::Faulted(_) => Flow::Resume,
@@ -207,7 +208,11 @@ fn interposed(
     running: Option<NestedTables>,
     deliver: &mut impl Deliver,
 ) -> Flow {
-    match partition.dispatch(vcpu, tag, gpa, cause, running) {
+    let performed = partition.dispatch(vcpu, tag, gpa, cause, running);
+    if let Ok(outcome) = &performed {
+        crate::instruction::performed(vcpu, outcome);
+    }
+    match performed {
         // Done, or stopped part way through a repeated move with its progress in
         // the guest's own registers. Either way the guest resumes and needs
         // nothing from us.
@@ -367,6 +372,8 @@ fn step_over(
     {
         Ok(next) => {
             vcpu.save_mut().rip = next;
+            // Whatever it moved is dropped, but to the guest it executed.
+            pmu::retired(vcpu);
             Flow::Resume
         }
         Err(error) => crate::instruction::failed(vcpu, error, deliver),

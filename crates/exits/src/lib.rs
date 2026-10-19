@@ -239,11 +239,26 @@ impl Exits {
             // `Vcpu::run`'s in full.
             let ran = unsafe {
                 vcpu.run(|vcpu, phase| match phase {
-                    RunPhase::Enter => self.enter(vcpu),
+                    RunPhase::Enter => {
+                        let flow = self.enter(vcpu);
+                        // Last, once the block to enter is settled: which level
+                        // runs is what the counters are armed for.
+                        if flow == Flow::Resume {
+                            let svme = self
+                                .nested
+                                .as_ref()
+                                .is_some_and(|nested| nested.svm().enabled());
+                            pmu::entering(vcpu, svme, vlapic::avic_accelerated(vcpu));
+                        }
+                        flow
+                    }
                     // Decided here rather than inside `exit`, because an exit of
                     // the guest's guest owes nothing to anything that path does
                     // first, and not even its frame is worth setting up for it.
                     RunPhase::Exit => {
+                        // First: nothing this hypervisor does from here is the
+                        // guest's to count.
+                        pmu::exited(vcpu);
                         let flow = if let Some(nested) = self.nested.as_mut()
                             && let Some(slot) = nested.inner()
                         {
@@ -317,6 +332,7 @@ impl Exits {
                     "exits: the guest started this processor at page {:#x}",
                     page.number()
                 );
+                pmu::reset(vcpu);
                 vcpu.start_at(page.number());
                 self.reset(vcpu)?;
                 Ok(true)
@@ -326,6 +342,7 @@ impl Exits {
             // messages, so nothing would ever release it.
             Resumption::Restart => {
                 info!("exits: the guest reset this processor, which restarts at the reset vector");
+                pmu::reset(vcpu);
                 vcpu.restart();
                 self.reset(vcpu)?;
                 Ok(true)
@@ -805,6 +822,9 @@ impl Exits {
                 Left::Stopped
             })?;
         if entered == Entered::Inner {
+            // Where the guest's handler for an exit of its guest ends, if the
+            // counters were measuring one.
+            pmu::close(vcpu, nested.take_answered());
             // The one thing an entry owes the guest's memory, at either level:
             // this processor says it is going in, and discards what it cached
             // if anything was made stricter meanwhile — and the tree the

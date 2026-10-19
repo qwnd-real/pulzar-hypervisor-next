@@ -37,6 +37,10 @@ npt = { workspace = true }
 # hypervisor is accounted in.
 paging = { workspace = true }
 partition = { workspace = true }
+# The guest's performance counters: its accesses of their registers, the
+# instructions performed here that they count as retired, and what an exit of
+# the guest's guest answered without the guest owes them.
+pmu = { workspace = true }
 portal = { workspace = true }
 # How a register the machine may not have is reached: an access outside the
 # permission map's three ranges is intercepted whatever the map says, and the
