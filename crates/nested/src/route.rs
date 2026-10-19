@@ -49,6 +49,7 @@ pub const CONDITIONAL: InterceptBitmap = codes([
     ExitCode::HLT,
     ExitCode::INVLPGA,
     ExitCode::MSR,
+    ExitCode::IOIO,
     ExitCode::VMMCALL,
     ExitCode::VMLOAD,
     ExitCode::VMSAVE,
@@ -214,6 +215,9 @@ bitflags! {
         /// This hypervisor has a use for the time the guest's guest spends
         /// waiting, so the [`WAITS`] are intercepted.
         const WAITS = 1 << 4;
+        /// The partition protects physical ports, so IOIO interception stays
+        /// enabled with the union of both hypervisors' permission maps.
+        const IO_PORTS = 1 << 5;
     }
 }
 
@@ -249,6 +253,9 @@ pub const fn compose(requested: InterceptBitmap, inputs: Inputs) -> Composed {
     }
     if inputs.contains(Inputs::WAITS) {
         required = required.union(WAITS);
+    }
+    if inputs.contains(Inputs::IO_PORTS) {
+        required = required.with(ExitCode::IOIO);
     }
     let wanted = requested.intersection(accepted);
     Composed {
@@ -386,7 +393,7 @@ mod tests {
     fn the_masks_are_the_derived_values() {
         let table = [
             (L0_OWNED, [0, 0x0000_000F_0000_0000, 0]),
-            (CONDITIONAL, [0, 0x1510_0010_0000_0000, 0x7E]),
+            (CONDITIONAL, [0, 0x1D10_0010_0000_0000, 0x7E]),
             (CR8_ACCESS, [0x0100_0100, 0, 0]),
             (
                 ACCEPTED,
@@ -477,7 +484,8 @@ mod tests {
                             && VMSAVE_VIRTUALIZED.intercepts(code))
                         && !(inputs.contains(Inputs::VGIF_VIRTUALIZED)
                             && VGIF_VIRTUALIZED.intercepts(code))
-                        || (inputs.contains(Inputs::WAITS) && WAITS.intercepts(code));
+                        || (inputs.contains(Inputs::WAITS) && WAITS.intercepts(code))
+                        || (inputs.contains(Inputs::IO_PORTS) && code == ExitCode::IOIO);
                     let expected =
                         (requested.intercepts(code) && accepted && !STRIPPED.intercepts(code))
                             || required
@@ -504,6 +512,27 @@ mod tests {
             let unwanted = compose(InterceptBitmap::EMPTY, Inputs::empty());
             assert!(!unwanted.intercepts.intercepts(code), "{code:?}");
         }
+    }
+
+    #[test]
+    fn port_maps_are_consulted_before_reflection_even_when_l0_requires_ioio() {
+        for requested in [
+            InterceptBitmap::EMPTY,
+            InterceptBitmap::EMPTY.with(ExitCode::IOIO),
+        ] {
+            let composed = compose(requested, Inputs::IO_PORTS);
+            assert!(composed.intercepts.intercepts(ExitCode::IOIO));
+            assert_eq!(
+                route(&composed.route, ExitCode::IOIO),
+                Routed::Decide(ExitCode::IOIO)
+            );
+            assert_eq!(
+                composed.route.reflects(ExitCode::IOIO),
+                requested.intercepts(ExitCode::IOIO)
+            );
+        }
+        let unprotected = compose(InterceptBitmap::EMPTY, Inputs::empty());
+        assert!(!unprotected.intercepts.intercepts(ExitCode::IOIO));
     }
 
     #[test]

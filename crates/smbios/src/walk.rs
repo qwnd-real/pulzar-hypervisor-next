@@ -120,6 +120,7 @@ pub struct Structures<'a> {
     at: usize,
     walked: usize,
     done: bool,
+    strict: bool,
 }
 
 impl<'a> Structures<'a> {
@@ -134,6 +135,16 @@ impl<'a> Structures<'a> {
             at: 0,
             walked: 0,
             done: false,
+            strict: false,
+        }
+    }
+
+    /// A complete-inventory walk: a missing record or string terminator is
+    /// corruption, rather than the end of a readable prefix.
+    pub(crate) fn strict(bytes: &'a [u8], count: Option<u16>) -> Self {
+        Self {
+            strict: true,
+            ..Self::new(bytes, count)
         }
     }
 
@@ -158,10 +169,20 @@ impl<'a> Iterator for Structures<'a> {
         if self
             .count
             .is_some_and(|count| self.seen >= usize::from(count))
-            || self.at + HEADER > self.bytes.len()
         {
             self.done = true;
+            if self.strict && self.at != self.bytes.len() {
+                return Some(Err(SmbiosError::CorruptTable {
+                    at: as_u64(self.at),
+                }));
+            }
             return None;
+        }
+        if self.at + HEADER > self.bytes.len() {
+            self.done = true;
+            return self.strict.then_some(Err(SmbiosError::CorruptTable {
+                at: as_u64(self.at),
+            }));
         }
         let at = self.at;
         let kind = self.bytes[at];
@@ -206,7 +227,9 @@ impl<'a> Iterator for Structures<'a> {
         // and the extent stays where the walk stood rather than past it.
         if terminated + 1 >= self.bytes.len() {
             self.done = true;
-            return None;
+            return self
+                .strict
+                .then_some(Err(SmbiosError::CorruptTable { at: as_u64(at) }));
         }
 
         let structure = Structure {

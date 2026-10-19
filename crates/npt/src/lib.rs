@@ -535,6 +535,31 @@ impl Npt {
         self.tree.translate(gpa)
     }
 
+    /// Resolves a small operand and holds its backing mappings across `work`.
+    ///
+    /// This lets a caller validate a destination before consuming an
+    /// irreversible device read. `work` must not change these tables or call
+    /// another method that locks their map. Interrupts remain masked so an
+    /// interrupt cannot try to acquire the map exclusively on this processor.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::translate`], before calling `work`.
+    pub fn with_translations<const N: usize, T>(
+        &self,
+        addresses: [PhysAddr; N],
+        work: impl FnOnce([Option<Translation>; N]) -> T,
+    ) -> Result<T, NptError> {
+        masked(|| {
+            let _held = self.map.read();
+            let mut translated = [None; N];
+            for (result, address) in translated.iter_mut().zip(addresses) {
+                *result = self.tree.translate(address)?;
+            }
+            Ok(work(translated))
+        })
+    }
+
     /// Runs `work` with the map held exclusively and this processor's
     /// interrupts masked for as long as it is held.
     ///
@@ -1224,6 +1249,21 @@ impl Npt {
         })
     }
 
+    /// The host frame behind a carried guest page, including its byte offset.
+    ///
+    /// This consults the authoritative map even when no cached translation
+    /// exists. A boot-time publisher uses it to retain earlier table edits and
+    /// to determine whether a failed backing operation took ownership of a
+    /// frame.
+    #[must_use]
+    pub fn backing(&self, gpa: PhysAddr) -> Option<PhysAddr> {
+        let verdict = self.map.read().resolve(gpa);
+        match verdict.kind {
+            Kind::Backed { spa } => Some(spa + (gpa.as_u64() % chunk::FRAME_SIZE)),
+            _ => None,
+        }
+    }
+
     /// The region something other than the hardware answers for that `gpa` is
     /// in, or `None` if the hardware answers for it.
     ///
@@ -1851,6 +1891,45 @@ pub(crate) mod tests {
     /// one list of frames as well.
     const REGIONS: u64 = 12;
 
+    #[test]
+    fn an_operand_holds_its_mappings_until_the_value_is_consumed() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let page = PhysAddr::new(RAM);
+        describe(&npt, &mut frames, page);
+        let addresses = [page, page + FRAME_SIZE - 1, page + FRAME_SIZE];
+        let observed = npt
+            .with_translations(addresses, |translations| {
+                assert!(
+                    npt.map.try_write().is_none(),
+                    "backing cannot be revoked inside the access"
+                );
+                translations.map(|entry| entry.expect("described RAM").spa)
+            })
+            .expect("the operand can be resolved");
+        assert_eq!(observed, addresses);
+        assert!(
+            npt.map.try_write().is_some(),
+            "the guard ends with the access"
+        );
+    }
+
+    #[test]
+    fn held_operands_preserve_unmapped_and_readonly_results() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let concealed = frames.chunk_base();
+        describe(&npt, &mut frames, concealed);
+        let absent = PhysAddr::new(RAM);
+        npt.with_translations([concealed, absent], |translations| {
+            assert!(!translations[0].expect("the chunk is concealed").writable);
+            assert_eq!(translations[1], None);
+            assert!(npt.map.try_write().is_none());
+        })
+        .expect("missing guest mappings are data, not a host walk failure");
+        assert!(npt.map.try_write().is_some());
+    }
+
     /// Trees the racing test describes memory in.
     ///
     /// One round is a tree with nothing in it, because a race can only be run
@@ -2140,6 +2219,9 @@ pub(crate) mod tests {
             "the page translated to the memory behind it before"
         );
         discharge(&npt, change);
+
+        assert_eq!(npt.backing(page + 37), Some(frame + 37));
+        assert_eq!(npt.backing(page + FRAME_SIZE), None);
 
         let translation = npt
             .translate(page)

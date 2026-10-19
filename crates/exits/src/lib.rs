@@ -81,6 +81,7 @@ mod hidden_svm;
 mod hypercall;
 mod inner;
 mod instruction;
+mod io;
 mod mice;
 mod msr;
 pub mod mtrr;
@@ -266,6 +267,14 @@ impl Exits {
                         // held — so the TPM may run here in its place. Never on
                         // the way out of the guest for good.
                         if flow == Flow::Resume {
+                            // INS can hold a destination NPT mapping during the
+                            // port operation. Install deferred controller aliases
+                            // here, after every instruction/memory lock is gone.
+                            if let Err(error) = dimm::service::reconcile(self.partition) {
+                                error!("exits: DIMM alias reconfiguration failed: {error}");
+                                self.left = Left::Stopped;
+                                return Flow::Leave;
+                            }
                             tpm::safe_point(vcpu, self.nested.as_mut());
                             usb::safe_point();
                         }
@@ -410,6 +419,7 @@ impl Exits {
             firmware.retire(vcpu, self.partition);
         }
         let flow = match code {
+            ExitCode::IOIO => io::exit(vcpu, self.partition, None, &mut self.interrupts),
             ExitCode::CPUID
             | ExitCode::MSR
             | ExitCode::VMMCALL

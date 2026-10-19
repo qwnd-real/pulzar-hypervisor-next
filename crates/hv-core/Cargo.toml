@@ -26,6 +26,7 @@ clock = { workspace = true }
 config = { workspace = true }
 cpu = { workspace = true }
 descriptors = { workspace = true }
+dimm = { workspace = true }
 emulate = { workspace = true }
 exits = { workspace = true }
 handoff = { workspace = true }

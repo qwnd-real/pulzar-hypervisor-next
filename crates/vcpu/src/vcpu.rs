@@ -193,6 +193,10 @@ pub struct Guest {
     /// given them. `None` leaves the control block's fields zeroed, which is
     /// what a guest without the acceleration must carry.
     pub avic: Option<AvicProvision>,
+    /// A shared, immutable port permission map in contiguous page-aligned
+    /// write-back memory, or `None` when no physical port is intercepted.
+    /// The owning partition retains the allocation while any processor runs.
+    pub io_permissions: Option<PhysAddr>,
 }
 
 /// Whether to enter the guest again.
@@ -359,6 +363,10 @@ impl Vcpu {
         control.intercept_1 = Intercepts1::MSR_PROT;
         control.intercept_2 = Intercepts2::from_flags(Intercepts2Flags::VMRUN);
         control.msr_permissions = msrpm_phys.as_u64();
+        if let Some(permissions) = guest.io_permissions {
+            control.io_permissions = permissions.as_u64();
+            control.intercept_1 |= Intercepts1::IOIO_PROT;
+        }
         // Broadcast invalidation is handed to the guest wherever the processor
         // lets it be, because the alternative a guest falls back on is an
         // interprocessor interrupt per shootdown, every one of which is an exit

@@ -149,6 +149,7 @@ fn perform(
     // memory, where the guest gives it nested paging.
     let running = nested.tables(slot);
     Ok(match answer {
+        Answer::Io => crate::io::exit(vcpu, partition, running, raised),
         Answer::Nothing => Flow::Resume,
         // The halt is stepped over first, because the wait below is what it
         // asked for.

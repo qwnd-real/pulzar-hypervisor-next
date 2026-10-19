@@ -41,6 +41,7 @@ pub struct Retirement {
     single_step: bool,
     long_mode_active: bool,
     address_mask: u64,
+    io_breakpoints: bool,
     matched: u64,
 }
 
@@ -84,46 +85,83 @@ impl Retirement {
                 u64::from(u32::MAX)
             },
             matched: 0,
+            io_breakpoints: save.cr4
+                & x86_64::registers::control::Cr4Flags::DEBUGGING_EXTENSIONS.bits()
+                != 0,
         }
     }
 
     /// Records accesses only after both instruction operands have committed.
     pub(crate) fn record(&mut self, plan: &Plan) {
         for end in [plan.from, plan.to] {
-            let Some(linear) = end.place.linear() else {
+            self.record_memory(end);
+        }
+    }
+
+    /// Records one committed implicit memory operand of a port instruction.
+    pub(crate) fn record_memory(&mut self, end: crate::plan::End) {
+        let Some(linear) = end.place.linear() else {
+            return;
+        };
+        for register in BREAKPOINTS {
+            let enabled = Dr7Flags::local_breakpoint_enable(register)
+                | Dr7Flags::global_breakpoint_enable(register);
+            if !self.control.flags().intersects(enabled) {
                 continue;
+            }
+            let applies = match self.control.condition(register) {
+                BreakpointCondition::DataReadsWrites => true,
+                BreakpointCondition::DataWrites => end.direction == Direction::Write,
+                BreakpointCondition::InstructionExecution | BreakpointCondition::IoReadsWrites => {
+                    false
+                }
             };
-            for register in BREAKPOINTS {
-                let enabled = Dr7Flags::local_breakpoint_enable(register)
-                    | Dr7Flags::global_breakpoint_enable(register);
-                if !self.control.flags().intersects(enabled) {
-                    continue;
-                }
-                let applies = match self.control.condition(register) {
-                    BreakpointCondition::DataReadsWrites => true,
-                    BreakpointCondition::DataWrites => end.direction == Direction::Write,
-                    BreakpointCondition::InstructionExecution
-                    | BreakpointCondition::IoReadsWrites => false,
-                };
-                if !applies {
-                    continue;
-                }
-                let length = match self.control.size(register) {
-                    BreakpointSize::Length1B => 1,
-                    BreakpointSize::Length2B => 2,
-                    BreakpointSize::Length4B => 4,
-                    BreakpointSize::Length8B if self.long_mode_active => 8,
-                    // The encoding has no architectural meaning outside long mode.
-                    BreakpointSize::Length8B => continue,
-                };
-                let index = usize::from(register.get());
-                let compared = !(self.debug.masks[index] | (length - 1)) & self.address_mask;
-                if (0..end.width.span()).any(|offset| {
-                    let address = linear.wrapping_add(offset);
-                    (address ^ self.debug.addresses[index]) & compared == 0
-                }) {
-                    self.matched |= 1 << register.get();
-                }
+            if !applies {
+                continue;
+            }
+            let length = match self.control.size(register) {
+                BreakpointSize::Length1B => 1,
+                BreakpointSize::Length2B => 2,
+                BreakpointSize::Length4B => 4,
+                BreakpointSize::Length8B if self.long_mode_active => 8,
+                // The encoding has no architectural meaning outside long mode.
+                BreakpointSize::Length8B => continue,
+            };
+            let index = usize::from(register.get());
+            let compared = !(self.debug.masks[index] | (length - 1)) & self.address_mask;
+            if (0..end.width.span()).any(|offset| {
+                let address = linear.wrapping_add(offset);
+                (address ^ self.debug.addresses[index]) & compared == 0
+            }) {
+                self.matched |= 1 << register.get();
+            }
+        }
+    }
+
+    /// Records the port range after its native operation has completed.
+    pub(crate) fn record_io(&mut self, port: u16, bytes: u8) {
+        if !self.io_breakpoints {
+            return;
+        }
+        for register in BREAKPOINTS {
+            let enabled = Dr7Flags::local_breakpoint_enable(register)
+                | Dr7Flags::global_breakpoint_enable(register);
+            if !self.control.flags().intersects(enabled)
+                || self.control.condition(register) != BreakpointCondition::IoReadsWrites
+            {
+                continue;
+            }
+            let length = match self.control.size(register) {
+                BreakpointSize::Length1B => 1,
+                BreakpointSize::Length2B => 2,
+                BreakpointSize::Length4B => 4,
+                BreakpointSize::Length8B => continue,
+            };
+            let address = self.debug.addresses[usize::from(register.get())];
+            if (0..u64::from(bytes))
+                .any(|offset| ((u64::from(port) + offset) ^ address) & !(length - 1) == 0)
+            {
+                self.matched |= 1 << register.get();
             }
         }
     }

@@ -396,13 +396,156 @@ fn step(cpu: &mut impl Cpu, register: u8, by: i64, counting: Width) -> Result<()
 ///
 /// All of an instruction's implicit string operands use the same address size,
 /// so the first one to name a width names all of them.
-fn address_width(instruction: &Instruction) -> Option<Width> {
+pub(crate) fn address_width(instruction: &Instruction) -> Option<Width> {
     (0..instruction.op_count()).find_map(|operand| match instruction.op_kind(operand) {
         OpKind::MemorySegSI | OpKind::MemoryESDI => Some(Width::Word),
         OpKind::MemorySegESI | OpKind::MemoryESEDI => Some(Width::Long),
         OpKind::MemorySegRSI | OpKind::MemoryESRDI => Some(Width::Quad),
         _ => None,
     })
+}
+
+/// Performs a bounded batch of INS/OUTS using the same index/count rules as
+/// the memory string instructions. The hardware completion address stays
+/// authoritative, including a valid zero.
+pub(crate) fn perform_io(
+    mmio: &Mmio,
+    cpu: &mut impl Cpu,
+    guest: &impl Guest,
+    ports: &mut impl crate::Ports,
+    instruction: &Instruction,
+    access: svm::exit::IoAccess,
+    next_rip: u64,
+) -> Result<Outcome, EmulateError> {
+    use crate::{
+        plan::{Direction, End},
+        retire::Retirement,
+    };
+    let invalid = EmulateError::PortInstruction {
+        rip: cpu.save().rip,
+    };
+    let io_width = access
+        .operand_bytes()
+        .and_then(svm::permissions::IoWidth::from_bytes)
+        .ok_or(invalid)?;
+    let width = crate::port::data_width(io_width);
+    let counting = address_width(instruction).ok_or(invalid)?;
+    let backwards = cpu.save().rflags & DIRECTION != 0;
+    let mut retirement = Retirement::capture(cpu);
+    for done in 0..TRANSACTIONS {
+        if access.repeated() && left(cpu, counting) == 0 {
+            cpu.save_mut().rip = next_rip;
+            return Ok(retirement.finish(cpu, true));
+        }
+        let (index, direction) = if access.is_input() {
+            (DESTINATION, Direction::Write)
+        } else {
+            (SOURCE, Direction::Read)
+        };
+        let place = match operand::place(cpu, guest, instruction, index, width, direction) {
+            Ok(place) => place,
+            Err(error) => return stop(done, error),
+        };
+        let end = End {
+            place,
+            width,
+            direction,
+        };
+        if let Some(fault) = crate::plan::alignment_fault(cpu, guest, core::slice::from_ref(&end)) {
+            return Ok(Outcome::Faulted(fault));
+        }
+        let result = if access.is_input() {
+            input(mmio, guest, ports, access.port(), io_width, place)
+        } else {
+            operand::load(mmio, cpu, guest, place, width).map(|value| {
+                let bytes = value.as_u64().to_le_bytes();
+                ports.output(
+                    access.port(),
+                    io_width,
+                    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                );
+            })
+        };
+        if let Err(error) = result {
+            return stop(done, error);
+        }
+        advance(cpu, instruction, width, backwards, counting)?;
+        if access.repeated() {
+            decrement(cpu, counting)?;
+        }
+        retirement.record_memory(end);
+        retirement.record_io(access.port(), io_width.bytes());
+        let completed = !access.repeated() || left(cpu, counting) == 0;
+        if completed {
+            cpu.save_mut().rip = next_rip;
+        }
+        if completed || retirement.traps(false) {
+            return Ok(retirement.finish(cpu, completed));
+        }
+    }
+    Ok(retirement.finish(cpu, false))
+}
+
+/// Prepares the complete destination before consuming a port read once.
+fn input(
+    mmio: &Mmio,
+    guest: &impl Guest,
+    ports: &mut impl crate::Ports,
+    port: u16,
+    width: svm::permissions::IoWidth,
+    destination: Place,
+) -> Result<(), EmulateError> {
+    use memory::{Access, Written};
+    use svm::permissions::IoWidth;
+    let data_width = crate::port::data_width(width);
+    match destination {
+        Place::Memory(linear) => {
+            let mut consumed = false;
+            let mut read = || {
+                consumed = true;
+                ports.input(port, width).to_le_bytes()
+            };
+            let written = match width {
+                IoWidth::Byte => guest.write_generated(linear, || [read()[0]]),
+                IoWidth::Word => guest.write_generated(linear, || {
+                    let bytes = read();
+                    [bytes[0], bytes[1]]
+                }),
+                IoWidth::Dword => guest.write_generated(linear, read),
+            };
+            match written {
+                Ok(Written::Committed) => Ok(()),
+                Ok(Written::Discarded) => Err(EmulateError::Discarded {
+                    linear,
+                    bytes: data_width.bytes(),
+                }),
+                Err(_) if consumed => Err(EmulateError::PortCommitted {
+                    port,
+                    bytes: width.bytes(),
+                }),
+                Err(error) => Err(error.into()),
+            }
+        }
+        Place::Device {
+            tag,
+            offset,
+            gpa,
+            linear,
+        } => {
+            mmio.admits(tag, offset, gpa, data_width)?;
+            guest.touch(linear, data_width, Access::Write)?;
+            let value = Data::from_u64(u64::from(ports.input(port, width)), data_width);
+            mmio.write(tag, offset, gpa, value)
+                .map_err(|_| EmulateError::PortCommitted {
+                    port,
+                    bytes: width.bytes(),
+                })
+        }
+        Place::Gpr(_) | Place::Vector(_) | Place::Immediate(_) => Err(EmulateError::Operand {
+            rip: 0,
+            operand: DESTINATION,
+        }),
+    }
 }
 
 #[cfg(test)]

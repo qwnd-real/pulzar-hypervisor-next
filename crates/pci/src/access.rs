@@ -421,7 +421,13 @@ impl Config {
 /// resource the whole machine shares, which is what the lock and the mask are
 /// for. Both are released as soon as the data cycle has happened.
 fn transact<T>(address: Address, offset: Offset, action: impl FnOnce() -> T) -> T {
-    let selector = select(address, offset);
+    legacy_transaction(select(address, offset), action)
+}
+
+/// Selects a legacy configuration dword while serializing its data cycle with
+/// every host configuration access. The callback must not access PCI through
+/// another API, because the shared selector lock is held until it returns.
+pub fn legacy_transaction<T>(selector: u32, action: impl FnOnce() -> T) -> T {
     interrupts::without_interrupts(|| {
         let _guard = LEGACY.lock();
         let mut port = Port::<u32>::new(ADDRESS_PORT);

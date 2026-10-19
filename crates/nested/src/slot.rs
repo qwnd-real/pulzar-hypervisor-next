@@ -50,7 +50,7 @@ use partition::Partition;
 use svm::{
     CleanBits, ControlArea, Event, PAGE_BYTES, Vmcb, VmcbPlace, VmcbView,
     intercept::{InterceptBitmap, Intercepts1},
-    permissions::{IOPM_BYTES, MAP_ALIGN},
+    permissions::{IOPM_BYTES, IoMap, MAP_ALIGN},
 };
 use vcpu::{AUXILIARY_BLOCKS, AuxiliarySlot, BlockId, Vcpu};
 use x86_64::PhysAddr;
@@ -131,6 +131,8 @@ pub struct Slot {
     /// Where the guest's register permission map was at the entry, which an
     /// access its guest made is judged against.
     msrpm12: PhysAddr,
+    /// The original guest port map, retained for deciding IOIO ownership.
+    iopm12: PhysAddr,
     /// The tree of composed nested tables the guest's guest runs on, where
     /// the guest runs it with nested paging of its own.
     paging: Option<Paging>,
@@ -157,6 +159,8 @@ struct Built {
     /// The guest's port permission map, or `None` where the guest intercepted
     /// no port.
     io12: Option<PhysAddr>,
+    /// The partition's port permissions at the time the maps were built.
+    io_generation: u64,
     /// The maps.
     maps: Maps,
     /// [`Partition::tightened`] before the guest's maps were looked up.
@@ -202,6 +206,9 @@ pub struct Maps {
     /// The port permission map, or zero where the guest intercepts no port
     /// and the processor consults none.
     pub io: u64,
+    /// Whether the partition requires port interception even if the guest
+    /// cleared its own IOIO intercept.
+    pub l0_io: bool,
 }
 
 /// A control block of the guest's, where it was found.
@@ -247,6 +254,7 @@ impl Slots {
             nmi: NmiBlocking::Open,
             virtualized: Virtualized::empty(),
             msrpm12: PhysAddr::zero(),
+            iopm12: PhysAddr::zero(),
             paging: None,
             asid12: None,
             built: None,
@@ -640,6 +648,7 @@ impl Slot {
         l0: &MsrMap,
     ) -> Result<Maps, NestedError> {
         self.msrpm12 = page(control.msr_permissions);
+        self.iopm12 = page(control.io_permissions);
         let msr12 = control
             .intercept_1
             .contains(Intercepts1::MSR_PROT)
@@ -647,13 +656,17 @@ impl Slot {
         let io12 = control
             .intercept_1
             .contains(Intercepts1::IOIO_PROT)
-            .then(|| page(control.io_permissions));
+            .then_some(self.iopm12);
         if let Some(built) = self.built
             && built.msr12 == msr12
             && built.io12 == io12
+            && built.io_generation == partition.io_generation()
             && built.tightened == partition.tightened()
             && (msr12.is_none() || Some(built.rewritten) == rewritten(partition))
         {
+            if partition.io_intercepted() {
+                self.port_map(window, partition, io12)?;
+            }
             return Ok(built.maps);
         }
         self.build(window, partition, msr12, io12, l0)
@@ -693,38 +706,64 @@ impl Slot {
             None => msr.fill(0),
         }
         permissions::compose(msr, l0);
-        let (io, direct) = match io12 {
-            None => (0, true),
-            Some(base) => {
-                if let Some(host) = ordinary_run(partition, base)? {
-                    (host.as_u64(), true)
-                } else {
-                    let mut copy = window.ptr::<[u8; IOPM_BYTES]>(self.iopm)?;
-                    // SAFETY: as for the register map, for the pages this
-                    // slot has for a copy of the guest's port map.
-                    let copy = unsafe { copy.as_mut() };
-                    read_pages(partition, base, copy)?;
-                    (self.iopm.as_u64(), false)
-                }
-            }
-        };
+        let (io, direct) = self.port_map(window, partition, io12)?;
         let maps = Maps {
             msr: self.msrpm,
             io,
+            l0_io: partition.io_intercepted(),
         };
         if let Some(rewritten) = rewritten
-            && direct
+            && (direct || partition.io_intercepted())
             && (msr12.is_none() || watched)
         {
             self.built = Some(Built {
                 msr12,
                 io12,
+                io_generation: partition.io_generation(),
                 maps,
                 tightened,
                 rewritten,
             });
         }
         Ok(maps)
+    }
+
+    /// Builds an owned union on every entry while the partition protects
+    /// ports. Only an unprotected partition may use the guest's map directly.
+    fn port_map(
+        &self,
+        window: DirectMap,
+        partition: &Partition,
+        io12: Option<PhysAddr>,
+    ) -> Result<(u64, bool), NestedError> {
+        if !partition.io_intercepted() {
+            match io12 {
+                None => return Ok((0, true)),
+                Some(base) => {
+                    if let Some(host) = ordinary_run(partition, base)? {
+                        return Ok((host.as_u64(), true));
+                    }
+                }
+            }
+        }
+        let mut copy = window.ptr::<IoMap>(self.iopm)?;
+        // SAFETY: these four frames belong only to this slot. Its processor
+        // is outside the guest while rebuilding the map and no other slot
+        // or processor writes or executes with this allocation.
+        let copy = unsafe { copy.as_mut() };
+        match io12 {
+            Some(base) => read_pages(partition, base, copy.bytes_mut())?,
+            None => copy.bytes_mut().fill(0),
+        }
+        partition.with_io_permissions(|required| copy.union(required));
+        Ok((self.iopm.as_u64(), false))
+    }
+
+    /// The guest's original port map, for IOIO ownership before any native
+    /// controller operation is performed.
+    #[must_use]
+    pub const fn iopm12(&self) -> PhysAddr {
+        self.iopm12
     }
 
     /// Holds the pages of the guest's register permission map at `msr12` for

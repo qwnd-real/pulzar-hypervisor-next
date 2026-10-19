@@ -1,0 +1,28 @@
+[package]
+name = "dimm"
+description = "AMD SMBus discovery and consistent physical DIMM serial identities"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bitfield-struct = { workspace = true }
+bitflags = { workspace = true }
+clock = { workspace = true }
+crc = { workspace = true }
+emulate = { workspace = true }
+paging = { workspace = true }
+partition = { workspace = true }
+pci = { workspace = true }
+smbios = { workspace = true }
+spin = { workspace = true }
+spoof = { workspace = true }
+svm = { workspace = true }
+thiserror = { workspace = true }
+x86_64 = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

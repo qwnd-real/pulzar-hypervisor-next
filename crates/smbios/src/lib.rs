@@ -18,8 +18,12 @@
 
 #![no_std]
 
+extern crate alloc;
+
 mod entry;
+mod memory;
 mod plan;
+mod publication;
 mod walk;
 
 #[cfg(test)]
@@ -29,7 +33,9 @@ use thiserror::Error;
 
 pub use crate::{
     entry::{ENTRY_BYTES, Layout, SmbiosTable, v2_entry, v3_entry},
+    memory::{MemoryDevice, MemorySerial, MemorySize},
     plan::{Edit, EditPlan, MAX_EDITS},
+    publication::{Publication, PublicationError, Replacement},
     walk::{PoolString, Structure, Structures},
 };
 
@@ -69,11 +75,49 @@ pub enum SmbiosError {
     },
     /// More fields need replacing than one plan's fixed capacity carries.
     ///
-    /// A structure count that large is firmware talking through its hat:
-    /// types 0 to 3 carry one serial field each, and only one of them a UUID.
+    /// No edit is dropped: preparation refuses the complete plan when an
+    /// inventory exceeds the bounded storage.
     #[error("the table wants more than one plan's edits at offset {at:#x}")]
     PlansExhausted {
         /// Offset in the table bytes where the next edit was wanted.
         at: u64,
+    },
+    /// A memory-device record has an unsupported layout, an invalid size,
+    /// or a string index that does not identify a complete string.
+    #[error("memory device {handle:#x} has invalid fields")]
+    InvalidMemoryDevice {
+        /// The handle of the refused memory-device record.
+        handle: u16,
+    },
+    /// Two memory-device records or replacement requests use one handle.
+    #[error("memory device {handle:#x} is named more than once")]
+    DuplicateMemoryDevice {
+        /// The repeated handle.
+        handle: u16,
+    },
+    /// A populated memory device has no replacement request.
+    #[error("memory device {handle:#x} has no bound serial replacement")]
+    UnboundMemoryDevice {
+        /// The populated record that has not been bound.
+        handle: u16,
+    },
+    /// A replacement request does not name a populated memory device.
+    #[error("serial replacement names no populated memory device {handle:#x}")]
+    UnknownMemoryDevice {
+        /// The handle named by the unused request.
+        handle: u16,
+    },
+    /// An explicit replacement disagrees with the original string or cannot
+    /// occupy exactly its bytes without changing the string pool.
+    #[error("memory device {handle:#x} has an invalid serial replacement")]
+    InvalidMemorySerial {
+        /// The record whose replacement was refused.
+        handle: u16,
+    },
+    /// Editing the serial string would change another field of the record.
+    #[error("memory device {handle:#x} shares its serial string with another field")]
+    SharedMemorySerial {
+        /// The record whose string cannot be edited independently.
+        handle: u16,
     },
 }

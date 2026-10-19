@@ -16,9 +16,8 @@ use spoof::Seed;
 use super::walk::Structure;
 use crate::{SmbiosError, as_u64};
 
-/// How many edits one plan carries, the highest count the fields identity
-/// structures can name could ask a table for: one serial each for the kinds
-/// that carry one, and the one UUID of the kind that carries it.
+/// Maximum number of length-preserving edits in one table plan. Preparation
+/// refuses the complete plan when this bound is exceeded.
 pub const MAX_EDITS: usize = 32;
 
 /// How many bytes an edit's containers hold, set past any serial real
@@ -63,6 +62,17 @@ pub struct Edit {
 }
 
 impl Edit {
+    /// Carries an explicit replacement only when both byte spans fit and
+    /// have identical lengths.
+    pub(crate) fn from_bytes(at: usize, original: &[u8], replacement: &[u8]) -> Option<Self> {
+        (original.len() == replacement.len()).then_some(())?;
+        Some(Self {
+            at,
+            original: carry(original)?,
+            replacement: carry(replacement)?,
+        })
+    }
+
     /// The offset in the table bytes where the edit stands, its original
     /// with it and its replacement over the same bytes.
     #[must_use]
@@ -76,8 +86,7 @@ impl Edit {
         &self.original
     }
 
-    /// The bytes that replace them, keyed by the machine's seed and by what
-    /// the firmware wrote — and always the same length their original is.
+    /// The replacement bytes, always the same length as the original.
     #[must_use]
     pub fn replacement(&self) -> &[u8] {
         &self.replacement
@@ -233,7 +242,7 @@ fn carry(bytes: &[u8]) -> Option<Vec<u8, STRING_MAX>> {
 /// One more edit into the plan, or the verdict a plan at its capacity owes:
 /// a table whose identity fields name more than the plan's count could
 /// hold is as unsteady from there as a corrupt one.
-fn record(planned: &mut Vec<Edit, MAX_EDITS>, edit: Edit) -> Result<(), SmbiosError> {
+pub(crate) fn record(planned: &mut Vec<Edit, MAX_EDITS>, edit: Edit) -> Result<(), SmbiosError> {
     let at = as_u64(edit.at());
     planned
         .push(edit)

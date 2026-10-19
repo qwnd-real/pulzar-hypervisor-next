@@ -7,6 +7,7 @@ members = [
     "crates/config",
     "crates/cpu",
     "crates/descriptors",
+    "crates/drivers/dimm",
     "crates/drivers/ethernet",
     "crates/drivers/nvme",
     "crates/drivers/tpm",
@@ -96,6 +97,7 @@ clock = { path = "crates/clock" }
 config = { path = "crates/config" }
 cpu = { path = "crates/cpu" }
 descriptors = { path = "crates/descriptors" }
+dimm = { path = "crates/drivers/dimm" }
 ethernet = { path = "crates/drivers/ethernet" }
 emulate = { path = "crates/emulate" }
 exits = { path = "crates/exits" }
@@ -162,6 +164,10 @@ bitflags = "2.13"
 # once is what keeps a shift and a mask from being written out by hand at every
 # use, and what makes a field that does not fit its register a compile error.
 bitfield-struct = "0.13"
+
+# JEDEC SPD checksums use the same no_std CRC implementation already present
+# in the dependency graph.
+crc = { version = "3.4.0", default-features = false }
 
 # Firmware-side logging stack: `log` is the facade the binaries log through,
 # `serial` is this workspace's 16550 UART backend behind it, `spin` supplies

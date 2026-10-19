@@ -83,7 +83,7 @@ use x86_64::PhysAddr;
 
 use crate::header::Command;
 pub use crate::{
-    access::Aperture,
+    access::{Aperture, legacy_transaction},
     address::{Address, Bus, Offset, Segment},
     scan::{Function, Index, Root, Topology},
     size::size,

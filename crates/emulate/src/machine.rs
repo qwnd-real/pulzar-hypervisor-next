@@ -134,6 +134,13 @@ pub(crate) trait Guest {
     /// As [`Guest::read`].
     fn write(&self, linear: u64, from: &[u8]) -> Result<Written, MemoryError>;
 
+    /// Holds a small RAM destination before an irreversible source read.
+    fn write_generated<const N: usize>(
+        &self,
+        linear: u64,
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError>;
+
     /// Whether a write of this width there would be committed rather than
     /// discarded.
     ///
@@ -231,6 +238,14 @@ impl Cpu for vcpu::Vcpu {
 }
 
 impl<P: GuestPhysical> Guest for memory::Linear<'_, P> {
+    fn write_generated<const N: usize>(
+        &self,
+        linear: u64,
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError> {
+        Self::write_generated(self, linear, generate)
+    }
+
     fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
         Self::translate_access(self, linear, access)
     }
@@ -711,6 +726,24 @@ pub(crate) mod tests {
     }
 
     impl Guest for Memory {
+        fn write_generated<const N: usize>(
+            &self,
+            linear: u64,
+            generate: impl FnOnce() -> [u8; N],
+        ) -> Result<Written, MemoryError> {
+            if !self.writable(linear, N)? {
+                return Ok(Written::Discarded);
+            }
+            let mut pages = self.pages.borrow_mut();
+            let value = generate();
+            for (offset, byte) in value.iter().enumerate() {
+                let at = linear.wrapping_add(crate::as_u64(offset));
+                let page = pages.get_mut(&(at / PAGE)).expect("validated destination");
+                page.bytes[as_usize(at % PAGE)] = *byte;
+            }
+            Ok(Written::Committed)
+        }
+
         fn translate(&self, linear: u64, access: Access) -> Result<PhysAddr, MemoryError> {
             self.walks.set(self.walks.get() + 1);
             if !self.addressing().canonical(linear) {

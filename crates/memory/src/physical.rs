@@ -10,7 +10,9 @@
 //! identity mapping can include a physical hole. Every piece therefore proves
 //! its host mapping before forming a pointer.
 
-use npt::{Npt, Outcome};
+use core::ops::Range;
+
+use npt::{Npt, Outcome, nested::Composer};
 use paging::{DirectMap, PagingError};
 use svm::exit::NestedPageFault;
 use x86_64::PhysAddr;
@@ -22,6 +24,7 @@ use crate::{MemoryError, as_u64, reachable};
 pub struct Physical<'a> {
     npt: &'a Npt,
     window: DirectMap,
+    generated_writes: Option<&'a Composer>,
 }
 
 impl<'a> Physical<'a> {
@@ -29,7 +32,24 @@ impl<'a> Physical<'a> {
     /// that window.
     #[must_use]
     pub const fn new(npt: &'a Npt, window: DirectMap) -> Self {
-        Self { npt, window }
+        Self {
+            npt,
+            window,
+            generated_writes: None,
+        }
+    }
+
+    /// Reports generated instruction writes to the nested-table composer.
+    ///
+    /// Each report follows the store and release of the NPT map guard.
+    /// `Composer::written` fences against concurrent leaf installation, so a
+    /// composer either sees the new bytes or has its old derived entry removed
+    /// before the emulated instruction retires. Hardware cached translations
+    /// retain the same guest flush obligations as ordinary watched stores.
+    #[must_use]
+    pub const fn observe_generated_writes(mut self, composer: Option<&'a Composer>) -> Self {
+        self.generated_writes = composer;
+        self
     }
 
     /// Where a guest physical address really is, and how far the same entry
@@ -126,6 +146,62 @@ impl<'a> Physical<'a> {
             rest = tail;
         }
         Ok(Written::Committed)
+    }
+
+    /// Holds an operand's RAM backing before consuming its generated value.
+    /// The generator must not acquire or modify these nested mappings.
+    pub(crate) fn write_generated<const N: usize>(
+        &self,
+        addresses: [PhysAddr; N],
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError> {
+        if N == 0 {
+            return Ok(Written::Committed);
+        }
+        let written = self.npt.with_translations(
+            addresses,
+            |translations| -> Result<Written, MemoryError> {
+                let mut backing = addresses;
+                for ((address, there), target) in
+                    addresses.iter().zip(translations).zip(&mut backing)
+                {
+                    let there = there.ok_or(MemoryError::Undescribed {
+                        gpa: address.as_u64(),
+                    })?;
+                    if !there.writable {
+                        return Ok(Written::Discarded);
+                    }
+                    self.ram_span(*address, there)?;
+                    self.window.reach(there.spa, 1)?;
+                    *target = there.spa;
+                }
+                let value = generate();
+                let mut start = 0;
+                while start < N {
+                    let mut end = start + 1;
+                    while end < N && backing[end].as_u64() == backing[end - 1].as_u64() + 1 {
+                        end += 1;
+                    }
+                    // SAFETY: every byte was verified as writable guest RAM, the
+                    // NPT read guard prevents revoking or reusing its backing, and
+                    // the adopted direct map is permanent. The source is a private
+                    // stack buffer; foreign guest memory has no Rust references.
+                    unsafe { self.window.write(backing[start], &value[start..end]) }?;
+                    start = end;
+                }
+                Ok(Written::Committed)
+            },
+        )??;
+        if written == Written::Committed
+            && let Some(composer) = self.generated_writes
+        {
+            // Composer notification can change tracking and acquire the map
+            // exclusively, so it must follow release of the read guard above.
+            generated_spans(&addresses, |page, bytes| {
+                let _ = composer.written(self.npt, page, bytes);
+            });
+        }
+        Ok(written)
     }
 
     /// Whether every byte of a range is the guest's to write.
@@ -276,6 +352,35 @@ impl<'a> Physical<'a> {
     }
 }
 
+/// Coalesces consecutive operand bytes without crossing a watched page.
+fn generated_spans(addresses: &[PhysAddr], mut report: impl FnMut(PhysAddr, Range<u16>)) {
+    let mut rest = addresses;
+    while let Some((&first, tail)) = rest.split_first() {
+        let page = first.align_down(u64::from(PAGE_MASK) + 1);
+        let start = page_offset(first);
+        let mut end = start + 1;
+        let mut count = 0;
+        for &next in tail {
+            if end > PAGE_MASK || next != page + u64::from(end) {
+                break;
+            }
+            end += 1;
+            count += 1;
+        }
+        report(page, start..end);
+        rest = &tail[count..];
+    }
+}
+
+/// The architectural offset within a four-kibibyte watched page.
+fn page_offset(address: PhysAddr) -> u16 {
+    let [low, high, ..] = address.as_u64().to_le_bytes();
+    u16::from_le_bytes([low, high]) & PAGE_MASK
+}
+
+/// Low address bits within one four-kibibyte page.
+const PAGE_MASK: u16 = 0x0fff;
+
 /// Validates a host mapping before a direct-map pointer is formed. The result
 /// stops at a 4 KiB boundary because the adjacent page may be an unmapped hole.
 fn checked_ram_span(
@@ -330,6 +435,35 @@ mod tests {
     use x86_64::VirtAddr;
 
     use super::*;
+
+    #[test]
+    fn generated_writes_report_exact_ranges_of_scattered_pages() {
+        let addresses = [0x1ffe, 0x1fff, 0x5000, 0x5001].map(PhysAddr::new);
+        let expected = [
+            (PhysAddr::new(0x1000), 0xffe..0x1000),
+            (PhysAddr::new(0x5000), 0..2),
+        ];
+        let mut count = 0;
+        generated_spans(&addresses, |page, bytes| {
+            assert_eq!((page, bytes), expected[count]);
+            count += 1;
+        });
+        assert_eq!(count, expected.len());
+    }
+
+    #[test]
+    fn generated_write_reports_never_merge_reordered_or_repeated_bytes() {
+        let addresses = [0x2002, 0x2001, 0x2001, 0x2000].map(PhysAddr::new);
+        let expected = [2..3, 1..2, 1..2, 0..1];
+        let mut count = 0;
+        generated_spans(&addresses, |page, bytes| {
+            assert_eq!(page, PhysAddr::new(0x2000));
+            assert_eq!(bytes, expected[count]);
+            count += 1;
+        });
+        assert_eq!(count, expected.len());
+        generated_spans(&[], |_, _| panic!("an empty operand reports no write"));
+    }
 
     #[test]
     fn mapped_ram_is_clipped_before_a_possible_adjacent_hole() {

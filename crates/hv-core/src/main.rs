@@ -44,6 +44,7 @@ extern crate alloc;
 mod avic;
 mod error;
 mod heap;
+mod memory_identity;
 mod smbios;
 mod uacpi;
 
@@ -283,8 +284,16 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // Whether the guest may run guests of its own is a property of this image,
     // and the identifiers those guests would be tagged with are set aside with
     // the guest's own or not at all.
-    let partition = PARTITION
-        .try_call_once(|| Partition::establish(&mut space, avic_tables, config::NESTED))?;
+    // The controller families determine every port that a later virtual base
+    // can decode. Publish that immutable permission map before attaching any
+    // vCPU; final bus ownership follows the host's ACPI initialization below.
+    let pci = Pci::install(&mut space, &acpi)?;
+    pci.describe("core");
+    let partition = PARTITION.try_call_once(|| {
+        let mut partition = Partition::establish(&mut space, avic_tables, config::NESTED)?;
+        memory_identity::intercept(&mut partition, pci);
+        Ok::<_, partition::PartitionError>(partition)
+    })?;
     partition.describe("core");
     let portal = Portal::place(space.direct_map(), handoff)?;
     // Every description of the guest's memory made here answers with what it
@@ -351,14 +360,6 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     #[cfg(feature = "vtpm")]
     start_tpm(&mut space, &vcpu);
 
-    // Last of the subsystems that take the address space by value, and
-    // deliberately so. It maps and releases a range per bus, which costs nothing
-    // while this is the only processor running and an interprocessor interrupt
-    // per processor per release once the others are up — so it belongs before
-    // `apic::start` — and it is by far the largest consumer of the mapping
-    // window, so everything the machine needs to run has already taken its share.
-    Pci::install(&mut space, &acpi)?.describe("core");
-
     // The last use of the address space as a value. From here it belongs to the
     // machine rather than to this function, and every processor reaches the same
     // one through the same lock.
@@ -380,6 +381,14 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
         error!("core: uacpi could not build the machine's namespace: {status}");
     }
     uacpi::describe("core");
+
+    // No host firmware method may change the bus after its final snapshot.
+    // Both DIMM identity surfaces are published before firmware first resumes.
+    paging::with(|space| {
+        if let Err(error) = memory_identity::activate(space, partition, handoff, pci) {
+            warn!("dimm: original module identities retained: {error}");
+        }
+    })?;
 
     heap.describe("core");
     cpu::describe("core");

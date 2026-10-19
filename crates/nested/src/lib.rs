@@ -514,6 +514,9 @@ impl Nested {
 /// set up.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum NestedError {
+    /// An IOIO exit did not identify one architectural operand width.
+    #[error("the port exit has an invalid operand width")]
+    InvalidIoExit,
     /// The processor has no virtualization extension to show the guest.
     #[error("this processor has no virtualization extension to show the guest")]
     NoSvm,

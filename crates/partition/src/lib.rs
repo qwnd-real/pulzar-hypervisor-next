@@ -41,6 +41,7 @@ extern crate alloc;
 use core::ops::Range;
 
 mod asid;
+mod io;
 
 use cpu::CpuIndex;
 use emulate::{EmulateError, Mmio, MmioError, Outcome as Performed, Region};
@@ -58,7 +59,10 @@ use npt::{
 };
 use paging::AddressSpace;
 use spin::{Once, RwLock};
-use svm::exit::NestedPageFault;
+use svm::{
+    exit::NestedPageFault,
+    permissions::{IoMap, IoRange},
+};
 use thiserror::Error;
 use vcpu::{AvicProvision, Guest, Host, Vcpu, VcpuError};
 use vlapic::{GuestMemory, Redescribed, RegisterPage, VlapicError};
@@ -79,6 +83,7 @@ pub struct Partition {
     /// nested paging of its own, where it may run any.
     composer: Option<Composer>,
     avic: Option<vcpu::AvicTables>,
+    io: io::Permissions,
     devices: RwLock<Mmio>,
 }
 
@@ -133,6 +138,7 @@ impl Partition {
         let composer = nested
             .then(|| Composer::create(space.frames(), window, processors))
             .transpose()?;
+        let io = io::Permissions::create(space.frames(), window)?;
         Ok(Self {
             nested_cr3: npt.root(),
             npt,
@@ -140,8 +146,35 @@ impl Partition {
             l2_asids,
             composer,
             avic,
+            io,
             devices: RwLock::new(Mmio::new()),
         })
+    }
+
+    /// Intercepts every byte of a port range before processors attach.
+    ///
+    /// The caller prepares all ranges while it owns the partition exclusively,
+    /// then publishes the partition to its processors. Each attached primary
+    /// VMCB and every nested entry inherit these same permissions.
+    pub fn intercept_ports(&mut self, range: IoRange) {
+        self.io.intercept(range);
+    }
+
+    /// Whether the partition protects any physical port.
+    #[must_use]
+    pub const fn io_intercepted(&self) -> bool {
+        self.io.intercepted()
+    }
+
+    /// The generation of the port permissions prepared for this partition.
+    #[must_use]
+    pub const fn io_generation(&self) -> u64 {
+        self.io.generation()
+    }
+
+    /// Borrows the immutable port map shared by its primary processors.
+    pub fn with_io_permissions<T>(&self, use_map: impl FnOnce(&IoMap) -> T) -> T {
+        use_map(self.io.map())
     }
 
     /// Takes over the regions the hypervisor answers for instead of the
@@ -165,8 +198,8 @@ impl Partition {
     /// [`PartitionError::Unnamed`] for a device offered for a region nothing
     /// describes as one this hypervisor answers for, [`PartitionError::Npt`] if
     /// a region cannot be trapped, or [`PartitionError::Mmio`] if a device
-    /// cannot be registered. A region that fails leaves the ones before it
-    /// registered, because a half-described guest is not one to hand back.
+    /// cannot be registered. A newly trapped region is released if its device
+    /// registration fails. Earlier successful registrations remain installed.
     pub fn interpose(
         &self,
         space: &mut AddressSpace,
@@ -175,6 +208,7 @@ impl Partition {
         let mut owed = Change::None;
         for region in regions {
             let (gpa, bytes) = (region.gpa, region.bytes);
+            let newly_trapped = region.trap.is_some() && self.npt.region(gpa).is_none();
             let tag = match region.trap {
                 Some(trap) => {
                     let (tag, change) = self.npt.protect(space.frames(), gpa, bytes, trap)?;
@@ -190,9 +224,17 @@ impl Partition {
                         .tag
                 }
             };
-            self.devices
+            let registered = self
+                .devices
                 .write()
-                .register(space, tag, gpa, bytes, region.device)?;
+                .register(space, tag, gpa, bytes, region.device);
+            if let Err(error) = registered {
+                if newly_trapped {
+                    owed = owed.and(self.npt.release(gpa, bytes)?);
+                }
+                self.npt.barrier(owed)?;
+                return Err(error.into());
+            }
         }
         Ok(owed)
     }
@@ -265,6 +307,36 @@ impl Partition {
         devices.dispatch(vcpu, Linear::new(running, addressing), gpa, cause)
     }
 
+    /// Performs a port instruction using this guest's memory and MMIO devices.
+    ///
+    /// # Errors
+    ///
+    /// As [`emulate::Mmio::port`].
+    pub fn port(
+        &self,
+        vcpu: &mut Vcpu,
+        ports: &mut impl emulate::Ports,
+        nested: Option<NestedTables>,
+    ) -> Result<Performed, EmulateError> {
+        let devices = self.devices.read();
+        let addressing = Addressing::from_vcpu(vcpu);
+        let physical = Physical::new(&self.npt, self.npt.window())
+            .observe_generated_writes(self.composer.as_ref());
+        let running = match nested {
+            Some(tables) => Viewed::Nested(Composed::new(physical, tables)),
+            None => Viewed::Own(physical),
+        };
+        let access = svm::exit::IoAccess::from_bits(vcpu.control().exit_info_1);
+        let next_rip = vcpu.control().exit_info_2;
+        devices.port(
+            vcpu,
+            Linear::new(running, addressing),
+            ports,
+            access,
+            next_rip,
+        )
+    }
+
     /// Builds the calling processor's virtual processor for this guest.
     ///
     /// The control block it produces names this guest's memory and carries this
@@ -298,6 +370,7 @@ impl Partition {
                 nested_cr3: self.nested_cr3,
                 asid: self.asid.number(),
                 avic,
+                io_permissions: self.io.provision(),
             },
         )?)
     }
@@ -367,6 +440,16 @@ impl Partition {
         frame: PhysAddr,
     ) -> Result<Change, PartitionError> {
         Ok(self.npt.back(space.frames(), gpa, frame)?)
+    }
+
+    /// The owned backing of a carried guest page, including its byte offset.
+    ///
+    /// Queried from the memory description even before a hardware translation
+    /// exists, so boot-time table publication preserves previously carried
+    /// bytes.
+    #[must_use]
+    pub fn backing(&self, gpa: PhysAddr) -> Option<PhysAddr> {
+        self.npt.backing(gpa)
     }
 
     /// Describes the region containing a guest physical address the guest could

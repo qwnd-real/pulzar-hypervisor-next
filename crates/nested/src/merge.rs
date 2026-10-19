@@ -215,6 +215,11 @@ pub fn merge(vmcb02: &mut Vmcb, control: &ControlArea, context: &Context) -> Mer
         maps.msr.as_u64(),
     );
     changed.put(group, &mut vmcb02.control.io_permissions, maps.io);
+    if maps.l0_io {
+        // The composite's storage is reused but its contents were rebuilt for
+        // this entry, including changes on every page of the guest's map.
+        changed.0 |= group;
+    }
     interrupts(
         &mut vmcb02.control,
         control,
@@ -256,6 +261,7 @@ fn intercepts(
         context.virtualized.contains(Virtualized::GIF),
     );
     inputs.set(Inputs::WAITS, context.waits == Waits::Intercepted);
+    inputs.set(Inputs::IO_PORTS, context.maps.l0_io);
     let composed = route::compose(control.intercept_bitmap(), inputs);
     if vmcb02.intercept_bitmap() != composed.intercepts {
         vmcb02.set_intercept_bitmap(composed.intercepts);
@@ -472,6 +478,7 @@ mod tests {
         maps: Maps {
             msr: PhysAddr::new(0x5000),
             io: 0x8000,
+            l0_io: false,
         },
         invlpgb: true,
         tlbsync: false,
@@ -480,6 +487,29 @@ mod tests {
         waits: Waits::Native,
         virtualized: Virtualized::empty(),
     };
+
+    #[test]
+    fn l0_ports_survive_a_clear_l1_intercept_and_refresh_the_composite() {
+        let mut from = Vmcb::zeroed();
+        let mut vmcb02 = Vmcb::zeroed();
+        let context = Context {
+            maps: Maps {
+                l0_io: true,
+                ..CONTEXT.maps
+            },
+            ..CONTEXT
+        };
+        let first = merge(&mut vmcb02, &from.control, &context);
+        assert!(vmcb02.control.intercept_1.contains(Intercepts1::IOIO_PROT));
+        assert!(first.soiled.contains(CleanBits::INTERCEPTS));
+        assert!(first.soiled.contains(CleanBits::PERMISSION_MAPS));
+        assert!(!first.route.reflects(ExitCode::IOIO));
+        let rebuilt = merge(&mut vmcb02, &from.control, &context);
+        assert!(rebuilt.soiled.contains(CleanBits::PERMISSION_MAPS));
+        from.control.intercept_1 |= Intercepts1::IOIO_PROT;
+        let requested = merge(&mut vmcb02, &from.control, &context);
+        assert!(requested.route.reflects(ExitCode::IOIO));
+    }
 
     /// The guest's block `from`, read a field at a time.
     fn view(from: &mut Vmcb) -> VmcbView<'_> {

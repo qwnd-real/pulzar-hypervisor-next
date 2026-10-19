@@ -43,7 +43,8 @@ use partition::Partition;
 use processor::CpuidResult;
 use svm::{
     ExitCode,
-    permissions::{MsrAccess, msrpm_position},
+    exit::IoAccess,
+    permissions::{IoRange, IoWidth, MsrAccess, msrpm_position},
 };
 use vcpu::{AuxiliarySlot, Vcpu};
 use x86_64::registers::{model_specific::EferFlags, rflags::RFlags};
@@ -78,6 +79,8 @@ pub enum Answer {
     Recalled(CpuidResult),
     /// A model-specific register access, answered as described above.
     Msr,
+    /// A physical port access the guest's original map did not intercept.
+    Io,
     /// `VMMCALL`, which may be one of this hypervisor's own hypercalls.
     Hypercall,
     /// `HLT`.
@@ -135,6 +138,10 @@ impl Nested {
                 return Ok(Owed::Guest);
             }
             Routed::Decide(ExitCode::MSR) => Answer::Msr,
+            Routed::Decide(ExitCode::IOIO) if self.io_reflects(vcpu, partition, slot)? => {
+                return Ok(Owed::Guest);
+            }
+            Routed::Decide(ExitCode::IOIO) => Answer::Io,
             // Before the guest's own intercept is consulted: a call carrying
             // this hypervisor's selector is made to this hypervisor from
             // whichever level issued it, and the guest asking for the
@@ -201,6 +208,31 @@ impl Nested {
         let mut byte = [0];
         read(partition, held.msrpm12() + bit.byte as u64, &mut byte)?;
         Ok(byte[0] & bit.mask() != 0)
+    }
+
+    /// Checks every operand byte against the guest's original map. A guest
+    /// requesting IOIO must receive the exit before any port is touched.
+    fn io_reflects(
+        &self,
+        vcpu: &Vcpu,
+        partition: &Partition,
+        slot: AuxiliarySlot,
+    ) -> Result<bool, NestedError> {
+        let held = self.slots.slot(slot);
+        if !held.route().reflects(ExitCode::IOIO) {
+            return Ok(false);
+        }
+        let access = IoAccess::from(vcpu.control().exit_info_1);
+        let width = access
+            .operand_bytes()
+            .and_then(IoWidth::from_bytes)
+            .ok_or(NestedError::InvalidIoExit)?;
+        let range = IoRange::operand(access.port(), width);
+        io_intercepts(range, |offset| {
+            let mut byte = [0];
+            read(partition, held.iopm12() + offset as u64, &mut byte)?;
+            Ok(byte[0])
+        })
     }
 
     /// Whether a guest's guest that halted, where the guest does not
@@ -272,6 +304,25 @@ impl Nested {
     }
 }
 
+/// Reads at most the two bitmap bytes a scalar operand can overlap.
+fn io_intercepts(
+    range: IoRange,
+    mut read_byte: impl FnMut(usize) -> Result<u8, NestedError>,
+) -> Result<bool, NestedError> {
+    let mut previous = None;
+    let mut byte = 0;
+    for position in range.positions() {
+        if previous != Some(position.byte) {
+            byte = read_byte(position.byte)?;
+            previous = Some(position.byte);
+        }
+        if byte & position.mask() != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The low half of a register, which is the whole of a register index.
 fn low(value: u64) -> u32 {
     let [a, b, c, d, ..] = value.to_le_bytes();
@@ -289,3 +340,63 @@ const CR8_WRITE: ExitCode = ExitCode::write_control_register(TASK_PRIORITY);
 
 /// The task-priority control register's number.
 const TASK_PRIORITY: u8 = 8;
+
+#[cfg(test)]
+mod tests {
+    //! IOIO routing consults original guest permissions at every operand lane.
+
+    use svm::permissions::{IoMap, IoRange, IoWidth};
+
+    use super::{NestedError, io_intercepts};
+
+    #[test]
+    fn every_operand_lane_can_request_reflection() {
+        for port in [0, 7, 0x8000, 0xfffe, 0xffff] {
+            for width in [IoWidth::Byte, IoWidth::Word, IoWidth::Dword] {
+                let operand = IoRange::operand(port, width);
+                for position in operand.positions() {
+                    let mut original = IoMap::new();
+                    original.bytes_mut()[position.byte] |= position.mask();
+                    assert!(io_intercepts(operand, |offset| Ok(original.bytes()[offset])).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn l0_permissions_do_not_become_l1_intent() {
+        let operand = IoRange::operand(0xcd7, IoWidth::Dword);
+        let mut required = IoMap::new();
+        required.intercept(operand);
+        let original = IoMap::new();
+        let mut composite = original.clone();
+        composite.union(&required);
+        assert!(composite.intercepts(operand));
+        assert!(!io_intercepts(operand, |offset| Ok(original.bytes()[offset])).unwrap());
+    }
+
+    #[test]
+    fn overflow_bits_are_read_once_and_never_wrap_to_port_zero() {
+        let operand = IoRange::operand(0xffff, IoWidth::Dword);
+        let mut offsets = [usize::MAX; 2];
+        let mut count = 0;
+        assert!(
+            !io_intercepts(operand, |offset| {
+                offsets[count] = offset;
+                count += 1;
+                Ok(0)
+            })
+            .unwrap()
+        );
+        assert_eq!(count, 2);
+        assert_eq!(offsets, [0x1fff, 0x2000]);
+    }
+
+    #[test]
+    fn unreadable_l1_permissions_never_authorize_physical_io() {
+        let result = io_intercepts(IoRange::operand(0xcd7, IoWidth::Word), |_| {
+            Err(NestedError::Uncomposed)
+        });
+        assert!(matches!(result, Err(NestedError::Uncomposed)));
+    }
+}

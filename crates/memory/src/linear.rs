@@ -20,6 +20,9 @@ use crate::{
     walk,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// A guest's memory, at the addresses the guest uses for it, over `P`, what it
 /// calls physical: its own memory, or a guest's guest's through the guest's
 /// tables for it.
@@ -175,6 +178,39 @@ impl<P: GuestPhysical> Linear<'_, P> {
             rest = tail;
         }
         Ok(Written::Committed)
+    }
+
+    /// Resolves and holds a small write before generating its value once.
+    ///
+    /// Intended for irreversible device input: every guest paging fault and
+    /// RAM-backing check precedes `generate`. The generator must not acquire
+    /// or mutate the host's nested mappings. No allocation occurs.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write`], before calling `generate`.
+    pub fn write_generated<const N: usize>(
+        &self,
+        linear: u64,
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError> {
+        let mut addresses = [PhysAddr::zero(); N];
+        let mut offset = 0;
+        while offset < N {
+            let there = walk::walk(
+                &self.physical,
+                &self.addressing,
+                linear.wrapping_add(as_u64(offset)),
+                Some(Access::Write),
+                true,
+            )?;
+            let count = reachable(there.span, N - offset);
+            for (index, address) in addresses[offset..offset + count].iter_mut().enumerate() {
+                *address = there.gpa + as_u64(index);
+            }
+            offset += count;
+        }
+        self.physical.write_generated(addresses, generate)
     }
 
     /// Whether every byte of a range is the guest's to write.

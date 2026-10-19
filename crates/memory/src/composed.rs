@@ -41,6 +41,21 @@ pub trait GuestPhysical: Copy {
     /// change to the memory's description stopped the write part-way.
     fn write(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError>;
 
+    /// Validates and holds the backing of an operand before generating its
+    /// value. The generator runs once only if every byte can be stored.
+    ///
+    /// `generate` must not mutate the host's nested mappings. Guest page-table
+    /// changes may race this access as they race a hardware cached translation.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write`], before `generate` runs.
+    fn write_generated<const N: usize>(
+        &self,
+        addresses: [PhysAddr; N],
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError>;
+
     /// Whether every byte of `bytes` from `gpa` is the guest's to write.
     ///
     /// # Errors
@@ -85,6 +100,14 @@ pub trait GuestPhysical: Copy {
 }
 
 impl GuestPhysical for Physical<'_> {
+    fn write_generated<const N: usize>(
+        &self,
+        addresses: [PhysAddr; N],
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError> {
+        Physical::write_generated(self, addresses, generate)
+    }
+
     fn read(&self, gpa: PhysAddr, into: &mut [u8]) -> Result<(), MemoryError> {
         Physical::read(self, gpa, into)
     }
@@ -194,6 +217,18 @@ impl<'a> Composed<'a> {
 }
 
 impl GuestPhysical for Composed<'_> {
+    fn write_generated<const N: usize>(
+        &self,
+        addresses: [PhysAddr; N],
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError> {
+        let mut outer = addresses;
+        for address in &mut outer {
+            *address = self.translate(*address, Access::Write, true)?.0;
+        }
+        self.guest.write_generated(outer, generate)
+    }
+
     fn read(&self, gpa: PhysAddr, into: &mut [u8]) -> Result<(), MemoryError> {
         let mut rest = into;
         let mut at = gpa.as_u64();
@@ -299,6 +334,17 @@ pub enum Viewed<'a> {
 }
 
 impl GuestPhysical for Viewed<'_> {
+    fn write_generated<const N: usize>(
+        &self,
+        addresses: [PhysAddr; N],
+        generate: impl FnOnce() -> [u8; N],
+    ) -> Result<Written, MemoryError> {
+        match self {
+            Self::Own(physical) => physical.write_generated(addresses, generate),
+            Self::Nested(composed) => composed.write_generated(addresses, generate),
+        }
+    }
+
     fn read(&self, gpa: PhysAddr, into: &mut [u8]) -> Result<(), MemoryError> {
         match self {
             Self::Own(memory) => GuestPhysical::read(memory, gpa, into),

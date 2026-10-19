@@ -77,6 +77,7 @@ mod mmio;
 mod mov;
 mod operand;
 mod plan;
+mod port;
 mod retire;
 mod segment;
 mod string;
@@ -99,6 +100,7 @@ pub use crate::{
         Capability, Commit, Device, Hardware, Mmio, MmioError, Read, Region, Retired, Trap, Write,
     },
     plan::Fault,
+    port::Ports,
     retire::Retirement,
     value::{Data, Width},
     watched::{Watched, watched},
@@ -333,6 +335,20 @@ const fn nrip_valid(reason: Reason) -> bool {
 /// one message is a diagnostic that will be misread.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum EmulateError {
+    /// Hardware reported an invalid or inconsistent port instruction.
+    #[error("the I/O exit at {rip:#x} does not describe a valid port instruction")]
+    PortInstruction {
+        /// The instruction that failed validation.
+        rip: u64,
+    },
+    /// A port read has already occurred and must never be retried.
+    #[error("the destination failed after consuming {bytes} bytes from port {port:#x}")]
+    PortCommitted {
+        /// The port that already supplied its value.
+        port: u16,
+        /// Width of that one native read.
+        bytes: u8,
+    },
     /// A guest architectural fault discovered before the access completed.
     #[error("the guest instruction owes {0:?}")]
     Fault(Fault),

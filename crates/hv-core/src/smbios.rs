@@ -30,6 +30,10 @@ use smbios::{ENTRY_BYTES, EditPlan, SmbiosError, SmbiosTable, v2_entry, v3_entry
 use thiserror::Error;
 use x86_64::PhysAddr;
 
+mod memory;
+
+pub use memory::{MemoryError, MemoryPublication};
+
 /// How much one page of a table spans, as the chunk sizes the frames the
 /// carried pages are made of and the direct map reads whole.
 #[expect(
@@ -328,7 +332,12 @@ fn carry(
         match partition.back(space, at, frame.start_address()) {
             Ok(made_stricter) => owed = owed.and(made_stricter),
             Err(refused) => {
-                for frame in &fresh[page..] {
+                for (index, frame) in fresh[page..].iter().enumerate() {
+                    // A table-fill failure can occur after the backing frame
+                    // was recorded; a later NPT fault still refers to it.
+                    if index == 0 && partition.backing(at) == Some(frame.start_address()) {
+                        continue;
+                    }
                     if let Err(forgotten) = space.frames().release(*frame, 0) {
                         warn!(
                             "smbios: the frame at {:#x} is left unaccounted for: {forgotten}",
@@ -469,21 +478,11 @@ fn read_span(
             CacheType::Uncached,
         )
     }?;
-    let words = window.addr().as_ptr::<u32>();
-    let whole = (into.len() / 4) * 4;
-    let (words_worth, tail) = into.split_at_mut(whole);
-    for (word, bytes) in words_worth.chunks_mut(4).enumerate() {
-        // SAFETY: the window covers the whole span from its first byte, so
-        // every word of it is inside; the pointer reads exactly that word
-        // and no reference into the window outlives the read.
-        unsafe { bytes.copy_from_slice(&words.add(word).read_volatile().to_le_bytes()) };
-    }
-    if !tail.is_empty() {
-        // SAFETY: the window covers this word too, and no reference into
-        // it outlives the read.
-        unsafe {
-            tail.copy_from_slice(&words.add(whole / 4).read_volatile().to_le_bytes()[..tail.len()]);
-        };
+    let bytes = window.addr().as_ptr::<u8>();
+    for (offset, byte) in into.iter_mut().enumerate() {
+        // SAFETY: the read stays inside the mapped span. Byte access also
+        // permits unaligned firmware tables and never reads past their end.
+        unsafe { *byte = bytes.add(offset).read_volatile() };
     }
     // SAFETY: the window was this read's alone, and nothing derived from
     // its address is still in use.

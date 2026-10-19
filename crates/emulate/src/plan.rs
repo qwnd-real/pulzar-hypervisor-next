@@ -189,22 +189,7 @@ impl Plan {
 
     /// Checks ordinary alignment checking against each operand's access width.
     pub(crate) fn alignment_fault(&self, cpu: &impl Cpu, guest: &impl Guest) -> Option<Fault> {
-        use x86_64::registers::{control::Cr0Flags, rflags::RFlags};
-
-        if guest.addressing().cpl() != 3
-            || cpu.save().cr0 & Cr0Flags::ALIGNMENT_MASK.bits() == 0
-            || cpu.save().rflags & RFlags::ALIGNMENT_CHECK.bits() == 0
-        {
-            return None;
-        }
-        [self.from, self.to]
-            .into_iter()
-            .any(|end| {
-                end.place
-                    .linear()
-                    .is_some_and(|linear| !linear.is_multiple_of(end.width.span()))
-            })
-            .then(Fault::alignment)
+        alignment_fault(cpu, guest, &[self.from, self.to])
     }
 
     /// Confirms that this plan accounts for the fault the hardware reported,
@@ -309,6 +294,25 @@ impl Plan {
         }
         Some(Self { from, to })
     }
+}
+
+/// Checks the shared alignment rules for a move or a port string operand.
+pub(crate) fn alignment_fault(cpu: &impl Cpu, guest: &impl Guest, ends: &[End]) -> Option<Fault> {
+    use x86_64::registers::{control::Cr0Flags, rflags::RFlags};
+
+    if guest.addressing().cpl() != 3
+        || cpu.save().cr0 & Cr0Flags::ALIGNMENT_MASK.bits() == 0
+        || cpu.save().rflags & RFlags::ALIGNMENT_CHECK.bits() == 0
+    {
+        return None;
+    }
+    ends.iter()
+        .any(|end| {
+            end.place
+                .linear()
+                .is_some_and(|linear| !linear.is_multiple_of(end.width.span()))
+        })
+        .then(Fault::alignment)
 }
 
 /// An exception the guest owes, raised by an instruction this crate was

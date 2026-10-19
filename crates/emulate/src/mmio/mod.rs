@@ -131,6 +131,15 @@ pub trait Device: Send + Sync {
     /// is refused rather than performed.
     fn hardware(&self) -> Hardware;
 
+    /// The native register aperture when the guest's alias has moved.
+    ///
+    /// `None` uses the region's guest address. An override must name the same
+    /// number of page-aligned device bytes declared by the region, retained
+    /// for the device's lifetime. It never changes where guest accesses trap.
+    fn hardware_base(&self) -> Option<PhysAddr> {
+        None
+    }
+
     /// What the guest should see.
     ///
     /// Call [`Read::hardware`] for what the device really holds, or do not, and
@@ -534,6 +543,7 @@ impl Mmio {
         if slot.is_some() {
             return Err(MmioError::Registered { region });
         }
+        let native = Range::new(device.hardware_base().unwrap_or(gpa), bytes)?;
         let mapped = match device.hardware() {
             // SAFETY: this is a device aperture rather than memory — the caller is
             // registering it precisely because hardware answers there — so there is
@@ -544,8 +554,8 @@ impl Mmio {
             // the bus.
             Hardware::Reached => Aperture::Mapped(unsafe {
                 space.map_physical(
-                    aperture.base(),
-                    aperture.bytes(),
+                    native.base(),
+                    native.bytes(),
                     Protection::ReadWrite,
                     CacheType::UncachedMinus,
                 )
