@@ -263,7 +263,7 @@ use crate::{
 };
 pub use crate::{
     fixed::Fixed,
-    map::{Access, Answered, Kind, MapError, Range, RegionTag, Trap, Verdict},
+    map::{Access, Answered, BACKED, Kind, MapError, Range, RegionTag, Trap, Verdict},
     tree::walk::Level,
 };
 

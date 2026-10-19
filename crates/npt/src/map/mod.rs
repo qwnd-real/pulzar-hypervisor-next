@@ -946,7 +946,11 @@ const SINKS: usize = 4;
 /// The pages of a TPM's command response buffer interface: five locality pages
 /// where it has them, or a control area and the buffers wherever firmware put
 /// them, each of which the TPM's own guest can reach no more than sixteen of.
-const BACKED: usize = 16;
+///
+/// One budget for every caller: the pages a translated identity is re-backed
+/// through answer to the same shared bound, so every backer shares the one
+/// ceiling rather than each keeping a private estimate of it.
+pub const BACKED: usize = 16;
 
 /// How many pages of the hypervisor's own memory may be shown to the guest at
 /// once.
