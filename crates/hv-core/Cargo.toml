@@ -39,6 +39,9 @@ npt = { workspace = true }
 paging = { workspace = true }
 partition = { workspace = true }
 pci = { workspace = true }
+# The guest's performance counters, which each processor takes over before it
+# first enters the guest and whose registers the guest's accesses exit on.
+pmu = { workspace = true }
 portal = { workspace = true }
 probe = { workspace = true }
 processor = { workspace = true }

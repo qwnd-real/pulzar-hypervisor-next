@@ -260,6 +260,9 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // Running, because this is the processor the guest is entered on. Every
     // other one joins the guest held, however long it has been executing.
     vlapic::claim_processor(here, Joining::Running)?;
+    // Beside the controllers and for the same reason: every processor's
+    // counters must have somewhere to be before the first of them is claimed.
+    pmu::install()?;
 
     // After the block, because enabling virtualization snapshots host state that
     // includes the `GS` base a block is reached through, and before any other
@@ -704,6 +707,8 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
     host.describe("core");
 
     let mut vcpu = partition.attach(host, space)?;
+    // Before the first entry: from here on the counters count only the guest.
+    pmu::claim();
     vcpu.primary_control_mut().intercept_1 |= Intercepts1::CPUID | Intercepts1::INVLPGA;
     vcpu.primary_control_mut().intercept_2 = vcpu.primary_control().intercept_2.with_flags(
         Intercepts2Flags::VMMCALL
@@ -747,9 +752,13 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
 /// ranges and their control fields in `SYSCFG` answers for the second: they
 /// decide nothing about a guest's memory while nested paging is on, and
 /// everything about the host's — one set per core, shared with the sibling
-/// thread — so guest writes must not reach the host's copies.
+/// thread — so guest writes must not reach the host's copies. The guest's
+/// performance counters answer for the third: their selects must reach the
+/// machine qualified so that nothing of this hypervisor's is counted.
 fn answered_msrs() -> impl Iterator<Item = u32> {
-    vlapic::intercepted().chain(exits::mtrr::intercepted())
+    vlapic::intercepted()
+        .chain(exits::mtrr::intercepted())
+        .chain(pmu::intercepted())
 }
 
 /// Puts the state firmware was running with into a virtual processor, with the
