@@ -1,0 +1,15 @@
+[package]
+name = "smbios"
+description = "The firmware identity tables: the entry points they are named by, what walks them, and what replaces the identity they carry"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+heapless = { workspace = true }
+spoof = { workspace = true }
+thiserror = { workspace = true }
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

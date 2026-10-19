@@ -26,6 +26,7 @@ members = [
     "crates/probe",
     "crates/processor",
     "crates/serial",
+    "crates/smbios",
     "crates/snapshot",
     "crates/spoof",
     "crates/svm",
@@ -85,7 +86,9 @@ uefi-raw = "0.15.1"
 # guest's identify commands with what `spoof` makes of them, and `ethernet`
 # the network driver that answers a guest's queries for its interfaces'
 # factory addresses the same way — `spoof` being the keyed transform that
-# replaces an identifying string with one of the same shape, and `config`
+# replaces an identifying string with one of the same shape, `smbios` what
+# reads the firmware's entry points over the identity tables and states which
+# of their fields carry a replacement, and `config`
 # the machine's own choices, the transform's seed among them.
 acpi = { path = "crates/acpi" }
 apic = { path = "crates/apic" }
@@ -116,6 +119,9 @@ portal = { path = "crates/portal" }
 probe = { path = "crates/probe" }
 processor = { path = "crates/processor" }
 snapshot = { path = "crates/snapshot" }
+# The table the firmware's SMBIOS entry points name: what it walks, and which
+# of the identity fields its records carry a replacement for.
+smbios = { path = "crates/smbios" }
 spoof = { path = "crates/spoof" }
 svm = { path = "crates/svm" }
 # The driver for the machine's own TPM, which reads the measurements its
