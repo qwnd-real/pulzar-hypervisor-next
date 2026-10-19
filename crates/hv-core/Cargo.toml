@@ -98,5 +98,10 @@ vtpm = ["config/vtpm", "dep:vtpm", "exits/vtpm"]
 # into what the guest sees of its USB devices.
 xhci = ["config/xhci", "dep:xhci", "exits/xhci"]
 
+# Trusts the guest with the machine: its debugging calls may reach the physical
+# memory of the guest it runs under, and the machine's own, the hypervisor's
+# included.
+trusted-guest = ["config/trusted-guest"]
+
 [lints]
 workspace = true

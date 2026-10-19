@@ -6,6 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Whether the image trusts its guest with the machine's own memory, which is the
+# only image a view of it exists in.
+config = { workspace = true }
 npt = { workspace = true }
 paging = { workspace = true }
 processor = { workspace = true }

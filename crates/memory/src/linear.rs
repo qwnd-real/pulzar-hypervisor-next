@@ -65,7 +65,18 @@ impl<P: GuestPhysical> Linear<'_, P> {
     /// describe, an address no walk is defined for, or a failure to read the
     /// tables themselves.
     pub fn translate(&self, linear: u64) -> Result<PhysAddr, MemoryError> {
-        Ok(walk::walk(&self.physical, &self.addressing, linear, None, false)?.gpa)
+        Ok(self.locate(linear)?.0)
+    }
+
+    /// Where a linear address lands, and how many bytes from there the same
+    /// mapping goes on describing, for introspection without access checks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::translate`].
+    pub fn locate(&self, linear: u64) -> Result<(PhysAddr, u64), MemoryError> {
+        let mapped = walk::walk(&self.physical, &self.addressing, linear, None, false)?;
+        Ok((mapped.gpa, mapped.span))
     }
 
     /// Translates an instruction access after checking guest page permissions.
@@ -153,6 +164,47 @@ impl<P: GuestPhysical> Linear<'_, P> {
         if !self.writable(linear, from.len())? {
             return Ok(Written::Discarded);
         }
+        self.store(linear, from)
+    }
+
+    /// Copies `from.len()` bytes into the guest's memory, as a write of the
+    /// guest's would be checked and recorded, page by page and without first
+    /// checking that all of them can be written.
+    ///
+    /// What [`Linear::write`] does after its check, for a caller that can do
+    /// with the bytes before a refusal having been written: the range is
+    /// walked once rather than twice. [`Written::Discarded`] still means that
+    /// no byte was stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::read`].
+    pub fn store(&self, linear: u64, from: &[u8]) -> Result<Written, MemoryError> {
+        self.deposit(linear, from, Some(Access::Write))
+    }
+
+    /// Copies `from.len()` bytes into the guest's memory for introspection:
+    /// wherever the guest's tables map the range, whatever they let the guest
+    /// do with it, and recording nothing in them.
+    ///
+    /// The memory itself must still be the guest's to write, as for
+    /// [`Linear::write`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Linear::translate`], and as
+    /// [`Physical::write`](crate::Physical::write) for the memory the walk
+    /// arrives at.
+    pub fn patch(&self, linear: u64, from: &[u8]) -> Result<Written, MemoryError> {
+        self.deposit(linear, from, None)
+    }
+
+    fn deposit(
+        &self,
+        linear: u64,
+        from: &[u8],
+        access: Option<Access>,
+    ) -> Result<Written, MemoryError> {
         let mut rest = from;
         let mut at = linear;
         while !rest.is_empty() {
@@ -160,11 +212,11 @@ impl<P: GuestPhysical> Linear<'_, P> {
                 &self.physical,
                 &self.addressing,
                 at,
-                Some(Access::Write),
-                true,
+                access,
+                access.is_some(),
             )?;
             let (piece, tail) = rest.split_at(reachable(there.span, rest.len()));
-            match self.physical.write(there.gpa, piece) {
+            match self.physical.write_piecewise(there.gpa, piece) {
                 Ok(Written::Committed) => {}
                 Ok(Written::Discarded) => return crate::discarded_after(from.len() - rest.len()),
                 Err(MemoryError::PartialWrite { completed }) => {

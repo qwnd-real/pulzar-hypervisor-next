@@ -6,7 +6,9 @@
 //! with every build of it: the kernel's debug directory names its symbol file,
 //! which is downloaded from a symbol server if it is not already cached, and
 //! its type records say where each field is. The hypervisor is then told with
-//! one hypercall, and follows every address space the guest loads from then on.
+//! one hypercall. It follows the address spaces the guest loads only from
+//! `track` until `untrack`: following them costs an exit for every switch of
+//! address space, so it is asked for rather than implied.
 //!
 //! # What it needs to be run under
 //!
@@ -15,7 +17,7 @@
 //! raises an invalid-opcode exception and the operating system ends this
 //! process; `initialize --dry-run` only reads the symbols and calls nothing.
 //!
-//! The call is made by whichever level this runs at, and that level's address
+//! `track` is made by whichever level this runs at, and that level's address
 //! spaces are the ones followed.
 
 mod identity;
@@ -27,8 +29,7 @@ use std::{env, fs, path::PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use hypercall::{
-    Answer, Dump, NtosDump, NtosInitialized, NtosLayout, NtosOutcome, NtosPresent, NtosSource,
-    Status,
+    Answer, Dump, NtosDump, NtosLayout, NtosOutcome, NtosPresent, NtosSource, NtosTracking, Status,
 };
 
 use crate::identity::{Identity, MICROSOFT};
@@ -46,6 +47,11 @@ enum Command {
     /// Reads the kernel's symbols and tells the hypervisor where its structures
     /// are.
     Initialize(Initialize),
+    /// Starts following the address spaces this machine's kernel loads.
+    Track,
+    /// Stops following them, so that the hypervisor intercepts no writes of
+    /// `CR3`.
+    Untrack,
     /// Prints what the hypervisor has learned of the kernel.
     Dump,
 }
@@ -74,6 +80,8 @@ struct Initialize {
 fn main() -> std::process::ExitCode {
     let result = match Cli::parse().command {
         Command::Initialize(arguments) => initialize(&arguments),
+        Command::Track => tracking("track", hypercall::ntos_track),
+        Command::Untrack => tracking("untrack", hypercall::ntos_untrack),
         Command::Dump => dump(),
     };
     match result {
@@ -93,24 +101,35 @@ fn initialize(arguments: &Initialize) -> Result<()> {
     if arguments.dry_run {
         return Ok(());
     }
-    let mut result = NtosInitialized::zeroed();
+    let mut result = NtosTracking::zeroed();
     served(
         "initialize",
         hypercall::ntos_initialize(&layout, &mut result),
     )?;
+    report(&result)
+}
+
+/// Asks the hypervisor to start or stop following address spaces, through
+/// `call`, and prints what it follows now.
+fn tracking(name: &str, call: fn(&mut NtosTracking) -> Answer) -> Result<()> {
+    let mut result = NtosTracking::zeroed();
+    served(name, call(&mut result))?;
+    report(&result)
+}
+
+/// Prints which level's address spaces the hypervisor follows, if any.
+fn report(result: &NtosTracking) -> Result<()> {
     result
         .validate()
         .context("the hypervisor's answer is not one this build can read")?;
-    let Some(level) = result.level() else {
-        bail!(
-            "the hypervisor follows a level this build does not know: {}",
-            result.level
-        );
-    };
-    println!(
-        "the hypervisor follows the address spaces of {}",
-        level.name()
-    );
+    match (result.level(), result.level) {
+        (Some(level), _) => println!(
+            "the hypervisor follows the address spaces of {}",
+            level.name()
+        ),
+        (None, 0) => println!("the hypervisor follows no address spaces"),
+        (None, word) => bail!("the hypervisor follows a level this build does not know: {word}"),
+    }
     Ok(())
 }
 
@@ -174,7 +193,7 @@ fn dump() -> Result<()> {
     let state = &dump.state;
     match hypercall::NtosLevel::from_word(state.level) {
         Some(level) => println!("following the address spaces of {}", level.name()),
-        None => println!("not initialized: no tool has said where the kernel's structures are"),
+        None => println!("following no address spaces"),
     }
     println!(
         "initialized {} time(s); {} process(es) held, {} forgotten for room",

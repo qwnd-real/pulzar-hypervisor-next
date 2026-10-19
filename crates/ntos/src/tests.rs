@@ -13,7 +13,7 @@ use npt::RegionTag;
 use svm::SaveArea;
 use x86_64::{PhysAddr, registers::control::Cr0Flags};
 
-use crate::{Cpu, RETRIES, Tracker};
+use crate::{Cpu, RETRIES, Tracker, Uninitialized};
 
 const KPCR: u64 = 0x1_0000;
 const THREAD: u64 = 0x2_0000;
@@ -70,7 +70,8 @@ fn tracker() -> &'static Tracker {
 }
 
 fn following(tracker: &'static Tracker, level: NtosLevel) -> Cpu {
-    tracker.initialize(LAYOUT, level).unwrap();
+    tracker.initialize(LAYOUT).unwrap();
+    tracker.track(level).unwrap();
     Cpu::of(tracker, BITS)
 }
 
@@ -369,7 +370,7 @@ fn a_guest_entered_with_the_page_table_it_had_is_not_looked_at_again() {
 }
 
 #[test]
-fn initializing_again_starts_over_with_the_new_layout_at_the_new_level() {
+fn initializing_again_starts_over_with_the_new_layout_and_tracking_carries_on() {
     let tracker = tracker();
     let mut cpu = following(tracker, NtosLevel::Guest);
     let kernel = Kernel::new();
@@ -383,11 +384,13 @@ fn initializing_again_starts_over_with_the_new_layout_at_the_new_level() {
         kthread_process: 0xC0,
         ..LAYOUT
     };
-    tracker.initialize(shifted, NtosLevel::Inner).unwrap();
+    tracker.initialize(shifted).unwrap();
     let state = tracker.state();
     assert_eq!((state.tracked, state.initializations), (0, 2));
     assert_eq!(state.observed, [0; 4]);
     assert_eq!(state.layout, shifted);
+    assert_eq!(tracker.target(), Some(NtosLevel::Guest));
+    tracker.track(NtosLevel::Inner).unwrap();
     assert_eq!(tracker.target(), Some(NtosLevel::Inner));
     kernel.ram.store_word(THREAD + 0xC0, FIRST);
     observe(&mut cpu, &kernel, NtosLevel::Inner, first.page_table(0));
@@ -397,12 +400,13 @@ fn initializing_again_starts_over_with_the_new_layout_at_the_new_level() {
 #[test]
 fn a_layout_that_could_not_be_read_by_changes_nothing() {
     let tracker = tracker();
-    tracker.initialize(LAYOUT, NtosLevel::Guest).unwrap();
+    tracker.initialize(LAYOUT).unwrap();
+    tracker.track(NtosLevel::Guest).unwrap();
     let refused = NtosLayout {
         kpcr_prcb: hypercall::OFFSET_LIMIT,
         ..LAYOUT
     };
-    assert!(tracker.initialize(refused, NtosLevel::Inner).is_err());
+    assert!(tracker.initialize(refused).is_err());
     assert_eq!(tracker.target(), Some(NtosLevel::Guest));
     assert_eq!(tracker.state().layout, LAYOUT);
     assert_eq!(tracker.state().initializations, 1);
@@ -578,4 +582,27 @@ impl GuestPhysical for &Ram {
         self.write(gpa, &new.to_le_bytes())?;
         Ok(true)
     }
+}
+
+#[test]
+fn nothing_is_followed_before_the_layout_is_given_or_after_tracking_stops() {
+    let tracker = tracker();
+    assert_eq!(tracker.track(NtosLevel::Guest), Err(Uninitialized));
+    assert_eq!(tracker.target(), None);
+    let mut cpu = following(tracker, NtosLevel::Guest);
+    assert_eq!(tracker.target(), Some(NtosLevel::Guest));
+    tracker.untrack();
+    assert_eq!(tracker.target(), None);
+    let kernel = Kernel::new();
+    let first = FIRST_PROCESS;
+    kernel.install(first);
+    kernel.schedule(first);
+    observe(&mut cpu, &kernel, NtosLevel::Guest, first.page_table(0));
+    assert_eq!(tracker.state().tracked, 0);
+    // What was learned stays, and the layout is still there to track by.
+    tracker.track(NtosLevel::Guest).unwrap();
+    observe(&mut cpu, &kernel, NtosLevel::Guest, first.page_table(0));
+    assert_eq!(tracker.state().tracked, 1);
+    tracker.untrack();
+    assert_eq!(tracker.state().tracked, 1);
 }

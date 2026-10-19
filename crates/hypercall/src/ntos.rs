@@ -14,11 +14,21 @@
 //! one place that says which page table is in force; the structures are read
 //! only to learn whose it is.
 //!
+//! # Watching costs
+//!
+//! Watching means intercepting every write of `CR3` the guest makes, which is
+//! one exit for each switch of address space. So it is a separate step from
+//! telling the hypervisor where to look:
+//! [`Command::NTOS_TRACK`](crate::Command::NTOS_TRACK) starts it and
+//! [`Command::NTOS_UNTRACK`](crate::Command::NTOS_UNTRACK) stops it, and
+//! between them the guest runs with no interception of `CR3` at all.
+//!
 //! # Which guest is the kernel
 //!
-//! The one that made the call. A tool run in the guest itself names the guest;
-//! one run in a guest of the guest's names that, and then the guest's own
-//! address spaces are not tracked at all. [`NtosLevel`] says which.
+//! The one that made the call that started the watching. A tool run in the
+//! guest itself names the guest; one run in a guest of the guest's names that,
+//! and then the guest's own address spaces are not tracked at all.
+//! [`NtosLevel`] says which.
 //!
 //! # Offsets, not pointers
 //!
@@ -169,8 +179,8 @@ pub enum LayoutError {
     },
 }
 
-/// Which guest's address spaces are tracked: the one that made the
-/// initializing call.
+/// Which guest's address spaces are tracked: the one that made the call that
+/// started tracking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum NtosLevel {
@@ -184,7 +194,7 @@ pub enum NtosLevel {
 
 impl NtosLevel {
     /// The level a word names, or `None` for one this version does not define
-    /// — which includes zero, what a dump holds before any call initialized it.
+    /// — which includes zero, what a dump holds while nothing is tracked.
     #[must_use]
     pub const fn from_word(word: u64) -> Option<Self> {
         match word {
@@ -308,18 +318,20 @@ impl NtosOutcome {
     }
 }
 
-/// The answer to [`Command::NTOS_INITIALIZE`](crate::Command::NTOS_INITIALIZE).
+/// The answer to [`Command::NTOS_INITIALIZE`](crate::Command::NTOS_INITIALIZE),
+/// [`Command::NTOS_TRACK`](crate::Command::NTOS_TRACK) and
+/// [`Command::NTOS_UNTRACK`](crate::Command::NTOS_UNTRACK).
 #[derive(Debug)]
 #[repr(C)]
-pub struct NtosInitialized {
+pub struct NtosTracking {
     /// What this is.
     pub header: DumpHeader<NtosPresent>,
-    /// The level the address spaces are tracked at from now on, as
-    /// [`NtosLevel`] encodes it.
+    /// The level the address spaces are tracked at once the call is served, as
+    /// [`NtosLevel`] encodes it, or zero where none is.
     pub level: u64,
 }
 
-impl NtosInitialized {
+impl NtosTracking {
     /// A buffer with nothing in it, which is what a caller passes in.
     #[must_use]
     pub const fn zeroed() -> Self {
@@ -338,26 +350,26 @@ impl NtosInitialized {
         }
     }
 
-    /// The level tracking was started at, or `None` for a word this version
-    /// does not define.
+    /// The level being tracked, or `None` where nothing is or for a word this
+    /// version does not define.
     #[must_use]
     pub const fn level(&self) -> Option<NtosLevel> {
         NtosLevel::from_word(self.level)
     }
 }
 
-impl Dump for NtosInitialized {
+impl Dump for NtosTracking {
     type Present = NtosPresent;
 
-    /// `"PULZNTOI"`.
-    const MAGIC: u64 = u64::from_le_bytes(*b"PULZNTOI");
+    /// `"PULZNTOT"`.
+    const MAGIC: u64 = u64::from_le_bytes(*b"PULZNTOT");
 
     fn header(&self) -> &DumpHeader<NtosPresent> {
         &self.header
     }
 }
 
-impl Wire for NtosInitialized {}
+impl Wire for NtosTracking {}
 
 /// What the hypervisor has learned of the guest's kernel.
 ///
@@ -384,7 +396,7 @@ impl NtosDump {
     )]
     pub const fn zeroed() -> Self {
         Self {
-            header: NtosInitialized::zeroed().header,
+            header: NtosTracking::zeroed().header,
             state: NtosState {
                 level: 0,
                 initializations: 0,
@@ -437,10 +449,10 @@ bitflags! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct NtosState {
-    /// The level tracking runs at, as [`NtosLevel`] encodes it, or zero before
-    /// any call initialized it.
+    /// The level tracking runs at, as [`NtosLevel`] encodes it, or zero while
+    /// nothing is tracked.
     pub level: u64,
-    /// How many calls initialized tracking.
+    /// How many calls gave the layout.
     pub initializations: u64,
     /// How many processes are in the table.
     pub tracked: u64,
@@ -506,7 +518,7 @@ const _: () = assert!(
         && size_of::<NtosState>()
             == 5 * 8 + size_of::<NtosLayout>() + NTOS_SOURCES * 8 + NTOS_OUTCOMES * 8
         && size_of::<NtosProcess>() == (4 + ADDRESS_SPACES) * 8
-        && size_of::<NtosInitialized>() == size_of::<DumpHeader<NtosPresent>>() + 8,
+        && size_of::<NtosTracking>() == size_of::<DumpHeader<NtosPresent>>() + 8,
     "a structure of the kernel interface has changed size, so its fields no longer pack without padding",
 );
 
@@ -517,7 +529,7 @@ const _: () = assert!(
             + size_of::<NtosState>()
             + MAX_PROCESSES * size_of::<NtosProcess>()
         && align_of::<NtosDump>() as u64 == crate::ALIGNMENT
-        && align_of::<NtosInitialized>() as u64 == crate::ALIGNMENT
+        && align_of::<NtosTracking>() as u64 == crate::ALIGNMENT
         && align_of::<NtosLayout>() as u64 == crate::ALIGNMENT,
     "the kernel dump has padding between its sections, or is aligned other than a buffer must be",
 );
@@ -528,8 +540,8 @@ mod tests {
     //! they could not be read by, and the sizes the wire is pinned to.
 
     use super::{
-        LayoutError, MAX_PROCESSES, NTOS_OUTCOMES, NTOS_SOURCES, NtosDump, NtosInitialized,
-        NtosLayout, NtosLevel, NtosOutcome, NtosPresent, NtosProcess, NtosSource, OFFSET_LIMIT,
+        LayoutError, MAX_PROCESSES, NTOS_OUTCOMES, NTOS_SOURCES, NtosDump, NtosLayout, NtosLevel,
+        NtosOutcome, NtosPresent, NtosProcess, NtosSource, NtosTracking, OFFSET_LIMIT,
     };
     use crate::{Dump, DumpHeader, Mismatch, Wire};
 
@@ -551,15 +563,15 @@ mod tests {
         assert_eq!(dump.validate(), Err(Mismatch::Magic { magic: 0 }));
         dump.header = DumpHeader::new::<NtosDump>(NtosPresent::all(), 0, 0, 3, 1);
         assert_eq!(dump.validate(), Ok(()));
-        let mut initialized = NtosInitialized::zeroed();
-        initialized.header = DumpHeader::new::<NtosInitialized>(NtosPresent::STATE, 0, 0, 3, 1);
+        let mut initialized = NtosTracking::zeroed();
+        initialized.header = DumpHeader::new::<NtosTracking>(NtosPresent::STATE, 0, 0, 3, 1);
         assert_eq!(initialized.validate(), Ok(()));
         // A header of one kind is not another's.
-        dump.header.magic = NtosInitialized::MAGIC;
+        dump.header.magic = NtosTracking::MAGIC;
         assert_eq!(
             dump.validate(),
             Err(Mismatch::Magic {
-                magic: NtosInitialized::MAGIC
+                magic: NtosTracking::MAGIC
             })
         );
     }
@@ -568,7 +580,7 @@ mod tests {
     fn wire_sizes_are_pinned() {
         assert_eq!(size_of::<NtosLayout>(), 24);
         assert_eq!(size_of::<NtosProcess>(), 48);
-        assert_eq!(size_of::<NtosInitialized>(), 48);
+        assert_eq!(size_of::<NtosTracking>(), 48);
         assert_eq!(
             size_of::<NtosDump>(),
             40 + (5 + 3 + NTOS_SOURCES + NTOS_OUTCOMES) * 8 + MAX_PROCESSES * 48

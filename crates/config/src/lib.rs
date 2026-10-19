@@ -66,3 +66,12 @@ pub const VTPM: bool = cfg!(feature = "vtpm");
 /// Off unless the image is built with the `xhci` feature. Off, the controllers
 /// stay exactly as the firmware left them.
 pub const XHCI: bool = cfg!(feature = "xhci");
+
+/// Whether the guest is trusted with the machine: the memory commands of the
+/// debugging interface may address the physical memory of the guest it runs
+/// under, and the machine's own with no tables in between, which includes the
+/// hypervisor's.
+///
+/// Off unless the image is built with the `trusted-guest` feature. Off, a
+/// guest can use those commands on its own memory and nothing else.
+pub const TRUSTED_GUEST: bool = cfg!(feature = "trusted-guest");

@@ -441,7 +441,9 @@ dependencies = [
 name = "debug-dump"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "hypercall",
+ "svm",
 ]
 
 [[package]]
@@ -1000,6 +1002,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 name = "memory"
 version = "0.1.0"
 dependencies = [
+ "config",
  "npt",
  "paging",
  "processor",
@@ -1092,6 +1095,7 @@ dependencies = [
  "npt",
  "spin 0.12.2",
  "svm",
+ "thiserror",
  "x86_64",
 ]
 

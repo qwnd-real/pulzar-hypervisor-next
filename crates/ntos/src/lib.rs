@@ -15,9 +15,16 @@
 //!
 //! # Which kernel
 //!
-//! One, at one level: the guest that made the initializing call, or the guest
+//! One, at one level: the guest that made the call to [`track`], or the guest
 //! of that guest's that made it. The hypervisor intercepts the loads of that
 //! level and no other, and [`target`] says which.
+//!
+//! # Only while watched
+//!
+//! [`initialize`] says where to look and starts nothing. Every page table the
+//! kernel loads costs an exit once the loads are intercepted, so that is
+//! [`track`], and [`untrack`] ends it: between the two the guest runs with no
+//! interception of them at all.
 //!
 //! # Where a load is seen
 //!
@@ -60,6 +67,7 @@ use hypercall::{
 };
 use memory::{GuestPhysical, Linear};
 use spin::Mutex;
+use thiserror::Error;
 use x86_64::PhysAddr;
 
 pub use crate::table::Process;
@@ -75,23 +83,43 @@ const RETRIES: u8 = 4;
 /// The machine's: what the kernel is read by and what has been read.
 static TRACKER: Tracker = Tracker::new();
 
-/// Starts following the address spaces the calling guest loads, reading the
-/// kernel's structures by `layout`.
+/// Sets the layout the kernel's structures are read by.
 ///
 /// Calling again starts over: what was learned by the layout before it is not
-/// what the new one describes, so the table is emptied, and the level may
-/// change.
+/// what the new one describes, so the table is emptied. Whether address spaces
+/// are followed is not changed.
 ///
 /// # Errors
 ///
 /// [`LayoutError`] if the layout names a field the hypervisor cannot read, in
 /// which case nothing changes.
-pub fn initialize(layout: NtosLayout, level: NtosLevel) -> Result<(), LayoutError> {
-    TRACKER.initialize(layout, level)
+pub fn initialize(layout: NtosLayout) -> Result<(), LayoutError> {
+    TRACKER.initialize(layout)
 }
 
-/// The level whose address spaces are followed, or `None` before
-/// [`initialize`].
+/// Starts following the address spaces the guest at `level` loads.
+///
+/// Calling again changes the level followed, and a level that was followed is
+/// followed no longer.
+///
+/// # Errors
+///
+/// [`Uninitialized`] before [`initialize`] has set the layout.
+pub fn track(level: NtosLevel) -> Result<(), Uninitialized> {
+    TRACKER.track(level)
+}
+
+/// Stops following address spaces. What was learned is kept.
+pub fn untrack() {
+    TRACKER.untrack();
+}
+
+/// There is no layout to read the kernel's structures by.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("tracking was asked for before the kernel's layout was given")]
+pub struct Uninitialized;
+
+/// The level whose address spaces are followed, or `None` while none are.
 ///
 /// One relaxed load, and what every exit asks before doing anything for this
 /// crate.
@@ -174,7 +202,7 @@ impl Tracker {
         }
     }
 
-    fn initialize(&self, layout: NtosLayout, level: NtosLevel) -> Result<(), LayoutError> {
+    fn initialize(&self, layout: NtosLayout) -> Result<(), LayoutError> {
         layout.validate()?;
         let mut shared = self.shared.lock();
         shared.layout = Some(layout);
@@ -186,8 +214,19 @@ impl Tracker {
         // The layout is published before the level is, so that a processor that
         // sees the level reads the layout that goes with it.
         self.generation.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn track(&self, level: NtosLevel) -> Result<(), Uninitialized> {
+        if self.shared.lock().layout.is_none() {
+            return Err(Uninitialized);
+        }
         self.target.store(level.word(), Ordering::Release);
         Ok(())
+    }
+
+    fn untrack(&self) {
+        self.target.store(0, Ordering::Release);
     }
 
     fn target(&self) -> Option<NtosLevel> {

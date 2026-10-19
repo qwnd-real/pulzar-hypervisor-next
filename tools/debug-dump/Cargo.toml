@@ -1,14 +1,18 @@
 [package]
 name = "debug-dump"
-description = "Reads what the pulzar hypervisor underneath holds for its guest's guests, and its own numbers"
+description = "A shell onto the pulzar hypervisor underneath: what it holds, and the guest memory it can read"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
 # The interface this tool exists to call: the ABI both sides agree on, and the
 # instruction that carries it.
 hypercall = { workspace = true }
+# What a guest's hypervisor's control block and permission maps hold, which are
+# read out of the guest's memory and decoded the way the processor decodes them.
+svm = { workspace = true }
 
 [lints]
 workspace = true

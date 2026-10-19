@@ -3,9 +3,11 @@
 //! Which process a guest is running is its kernel's business, and the one
 //! place the host can see it change is the register that holds the page table:
 //! every write of `CR3` loads another address space. Once a tool has told the
-//! host where the kernel keeps its processes ([`ntos::initialize`]), the host
-//! intercepts those writes — at the level the tool ran at, and no other — and
-//! this is where each is performed and shown to [`ntos`].
+//! host where the kernel keeps its processes ([`ntos::initialize`]) and asked
+//! it to follow them ([`ntos::track`]), the host intercepts those writes — at
+//! the level the tool ran at, and no other — and this is where each is
+//! performed and shown to [`ntos`]. Until then, and after [`ntos::untrack`],
+//! none is intercepted: [`arm`] says so at every entry.
 //!
 //! # Performing the write
 //!

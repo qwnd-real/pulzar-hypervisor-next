@@ -84,6 +84,7 @@ mod cpuid;
 mod deliver;
 mod extension;
 mod firmware;
+mod guest_memory;
 mod hidden_svm;
 mod hypercall;
 mod inner;

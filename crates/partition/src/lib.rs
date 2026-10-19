@@ -50,7 +50,7 @@ use log::{error, info};
 /// [`Partition::with_memory`] needs and what a caller reads out of a virtual
 /// processor before borrowing one.
 pub use memory::Addressing;
-use memory::{Composed, Linear, NestedTables, Physical, Viewed};
+use memory::{Composed, Host as Machine, Linear, NestedTables, Physical, Viewed};
 use npt::{
     Answered, Change, Exposure, Leaf, Npt, NptError, Outcome, RegionTag,
     nested::{
@@ -70,6 +70,23 @@ use x86_64::PhysAddr;
 
 use crate::asid::nested_count;
 pub use crate::asid::{Asid, AsidBlock, Asids};
+
+/// Whose physical memory a call that reaches into the guest addresses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// The memory of the guest that is running: the guest's own, or where it
+    /// is a guest's guest that exited, that guest's through its tables.
+    Running,
+    /// The guest's own, whichever guest is running.
+    Guest,
+    /// The machine's, with no tables in between.
+    Host,
+}
+
+/// A space was asked for that this image does not trust its guest with.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("this image does not trust its guest with that memory")]
+pub struct Untrusted;
 
 /// One guest: its memory, the tag its translations carry, and the tables its
 /// interrupts run on when the hardware delivers them.
@@ -604,6 +621,30 @@ impl Partition {
         use_memory: impl for<'a> FnOnce(Linear<'a, Viewed<'a>>) -> T,
     ) -> T {
         use_memory(Linear::new(self.running(nested), addressing))
+    }
+
+    /// Borrows the physical memory a debugging call names, as `nested` says
+    /// about the guest that is running.
+    ///
+    /// # Errors
+    ///
+    /// [`Untrusted`] for a space that exists only in an image built to trust
+    /// its guest, which this is not.
+    pub fn memory_in(
+        &self,
+        space: Space,
+        nested: Option<NestedTables>,
+    ) -> Result<Viewed<'_>, Untrusted> {
+        match space {
+            Space::Running => Ok(self.running(nested)),
+            Space::Guest if config::TRUSTED_GUEST => {
+                Ok(Viewed::Own(Physical::new(&self.npt, self.npt.window())))
+            }
+            Space::Host => Machine::new(self.npt.window())
+                .map(Viewed::Host)
+                .ok_or(Untrusted),
+            Space::Guest => Err(Untrusted),
+        }
     }
 
     /// The physical memory of whichever guest is running, as `nested` says.

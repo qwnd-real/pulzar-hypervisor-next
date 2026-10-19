@@ -15,6 +15,7 @@ heapless = { workspace = true }
 # The guest's memory, read by the linear addresses the kernel's pointers are.
 memory = { workspace = true }
 spin = { workspace = true }
+thiserror = { workspace = true }
 x86_64 = { workspace = true }
 
 [dev-dependencies]

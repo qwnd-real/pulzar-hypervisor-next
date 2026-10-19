@@ -182,6 +182,14 @@ impl Addressing {
         self
     }
 
+    /// The same guest translating through the page tables at `root` instead,
+    /// as a `CR3` value holds them.
+    #[must_use]
+    pub const fn with_root(mut self, root: u64) -> Self {
+        self.cr3 = root;
+        self
+    }
+
     /// The effective current privilege, including real and virtual-8086 modes.
     #[must_use]
     pub const fn cpl(&self) -> u8 {

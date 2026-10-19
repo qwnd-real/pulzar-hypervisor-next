@@ -26,7 +26,7 @@ use core::arch::asm;
 
 use crate::{
     ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, MachineDump, NestedDump,
-    NtosDump, NtosInitialized, NtosLayout, Status, VtpmDump, XhciDump, XhciList,
+    NtosDump, NtosLayout, NtosTracking, Status, VtpmDump, XhciDump, XhciList,
 };
 
 /// Asks for everything the calling processor's interrupt controllers hold.
@@ -117,17 +117,17 @@ pub fn xhci_inject(block: &InjectBlock, into: &mut InjectResult) -> Answer {
 }
 
 /// Tells the hypervisor where the fields of a Windows kernel's structures are,
-/// so that it follows the address spaces the calling guest loads to the
-/// processes that own them, and writes the level it tracks at into `into`.
+/// and writes the level it tracks at into `into`, which is none until
+/// [`ntos_track`].
 ///
 /// Safe for the reasons [`xhci_inject`] is, with `layout` in place of the
 /// block: [`Dump::validate`] is what says `into` holds an answer this build
 /// reads. A layout [`NtosLayout::validate`] refuses is refused here too, with
 /// [`Status::BadArgument`].
-pub fn ntos_initialize(layout: &NtosLayout, into: &mut NtosInitialized) -> Answer {
+pub fn ntos_initialize(layout: &NtosLayout, into: &mut NtosTracking) -> Answer {
     let arguments = Arguments::with_input(
         core::ptr::from_mut(into) as u64,
-        size_of::<NtosInitialized>() as u64,
+        size_of::<NtosTracking>() as u64,
         core::ptr::from_ref(layout) as u64,
         size_of::<NtosLayout>() as u64,
     );
@@ -138,6 +138,23 @@ pub fn ntos_initialize(layout: &NtosLayout, into: &mut NtosInitialized) -> Answe
     // run of unsigned integers, so whatever the host leaves behind is a value
     // of it the caller may go on to read.
     unsafe { issue(Command::NTOS_INITIALIZE, arguments) }
+}
+
+/// Starts following the address spaces the calling guest loads to the
+/// processes that own them, and writes the level it tracks at into `into`.
+///
+/// Safe for the reasons [`apic_dump`] is; refused with [`Status::NotReady`]
+/// until [`ntos_initialize`] has said where to look.
+pub fn ntos_track(into: &mut NtosTracking) -> Answer {
+    copy_out(Command::NTOS_TRACK, into)
+}
+
+/// Stops following address spaces, so that the guest's writes of `CR3` are no
+/// longer intercepted, and writes the level now tracked — none — into `into`.
+///
+/// Safe for the reasons [`apic_dump`] is.
+pub fn ntos_untrack(into: &mut NtosTracking) -> Answer {
+    copy_out(Command::NTOS_UNTRACK, into)
 }
 
 /// Asks what the hypervisor has learned of the guest's Windows kernel.
@@ -161,8 +178,10 @@ fn copy_out<D: Dump>(command: Command, into: &mut D) -> Answer {
 
 /// Issues `command` with `arguments`, and answers with what came back.
 ///
-/// The register convention in one place: the command word in `RAX`, the four
-/// argument words in `RDI`, `RSI`, `RDX` and `R8`, the status back in `RAX`.
+/// The register convention in one place: the command word in `RAX`, the five
+/// argument words in `RDI`, `RSI`, `RDX`, `R8` and `R9`, the status back in
+/// `RAX`. The commands that need more answer in registers of their own, which
+/// [`memory`](crate::read_gpa) describes.
 /// Nothing else is read and nothing else is written, and the assembly claims no
 /// more than that — in particular it does not promise to leave the stack alone,
 /// because the exception a machine with no hypervisor raises for this
@@ -201,6 +220,7 @@ pub unsafe fn issue(command: Command, arguments: Arguments) -> Answer {
             in("rsi") arguments.second,
             in("rdx") arguments.third,
             in("r8") arguments.fourth,
+            in("r9") arguments.fifth,
         );
     }
     Answer::of(answered)

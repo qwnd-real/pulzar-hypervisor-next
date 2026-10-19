@@ -23,6 +23,9 @@
 //! - `RSI` carries how many bytes of that buffer the host may write.
 //! - `RDX` and `R8` carry the address and the length of an input block, for the
 //!   commands that take one, and are zero for every other command.
+//! - `R9` is zero for every command that is not one of the [memory
+//!   commands](MemoryRequest), which use all five argument registers for
+//!   themselves and answer in `RDX` and `RCX` as well.
 //! - `RAX` carries the [`Status`] back.
 //!
 //! Nothing else is read and nothing else is written. Every other register the
@@ -51,6 +54,7 @@ mod apic;
 mod dump;
 mod issue;
 mod machine;
+mod memory;
 mod nested;
 mod ntos;
 mod vtpm;
@@ -69,12 +73,16 @@ pub use crate::{
     },
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{
-        Answer, apic_dump, issue, machine_dump, nested_dump, ntos_dump, ntos_initialize, vtpm_dump,
-        xhci_dump, xhci_enumerate, xhci_inject,
+        Answer, apic_dump, issue, machine_dump, nested_dump, ntos_dump, ntos_initialize,
+        ntos_track, ntos_untrack, vtpm_dump, xhci_dump, xhci_enumerate, xhci_inject,
     },
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
         NestedExits, SPARSE_CODES, SparseCount, Time, TimeFlags,
+    },
+    memory::{
+        MAX_TRANSFER, MemoryRequest, MemorySpace, Moved, Reply, Translated, read_gpa, read_gva,
+        translate_gva, write_gpa, write_gva,
     },
     nested::{
         GuestFlags, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest,
@@ -82,8 +90,8 @@ pub use crate::{
     },
     ntos::{
         ADDRESS_SPACES, LayoutError, MAX_PROCESSES, NTOS_OUTCOMES, NTOS_SOURCES, NtosDump,
-        NtosInitialized, NtosLayout, NtosLevel, NtosOutcome, NtosPresent, NtosProcess, NtosSource,
-        NtosState, OFFSET_LIMIT,
+        NtosLayout, NtosLevel, NtosOutcome, NtosPresent, NtosProcess, NtosSource, NtosState,
+        NtosTracking, OFFSET_LIMIT,
     },
     vtpm::{
         ERROR_BYTES, EnclaveFlags, Generation, InterfaceFlags, Outcome, SLICE_ENDINGS, SLICE_KINDS,
@@ -115,7 +123,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 12;
+pub const VERSION: u16 = 13;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -193,12 +201,12 @@ impl Command {
     pub const XHCI_DUMP: Self = Self(7);
 
     /// The offsets of a Windows kernel's structures, read from the caller's
-    /// input block; the level tracking started at is written into the caller's
-    /// buffer.
+    /// input block; the level followed once the call is served is written into
+    /// the caller's buffer.
     ///
-    /// From the moment it is served the hypervisor follows the address spaces
-    /// the kernel loads to the processes that own them. The calling guest is
-    /// the kernel: see [`NtosLevel`].
+    /// It only says where to look, and starts nothing: the address spaces the
+    /// kernel loads are followed from [`Command::NTOS_TRACK`] on. Calling it
+    /// again starts over, with the table emptied.
     pub const NTOS_INITIALIZE: Self = Self(8);
 
     /// What the hypervisor has learned of the guest's Windows kernel, written
@@ -207,6 +215,38 @@ impl Command {
     /// How tracking is set up and what it has seen, and the processes whose
     /// address spaces were loaded.
     pub const NTOS_DUMP: Self = Self(9);
+
+    /// Reads physical memory into the caller's buffer.
+    ///
+    /// A [memory command](MemoryRequest): the address is physical in the
+    /// [`MemorySpace`] named.
+    pub const READ_GPA: Self = Self(10);
+
+    /// Writes the caller's buffer into physical memory.
+    pub const WRITE_GPA: Self = Self(11);
+
+    /// Reads the memory a linear address is mapped to into the caller's buffer.
+    pub const READ_GVA: Self = Self(12);
+
+    /// Writes the caller's buffer to the memory a linear address is mapped to.
+    pub const WRITE_GVA: Self = Self(13);
+
+    /// Finds the physical address a linear address is mapped to, and answers
+    /// with it.
+    pub const TRANSLATE_GVA: Self = Self(14);
+
+    /// Starts following the address spaces the calling guest loads, by the
+    /// layout [`Command::NTOS_INITIALIZE`] gave; the level followed is written
+    /// into the caller's buffer.
+    ///
+    /// The calling guest is the kernel: see [`NtosLevel`]. Until this, and
+    /// again after [`Command::NTOS_UNTRACK`], the hypervisor intercepts none of
+    /// the guest's writes of `CR3`.
+    pub const NTOS_TRACK: Self = Self(15);
+
+    /// Stops following address spaces, and stops intercepting the writes of
+    /// `CR3` that were followed. What was learned is kept.
+    pub const NTOS_UNTRACK: Self = Self(16);
 
     /// The command a code names, or `None` for one this interface does not
     /// define.
@@ -222,8 +262,34 @@ impl Command {
             code if code == Self::XHCI_DUMP.0 => Some(Self::XHCI_DUMP),
             code if code == Self::NTOS_INITIALIZE.0 => Some(Self::NTOS_INITIALIZE),
             code if code == Self::NTOS_DUMP.0 => Some(Self::NTOS_DUMP),
+            code if code == Self::READ_GPA.0 => Some(Self::READ_GPA),
+            code if code == Self::WRITE_GPA.0 => Some(Self::WRITE_GPA),
+            code if code == Self::READ_GVA.0 => Some(Self::READ_GVA),
+            code if code == Self::WRITE_GVA.0 => Some(Self::WRITE_GVA),
+            code if code == Self::TRANSLATE_GVA.0 => Some(Self::TRANSLATE_GVA),
+            code if code == Self::NTOS_TRACK.0 => Some(Self::NTOS_TRACK),
+            code if code == Self::NTOS_UNTRACK.0 => Some(Self::NTOS_UNTRACK),
             _ => None,
         }
+    }
+
+    /// Whether this command travels in registers alone, with no buffer.
+    #[must_use]
+    pub const fn in_registers(self) -> bool {
+        matches!(
+            self,
+            Self::READ_GPA
+                | Self::WRITE_GPA
+                | Self::READ_GVA
+                | Self::WRITE_GVA
+                | Self::TRANSLATE_GVA
+        )
+    }
+
+    /// Whether this command is made on a linear address.
+    #[must_use]
+    pub const fn linear(self) -> bool {
+        matches!(self, Self::READ_GVA | Self::WRITE_GVA | Self::TRANSLATE_GVA)
     }
 
     /// Whether this command reads an input block.
@@ -266,8 +332,15 @@ impl Command {
             Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
             Self::MACHINE_DUMP => size_of::<MachineDump>() as u64,
             Self::VTPM_DUMP => size_of::<VtpmDump>() as u64,
-            Self::NTOS_INITIALIZE => size_of::<NtosInitialized>() as u64,
+            Self::NTOS_INITIALIZE | Self::NTOS_TRACK | Self::NTOS_UNTRACK => {
+                size_of::<NtosTracking>() as u64
+            }
             Self::NTOS_DUMP => size_of::<NtosDump>() as u64,
+            Self::READ_GPA
+            | Self::WRITE_GPA
+            | Self::READ_GVA
+            | Self::WRITE_GVA
+            | Self::TRANSLATE_GVA => 0,
             // Every command this interface defines is answered above; a value
             // that reached here would be one `from_code` had accepted and this
             // had not, which is a mistake in this crate rather than in a caller.
@@ -279,9 +352,10 @@ impl Command {
 /// The argument words a command carries.
 ///
 /// The first two describe the buffer the answer goes in, for every command
-/// this interface has: where it is, and how much of it the host may write. The
-/// last two describe the input block of a command that takes one, and are zero
-/// for every other. They are carried together so that the register convention
+/// this interface has but the memory commands: where it is, and how much of it
+/// the host may write. The next two describe the input block of a command that
+/// takes one, and are zero for every other. The last is for the memory
+/// commands alone. They are carried together so that the register convention
 /// is stated in one place and the issuer cannot put them in the wrong order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Arguments {
@@ -293,6 +367,8 @@ pub struct Arguments {
     pub third: u64,
     /// The word in `R8`.
     pub fourth: u64,
+    /// The word in `R9`.
+    pub fifth: u64,
 }
 
 impl Arguments {
@@ -305,6 +381,7 @@ impl Arguments {
             second: capacity,
             third: 0,
             fourth: 0,
+            fifth: 0,
         }
     }
 
@@ -317,6 +394,27 @@ impl Arguments {
             second: capacity,
             third: input,
             fourth: length,
+            fifth: 0,
+        }
+    }
+
+    /// The arguments of a memory command: the address to act on, the caller's
+    /// buffer, how many bytes, the space the address is in and the page tables
+    /// a linear one is walked through.
+    #[must_use]
+    pub const fn memory(
+        target: u64,
+        buffer: u64,
+        length: u64,
+        space: MemorySpace,
+        root: u64,
+    ) -> Self {
+        Self {
+            first: target,
+            second: buffer,
+            third: length,
+            fourth: space.word(),
+            fifth: root,
         }
     }
 }
@@ -332,8 +430,10 @@ pub enum Decoded {
     /// Not this interface's. The command register carries no selector, so
     /// whatever the instruction was for, it was not this.
     Foreign,
-    /// A request this interface answers.
+    /// A request this interface answers by filling a buffer of the caller's.
     Request(Request),
+    /// A request to move bytes or translate an address, answered in registers.
+    Memory(MemoryRequest),
     /// This interface's, and refused before anything was done: the status the
     /// caller is owed.
     Refused(Status),
@@ -401,6 +501,12 @@ pub const fn decode(command: u64, arguments: Arguments) -> Decoded {
     let Some(command) = Command::from_code(code) else {
         return Decoded::Refused(Status::UnknownCommand);
     };
+    if command.in_registers() {
+        return decode_memory(command, arguments);
+    }
+    if arguments.fifth != 0 {
+        return Decoded::Refused(Status::BadArgument);
+    }
     if !arguments.first.is_multiple_of(ALIGNMENT) {
         return Decoded::Refused(Status::Misaligned);
     }
@@ -431,6 +537,32 @@ pub const fn decode(command: u64, arguments: Arguments) -> Decoded {
     })
 }
 
+/// What the registers of a memory command say.
+///
+/// Every rule here can be judged from the registers alone; whether the buffer
+/// or the address is really reachable is for the host.
+const fn decode_memory(command: Command, arguments: Arguments) -> Decoded {
+    let Some(space) = MemorySpace::from_word(arguments.fourth) else {
+        return Decoded::Refused(Status::BadArgument);
+    };
+    let refused = if matches!(command, Command::TRANSLATE_GVA) {
+        arguments.second != 0 || arguments.third != 0
+    } else {
+        arguments.third > MAX_TRANSFER
+    };
+    if refused || (!command.linear() && arguments.fifth != 0) {
+        return Decoded::Refused(Status::BadArgument);
+    }
+    Decoded::Memory(MemoryRequest {
+        command,
+        target: arguments.first,
+        buffer: arguments.second,
+        length: arguments.third,
+        space,
+        root: arguments.fifth,
+    })
+}
+
 /// What became of a hypercall, as the caller reads it out of `RAX`.
 ///
 /// Every refusal is a statement about the request rather than about the
@@ -455,7 +587,9 @@ pub enum Status {
     TooSmall = 4,
     /// There is nowhere to put the answer: either the guest's own page tables
     /// do not translate the whole of the buffer, or they do and the host
-    /// has not yet described the memory they translate to.
+    /// has not yet described the memory they translate to. For a memory
+    /// command, the same of the memory it was asked to move, or of the
+    /// caller's buffer, at the first byte.
     ///
     /// The second is not a refusal a caller has to live with. A guest's memory
     /// is described to the hypervisor as the guest touches it, so a caller
@@ -464,6 +598,7 @@ pub enum Status {
     Unreachable = 5,
     /// The buffer translates to memory that is not the guest's to write — the
     /// hypervisor's own, which a guest sees as zeroes — so nothing was written.
+    /// For a memory command, the same of the memory it was asked to write.
     Unwritable = 6,
     /// The buffer was the guest's to write when it was checked and a write into
     /// it failed anyway, which is another processor of the same guest changing
@@ -474,6 +609,12 @@ pub enum Status {
     /// A register the command does not use was not zero, or the input block
     /// holds something the command does not define.
     BadArgument = 8,
+    /// This image does not do what was asked: it is not built to trust its
+    /// guest, and the memory command names a space that exists only in one
+    /// that is.
+    Denied = 9,
+    /// The command needs something an earlier call sets up, and none has.
+    NotReady = 10,
 }
 
 /// How many statuses this interface defines.
@@ -481,7 +622,7 @@ pub const STATUSES: usize = Status::ALL.len();
 
 impl Status {
     /// Every status, in the order of the words they travel as.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Ok,
         Self::Version,
         Self::UnknownCommand,
@@ -491,6 +632,8 @@ impl Status {
         Self::Unwritable,
         Self::Faulted,
         Self::BadArgument,
+        Self::Denied,
+        Self::NotReady,
     ];
 
     /// The status a word names, or `None` for one this interface does not
@@ -508,6 +651,8 @@ impl Status {
             6 => Self::Unwritable,
             7 => Self::Faulted,
             8 => Self::BadArgument,
+            9 => Self::Denied,
+            10 => Self::NotReady,
             _ => return None,
         })
     }
@@ -536,6 +681,8 @@ impl Display for Status {
             Self::BadArgument => {
                 "a register the command does not use was not zero, or its input is not valid"
             }
+            Self::Denied => "this image is not built to trust its guest with that memory",
+            Self::NotReady => "an earlier call the command depends on has not been made",
         };
         formatter.write_str(said)
     }
@@ -574,8 +721,8 @@ mod tests {
         claims, decode,
     };
     use crate::{
-        ApicDump, InjectBlock, InjectResult, MachineDump, NestedDump, NtosDump, NtosInitialized,
-        NtosLayout, VtpmDump, XhciDump, XhciList,
+        ApicDump, InjectBlock, InjectResult, MAX_TRANSFER, MachineDump, MemoryRequest, MemorySpace,
+        NestedDump, NtosDump, NtosLayout, NtosTracking, VtpmDump, XhciDump, XhciList,
     };
 
     /// The arguments of a command that takes no input.
@@ -600,8 +747,15 @@ mod tests {
             (Command::XHCI_ENUMERATE, size_of::<XhciList>()),
             (Command::XHCI_INJECT, size_of::<InjectResult>()),
             (Command::XHCI_DUMP, size_of::<XhciDump>()),
-            (Command::NTOS_INITIALIZE, size_of::<NtosInitialized>()),
+            (Command::NTOS_INITIALIZE, size_of::<NtosTracking>()),
             (Command::NTOS_DUMP, size_of::<NtosDump>()),
+            (Command::NTOS_TRACK, size_of::<NtosTracking>()),
+            (Command::NTOS_UNTRACK, size_of::<NtosTracking>()),
+            (Command::READ_GPA, 0),
+            (Command::WRITE_GPA, 0),
+            (Command::READ_GVA, 0),
+            (Command::WRITE_GVA, 0),
+            (Command::TRANSLATE_GVA, 0),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -647,7 +801,7 @@ mod tests {
 
     #[test]
     fn the_kernel_layout_is_the_input_of_the_command_that_initializes() {
-        let capacity = size_of::<NtosInitialized>() as u64;
+        let capacity = size_of::<NtosTracking>() as u64;
         let layout = size_of::<NtosLayout>() as u64;
         assert!(Command::NTOS_INITIALIZE.takes_input());
         assert_eq!(Command::NTOS_INITIALIZE.input_bytes(), layout);
@@ -724,6 +878,8 @@ mod tests {
             Command::XHCI_ENUMERATE,
             Command::XHCI_DUMP,
             Command::NTOS_DUMP,
+            Command::NTOS_TRACK,
+            Command::NTOS_UNTRACK,
         ] {
             assert!(!command.takes_input());
             assert_eq!(command.input_bytes(), 0);
@@ -790,7 +946,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::NTOS_DUMP.code() + 1, u16::MAX] {
+        for code in [0, Command::NTOS_UNTRACK.code() + 1, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),
                 Decoded::Refused(Status::UnknownCommand),
@@ -828,6 +984,96 @@ mod tests {
             decode(Command::APIC_DUMP.word(), buffer(0x1_0000, needed)),
             Decoded::Request(_)
         ));
+    }
+
+    #[test]
+    fn a_buffer_command_refuses_a_ninth_register() {
+        for command in [Command::APIC_DUMP, Command::NTOS_TRACK] {
+            let mut arguments = buffer(0x1_0000, command.bytes());
+            arguments.fifth = 1;
+            assert_eq!(
+                decode(command.word(), arguments),
+                Decoded::Refused(Status::BadArgument)
+            );
+        }
+    }
+
+    #[test]
+    fn a_memory_command_decodes_from_its_registers_alone() {
+        let arguments = Arguments::memory(0x1234, 0x7000, 64, MemorySpace::Guest, 0x5000);
+        assert_eq!(
+            decode(Command::READ_GVA.word(), arguments),
+            Decoded::Memory(MemoryRequest {
+                command: Command::READ_GVA,
+                target: 0x1234,
+                buffer: 0x7000,
+                length: 64,
+                space: MemorySpace::Guest,
+                root: 0x5000,
+            })
+        );
+        // No alignment is asked of the buffer or the address: bytes are moved.
+        let odd = Arguments::memory(0x1235, 0x7001, 3, MemorySpace::Own, 0);
+        assert!(matches!(
+            decode(Command::WRITE_GPA.word(), odd),
+            Decoded::Memory(_)
+        ));
+    }
+
+    #[test]
+    fn a_memory_command_that_could_not_be_served_is_refused() {
+        let ok = Arguments::memory(0x1000, 0x7000, 16, MemorySpace::Own, 0);
+        // More than one call moves.
+        let long = Arguments {
+            third: MAX_TRANSFER + 1,
+            ..ok
+        };
+        // A space this version does not define.
+        let space = Arguments { fourth: 3, ..ok };
+        // Page tables for a command on a physical address.
+        let root = Arguments { fifth: 1, ..ok };
+        for (command, arguments) in [
+            (Command::READ_GPA, long),
+            (Command::READ_GVA, space),
+            (Command::WRITE_GPA, root),
+        ] {
+            assert_eq!(
+                decode(command.word(), arguments),
+                Decoded::Refused(Status::BadArgument),
+                "{command:?} with {arguments:?}"
+            );
+        }
+        assert!(matches!(
+            decode(
+                Command::READ_GPA.word(),
+                Arguments {
+                    third: MAX_TRANSFER,
+                    ..ok
+                }
+            ),
+            Decoded::Memory(_)
+        ));
+        // A translation moves nothing, so a buffer or a length is a mistake.
+        let translate = Arguments::memory(0x1000, 0, 0, MemorySpace::Own, 0);
+        assert!(matches!(
+            decode(Command::TRANSLATE_GVA.word(), translate),
+            Decoded::Memory(_)
+        ));
+        for bad in [
+            Arguments {
+                second: 8,
+                ..translate
+            },
+            Arguments {
+                third: 8,
+                ..translate
+            },
+        ] {
+            assert_eq!(
+                decode(Command::TRANSLATE_GVA.word(), bad),
+                Decoded::Refused(Status::BadArgument)
+            );
+        }
     }
 
     #[test]

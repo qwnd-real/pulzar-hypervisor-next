@@ -26,13 +26,18 @@
 //! What that costs is that any process in the guest — or in a guest of the
 //! guest's, which reaches here the same way — can read the guest's own
 //! controllers and the blocks and tables it and its guests are run with.
-//! Nothing here writes anything the caller does not already own: every value
-//! in a dump is state of the guest's own or of the hardware serving it, and
-//! the buffer is memory the caller named and is checked to be its to write.
-//! Some of those values are addresses of this hypervisor's own pages — the
-//! backing page and tables hardware delivery runs on, the composed tables and
-//! permission maps a guest's guest runs with — which a guest can name but not
-//! reach.
+//! Nothing a dump does writes anything the caller does not already own: every
+//! value in a dump is state of the guest's own or of the hardware serving it,
+//! and the buffer is memory the caller named and is checked to be its to
+//! write. Some of those values are addresses of this hypervisor's own pages —
+//! the backing page and tables hardware delivery runs on, the composed tables
+//! and permission maps a guest's guest runs with — which a guest can name but
+//! not reach.
+//!
+//! The memory commands ([`guest_memory`]) are the exception, and are meant to
+//! be: they read and write any memory of the guest's the caller names, which
+//! at ring three is every process's. What they cannot reach is the
+//! hypervisor's, unless the image trusts its guest.
 //!
 //! # Nothing here may stop the guest
 //!
@@ -49,15 +54,15 @@ use core::{
 use apic::{LocalApic, Source};
 use descriptors::Vector;
 use hypercall::{
-    ABSENT, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command, DebtKind,
-    Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header, Hypercalls,
-    InjectBlock, InjectEvent, InjectResult, LOGICAL_ENTRIES, LVT_ENTRIES, MACHINE_CODES,
-    MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory, Mode, NESTED_CODES,
-    NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent,
-    NestedSlot, NtosDump, NtosInitialized, NtosLayout, NtosLevel, NtosPresent, NtosProcess,
-    PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SPARSE_CODES,
-    STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags, TimerMode,
-    UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
+    ABSENT, Answer, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command,
+    DebtKind, Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header,
+    Hypercalls, InjectBlock, InjectEvent, InjectResult, LOGICAL_ENTRIES, LVT_ENTRIES,
+    MACHINE_CODES, MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory, Mode,
+    NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest,
+    NestedPresent, NestedSlot, NtosDump, NtosLayout, NtosLevel, NtosPresent, NtosProcess,
+    NtosTracking, PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES,
+    SPARSE_CODES, STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags,
+    TimerMode, UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -72,6 +77,7 @@ use vlapic::{Acceleration, Face, Ledger, Snapshot, StartupPhase, State, Timing};
 use crate::{
     census::{Census, DENSE, SPARSE},
     deliver::Deliver,
+    guest_memory,
     instruction::Completion,
     mice, tpm,
 };
@@ -102,9 +108,26 @@ pub(crate) fn exit(
         second,
         third: vcpu.registers().rdx,
         fourth: vcpu.registers().r8,
+        fifth: vcpu.registers().r9,
     };
     let status = match hypercall::decode(command, arguments) {
         Decoded::Foreign => return None,
+        // Answered before anything is traced or counted: these calls are the
+        // interface's hot path, and the counts below are a cache line every
+        // processor writes.
+        Decoded::Memory(request) => {
+            let reply = guest_memory::serve(vcpu, partition, tables, &request);
+            let answered = match reply.answer {
+                Answer::Status(status) => status.word(),
+                Answer::Unknown(word) => word,
+            };
+            let registers = vcpu.registers_mut();
+            registers.rdx = reply.value;
+            registers.rcx = reply.extent;
+            vcpu.save_mut().rax = answered;
+            completed.apply(vcpu, deliver);
+            return Some(Flow::Resume);
+        }
         Decoded::Refused(status) => status,
         Decoded::Request(request) => serve(vcpu, partition, tables, sources, request),
     };
@@ -146,7 +169,8 @@ pub(crate) struct Sources<'a> {
 /// call on a line every processor may write, which only a guest making calls
 /// as fast as it can would notice — and it is the guest's own calls it would
 /// be slowing. An instruction that is not this interface's is not counted at
-/// all, so nothing else that uses `VMMCALL` pays for this.
+/// all, so nothing else that uses `VMMCALL` pays for this. The memory commands
+/// are not counted either, being the calls a debugger makes as fast as it can.
 static ANSWERED: [AtomicU64; STATUSES] = [const { AtomicU64::new(0) }; STATUSES];
 
 /// Serves one validated request.
@@ -165,7 +189,9 @@ fn serve(
         Command::XHCI_ENUMERATE => xhci_enumerate(vcpu, partition, tables, request),
         Command::XHCI_INJECT => xhci_inject(vcpu, partition, tables, request),
         Command::XHCI_DUMP => xhci_dump(vcpu, partition, tables, request),
-        Command::NTOS_INITIALIZE => ntos_initialize(vcpu, partition, tables, sources, request),
+        Command::NTOS_INITIALIZE => ntos_initialize(vcpu, partition, tables, request),
+        Command::NTOS_TRACK => ntos_track(vcpu, partition, tables, sources, request),
+        Command::NTOS_UNTRACK => ntos_untrack(vcpu, partition, tables, request),
         Command::NTOS_DUMP => ntos_dump(vcpu, partition, tables, request),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
@@ -1021,16 +1047,14 @@ fn xhci_dump(
 /// Tells [`ntos`] where the guest's kernel keeps its structures, and writes the
 /// level that is followed into the buffer the guest named.
 ///
-/// The kernel is the caller: the guest's own where the caller is the guest, and
-/// the guest's guest where it is that. The layout is checked whole before
-/// anything changes, and the answer is written last, as for every command that
-/// changes something, so a call that fails while writing it has still taken
-/// effect.
+/// The layout is checked whole before anything changes, and the answer is
+/// written last, as for every command that changes something, so a call that
+/// fails while writing it has still taken effect. Whether address spaces are
+/// followed is not changed.
 fn ntos_initialize(
     vcpu: &Vcpu,
     partition: &Partition,
     tables: Option<NestedTables>,
-    sources: Sources<'_>,
     request: Request,
 ) -> Status {
     // Decoding gives a command that takes input one; a request without it is
@@ -1038,6 +1062,34 @@ fn ntos_initialize(
     let Some(input) = request.input else {
         return Status::BadArgument;
     };
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<NtosTracking>(),
+        |buffer| {
+            let mut bytes = [0; size_of::<NtosLayout>()];
+            buffer.fetch(input.address, &mut bytes)?;
+            ntos::initialize(NtosLayout::from_wire(&bytes)).map_err(|_| Status::BadArgument)?;
+            tracking(vcpu, buffer)
+        },
+    )
+}
+
+/// Starts following the address spaces the caller loads, and writes the level
+/// that is followed into the buffer the guest named.
+///
+/// The kernel is the caller: the guest's own where the caller is the guest, and
+/// the guest's guest where it is that. The next entry of every processor
+/// intercepts the writes of `CR3` at that level, and none at the other.
+fn ntos_track(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    sources: Sources<'_>,
+    request: Request,
+) -> Status {
     let level = if sources
         .nested
         .is_some_and(|nested| nested.inner().is_some())
@@ -1051,18 +1103,50 @@ fn ntos_initialize(
         partition,
         tables,
         request,
-        size_of::<NtosInitialized>(),
+        size_of::<NtosTracking>(),
         |buffer| {
-            let mut bytes = [0; size_of::<NtosLayout>()];
-            buffer.fetch(input.address, &mut bytes)?;
-            ntos::initialize(NtosLayout::from_wire(&bytes), level)
-                .map_err(|_| Status::BadArgument)?;
-            let mut result = NtosInitialized::zeroed();
-            result.level = level.word();
-            result.header = dump_header::<NtosInitialized>(vcpu, NtosPresent::STATE);
-            buffer.dump(&result)
+            ntos::track(level).map_err(|_| Status::NotReady)?;
+            tracking(vcpu, buffer)
         },
     )
+}
+
+/// Stops following address spaces, and writes the level that is followed —
+/// none — into the buffer the guest named.
+///
+/// The next entry of every processor stops intercepting the writes of `CR3`
+/// that were; one that is in the guest now finishes its run with them
+/// intercepted, and they are performed and not looked at.
+fn ntos_untrack(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<NtosTracking>(),
+        |buffer| {
+            ntos::untrack();
+            tracking(vcpu, buffer)
+        },
+    )
+}
+
+/// Writes the level that is followed into the buffer, as the answer to a call
+/// that changes what is.
+///
+/// # Errors
+///
+/// As [`Buffer::section`].
+fn tracking(vcpu: &Vcpu, buffer: &Buffer<'_>) -> Result<(), Status> {
+    let mut result = NtosTracking::zeroed();
+    result.level = ntos::target().map_or(0, NtosLevel::word);
+    result.header = dump_header::<NtosTracking>(vcpu, NtosPresent::STATE);
+    buffer.dump(&result)
 }
 
 /// How many processes are copied out of the table at a time, so that the dump

@@ -127,6 +127,22 @@ impl<'a> Physical<'a> {
         if !self.writable(gpa, from.len())? {
             return Ok(Written::Discarded);
         }
+        self.write_piecewise(gpa, from)
+    }
+
+    /// Copies `from.len()` bytes into guest physical memory piece by piece,
+    /// without first checking that all of them can be written.
+    ///
+    /// What [`Physical::write`] does after its check, for a caller that has
+    /// made the check itself or has no use for it: each piece's current
+    /// translation is still checked before it is written, so a refusal after
+    /// an already-written prefix is [`MemoryError::PartialWrite`], and
+    /// [`Written::Discarded`] still means that no byte was stored.
+    ///
+    /// # Errors
+    ///
+    /// As [`Physical::read`].
+    pub fn write_piecewise(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError> {
         let mut rest = from;
         let mut at = gpa.as_u64();
         while !rest.is_empty() {
@@ -342,14 +358,31 @@ impl<'a> Physical<'a> {
     /// guest's memory is reached without waiting for any processor's mapping
     /// work, from an interrupt handler too.
     fn ram_span(&self, gpa: PhysAddr, there: npt::Translation) -> Result<u64, MemoryError> {
-        checked_ram_span(self.window, gpa, there, |virt| {
-            let walk = paging::direct_walk().ok_or(PagingError::NotAdopted)?;
-            if walk.direct_map() != self.window {
-                return Ok(None);
-            }
-            walk.translate(virt)
-        })
+        proven_span(self.window, gpa, there)
     }
+}
+
+/// How many bytes from `there`, at most to the end of its page, are RAM the
+/// direct map reaches.
+///
+/// The mapping is read without the address space's lock, which the direct
+/// map does not need: no entry of it comes or goes once it is adopted.
+///
+/// # Errors
+///
+/// [`MemoryError::NonRam`] where the page has no RAM mapping in `window`.
+pub(crate) fn proven_span(
+    window: DirectMap,
+    gpa: PhysAddr,
+    there: npt::Translation,
+) -> Result<u64, MemoryError> {
+    checked_ram_span(window, gpa, there, |virt| {
+        let walk = paging::direct_walk().ok_or(PagingError::NotAdopted)?;
+        if walk.direct_map() != window {
+            return Ok(None);
+        }
+        walk.translate(virt)
+    })
 }
 
 /// Coalesces consecutive operand bytes without crossing a watched page.

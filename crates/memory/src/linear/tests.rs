@@ -83,6 +83,44 @@ fn the_destination_is_not_rewalked_after_irreversible_input() {
 }
 
 /// Byte-addressed RAM with a complete two-level legacy guest mapping.
+#[test]
+fn a_range_is_stored_across_the_pages_it_maps_and_located_page_by_page() {
+    let ram = Ram::new();
+    let memory = ram.linear();
+    assert_eq!(
+        memory.locate(LINEAR),
+        Ok((PhysAddr::new(u64::from(FIRST) + 0xffe), 2))
+    );
+    assert_eq!(memory.store(LINEAR, &[1, 2, 3, 4]), Ok(Written::Committed));
+    assert_eq!(ram.load::<2>(u64::from(FIRST) + 0xffe), [1, 2]);
+    assert_eq!(ram.load::<2>(u64::from(SECOND)), [3, 4]);
+}
+
+#[test]
+fn patching_ignores_what_the_pages_allow_and_storing_does_not() {
+    let read_only = SECOND | 1;
+    let stored = Ram::new();
+    stored.store(SECOND_ENTRY, &read_only.to_le_bytes());
+    assert!(matches!(
+        stored.linear().store(LINEAR, &[1, 2, 3, 4]),
+        Err(MemoryError::PageFault { .. })
+    ));
+    let patched = Ram::new();
+    patched.store(SECOND_ENTRY, &read_only.to_le_bytes());
+    assert_eq!(
+        patched.linear().patch(LINEAR, &[1, 2, 3, 4]),
+        Ok(Written::Committed)
+    );
+    assert_eq!(patched.load::<2>(u64::from(SECOND)), [3, 4]);
+    // Not even a page the tables do not map.
+    let unmapped = Ram::new();
+    unmapped.store(SECOND_ENTRY, &0_u32.to_le_bytes());
+    assert!(matches!(
+        unmapped.linear().patch(LINEAR, &[1, 2, 3, 4]),
+        Err(MemoryError::Untranslated { .. })
+    ));
+}
+
 struct Ram {
     bytes: RefCell<BTreeMap<u64, u8>>,
     refused: Cell<Option<u64>>,

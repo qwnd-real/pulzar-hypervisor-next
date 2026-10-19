@@ -1,11 +1,19 @@
-//! Reads what the pulzar hypervisor underneath holds for its guest's own
-//! guests, the machine's own numbers, what its own TPM is doing, and what its
-//! layer for the USB mice has done, and prints all four.
+//! A shell onto the pulzar hypervisor underneath.
+//!
+//! It prints what the hypervisor holds for its guest's own guests, the
+//! machine's own numbers, what its own TPM is doing and what its layer for the
+//! USB mice has done (`dump`), and reads and writes the guest's memory, which
+//! is how it shows what the guest's own hypervisor does: whether it intercepts
+//! a register is a bit in a map in its memory, so the shell reads the bit. See
+//! `help` for the commands.
+//!
+//! With a command on its command line it runs that command and returns;
+//! without one it reads commands from standard input.
 //!
 //! There is no driver and no privileged step: the hypervisor answers the
 //! hypercall at any privilege level and at either level of guest, so this is
 //! an ordinary process in the guest or in one of the guest's own guests. The
-//! first two answers are of the processor the calls are made on; the TPM's is
+//! first two dumps are of the processor the calls are made on; the TPM's is
 //! the machine's.
 //!
 //! # What it needs to be run under
@@ -17,15 +25,19 @@
 //!
 //! # Exit status
 //!
-//! Every call is made and whatever was answered is printed. The status is
+//! `dump` makes every call and prints whatever was answered. Its status is
 //! that of the first call that produced nothing to print: refused, answered
 //! by something that is not this interface, served without a dump in the
-//! buffer, or answered with a dump from another version.
+//! buffer, or answered with a dump from another version. Any other command
+//! that fails exits with 1.
 
+mod guest;
+mod l1;
+mod shell;
 mod vtpm;
 mod xhci;
 
-use std::process::ExitCode;
+use std::{env, process::ExitCode};
 
 use hypercall::{
     Answer, ClockSource, Dump, DumpHeader, GuestFlags, MachineDump, MachinePresent, Memory,
@@ -33,29 +45,60 @@ use hypercall::{
     NestedSlot, SlotFlags, Status, TimeFlags, UNKNOWN, VtpmDump, XhciDump,
 };
 
-/// Asks for every dump, and prints them or says why there is none.
+/// Runs the command line's command, or reads commands from standard input.
 fn main() -> ExitCode {
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    if arguments.is_empty() {
+        shell::interactive()
+    } else {
+        shell::once(&arguments.join(" "))
+    }
+}
+
+/// Asks for every dump, and prints them or says why there is none.
+fn dump_all() -> Result<(), u8> {
+    let nested = dump_nested();
+    let machine = dump_machine();
+    let tpm = dump_tpm();
+    let mice = dump_mice();
+    nested.and(machine).and(tpm).and(mice)
+}
+
+/// Asks for the guest's guests' dump, and prints it.
+fn dump_nested() -> Result<(), u8> {
+    read_nested().map(|nested| report_nested(&nested))
+}
+
+/// Asks for the guest's guests' dump.
+fn read_nested() -> Result<Box<NestedDump>, u8> {
     // Boxed rather than held on the stack, as every buffer the host is about
     // to write is: each is a few kilobytes.
     let mut nested = Box::new(NestedDump::zeroed());
-    let nested = call("nested dump", hypercall::nested_dump(&mut nested), &*nested)
-        .map(|()| report_nested(&nested));
+    call("nested dump", hypercall::nested_dump(&mut nested), &*nested)?;
+    Ok(nested)
+}
+
+/// Asks for the machine's dump, and prints it.
+fn dump_machine() -> Result<(), u8> {
     let mut machine = Box::new(MachineDump::zeroed());
-    let machine = call(
+    call(
         "machine dump",
         hypercall::machine_dump(&mut machine),
         &*machine,
     )
-    .map(|()| report_machine(&machine));
+    .map(|()| report_machine(&machine))
+}
+
+/// Asks for the TPM's dump, and prints it.
+fn dump_tpm() -> Result<(), u8> {
     let mut tpm = Box::new(VtpmDump::zeroed());
-    let tpm = call("vtpm dump", hypercall::vtpm_dump(&mut tpm), &*tpm).map(|()| vtpm::report(&tpm));
+    call("vtpm dump", hypercall::vtpm_dump(&mut tpm), &*tpm).map(|()| vtpm::report(&tpm))
+}
+
+/// Asks for the USB mice layer's dump, and prints it.
+fn dump_mice() -> Result<(), u8> {
     let mut mice = Box::new(XhciDump::zeroed());
-    let mice =
-        call("xhci dump", hypercall::xhci_dump(&mut mice), &*mice).map(|()| xhci::report(&mice));
-    match nested.and(machine).and(tpm).and(mice) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(code) => ExitCode::from(code),
-    }
+    call("xhci dump", hypercall::xhci_dump(&mut mice), &*mice).map(|()| xhci::report(&mice))
 }
 
 /// The hypervisor would not serve the call, and said why.
@@ -497,6 +540,8 @@ fn status_name(status: Status) -> &'static str {
         Status::Unwritable => "refused: unwritable",
         Status::Faulted => "refused: faulted",
         Status::BadArgument => "refused: bad argument",
+        Status::Denied => "refused: denied",
+        Status::NotReady => "refused: not ready",
     }
 }
 

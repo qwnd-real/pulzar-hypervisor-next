@@ -18,7 +18,7 @@ use npt::{RegionTag, nested::Chain};
 use x86_64::PhysAddr;
 
 use crate::{
-    Access, MemoryError, Physical, Written, as_u64, as_usize, discarded_after, reachable,
+    Access, Host, MemoryError, Physical, Written, as_u64, as_usize, discarded_after, reachable,
     walk::nested::{NestedAccess, NestedTables, Remembered, Walked, walk_nested},
 };
 
@@ -40,6 +40,20 @@ pub trait GuestPhysical: Copy {
     /// As [`GuestPhysical::read`], and [`MemoryError::PartialWrite`] where a
     /// change to the memory's description stopped the write part-way.
     fn write(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError>;
+
+    /// Copies `from` into the guest's physical memory at `gpa` piece by
+    /// piece, for a caller content with the pieces before a refusal having
+    /// been written.
+    ///
+    /// Where a view has no cheaper way than checking the whole range first
+    /// this is [`GuestPhysical::write`].
+    ///
+    /// # Errors
+    ///
+    /// As [`GuestPhysical::write`].
+    fn write_piecewise(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError> {
+        self.write(gpa, from)
+    }
 
     /// Validates and holds the backing of an operand before generating its
     /// value. The generator runs once only if every byte can be stored.
@@ -114,6 +128,10 @@ impl GuestPhysical for Physical<'_> {
 
     fn write(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError> {
         Physical::write(self, gpa, from)
+    }
+
+    fn write_piecewise(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError> {
+        Physical::write_piecewise(self, gpa, from)
     }
 
     fn writable(&self, gpa: PhysAddr, bytes: usize) -> Result<bool, MemoryError> {
@@ -319,7 +337,8 @@ fn address(start: PhysAddr, at: u64, bytes: usize) -> Result<PhysAddr, MemoryErr
 }
 
 /// The physical memory of whichever guest is running, decided at run time: a
-/// guest's own, or its guest's through the guest's tables for it.
+/// guest's own, or its guest's through the guest's tables for it — or, for a
+/// guest the image trusts, the machine's.
 ///
 /// What everything decoding or performing an instruction on behalf of the
 /// guest that exited works through, because which of the two that is depends
@@ -331,6 +350,8 @@ pub enum Viewed<'a> {
     Own(Physical<'a>),
     /// A guest's guest's, through the guest's tables.
     Nested(Composed<'a>),
+    /// The machine's own, with no tables in between.
+    Host(Host),
 }
 
 impl GuestPhysical for Viewed<'_> {
@@ -342,6 +363,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(physical) => physical.write_generated(addresses, generate),
             Self::Nested(composed) => composed.write_generated(addresses, generate),
+            Self::Host(memory) => memory.write_generated(addresses, generate),
         }
     }
 
@@ -349,6 +371,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => GuestPhysical::read(memory, gpa, into),
             Self::Nested(memory) => memory.read(gpa, into),
+            Self::Host(memory) => memory.read(gpa, into),
         }
     }
 
@@ -356,6 +379,15 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => GuestPhysical::write(memory, gpa, from),
             Self::Nested(memory) => memory.write(gpa, from),
+            Self::Host(memory) => memory.write(gpa, from),
+        }
+    }
+
+    fn write_piecewise(&self, gpa: PhysAddr, from: &[u8]) -> Result<Written, MemoryError> {
+        match self {
+            Self::Own(memory) => GuestPhysical::write_piecewise(memory, gpa, from),
+            Self::Nested(memory) => memory.write_piecewise(gpa, from),
+            Self::Host(memory) => memory.write_piecewise(gpa, from),
         }
     }
 
@@ -363,6 +395,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => GuestPhysical::writable(memory, gpa, bytes),
             Self::Nested(memory) => memory.writable(gpa, bytes),
+            Self::Host(memory) => memory.writable(gpa, bytes),
         }
     }
 
@@ -370,6 +403,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => memory.device(gpa),
             Self::Nested(memory) => memory.device(gpa),
+            Self::Host(memory) => memory.device(gpa),
         }
     }
 
@@ -377,6 +411,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => memory.entry32(gpa),
             Self::Nested(memory) => memory.entry32(gpa),
+            Self::Host(memory) => memory.entry32(gpa),
         }
     }
 
@@ -384,6 +419,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => memory.entry64(gpa),
             Self::Nested(memory) => memory.entry64(gpa),
+            Self::Host(memory) => memory.entry64(gpa),
         }
     }
 
@@ -391,6 +427,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => GuestPhysical::replace32(memory, gpa, old, new),
             Self::Nested(memory) => GuestPhysical::replace32(memory, gpa, old, new),
+            Self::Host(memory) => memory.replace32(gpa, old, new),
         }
     }
 
@@ -398,6 +435,7 @@ impl GuestPhysical for Viewed<'_> {
         match self {
             Self::Own(memory) => GuestPhysical::replace64(memory, gpa, old, new),
             Self::Nested(memory) => GuestPhysical::replace64(memory, gpa, old, new),
+            Self::Host(memory) => memory.replace64(gpa, old, new),
         }
     }
 }
