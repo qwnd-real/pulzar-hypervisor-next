@@ -298,7 +298,7 @@ impl Nested {
         }
         vcpu.soil(merged.soiled);
         vcpu.flush_block(block, merged.flush);
-        self.learn(vcpu, slot, control);
+        let answered = self.learn(vcpu, slot, control);
         let gate = Gate::of(
             control.interrupt_control.intercept_interrupt_masking(),
             interruptible,
@@ -322,6 +322,7 @@ impl Nested {
             vmcb12: address,
             next_rip,
             stepped: RFlags::from_bits_retain(guest_rflags).contains(RFlags::TRAP_FLAG),
+            answered,
         };
         // The guest ran up to its `VMRUN`, which may have changed what its
         // controller holds back without anything counting it.
