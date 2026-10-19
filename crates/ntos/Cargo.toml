@@ -1,0 +1,25 @@
+[package]
+name = "ntos"
+description = "Following a Windows kernel's address spaces to the processes that own them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The layout the kernel's fields are found by, and the dump the table is
+# reported in.
+hypercall = { workspace = true }
+# The table of processes, which is read at every address space switch and so
+# must not allocate.
+heapless = { workspace = true }
+# The guest's memory, read by the linear addresses the kernel's pointers are.
+memory = { workspace = true }
+spin = { workspace = true }
+x86_64 = { workspace = true }
+
+[dev-dependencies]
+npt = { workspace = true }
+svm = { workspace = true }
+
+[lints]
+workspace = true

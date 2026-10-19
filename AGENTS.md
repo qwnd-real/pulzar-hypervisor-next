@@ -111,6 +111,7 @@ Nothing in them is part of the project; never cite them from the repository.
 | `hypercall` | The `VMMCALL` interface a guest uses to query pulzar |
 | `nested` | A guest running guests of its own (nested SVM) |
 | `pmu` | The guest's performance counters, counted as on a machine of its own |
+| `ntos` | Which process owns each address space a Windows kernel loads, found by watching its writes of `CR3` |
 
 **Device identity** — answering a guest's device queries with spoofed values:
 
@@ -143,6 +144,7 @@ Nothing in them is part of the project; never cite them from the repository.
 | `tools/apic-dump` | Prints a guest's interrupt controllers, via hypercall |
 | `tools/debug-dump` | Prints the nested and machine dumps, via hypercall |
 | `tools/mouse` | Lists the USB mice the hypervisor speaks for and injects movement into them, via hypercall |
+| `tools/ntos` | Reads a Windows kernel's structure offsets from its symbols, tells the hypervisor them and prints what it learned, via hypercall |
 
 ### How the targets fit together
 

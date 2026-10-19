@@ -646,6 +646,17 @@ impl Vcpu {
         }
     }
 
+    /// Selects interception of primary CR3 writes, which is how the host sees
+    /// every address space the guest loads.
+    ///
+    /// The intercept is a fault: the write has not happened when the exit is
+    /// taken, and the host performs it.
+    pub fn intercept_address_space_loads(&mut self, intercepted: bool) {
+        if intercept_write(self.primary_control_mut(), CR3_WRITE, intercepted) {
+            self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);
+        }
+    }
+
     /// Marks the groups of the selected control block that have just been
     /// edited, so the next entry into it makes the processor read them again.
     ///
@@ -1111,11 +1122,17 @@ impl Vcpu {
 
 /// Edits only the CR8-write intercept, returning whether it changed.
 fn intercept_task_priority(control: &mut ControlArea, intercepted: bool) -> bool {
+    intercept_write(control, CR8_WRITE, intercepted)
+}
+
+/// Edits only the intercept of the control-register write `write`, returning
+/// whether it changed.
+fn intercept_write(control: &mut ControlArea, write: ExitCode, intercepted: bool) -> bool {
     let before = control.intercept_bitmap();
     let after = if intercepted {
-        before.with(CR8_WRITE)
+        before.with(write)
     } else {
-        before.difference(InterceptBitmap::EMPTY.with(CR8_WRITE))
+        before.difference(InterceptBitmap::EMPTY.with(write))
     };
     if before == after {
         return false;
@@ -1446,6 +1463,10 @@ const NUMBER: u8 = 0xF;
 
 /// The task-priority register, whose software writes must reach the model.
 const CR8_WRITE: ExitCode = ExitCode::write_control_register(8);
+
+/// The page-table base register, whose every write shows which address space
+/// the guest is about to run in.
+const CR3_WRITE: ExitCode = ExitCode::write_control_register(3);
 
 /// The `CPUID` leaf whose accumulator result is the processor's signature,
 /// which is what reset leaves in the data register.

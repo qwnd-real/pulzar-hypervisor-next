@@ -52,6 +52,7 @@ mod dump;
 mod issue;
 mod machine;
 mod nested;
+mod ntos;
 mod vtpm;
 mod xhci;
 
@@ -68,8 +69,8 @@ pub use crate::{
     },
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{
-        Answer, apic_dump, issue, machine_dump, nested_dump, vtpm_dump, xhci_dump, xhci_enumerate,
-        xhci_inject,
+        Answer, apic_dump, issue, machine_dump, nested_dump, ntos_dump, ntos_initialize, vtpm_dump,
+        xhci_dump, xhci_enumerate, xhci_inject,
     },
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
@@ -78,6 +79,11 @@ pub use crate::{
     nested::{
         GuestFlags, NESTED_CODES, NestedBlock, NestedCounts, NestedDump, NestedFormat, NestedGuest,
         NestedPresent, NestedSlot, SlotFlags,
+    },
+    ntos::{
+        ADDRESS_SPACES, LayoutError, MAX_PROCESSES, NTOS_OUTCOMES, NTOS_SOURCES, NtosDump,
+        NtosInitialized, NtosLayout, NtosLevel, NtosOutcome, NtosPresent, NtosProcess, NtosSource,
+        NtosState, OFFSET_LIMIT,
     },
     vtpm::{
         ERROR_BYTES, EnclaveFlags, Generation, InterfaceFlags, Outcome, SLICE_ENDINGS, SLICE_KINDS,
@@ -109,7 +115,7 @@ pub const SELECTOR: u32 = u32::from_be_bytes(*b"PULZ");
 /// one: the tool and the hypervisor are built together but need not be *run*
 /// together, and a mismatched pair must be refused at the call rather than
 /// misread afterwards.
-pub const VERSION: u16 = 11;
+pub const VERSION: u16 = 12;
 
 /// How the command word is divided.
 const CODE_BITS: u32 = u16::BITS;
@@ -186,6 +192,22 @@ impl Command {
     /// caller's buffer.
     pub const XHCI_DUMP: Self = Self(7);
 
+    /// The offsets of a Windows kernel's structures, read from the caller's
+    /// input block; the level tracking started at is written into the caller's
+    /// buffer.
+    ///
+    /// From the moment it is served the hypervisor follows the address spaces
+    /// the kernel loads to the processes that own them. The calling guest is
+    /// the kernel: see [`NtosLevel`].
+    pub const NTOS_INITIALIZE: Self = Self(8);
+
+    /// What the hypervisor has learned of the guest's Windows kernel, written
+    /// into the caller's buffer.
+    ///
+    /// How tracking is set up and what it has seen, and the processes whose
+    /// address spaces were loaded.
+    pub const NTOS_DUMP: Self = Self(9);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -198,6 +220,8 @@ impl Command {
             code if code == Self::XHCI_ENUMERATE.0 => Some(Self::XHCI_ENUMERATE),
             code if code == Self::XHCI_INJECT.0 => Some(Self::XHCI_INJECT),
             code if code == Self::XHCI_DUMP.0 => Some(Self::XHCI_DUMP),
+            code if code == Self::NTOS_INITIALIZE.0 => Some(Self::NTOS_INITIALIZE),
+            code if code == Self::NTOS_DUMP.0 => Some(Self::NTOS_DUMP),
             _ => None,
         }
     }
@@ -205,7 +229,7 @@ impl Command {
     /// Whether this command reads an input block.
     #[must_use]
     pub const fn takes_input(self) -> bool {
-        matches!(self, Self::XHCI_INJECT)
+        matches!(self, Self::XHCI_INJECT | Self::NTOS_INITIALIZE)
     }
 
     /// How many bytes of input block this command needs before it will be
@@ -214,6 +238,7 @@ impl Command {
     pub const fn input_bytes(self) -> u64 {
         match self {
             Self::XHCI_INJECT => InjectBlock::HEADER_BYTES as u64,
+            Self::NTOS_INITIALIZE => size_of::<NtosLayout>() as u64,
             _ => 0,
         }
     }
@@ -241,6 +266,8 @@ impl Command {
             Self::NESTED_DUMP => size_of::<NestedDump>() as u64,
             Self::MACHINE_DUMP => size_of::<MachineDump>() as u64,
             Self::VTPM_DUMP => size_of::<VtpmDump>() as u64,
+            Self::NTOS_INITIALIZE => size_of::<NtosInitialized>() as u64,
+            Self::NTOS_DUMP => size_of::<NtosDump>() as u64,
             // Every command this interface defines is answered above; a value
             // that reached here would be one `from_code` had accepted and this
             // had not, which is a mistake in this crate rather than in a caller.
@@ -547,7 +574,8 @@ mod tests {
         claims, decode,
     };
     use crate::{
-        ApicDump, InjectBlock, InjectResult, MachineDump, NestedDump, VtpmDump, XhciDump, XhciList,
+        ApicDump, InjectBlock, InjectResult, MachineDump, NestedDump, NtosDump, NtosInitialized,
+        NtosLayout, VtpmDump, XhciDump, XhciList,
     };
 
     /// The arguments of a command that takes no input.
@@ -572,6 +600,8 @@ mod tests {
             (Command::XHCI_ENUMERATE, size_of::<XhciList>()),
             (Command::XHCI_INJECT, size_of::<InjectResult>()),
             (Command::XHCI_DUMP, size_of::<XhciDump>()),
+            (Command::NTOS_INITIALIZE, size_of::<NtosInitialized>()),
+            (Command::NTOS_DUMP, size_of::<NtosDump>()),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -612,6 +642,41 @@ mod tests {
                     length: InjectBlock::HEADER_BYTES as u64,
                 }),
             })
+        );
+    }
+
+    #[test]
+    fn the_kernel_layout_is_the_input_of_the_command_that_initializes() {
+        let capacity = size_of::<NtosInitialized>() as u64;
+        let layout = size_of::<NtosLayout>() as u64;
+        assert!(Command::NTOS_INITIALIZE.takes_input());
+        assert_eq!(Command::NTOS_INITIALIZE.input_bytes(), layout);
+        assert!(matches!(
+            decode(
+                Command::NTOS_INITIALIZE.word(),
+                Arguments::with_input(0x1_0000, capacity, 0x2_0000, layout)
+            ),
+            Decoded::Request(Request {
+                input: Some(InputBlock {
+                    address: 0x2_0000,
+                    ..
+                }),
+                ..
+            })
+        ));
+        assert_eq!(
+            decode(
+                Command::NTOS_INITIALIZE.word(),
+                Arguments::with_input(0x1_0000, capacity, 0x2_0000, layout - 1)
+            ),
+            Decoded::Refused(Status::TooSmall)
+        );
+        assert_eq!(
+            decode(
+                Command::NTOS_INITIALIZE.word(),
+                Arguments::with_input(0x1_0000, capacity, 0x2_0004, layout)
+            ),
+            Decoded::Refused(Status::Misaligned)
         );
     }
 
@@ -658,6 +723,7 @@ mod tests {
             Command::VTPM_DUMP,
             Command::XHCI_ENUMERATE,
             Command::XHCI_DUMP,
+            Command::NTOS_DUMP,
         ] {
             assert!(!command.takes_input());
             assert_eq!(command.input_bytes(), 0);
@@ -724,7 +790,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::XHCI_DUMP.code() + 1, u16::MAX] {
+        for code in [0, Command::NTOS_DUMP.code() + 1, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),
                 Decoded::Refused(Status::UnknownCommand),

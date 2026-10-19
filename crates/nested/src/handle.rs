@@ -102,6 +102,10 @@ pub enum Answer {
         /// Whether the move writes the register.
         write: bool,
     },
+    /// A write of `CR3` the guest did not ask to be told of, intercepted so
+    /// that the address space the guest's guest loads is seen, and performed as
+    /// the processor would have.
+    AddressSpace,
     /// This hypervisor's window opened: the guest's guest can be interrupted.
     Window,
 }
@@ -159,6 +163,7 @@ impl Nested {
             // The return this hypervisor intercepted, which it has let
             // through once and goes on to execute.
             Routed::Decide(ExitCode::IRET) if held.nmi_blocked() => Answer::Nothing,
+            Routed::Decide(CR3_WRITE) => Answer::AddressSpace,
             Routed::Decide(CR8_READ) => Answer::TaskPriority { write: false },
             Routed::Decide(CR8_WRITE) => Answer::TaskPriority { write: true },
             Routed::Decide(ExitCode::HLT) => Answer::Halt,
@@ -331,6 +336,9 @@ fn low(value: u64) -> u32 {
 
 /// The extended feature register's enable bit for the extension.
 const SVME: u64 = EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits();
+
+/// The exit of a write of the page-table base register.
+const CR3_WRITE: ExitCode = ExitCode::write_control_register(3);
 
 /// The exit of a read of the task-priority control register.
 const CR8_READ: ExitCode = ExitCode::read_control_register(TASK_PRIORITY);

@@ -1,7 +1,8 @@
-//! Operand decoding for a CR8 access that had no hardware decode assist.
+//! Operand decoding for a CR8 or CR3 access that had no hardware decode assist.
 //!
-//! The exit names the access direction and CR8. A fallback fetch must still
-//! name that operation; otherwise the guest retries its changed instruction.
+//! The exit names the access direction and the register. A fallback fetch must
+//! still name that operation; otherwise the guest retries its changed
+//! instruction.
 
 use iced_x86::{Code, Register};
 use memory::{GuestPhysical, Linear};
@@ -32,18 +33,40 @@ pub fn task_priority_operand<P: GuestPhysical>(
     operand(vcpu, &guest, write)
 }
 
+/// The encoded general-purpose register for a write of CR3 at the guest's RIP.
+///
+/// Returns `None` if the bytes now describe a different instruction or control
+/// register.
+///
+/// # Errors
+///
+/// As [`task_priority_operand`].
+pub fn address_space_operand<P: GuestPhysical>(
+    vcpu: &Vcpu,
+    guest: Linear<'_, P>,
+) -> Result<Option<u8>, EmulateError> {
+    register_operand(vcpu, &guest, Register::CR3, true)
+}
+
 /// The same, against any processor and guest memory.
 fn operand(cpu: &impl Cpu, guest: &impl Guest, write: bool) -> Result<Option<u8>, EmulateError> {
+    register_operand(cpu, guest, Register::CR8, write)
+}
+
+/// The general-purpose register moved to or from the control register
+/// `control`, if the instruction is that move.
+fn register_operand(
+    cpu: &impl Cpu,
+    guest: &impl Guest,
+    control: Register,
+    write: bool,
+) -> Result<Option<u8>, EmulateError> {
     let instruction = mmio::decode::instruction(cpu, guest)?;
     let register = match (write, instruction.code()) {
-        (false, Code::Mov_r32_cr | Code::Mov_r64_cr)
-            if instruction.op1_register() == Register::CR8 =>
-        {
+        (false, Code::Mov_r32_cr | Code::Mov_r64_cr) if instruction.op1_register() == control => {
             instruction.op0_register()
         }
-        (true, Code::Mov_cr_r32 | Code::Mov_cr_r64)
-            if instruction.op0_register() == Register::CR8 =>
-        {
+        (true, Code::Mov_cr_r32 | Code::Mov_cr_r64) if instruction.op0_register() == control => {
             instruction.op1_register()
         }
         _ => return Ok(None),
@@ -55,7 +78,9 @@ fn operand(cpu: &impl Cpu, guest: &impl Guest, write: bool) -> Result<Option<u8>
 mod tests {
     //! Both directions, AMD alternate encodings, and changed instructions.
 
-    use super::operand;
+    use iced_x86::Register;
+
+    use super::{operand, register_operand};
     use crate::{
         machine::{
             Cpu,
@@ -76,6 +101,40 @@ mod tests {
         assert_eq!(decode(&[0x44, 0x0F, 0x22, 0xC3], true), Some(3));
         assert_eq!(decode(&[0x4D, 0x0F, 0x22, 0xC7], true), Some(15));
         assert_eq!(decode(&[0x44, 0x0F, 0x22, 0xC4], true), Some(4));
+    }
+
+    #[test]
+    fn a_write_of_cr3_names_its_register_and_nothing_else_does() {
+        let cpu = Machine::long_mode()
+            .at(0x1000)
+            .with_fetched(&[0x0F, 0x22, 0xD8]);
+        let memory = Memory::new(&cpu);
+        assert_eq!(
+            register_operand(&cpu, &memory, Register::CR3, true).unwrap(),
+            Some(0)
+        );
+        let cpu = Machine::long_mode()
+            .at(0x1000)
+            .with_fetched(&[0x49, 0x0F, 0x22, 0xDF]);
+        let memory = Memory::new(&cpu);
+        assert_eq!(
+            register_operand(&cpu, &memory, Register::CR3, true).unwrap(),
+            Some(15)
+        );
+        // Not a read of it, and not a write of another register.
+        for (bytes, write) in [
+            (&[0x0F, 0x20, 0xD8][..], true),
+            (&[0x0F, 0x22, 0xE0][..], true),
+            (&[0x0F, 0x22, 0xC0][..], true),
+        ] {
+            let cpu = Machine::long_mode().at(0x1000).with_fetched(bytes);
+            let memory = Memory::new(&cpu);
+            assert_eq!(
+                register_operand(&cpu, &memory, Register::CR3, write).unwrap(),
+                None,
+                "{bytes:x?}"
+            );
+        }
     }
 
     #[test]

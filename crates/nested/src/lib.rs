@@ -88,7 +88,7 @@ use crate::{
     advertise::Advertised,
     asid::AsidMap,
     census::{Counts, NestedCensus},
-    merge::Waits,
+    merge::{AddressSpaces, Waits},
     permissions::MsrMap,
     route::Routed,
     slot::{Maps, Slot, Slots},
@@ -132,6 +132,9 @@ pub struct Nested {
     /// Whose the guest's guests' waits on this processor are, which every
     /// block they run with is built for.
     waits: Waits,
+    /// Whether the writes of `CR3` of the guest's guests on this processor are
+    /// intercepted so that the address spaces they load are seen.
+    address_spaces: AddressSpaces,
     /// The counts of the guest's guests' exits on this processor.
     census: NestedCensus,
     /// What this processor found to be ordinary memory of the guest's while
@@ -248,6 +251,7 @@ impl Nested {
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
             init_held: false,
             waits: Waits::Native,
+            address_spaces: AddressSpaces::Native,
             census: NestedCensus::new(),
             remembered: Remembered::new(),
             quiet: Cell::new(None),
@@ -336,6 +340,45 @@ impl Nested {
             before
                 .difference(route::WAITS)
                 .union(route::WAITS.intersection(held.route().reflected()))
+        };
+        if after != before {
+            vcpu.control_mut().set_intercept_bitmap(after);
+            vcpu.soil(CleanBits::INTERCEPTS);
+        }
+    }
+
+    /// Says whether the writes of `CR3` of the guest's guests on this
+    /// processor are intercepted, so that the address spaces they load are
+    /// seen, for every block built from here on and for the block of the
+    /// guest's guest running now, if one is, from its next entry.
+    ///
+    /// Intercepted, a write the guest asked to be told of still goes to the
+    /// guest; one it did not is this hypervisor's to perform, as
+    /// [`Answer::AddressSpace`](handle::Answer::AddressSpace).
+    pub fn intercept_address_space_loads(&mut self, vcpu: &mut Vcpu, intercepted: bool) {
+        let followed = if intercepted {
+            AddressSpaces::Followed
+        } else {
+            AddressSpaces::Native
+        };
+        if self.address_spaces == followed {
+            return;
+        }
+        self.address_spaces = followed;
+        let Level::Inner(slot) = self.level else {
+            return;
+        };
+        let held = self.slots.slot(slot);
+        if vcpu.selected() != held.block() {
+            return;
+        }
+        let before = vcpu.control().intercept_bitmap();
+        let after = if intercepted {
+            before.union(route::ADDRESS_SPACE_LOADS)
+        } else {
+            before
+                .difference(route::ADDRESS_SPACE_LOADS)
+                .union(route::ADDRESS_SPACE_LOADS.intersection(held.route().reflected()))
         };
         if after != before {
             vcpu.control_mut().set_intercept_bitmap(after);

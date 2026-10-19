@@ -94,7 +94,7 @@ use vcpu::Vcpu;
 use x86_64::PhysAddr;
 
 pub use crate::{
-    control::task_priority_operand,
+    control::{address_space_operand, task_priority_operand},
     extension::{AddressSize, Extension, Operation, extension, reported},
     mmio::{
         Capability, Commit, Device, Hardware, Mmio, MmioError, Read, Region, Retired, Trap, Write,

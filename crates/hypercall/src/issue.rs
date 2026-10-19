@@ -25,8 +25,8 @@
 use core::arch::asm;
 
 use crate::{
-    ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, MachineDump, NestedDump, Status,
-    VtpmDump, XhciDump, XhciList,
+    ApicDump, Arguments, Command, Dump, InjectBlock, InjectResult, MachineDump, NestedDump,
+    NtosDump, NtosInitialized, NtosLayout, Status, VtpmDump, XhciDump, XhciList,
 };
 
 /// Asks for everything the calling processor's interrupt controllers hold.
@@ -114,6 +114,38 @@ pub fn xhci_inject(block: &InjectBlock, into: &mut InjectResult) -> Answer {
     // result is a padding-free run of unsigned integers, so whatever the host
     // leaves behind is a value of it the caller may go on to read.
     unsafe { issue(Command::XHCI_INJECT, arguments) }
+}
+
+/// Tells the hypervisor where the fields of a Windows kernel's structures are,
+/// so that it follows the address spaces the calling guest loads to the
+/// processes that own them, and writes the level it tracks at into `into`.
+///
+/// Safe for the reasons [`xhci_inject`] is, with `layout` in place of the
+/// block: [`Dump::validate`] is what says `into` holds an answer this build
+/// reads. A layout [`NtosLayout::validate`] refuses is refused here too, with
+/// [`Status::BadArgument`].
+pub fn ntos_initialize(layout: &NtosLayout, into: &mut NtosInitialized) -> Answer {
+    let arguments = Arguments::with_input(
+        core::ptr::from_mut(into) as u64,
+        size_of::<NtosInitialized>() as u64,
+        core::ptr::from_ref(layout) as u64,
+        size_of::<NtosLayout>() as u64,
+    );
+    // SAFETY: the arguments name the two borrowed structures themselves. The
+    // buffer is memory the caller owns for exactly the capacity given and is
+    // borrowed mutably for the whole of the call; the input is memory the
+    // caller owns for exactly the length given. Every answer is a padding-free
+    // run of unsigned integers, so whatever the host leaves behind is a value
+    // of it the caller may go on to read.
+    unsafe { issue(Command::NTOS_INITIALIZE, arguments) }
+}
+
+/// Asks what the hypervisor has learned of the guest's Windows kernel.
+///
+/// Safe for the reasons [`apic_dump`] is; [`Dump::validate`] is what says the
+/// buffer holds a dump this build reads.
+pub fn ntos_dump(into: &mut NtosDump) -> Answer {
+    copy_out(Command::NTOS_DUMP, into)
 }
 
 /// Issues `command`, whose answer is a `D`, into the borrowed `into`.

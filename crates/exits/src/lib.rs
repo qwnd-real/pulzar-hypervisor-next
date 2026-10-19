@@ -33,6 +33,12 @@
 //!   through.
 //! - Nested page faults, which are how a guest's memory comes to be described
 //!   at all, and how a write to hypervisor memory is stepped over.
+//! - Writes of CR3, from the moment a tool in the guest says where its Windows
+//!   kernel keeps its processes: performed here, and shown to [`ntos`] so that
+//!   each address space the guest loads is tied to the process that owns it.
+//!   Where the kernel is the guest's guest, the guest's own interception of
+//!   those writes, and its hypercalls that switch address spaces, are looked at
+//!   on their way to it.
 //! - The two notifications the [`portal`] makes, which are the only two things
 //!   the guest ever deliberately tells the host.
 //! - `MWAIT` and `MWAITX`, intercepted only in the image with a TPM of the
@@ -71,6 +77,7 @@
 
 #![no_std]
 
+mod address_space;
 mod avic;
 mod census;
 mod cpuid;
@@ -92,6 +99,7 @@ mod usb;
 
 use core::convert::Infallible;
 
+use ::hypercall::NtosLevel;
 use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
@@ -135,6 +143,8 @@ pub struct Exits {
     virtualization: Virtualization,
     mtrrs: Mtrrs,
     nested: Option<Nested>,
+    /// This processor's share of what is known of the guest's address spaces.
+    ntos: ntos::Cpu,
     left: Left,
     census: Census,
 }
@@ -159,6 +169,7 @@ impl Exits {
             virtualization: Virtualization::new(),
             mtrrs: Mtrrs::seed(),
             nested,
+            ntos: ntos::Cpu::new(processor::physical_address_bits()),
             left: Left::Stopped,
             census: Census::new(),
         }
@@ -187,6 +198,7 @@ impl Exits {
             virtualization: Virtualization::new(),
             mtrrs: Mtrrs::seed(),
             nested,
+            ntos: ntos::Cpu::new(processor::physical_address_bits()),
             left: Left::Stopped,
             census: Census::new(),
         }
@@ -268,6 +280,7 @@ impl Exits {
                                 virtualization: &mut self.virtualization,
                                 mtrrs: &mut self.mtrrs,
                                 census: &self.census,
+                                ntos: &mut self.ntos,
                             };
                             let flow = inner::exit(nested, slot, vcpu, guest);
                             if flow == Flow::Leave {
@@ -360,6 +373,7 @@ impl Exits {
     fn reset(&mut self, vcpu: &mut Vcpu) -> Result<(), ExitError> {
         self.interrupts.reset(vcpu);
         self.virtualization.reset();
+        self.ntos.reset();
         if let Some(nested) = &mut self.nested {
             nested.reset(vcpu, self.partition)?;
         }
@@ -435,6 +449,9 @@ impl Exits {
         if let Some(firmware) = &mut self.firmware {
             firmware.retire(vcpu, self.partition);
         }
+        if self.ntos.retrying() {
+            address_space::retry(vcpu, self.partition, None, NtosLevel::Guest, &mut self.ntos);
+        }
         let flow = match code {
             ExitCode::IOIO => io::exit(vcpu, self.partition, None, &mut self.interrupts),
             ExitCode::CPUID
@@ -443,6 +460,7 @@ impl Exits {
             | ExitCode::HLT
             | ExitCode::MWAIT
             | ExitCode::MWAIT_ARMED
+            | address_space::WRITE
             | task_priority::WRITE => self.instruction(vcpu, code),
             ExitCode::NPF => npf::exit(
                 vcpu,
@@ -575,6 +593,15 @@ impl Exits {
                 &mut self.interrupts,
                 completed,
             ),
+            address_space::WRITE => address_space::exit(
+                vcpu,
+                self.partition,
+                None,
+                NtosLevel::Guest,
+                &mut self.ntos,
+                &mut self.interrupts,
+                completed,
+            ),
             _ => Flow::Leave,
         }
     }
@@ -626,16 +653,30 @@ impl Exits {
     /// entering the guest as the answer changed: a sender that misses the
     /// flag is one whose message one of these looks finds, and a
     /// look that misses the message is one the sender's doorbell interrupts.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequence of decisions, each of which depends on what the ones before it                   left in the control block and in the controller"
+    )]
     fn enter(&mut self, vcpu: &mut Vcpu) -> Flow {
         if self.interrupts.shutdown() {
             self.left = Left::Stopped;
             return Flow::Leave;
         }
         let _ = vlapic::set_away(true);
+        // Before the guest's guest is built an entry, which composes its
+        // intercepts out of what is said here.
+        address_space::arm(vcpu, self.nested.as_mut());
         if let Some(nested) = self.nested.as_mut()
             && let Some(slot) = nested.inner()
         {
-            match Self::enter_inner(nested, slot, vcpu, self.partition, &mut self.interrupts) {
+            match Self::enter_inner(
+                nested,
+                slot,
+                vcpu,
+                self.partition,
+                &mut self.interrupts,
+                &mut self.ntos,
+            ) {
                 Ok(Entered::Inner) => return Flow::Resume,
                 Ok(Entered::Guest) => {}
                 Ok(Entered::Reset) => {
@@ -811,6 +852,7 @@ impl Exits {
         vcpu: &mut Vcpu,
         partition: &Partition,
         interrupts: &mut Pending,
+        tracker: &mut ntos::Cpu,
     ) -> Result<Entered, Left> {
         while vlapic::take_nmi().unwrap_or(false) {
             interrupts.raise_nmi();
@@ -833,6 +875,7 @@ impl Exits {
             // said it is going in can read without missing a barrier.
             partition.before_entry(vcpu);
             nested.entering(partition, slot);
+            address_space::entered(vcpu, partition, nested.tables(slot), tracker);
         }
         Ok(entered)
     }

@@ -18,6 +18,7 @@
 //! done and then raised in the guest's guest, which may end the guest's run
 //! instead.
 
+use ::hypercall::NtosLevel;
 use descriptors::Vector;
 use inject::Pending;
 use log::{error, trace};
@@ -37,6 +38,7 @@ use svm::{Event, ExitCode};
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 
 use crate::{
+    address_space,
     census::Census,
     cpuid,
     deliver::Deliver,
@@ -60,6 +62,9 @@ pub(crate) struct Guest<'a> {
     /// The counts of the guest's own exits on this processor, which a dump
     /// asked for by the guest's guest reports.
     pub(crate) census: &'a Census,
+    /// This processor's share of what is known of the address spaces the
+    /// guest's guest loads.
+    pub(crate) ntos: &'a mut ntos::Cpu,
 }
 
 /// Answers one exit of the guest's guest running in `slot`.
@@ -75,6 +80,15 @@ pub(crate) fn exit(
     nested.exiting(vcpu, slot);
     nested.forget_written(vcpu, slot);
     let code = vcpu.control().exit_code;
+    if guest.ntos.retrying() {
+        address_space::retry(
+            vcpu,
+            guest.partition,
+            nested.tables(slot),
+            NtosLevel::Inner,
+            guest.ntos,
+        );
+    }
     let routed = nested.route(slot, code);
     match answer(nested, slot, vcpu, &mut guest, code, routed) {
         Ok(flow) => flow,
@@ -119,6 +133,17 @@ fn answer(
     }
     let answer = match owed {
         Owed::Guest => {
+            // Seen on its way: the guest is about to be told, and what it does
+            // about it is its own business.
+            match code {
+                address_space::WRITE => {
+                    address_space::reflected(vcpu, partition, nested.tables(slot), guest.ntos);
+                }
+                ExitCode::VMMCALL => {
+                    address_space::switched(vcpu, partition, nested.tables(slot), guest.ntos);
+                }
+                _ => {}
+            }
             // The guest is entered next, as after any exit of its own, and
             // takes whatever it is owed on the way in.
             nested.reflect(vcpu, partition, slot, ExitInfo::reported(vcpu.control()))?;
@@ -254,6 +279,7 @@ fn perform(
                 task_priority::exit(vcpu, partition, running, write, raised, completed)
             },
         ),
+        Answer::AddressSpace => load_address_space(vcpu, partition, running, guest.ntos, raised),
         Answer::Window => {
             nested.close_window(vcpu, slot);
             Flow::Resume
@@ -263,6 +289,34 @@ fn perform(
         }
         Answer::PageFault => npf::exit(vcpu, partition, None, raised),
     })
+}
+
+/// Performs the guest's guest's write of `CR3`, which the guest did not ask to
+/// be told of, and shows the address space to `tracker`.
+fn load_address_space(
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    tracker: &mut ntos::Cpu,
+    raised: &mut Raised,
+) -> Flow {
+    completed(
+        vcpu,
+        partition,
+        running,
+        raised,
+        |vcpu, raised, completed| {
+            address_space::exit(
+                vcpu,
+                partition,
+                running,
+                NtosLevel::Inner,
+                tracker,
+                raised,
+                completed,
+            )
+        },
+    )
 }
 
 /// Answers a nested page fault of the guest's guest in `slot`, which runs on

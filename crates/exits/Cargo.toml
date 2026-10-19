@@ -27,6 +27,9 @@ memory = { workspace = true }
 # The guest running guests of its own: what it is told of the extension, and
 # the registers it programs the extension through.
 nested = { workspace = true }
+# Which process each address space the guest loads belongs to, which the exit
+# loop feeds with every write of `CR3` it intercepts.
+ntos = { workspace = true }
 # Taking the storage and network controllers over at the moment firmware's
 # services end, which is what this crate's notification of that moment
 # exists to sequence.

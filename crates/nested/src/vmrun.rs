@@ -281,6 +281,7 @@ impl Nested {
                 .intersection(SvmFeatures::PAUSE_FILTER | SvmFeatures::PAUSE_FILTER_THRESHOLD),
             clear_rap: self.clear_rap,
             waits: self.waits,
+            address_spaces: self.address_spaces,
             virtualized,
         };
         let guest_rflags = guest.rflags;

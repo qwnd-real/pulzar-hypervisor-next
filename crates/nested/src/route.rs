@@ -41,8 +41,11 @@ pub const L0_OWNED: InterceptBitmap =
 /// itself while it is delivering to the guest's guest on the guest's behalf;
 /// `HLT`, which this hypervisor intercepts in any case and may have to turn
 /// into a different exit; the register accesses, which turn on the guest's own
-/// permission map; and the virtualization instructions, which this hypervisor
-/// always intercepts and must emulate where the guest did not ask for them.
+/// permission map; the writes of `CR3`, which this hypervisor may intercept to
+/// see the address spaces the guest's guest loads and so has to perform where
+/// the guest did not ask for them; and the virtualization instructions, which
+/// this hypervisor always intercepts and must emulate where the guest did not
+/// ask for them.
 pub const CONDITIONAL: InterceptBitmap = codes([
     ExitCode::VINTR,
     ExitCode::IRET,
@@ -56,7 +59,12 @@ pub const CONDITIONAL: InterceptBitmap = codes([
     ExitCode::STGI,
     ExitCode::CLGI,
     ExitCode::SKINIT,
+    CR3_WRITE,
 ]);
+
+/// Writes of the page-table base register, which this hypervisor intercepts
+/// while it follows the address spaces the guest's guest loads.
+pub const ADDRESS_SPACE_LOADS: InterceptBitmap = codes([CR3_WRITE]);
 
 /// Reads and writes of the task-priority register, which need a closer look
 /// whenever the guest's guest runs without virtualized interrupt masking.
@@ -218,6 +226,9 @@ bitflags! {
         /// The partition protects physical ports, so IOIO interception stays
         /// enabled with the union of both hypervisors' permission maps.
         const IO_PORTS = 1 << 5;
+        /// This hypervisor follows the address spaces the guest's guest loads,
+        /// so the [`ADDRESS_SPACE_LOADS`] are intercepted.
+        const ADDRESS_SPACES = 1 << 6;
     }
 }
 
@@ -256,6 +267,9 @@ pub const fn compose(requested: InterceptBitmap, inputs: Inputs) -> Composed {
     }
     if inputs.contains(Inputs::IO_PORTS) {
         required = required.with(ExitCode::IOIO);
+    }
+    if inputs.contains(Inputs::ADDRESS_SPACES) {
+        required = required.union(ADDRESS_SPACE_LOADS);
     }
     let wanted = requested.intersection(accepted);
     Composed {
@@ -321,6 +335,9 @@ const fn exception(vector: u8) -> ExitCode {
 /// The task-priority control register.
 const CR8: u8 = 8;
 
+/// The exit of a write of the page-table base register.
+const CR3_WRITE: ExitCode = ExitCode::write_control_register(3);
+
 /// The non-maskable-interrupt exception vector, whose intercept has no defined
 /// effect.
 const NMI_VECTOR: u8 = 2;
@@ -349,6 +366,16 @@ const _: () = assert!(
     "a wait goes to the guest where it asked for it and is this hypervisor's otherwise",
 );
 const _: () = assert!(
+    ADDRESS_SPACE_LOADS
+        .difference(ACCEPTED.union(CONDITIONAL))
+        .is_empty()
+        && ADDRESS_SPACE_LOADS.difference(CONDITIONAL).is_empty()
+        && ADDRESS_SPACE_LOADS
+            .intersection(L0_REQUIRED.union(L0_OWNED))
+            .is_empty(),
+    "a load of an address space goes to the guest where it asked for it and is this hypervisor's otherwise",
+);
+const _: () = assert!(
     VMSAVE_VIRTUALIZED.difference(L0_REQUIRED).is_empty()
         && VGIF_VIRTUALIZED.difference(L0_REQUIRED).is_empty(),
     "only a required intercept can be made unnecessary",
@@ -375,8 +402,8 @@ mod tests {
     use svm::{ExitCode, intercept::InterceptBitmap};
 
     use super::{
-        ACCEPTED, CONDITIONAL, CR8_ACCESS, Inputs, L0_OWNED, L0_REQUIRED, Routed, STRIPPED,
-        TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, WAITS, compose, route,
+        ACCEPTED, ADDRESS_SPACE_LOADS, CONDITIONAL, CR8_ACCESS, Inputs, L0_OWNED, L0_REQUIRED,
+        Routed, STRIPPED, TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, WAITS, compose, route,
     };
 
     /// Every combination of the inputs.
@@ -393,7 +420,7 @@ mod tests {
     fn the_masks_are_the_derived_values() {
         let table = [
             (L0_OWNED, [0, 0x0000_000F_0000_0000, 0]),
-            (CONDITIONAL, [0, 0x1D10_0010_0000_0000, 0x7E]),
+            (CONDITIONAL, [0x8_0000, 0x1D10_0010_0000_0000, 0x7E]),
             (CR8_ACCESS, [0x0100_0100, 0, 0]),
             (
                 ACCEPTED,
@@ -485,7 +512,9 @@ mod tests {
                         && !(inputs.contains(Inputs::VGIF_VIRTUALIZED)
                             && VGIF_VIRTUALIZED.intercepts(code))
                         || (inputs.contains(Inputs::WAITS) && WAITS.intercepts(code))
-                        || (inputs.contains(Inputs::IO_PORTS) && code == ExitCode::IOIO);
+                        || (inputs.contains(Inputs::IO_PORTS) && code == ExitCode::IOIO)
+                        || (inputs.contains(Inputs::ADDRESS_SPACES)
+                            && ADDRESS_SPACE_LOADS.intercepts(code));
                     let expected =
                         (requested.intercepts(code) && accepted && !STRIPPED.intercepts(code))
                             || required
@@ -512,6 +541,23 @@ mod tests {
             let unwanted = compose(InterceptBitmap::EMPTY, Inputs::empty());
             assert!(!unwanted.intercepts.intercepts(code), "{code:?}");
         }
+    }
+
+    #[test]
+    fn a_load_of_an_address_space_is_the_guests_where_it_asked_and_this_hypervisors_otherwise() {
+        let code = ExitCode::write_control_register(3);
+        // Always looked at, so that it is seen on its way to the guest.
+        let unwanted = compose(InterceptBitmap::EMPTY, Inputs::empty());
+        assert!(!unwanted.intercepts.intercepts(code));
+        assert_eq!(route(&unwanted.route, code), Routed::Decide(code));
+        let unasked = compose(InterceptBitmap::EMPTY, Inputs::ADDRESS_SPACES);
+        assert!(unasked.intercepts.intercepts(code));
+        assert!(!unasked.route.reflects(code));
+        let asked = compose(InterceptBitmap::EMPTY.with(code), Inputs::ADDRESS_SPACES);
+        assert!(asked.route.reflects(code));
+        // Reading the register is nobody's business.
+        let read = ExitCode::read_control_register(3);
+        assert!(!unasked.intercepts.intercepts(read));
     }
 
     #[test]

@@ -95,6 +95,9 @@ pub struct Context {
     pub clear_rap: bool,
     /// Whose the guest's guest's waits are.
     pub waits: Waits,
+    /// Whether this hypervisor follows the address spaces the guest's guest
+    /// loads.
+    pub address_spaces: AddressSpaces,
     /// What the processor keeps for the guest's guest out of its block.
     pub virtualized: Virtualized,
 }
@@ -108,6 +111,16 @@ pub enum Waits {
     /// Intercepted whatever the guest asked, because this hypervisor has a
     /// use for the time spent in them.
     Intercepted,
+}
+
+/// Whether this hypervisor follows the address spaces a guest's guest loads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressSpaces {
+    /// It does not: the guest's guest's writes of `CR3` are intercepted only
+    /// where the guest asked to be told of them.
+    Native,
+    /// It does, so the writes are intercepted whatever the guest asked.
+    Followed,
 }
 
 /// What building a guest's guest's block produced besides the block.
@@ -261,6 +274,10 @@ fn intercepts(
         context.virtualized.contains(Virtualized::GIF),
     );
     inputs.set(Inputs::WAITS, context.waits == Waits::Intercepted);
+    inputs.set(
+        Inputs::ADDRESS_SPACES,
+        context.address_spaces == AddressSpaces::Followed,
+    );
     inputs.set(Inputs::IO_PORTS, context.maps.l0_io);
     let composed = route::compose(control.intercept_bitmap(), inputs);
     if vmcb02.intercept_bitmap() != composed.intercepts {
@@ -461,7 +478,7 @@ mod tests {
         registers::{control::Cr0Flags, rflags::RFlags},
     };
 
-    use super::{Context, Merged, REGISTERS, Waits, merge, registers};
+    use super::{AddressSpaces, Context, Merged, REGISTERS, Waits, merge, registers};
     use crate::{
         events::Virtualized,
         route::{ACCEPTED, L0_REQUIRED},
@@ -485,6 +502,7 @@ mod tests {
         pause_filter: SvmFeatures::PAUSE_FILTER.union(SvmFeatures::PAUSE_FILTER_THRESHOLD),
         clear_rap: true,
         waits: Waits::Native,
+        address_spaces: AddressSpaces::Native,
         virtualized: Virtualized::empty(),
     };
 
@@ -570,6 +588,23 @@ mod tests {
         for code in [ExitCode::MWAIT, ExitCode::MWAIT_ARMED] {
             assert!(!vmcb02.control.intercept_bitmap().intercepts(code));
         }
+    }
+
+    #[test]
+    fn writes_of_cr3_are_intercepted_while_this_hypervisor_follows_the_address_spaces() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        let code = ExitCode::write_control_register(3);
+        let followed = Context {
+            address_spaces: AddressSpaces::Followed,
+            ..CONTEXT
+        };
+        let merged = build(&mut vmcb02, &mut from, &followed);
+        assert!(vmcb02.control.intercept_bitmap().intercepts(code));
+        assert!(!merged.route.reflects(code), "the guest did not ask for it");
+        let merged = merge(&mut vmcb02, &from.control, &CONTEXT);
+        assert!(merged.soiled.contains(CleanBits::INTERCEPTS));
+        assert!(!vmcb02.control.intercept_bitmap().intercepts(code));
     }
 
     #[test]

@@ -52,11 +52,12 @@ use hypercall::{
     ABSENT, ApicDump, Arguments, Avic, AvicFlags, BANK_SLOTS, ClockSource, Command, DebtKind,
     Decoded, Dump, DumpHeader, Emulated, EmulatedFlags, Exits, GuestFlags, Header, Hypercalls,
     InjectBlock, InjectEvent, InjectResult, LOGICAL_ENTRIES, LVT_ENTRIES, MACHINE_CODES,
-    MAX_EVENTS, MachineDump, MachinePresent, Memory, Mode, NESTED_CODES, NestedBlock, NestedCounts,
-    NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent, NestedSlot, PAGE_BYTES,
-    PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SPARSE_CODES, STATUSES,
-    SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags, TimerMode, UNKNOWN,
-    VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
+    MAX_EVENTS, MAX_PROCESSES, MachineDump, MachinePresent, Memory, Mode, NESTED_CODES,
+    NestedBlock, NestedCounts, NestedDump, NestedExits, NestedFormat, NestedGuest, NestedPresent,
+    NestedSlot, NtosDump, NtosInitialized, NtosLayout, NtosLevel, NtosPresent, NtosProcess,
+    PAGE_BYTES, PHYSICAL_ENTRIES, Present, Real, RealFlags, Request, SOURCES, SPARSE_CODES,
+    STATUSES, SlotFlags, SourceState, SparseCount, Startup, Status, Time, TimeFlags, TimerMode,
+    UNKNOWN, VtpmDump, VtpmPresent, Wire, XhciDump, XhciList,
 };
 use log::trace;
 use memory::{Linear, NestedTables, Viewed, Written};
@@ -164,6 +165,8 @@ fn serve(
         Command::XHCI_ENUMERATE => xhci_enumerate(vcpu, partition, tables, request),
         Command::XHCI_INJECT => xhci_inject(vcpu, partition, tables, request),
         Command::XHCI_DUMP => xhci_dump(vcpu, partition, tables, request),
+        Command::NTOS_INITIALIZE => ntos_initialize(vcpu, partition, tables, sources, request),
+        Command::NTOS_DUMP => ntos_dump(vcpu, partition, tables, request),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than
@@ -1012,6 +1015,96 @@ fn xhci_dump(
         request,
         size_of::<XhciDump>(),
         |buffer| buffer.dump(&dump),
+    )
+}
+
+/// Tells [`ntos`] where the guest's kernel keeps its structures, and writes the
+/// level that is followed into the buffer the guest named.
+///
+/// The kernel is the caller: the guest's own where the caller is the guest, and
+/// the guest's guest where it is that. The layout is checked whole before
+/// anything changes, and the answer is written last, as for every command that
+/// changes something, so a call that fails while writing it has still taken
+/// effect.
+fn ntos_initialize(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    sources: Sources<'_>,
+    request: Request,
+) -> Status {
+    // Decoding gives a command that takes input one; a request without it is
+    // a disagreement inside this hypervisor, answered as the caller's mistake.
+    let Some(input) = request.input else {
+        return Status::BadArgument;
+    };
+    let level = if sources
+        .nested
+        .is_some_and(|nested| nested.inner().is_some())
+    {
+        NtosLevel::Inner
+    } else {
+        NtosLevel::Guest
+    };
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<NtosInitialized>(),
+        |buffer| {
+            let mut bytes = [0; size_of::<NtosLayout>()];
+            buffer.fetch(input.address, &mut bytes)?;
+            ntos::initialize(NtosLayout::from_wire(&bytes), level)
+                .map_err(|_| Status::BadArgument)?;
+            let mut result = NtosInitialized::zeroed();
+            result.level = level.word();
+            result.header = dump_header::<NtosInitialized>(vcpu, NtosPresent::STATE);
+            buffer.dump(&result)
+        },
+    )
+}
+
+/// How many processes are copied out of the table at a time, so that the dump
+/// is written without being built.
+const PROCESS_CHUNK: usize = 16;
+
+/// Writes what [`ntos`] has learned of the guest's kernel into the buffer the
+/// guest named.
+///
+/// The processes go in a few at a time, straight into the buffer, because the
+/// whole of them is more than this stack should hold; the state, which says how
+/// many were written, goes after them, and the header last.
+fn ntos_dump(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    tables: Option<NestedTables>,
+    request: Request,
+) -> Status {
+    let header = dump_header::<NtosDump>(vcpu, NtosPresent::all());
+    copy_out(
+        vcpu,
+        partition,
+        tables,
+        request,
+        size_of::<NtosDump>(),
+        |buffer| {
+            let mut chunk = [NtosProcess::zeroed(); PROCESS_CHUNK];
+            let mut listed = 0;
+            while listed < MAX_PROCESSES {
+                let copied = ntos::processes(listed, &mut chunk).min(MAX_PROCESSES - listed);
+                if copied == 0 {
+                    break;
+                }
+                let at = offset_of!(NtosDump, processes) + listed * size_of::<NtosProcess>();
+                buffer.section(at, &chunk.wire()[..copied * size_of::<NtosProcess>()])?;
+                listed += copied;
+            }
+            let mut state = ntos::state();
+            state.listed = u64::try_from(listed).unwrap_or(u64::MAX);
+            buffer.section(offset_of!(NtosDump, state), state.wire())?;
+            buffer.section(offset_of!(NtosDump, header), header.wire())
+        },
     )
 }
 

@@ -1,0 +1,28 @@
+[package]
+name = "ntos-tool"
+description = "Reads where a Windows kernel keeps its processes out of its symbols and tells the pulzar hypervisor underneath, and prints what the hypervisor learned"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ntos"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+# Where the cache of symbol files lives.
+dirs = { workspace = true }
+# The interface this tool exists to call: the ABI both sides agree on, and the
+# instruction that carries it.
+hypercall = { workspace = true }
+# The kernel's debug directory, which names the symbol file that goes with it.
+object = { workspace = true }
+# The symbol file's type records, which say where in a structure each field is.
+pdb = { workspace = true }
+# The symbol server.
+ureq = { workspace = true }
+
+[lints]
+workspace = true

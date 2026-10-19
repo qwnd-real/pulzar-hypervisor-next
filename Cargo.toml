@@ -20,6 +20,7 @@ members = [
     "crates/memory",
     "crates/nested",
     "crates/npt",
+    "crates/ntos",
     "crates/paging",
     "crates/partition",
     "crates/pci",
@@ -43,6 +44,7 @@ members = [
     "tools/apic-dump",
     "tools/debug-dump",
     "tools/mouse",
+    "tools/ntos",
 ]
 
 [workspace.package]
@@ -115,6 +117,10 @@ memory = { path = "crates/memory" }
 nested = { path = "crates/nested" }
 nvme = { path = "crates/drivers/nvme" }
 npt = { path = "crates/npt" }
+# Which process each address space a Windows kernel loads belongs to, followed
+# by the offsets of the kernel's own structures that a tool in the guest reads
+# out of its symbols.
+ntos = { path = "crates/ntos" }
 paging = { path = "crates/paging" }
 partition = { path = "crates/partition" }
 pci = { path = "crates/pci" }
@@ -238,6 +244,10 @@ volatile = { version = "0.6.1", features = ["derive"] }
 # Fixed-capacity vectors and queues, for the structures consulted while the
 # guest is stopped, where an allocation would be a lock and a latency.
 heapless = "0.9.3"
+
+# Reads a Windows symbol file's type records, which is where the offsets of a
+# kernel's structures are written down. Only `tools/ntos` uses it.
+pdb = "0.8.0"
 
 # Host-side dependencies, used only by the `xtask` runner.
 anyhow = "1.0"
