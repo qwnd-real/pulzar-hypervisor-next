@@ -23,6 +23,7 @@ members = [
     "crates/paging",
     "crates/partition",
     "crates/pci",
+    "crates/pmu",
     "crates/portal",
     "crates/probe",
     "crates/processor",
@@ -117,6 +118,10 @@ npt = { path = "crates/npt" }
 paging = { path = "crates/paging" }
 partition = { path = "crates/partition" }
 pci = { path = "crates/pci" }
+# The guest's performance counters: where they are kept, what is counted for
+# the work this hypervisor does in the guest's place, and what a fast path that
+# spares the guest its own handler owes them.
+pmu = { path = "crates/pmu" }
 portal = { path = "crates/portal" }
 probe = { path = "crates/probe" }
 processor = { path = "crates/processor" }

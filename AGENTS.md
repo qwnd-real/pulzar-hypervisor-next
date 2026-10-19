@@ -110,6 +110,7 @@ Nothing in them is part of the project; never cite them from the repository.
 | `vlapic` | The emulated local APIC a guest sees (software and AVIC paths) |
 | `hypercall` | The `VMMCALL` interface a guest uses to query pulzar |
 | `nested` | A guest running guests of its own (nested SVM) |
+| `pmu` | The guest's performance counters, counted as on a machine of its own |
 
 **Device identity** — answering a guest's device queries with spoofed values:
 
