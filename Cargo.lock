@@ -462,6 +462,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dimm"
+version = "0.1.0"
+dependencies = [
+ "bitfield-struct",
+ "bitflags",
+ "clock",
+ "crc",
+ "emulate",
+ "paging",
+ "partition",
+ "pci",
+ "proptest",
+ "smbios",
+ "spin 0.12.2",
+ "spoof",
+ "svm",
+ "thiserror",
+ "x86_64",
+]
+
+[[package]]
 name = "dirs"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -549,6 +570,7 @@ dependencies = [
  "clock",
  "cpu",
  "descriptors",
+ "dimm",
  "emulate",
  "ethernet",
  "hypercall",
@@ -712,6 +734,7 @@ dependencies = [
  "config",
  "cpu",
  "descriptors",
+ "dimm",
  "emulate",
  "exits",
  "handoff",
