@@ -164,6 +164,24 @@ pub struct Handoff {
     /// firmware's choice and is not guaranteed to survive anything firmware
     /// does afterwards.
     pub framebuffer: Framebuffer,
+
+    /// Physical address of a SMBIOS 3.0 entry point, as firmware published it
+    /// in the UEFI configuration table, or zero if it published none.
+    ///
+    /// Like the ACPI root pointer, only the address travels. The entry
+    /// point's own bytes and the table it names lie in memory the direct map
+    /// covers, so the hypervisor validates and reads them long after firmware
+    /// is gone rather than having them copied for it.
+    pub smbios3_entry: u64,
+
+    /// Physical address of a SMBIOS 2.x entry point, as firmware published it
+    /// in the UEFI configuration table, or zero if it published none.
+    ///
+    /// Firmware of the era that speaks 2.x never published a 3.0 entry
+    /// point, but both tables are read independently: whichever of the two
+    /// fields describes a table with identity fields is the one the
+    /// hypervisor edits.
+    pub smbios_entry: u64,
 }
 
 /// A linear frame buffer's geometry, as firmware's console described it.
@@ -226,7 +244,7 @@ impl Handoff {
     pub const MAGIC: u64 = u64::from_le_bytes(*b"PULZARH1");
 
     /// Current protocol version.
-    pub const VERSION: u32 = 8;
+    pub const VERSION: u32 = 9;
 
     /// Validates `ptr` and borrows the handoff behind it.
     ///
