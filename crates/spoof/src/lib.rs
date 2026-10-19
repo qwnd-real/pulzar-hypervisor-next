@@ -95,6 +95,34 @@ pub fn bytes<const N: usize>(original: &[u8; N], seed: &Seed) -> [u8; N] {
     replaced
 }
 
+/// Replaces an RFC 4122 UUID with the same UUID in another identity.
+///
+/// Sixteen keyed bytes are drawn for `original`, then shaped into a
+/// version-4, variant-1 UUID by setting those two nibbles over them. The
+/// identity is keyed by the original rather than drawn fresh each run — the
+/// same choice [`text`] and [`bytes`] make — so the same firmware renders one
+/// UUID on every boot and two machines with different seeds render unrelated
+/// ones. Nibbles wholly above the keyed bytes decide the shape, so the answer
+/// is never the nil or all-ones value: a field firmware deliberately blanked
+/// renders as an ordinary UUID, not as "absent".
+///
+/// The bytes returned are in the canonical RFC order — version at octet 6,
+/// variant at octet 8. Transport that reverses the first fields, such as the
+/// GUID byte order a firmware identity table carries, reorders first and then
+/// stamps over those bytes, which leaves the nibbles where the order puts
+/// them; replacing the table's field starts from this value just the same.
+#[must_use]
+pub fn uuid(original: &[u8; 16], seed: &Seed) -> [u8; 16] {
+    let mut stream = Stream::new(seed, original);
+    let mut replaced = [0; 16];
+    for byte in &mut replaced {
+        *byte = low_byte(stream.next());
+    }
+    replaced[6] = replaced[6] & 0x0f | 0x40;
+    replaced[8] = replaced[8] & 0x3f | 0x80;
+    replaced
+}
+
 /// The decisions one replacement is driven by.
 struct Stream(u64);
 
@@ -157,7 +185,7 @@ const fn mix(value: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Seed, bytes, serial_fragment, text};
+    use super::{Seed, bytes, serial_fragment, text, uuid};
 
     /// A seed nothing in the tests shares with another.
     const SEED: Seed = Seed::new([
@@ -314,5 +342,57 @@ mod tests {
         let near = [0x4c, 0x55, 0xa3, 0x71, 0x00, 0x22, 0x19, 0xf0];
         let far = [0x4c, 0x55, 0xa3, 0x71, 0x00, 0x22, 0x19, 0xf1];
         assert_ne!(bytes(&near, &SEED), bytes(&far, &SEED));
+    }
+
+    /// A firmware-issued UUID, as a real machine's identity table carries it:
+    /// version 1, time-based, with the node field set.
+    const ISSUED: [u8; 16] = [
+        0x4c, 0x4c, 0x45, 0x44, 0x00, 0x4f, 0x11, 0xd9, 0x8e, 0x41, 0x00, 0xc0, 0x4f, 0xd4, 0xb0,
+        0x68,
+    ];
+
+    #[test]
+    fn a_uuid_looks_version_four_and_variant_one() {
+        for original in [ISSUED, [0; 16], [0xff; 16]] {
+            let replaced = uuid(&original, &SEED);
+            // The version is the nibble exactly; the rest of the byte is left
+            // to the keyed stream, which is what keeps a nil or max original
+            // from rendering as the anchor value a reader keys on.
+            assert_eq!(replaced[6] & 0xf0, 0x40, "version nibble of {replaced:?}");
+            assert_eq!(replaced[8] >> 6, 0b10, "variant bits of {replaced:?}");
+        }
+    }
+
+    #[test]
+    fn a_firmware_blank_is_not_rendered_as_a_blank_again() {
+        // An all-zero or all-ones field is how the table's reader is told the
+        // identity is absent or unset, so the replacement must not be one.
+        assert_ne!(uuid(&[0; 16], &SEED), [0; 16]);
+        assert_ne!(uuid(&[0xff; 16], &SEED), [0xff; 16]);
+    }
+
+    #[test]
+    fn an_issued_uuid_actually_changes() {
+        assert_ne!(uuid(&ISSUED, &SEED), ISSUED);
+    }
+
+    #[test]
+    fn the_same_uuid_and_seed_agree_with_themselves() {
+        assert_eq!(uuid(&ISSUED, &SEED), uuid(&ISSUED, &SEED));
+    }
+
+    #[test]
+    fn another_seed_makes_another_uuid() {
+        assert_ne!(uuid(&ISSUED, &SEED), uuid(&ISSUED, &OTHER));
+    }
+
+    #[test]
+    fn differing_uuids_differ_in_their_replacements() {
+        // Two fields one byte apart, replaced under the same seed: the whole
+        // input varies the stream, so the replacements are unrelated rather
+        // than off by the one byte.
+        let mut far = ISSUED;
+        far[7] ^= 0x01;
+        assert_ne!(uuid(&ISSUED, &SEED), uuid(&far, &SEED));
     }
 }
