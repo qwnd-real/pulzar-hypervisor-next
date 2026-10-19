@@ -833,6 +833,58 @@ fn takeover_and_private_reports_progress_while_guest_event_queues_are_full() {
 }
 
 #[test]
+fn a_stalled_guest_holding_back_hidden_events_is_waited_for() {
+    // The Linux fixture uses a 256-entry primary event ring.
+    const EVENT_TRBS: usize = 256;
+
+    let (mut linux, handle, mut hid) = stopping();
+    let (target, stopped) = linux
+        .api()
+        .inner()
+        .hc()
+        .take_withheld_stop_event()
+        .expect("the hidden Stop event");
+    for _ in 0..4 {
+        linux.submit(&mut hid);
+    }
+    // More events than the guest's ring and the layer's queue hold together,
+    // so the shadow ring is no longer read and the Stop event lies behind
+    // events only the guest can make room for.
+    let event = PortStatusChangeEventTrb::typed()
+        .with_port_id(1)
+        .with_completion_code(CompletionCode::Success.into());
+    for _ in 0..EVENT_TRBS + MADE + 8 {
+        linux
+            .api()
+            .inner()
+            .hc()
+            .inject_event(0, event.into_trb(), true);
+    }
+    linux.api().inner().hc().inject_event(target, stopped, true);
+    // The guest reads nothing for three seconds.
+    linux.api_mut().wait(3_000_000_000);
+    let census = |linux: &Host| {
+        let layer = linux.api().inner().layer();
+        (
+            layer.census().timeouts.load(Ordering::Relaxed),
+            layer.census().fail_stops.load(Ordering::Relaxed),
+        )
+    };
+    assert_eq!(census(&linux), (0, 0));
+    assert!(!linux.status().host_controller_error());
+    // Once it reads again, the Stop event is reached and the takeover ends.
+    for _ in 0..64 {
+        linux.poll();
+        linux.api_mut().wait(1_000_000);
+    }
+    assert_eq!(attached(&linux), 1);
+    let expected = sent(&handle, 2);
+    assert_eq!(collect(&mut linux, &mut hid, 2), expected);
+    assert_eq!(census(&linux), (0, 0));
+    clean(&linux);
+}
+
+#[test]
 fn a_guest_stop_waits_for_room_for_both_of_its_events() {
     const EVENT_TRBS: usize = 256;
 

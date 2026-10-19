@@ -1010,6 +1010,16 @@ impl<A: Arena> State<A> {
         // Give every ring its bounded pump budget before deciding that the
         // event is missing. A full guest ring still cannot authorize takeover.
         self.pump_all(cx);
+        if self.shadowing() && self.held_back_by_guest() {
+            // The event may lie behind events the guest has not made room
+            // for: the grace starts again once it reads its rings.
+            for owned in &mut self.mice.owned {
+                if owned.stopped_at.is_some() {
+                    owned.stopped_at = Some(cx.now);
+                }
+            }
+            return;
+        }
         if self.shadowing()
             && self
                 .mice

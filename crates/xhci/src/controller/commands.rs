@@ -514,6 +514,15 @@ impl<A: Arena> State<A> {
         // being serviced. Give the rings one bounded chance to prove progress.
         self.observe_halt(cx);
         self.pump_all(cx);
+        if self.command_deadline().is_some_and(|at| at <= cx.now) && self.held_back_by_guest() {
+            // The completion may lie behind events the guest has not made
+            // room for: the work waits on the guest, not on the controller.
+            if let Some(commands) = &mut self.commands {
+                commands.hidden_since = commands.hidden_since.map(|_| cx.now);
+                commands.stopping_since = commands.stopping_since.map(|_| cx.now);
+            }
+            return;
+        }
         if self.command_deadline().is_some_and(|at| at <= cx.now) {
             Census::count(&cx.shared.census().timeouts);
             self.mice.disable();

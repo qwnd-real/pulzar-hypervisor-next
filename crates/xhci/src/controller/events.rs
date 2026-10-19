@@ -844,6 +844,18 @@ impl<A: Arena> State<A> {
         }
     }
 
+    /// Whether a guest ring with no room holds events back: the pump stops
+    /// reading a shadow ring once the events made for the guest fill, and
+    /// what lies behind them there waits for the guest, however long it takes
+    /// to read its rings again.
+    pub(super) fn held_back_by_guest(&self) -> bool {
+        !self.made.is_empty()
+            || self
+                .interrupters
+                .iter()
+                .any(|interrupter| interrupter.flags.contains(Flags::STALLED))
+    }
+
     /// Whether the layer can make `count` more events now.
     pub(crate) fn can_make(&self, count: usize) -> bool {
         self.made.len() + count <= MADE
