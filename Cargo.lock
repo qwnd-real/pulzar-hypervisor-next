@@ -726,6 +726,7 @@ dependencies = [
  "probe",
  "processor",
  "serial",
+ "smbios",
  "snapshot",
  "spin 0.12.2",
  "svm",

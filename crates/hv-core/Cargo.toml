@@ -42,6 +42,9 @@ portal = { workspace = true }
 probe = { workspace = true }
 processor = { workspace = true }
 serial = { workspace = true }
+# The firmware identity tables' model, which plans the identity this image
+# spoofs the guest's view of.
+smbios = { workspace = true }
 snapshot = { workspace = true }
 spin = { workspace = true }
 svm = { workspace = true }

@@ -44,6 +44,7 @@ extern crate alloc;
 mod avic;
 mod error;
 mod heap;
+mod smbios;
 mod uacpi;
 
 use core::{convert::Infallible, ffi::c_void, hint::black_box, panic::PanicInfo};
@@ -56,7 +57,7 @@ use exits::{Boot, Exits};
 use handoff::{Handoff, HandoffError};
 use log::{error, info, trace, warn};
 use nested::Nested;
-use npt::Exposure;
+use npt::{Change, Exposure};
 use paging::{AddressSpace, Existing, PagingError, chunk};
 use partition::Partition;
 use pci::Pci;
@@ -327,6 +328,20 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
         owed = owed.and(partition.sink(&mut space, vlapic::apic_page())?);
     }
     owed = owed.and(partition.interpose(&mut space, [vlapic::region()?])?);
+    // The guest is about to be entered with the identity firmware left it, so
+    // the tables that say whose machine it is are rewritten now: in place
+    // where their memory takes the write, behind carried frames where it
+    // does not. Not fatal — the machine's words are still the machine's, and
+    // what made the spoof impossible is worth a record rather than a refusal
+    // to boot.
+    let smbios_owed = match smbios::spoof(&mut space, partition, handoff) {
+        Ok(owed) => owed,
+        Err(refused) => {
+            warn!("smbios: skipping the identity spoof: {refused}");
+            Change::None
+        }
+    };
+    owed = owed.and(smbios_owed);
     partition.barrier(owed)?;
     let (mut vcpu, nested) = virtualize(&mut space)?;
     seed(&mut vcpu, inherited(handoff)?, portal.entry());
