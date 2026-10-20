@@ -1,0 +1,16 @@
+[package]
+name = "mem-bench"
+description = "Measures how fast the pulzar hypervisor underneath moves guest memory to a tool: latency and bandwidth of its memory hypercalls"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+# The interface this tool exists to call: the ABI both sides agree on, and the
+# instruction that carries it.
+hypercall = { workspace = true }
+
+[lints]
+workspace = true
