@@ -996,10 +996,7 @@ fn self_check(space: &mut AddressSpace, handoff: &Handoff) -> Result<(), CoreErr
 /// non-maskable interrupt — it is not, and the report goes straight to the port
 /// through [`serial::emergency`] instead.
 fn unclaimed(interrupt: &Interrupt) {
-    if interrupt.vector().is_exception() {
-        serial::emergency(format_args!("core: {interrupt}"));
-        halt()
-    }
+    // The non-maskable vector also satisfies `is_exception`, so handle it first.
     // Not acknowledged, because nothing holds a non-maskable interrupt in
     // service and an acknowledgement it did not need would retire whatever
     // really is. Recorded against this processor's emulated controller so that
@@ -1010,6 +1007,10 @@ fn unclaimed(interrupt: &Interrupt) {
             serial::emergency(format_args!("core: ignoring unclaimed {interrupt}"));
         }
         return;
+    }
+    if interrupt.vector().is_exception() {
+        serial::emergency(format_args!("core: {interrupt}"));
+        halt()
     }
     // Every other unclaimed arrival is the guest's. On a machine whose I/O
     // controllers are passed through, a vector nothing in the hypervisor
