@@ -44,6 +44,16 @@
 //! is not lost either: the interrupt is held by the cleared global interrupt
 //! flag, and the maskable-interrupt intercept turns it into an immediate exit
 //! on entry.
+//!
+//! # A target the hardware drives is rung instead
+//!
+//! Where the hardware drives the target's controller and the target is inside
+//! its guest, the request is in the register page the hardware delivers out of,
+//! and the hardware's own doorbell makes it look without an exit — see
+//! [`notify`]. Whether the target is inside its guest is the same kind of
+//! handshake as the one above, on the running bit of its table entry instead of
+//! its away flag, and with the same orderings: the request bit is set first,
+//! sequentially consistent, and the bit read after it.
 
 use core::num::NonZeroU64;
 
@@ -75,6 +85,23 @@ pub(crate) fn publish(doorbell: ipi::Ipi) {
     DOORBELL.call_once(|| doorbell);
 }
 
+/// Makes a target look at the request just set in its register page, by
+/// whichever means reaches it.
+///
+/// A target inside its guest with the hardware driving its controller is rung
+/// with the hardware's doorbell, and delivers without leaving the guest. Any
+/// other is [`nudge`]d. The sender needs neither for itself.
+pub(crate) fn notify(from: &Vlapic, target: &Vlapic) {
+    if target.index() == from.index() {
+        return;
+    }
+    if crate::acceleration::ring(target) {
+        from.diagnostics().rung();
+        return;
+    }
+    nudge(from, target);
+}
+
 /// Makes a target that has stopped looking at its controller look at it again.
 ///
 /// Two states need this and they need it for the same reason: a processor
@@ -104,10 +131,9 @@ pub(super) fn nudge(from: &Vlapic, target: &Vlapic) {
         return;
     }
     interrupt(from, target);
-    // Counted against the sender, in the sender's own controller: this is the
-    // transport that announces a request the software path accepted into a
-    // model, and how many of them a processor sends is what the census tells
-    // apart from the acceleration's own wakes.
+    // Counted against the sender, in the sender's own controller: how many of
+    // these a processor sends is what the census tells apart from the hardware's
+    // own wakes and from the doorbells it rings.
     from.diagnostics().nudged();
 }
 

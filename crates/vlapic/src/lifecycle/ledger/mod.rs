@@ -253,11 +253,10 @@ impl Ledger {
 
     /// Records that nothing is expected to acknowledge `vector`.
     ///
-    /// Reached from three places: an arrival the guest refused, which is the
-    /// one exit a single interrupt makes on its own; the sweep in
-    /// [`Ledger::settle`]; and a request bit deleted from a backing page
-    /// whose guest has stopped existing. What becomes of the debt is the
-    /// sharpest difference between the two arms — one keeps it and leaves a
+    /// Reached from two places: an arrival the guest refused, which is the
+    /// one exit a single interrupt makes on its own, and the sweep in
+    /// [`Ledger::settle`]. What becomes of the debt is the sharpest difference
+    /// between the two arms — one keeps it and leaves a
     /// priority class blocked for the life of the machine, the other pays
     /// it and stops the vector arriving again until the guest is reset.
     ///

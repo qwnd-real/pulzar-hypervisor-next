@@ -25,6 +25,22 @@
 //!   register, or writes any of the registers its guest programs — because
 //!   those writes come out of that guest, which runs nowhere else.
 //!
+//! # The registers the hardware moves live in the register page
+//!
+//! The three banks, the task priority and the interrupt command are stored in
+//! this processor's [`avic::RegisterPage`] and nowhere else, because the
+//! hardware moves them there on its own while it drives the controller: the
+//! guest writes its task priority and its commands into the page without an
+//! exit, and a peer's hardware sets request bits in it. So there is one copy of
+//! each, and every path that reaches one — the model's, the hardware's, a
+//! peer's — reaches the same word. The processor priority is kept current in
+//! the page as well, for the hardware to answer a read of it.
+//!
+//! Every other register is the model's own, because the model needs the value
+//! a write replaces to tell a transition from a store, and is written into the
+//! page after every change so that the hardware answers a read of it with what
+//! the model holds — see [`Vlapic::project`].
+//!
 //! # Reset is the one thing that is not a single field
 //!
 //! Clearing the register file touches four bitmaps and a dozen registers, and
@@ -75,13 +91,14 @@ mod timer;
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
 
+use avic::RegisterPage;
 use cpu::{ApicId, CpuIndex};
+use x86_64::PhysAddr;
 
 pub(crate) use crate::registers::{
     error::Raise,
-    identity::{FLAT_DESTINATION_FORMAT, xapic_word},
     interrupts::Accepted,
-    spurious::{SPURIOUS_RESET, SPURIOUS_WRITABLE},
+    spurious::SPURIOUS_WRITABLE,
     startup::{Phase, Startup},
     task_priority::TASK_PRIORITY_MASK,
     timer::TIMER_DIVIDE_MASK,
@@ -108,21 +125,23 @@ pub(crate) struct Vlapic {
     startable: bool,
     model: Model,
     base: AtomicU64,
-    request: Bitmap,
-    in_service: Bitmap,
-    trigger_mode: Bitmap,
-    /// Which requested vectors reached this guest through the pin that bypasses
-    /// its controller, and so must not be held in service when they are given
-    /// to it.
+    /// Where the request, in-service and trigger-mode banks, the task priority,
+    /// the interrupt command and the processor priority are kept, and where the
+    /// hardware serves every other register from.
+    page: &'static RegisterPage,
+    /// Where that page is, for the control block that names it.
+    page_address: PhysAddr,
+    /// Requests that reached this guest through the pin that bypasses its
+    /// controller, kept apart from the request bank.
     ///
     /// An external interrupt is answered by an acknowledge cycle to a legacy
     /// controller, and neither controller's in-service register takes any part
     /// in it — so the guest acknowledges the legacy controller and nothing
-    /// else. An in-service bit set for one of these would be a bit the
-    /// guest has no reason to clear, holding its whole interrupt-priority
-    /// class for good.
+    /// else. The hardware puts in service everything it delivers out of the
+    /// request bank, so one of these there would be an in-service bit the guest
+    /// has no reason to clear, holding its whole interrupt-priority class for
+    /// good. Here, it is injected and held by nothing.
     external: Bitmap,
-    task_priority: AtomicU32,
     logical_destination: AtomicU32,
     destination_format: AtomicU32,
     spurious: AtomicU32,
@@ -133,7 +152,6 @@ pub(crate) struct Vlapic {
     /// The host's deadlines on this processor's timer, and the guest's timer
     /// while one of them holds the real one.
     host_timer: HostTimer,
-    command: AtomicU64,
     errors: ErrorStatus,
     ledger: Ledger,
     epoch: AtomicU64,
@@ -141,7 +159,7 @@ pub(crate) struct Vlapic {
     away: AtomicBool,
     /// How many times something has happened that may have given this
     /// controller an interrupt its guest would take where it had none:
-    /// a request accepted, a request the hardware put in the backing page
+    /// a request accepted, a request the hardware put in the register page
     /// and woke the owner for, or a register written.
     ///
     /// What lets the owner skip a look at the register file that a previous
@@ -156,7 +174,7 @@ pub(crate) struct Vlapic {
     nmi: AtomicU8,
     /// How many messages have arrived for this processor that ask for it
     /// back: a fixed interrupt another processor sent, whether the software
-    /// accepted it or the hardware left it in the backing page, a non-maskable
+    /// accepted it or the hardware left it in the register page, a non-maskable
     /// interrupt, an INIT, and a start-up message it took.
     ///
     /// Device and timer arrivals are not among them. What reads it is code of
@@ -166,15 +184,6 @@ pub(crate) struct Vlapic {
     /// to one of them and nothing waits on a device's interrupt that way.
     summons: AtomicU32,
     owned: AtomicBool,
-    /// Whether this controller has been demoted back to software delivery by
-    /// something the hardware-driven path reported.
-    ///
-    /// Set by whichever exit handler discovered the trouble and read at every
-    /// entry, where the control block's enable bit follows it — both on the
-    /// processor this controller belongs to, which is the only one that touches
-    /// it. Relaxed: it publishes nothing but itself, and a stale "not
-    /// inhibited" read is not a state it can be in.
-    avic_inhibited: AtomicBool,
     /// What has happened to this controller and what it has already said about
     /// it. Diagnostic only: nothing above reads it back but the report that
     /// writes it, [`crate::describe`], and the exit census, which names what

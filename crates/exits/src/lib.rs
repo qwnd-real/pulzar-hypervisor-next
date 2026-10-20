@@ -77,8 +77,8 @@
 
 #![no_std]
 
+mod acceleration;
 mod address_space;
-mod avic;
 mod census;
 mod cpuid;
 mod deliver;
@@ -101,6 +101,7 @@ mod usb;
 use core::convert::Infallible;
 
 use ::hypercall::NtosLevel;
+use avic::Driver;
 use descriptors::Vector;
 use inject::{Injected, Pending};
 use instruction::Completion;
@@ -241,6 +242,10 @@ impl Exits {
             while !self.startable(vcpu)? {
                 tpm::present(false);
                 usb::present(false);
+                // A reset guest's controller is software-disabled and takes no
+                // fixed interrupt until it is started again, so no peer's
+                // hardware may deliver one into its page meanwhile.
+                vlapic::avic_disarm(vcpu)?;
                 vlapic::hold()?;
             }
             tpm::present(true);
@@ -261,7 +266,7 @@ impl Exits {
                                 .nested
                                 .as_ref()
                                 .is_some_and(|nested| nested.svm().enabled());
-                            pmu::entering(vcpu, svme, vlapic::avic_accelerated(vcpu));
+                            pmu::entering(vcpu, svme, avic::face(vcpu).is_some());
                         }
                         flow
                     }
@@ -388,11 +393,8 @@ impl Exits {
     /// change to that memory made anywhere on the machine waits for this
     /// processor to leave. An event whose delivery this exit interrupted
     /// has to be taken back before anything can overwrite the injection
-    /// field; the guest's task priority has to be taken out of the backing
-    /// page before anything consults it while hardware drives the controller,
-    /// because the guest moves it there without exiting; and both have
-    /// to happen before the exit is answered, because answering one can
-    /// send this processor an interrupt.
+    /// field, and that has to happen before the exit is answered, because
+    /// answering one can send this processor an interrupt.
     ///
     /// The code is matched raw rather than decoded through [`svm::Reason`].
     /// Every exit answered below is one the architecture gives a single code,
@@ -409,23 +411,10 @@ impl Exits {
         // waits out in full.
         self.partition.after_exit();
         self.census.record(vcpu);
-        // Read out of the control block rather than out of the controller: which
-        // authority owned the guest's task priority for the run that has just
-        // ended is whatever the processor was entered with, and the controller
-        // answers what the next entry will try to arrange.
-        vlapic::observe_task_priority(vlapic::avic_accelerated(vcpu));
         // This processor is out of the guest and consults its controller below
         // before going back in, so nothing needs to interrupt it to make it
         // look.
         let _ = vlapic::set_away(false);
-        // Withdrawn beside the away flag and for the same reason: a sender
-        // that reads the running bit from here on takes the kick path, and
-        // the rescan every park and every entry performs is what finds what
-        // the kick is for. This is the only withdrawal there is — nothing
-        // between here and the next entry's publication sets the bit again, so
-        // the park below and a deactivation on the way back in both stand on
-        // this one.
-        let _ = vlapic::avic_unpublish_running();
         self.interrupts.complete_iret(vcpu);
         let next_rip = if Pending::needs_next_rip(vcpu) {
             let addressing = Addressing::from_vcpu(vcpu);
@@ -469,8 +458,8 @@ impl Exits {
                 self.nested.as_ref(),
                 &mut self.interrupts,
             ),
-            ExitCode::AVIC_INCOMPLETE_IPI => avic::incomplete_ipi(vcpu, &mut self.census),
-            ExitCode::AVIC_NOACCEL => avic::unaccelerated_access(
+            ExitCode::AVIC_INCOMPLETE_IPI => acceleration::incomplete_ipi(vcpu, &mut self.census),
+            ExitCode::AVIC_NOACCEL => acceleration::unaccelerated_access(
                 vcpu,
                 self.partition,
                 &mut self.interrupts,
@@ -678,7 +667,13 @@ impl Exits {
                 &mut self.interrupts,
                 &mut self.ntos,
             ) {
-                Ok(Entered::Inner) => return Flow::Resume,
+                // The guest's guest runs, and the guest's own controller is not
+                // the one running: a peer delivering to it has to exit and wake
+                // this processor rather than ring a guest that is not there.
+                Ok(Entered::Inner) => {
+                    let _ = vlapic::avic_absent();
+                    return Flow::Resume;
+                }
                 Ok(Entered::Guest) => {}
                 Ok(Entered::Reset) => {
                     self.left = Left::Held;
@@ -690,34 +685,24 @@ impl Exits {
                 }
             }
         }
-        // The control block's acceleration follows the guest's own state at
-        // every entry: the enable bit, the backing page, the tables and the
-        // description of the controllers' register page move here, and an entry
-        // that changes nothing pays two comparisons for it. A failure demotes to
-        // the software path below rather than refusing the entry.
-        if let Err(error) = vlapic::avic_reconcile(vcpu, self.partition) {
-            error!("exits: the interrupt acceleration could not be reconciled: {error}");
-        }
-        // Read out of the block rather than out of the controller, because the
-        // block is what the processor is about to be entered with. The two agree
-        // whenever the reconciliation above succeeded; where it could not, the
-        // controller still asks for the hardware and the block was deliberately
-        // left unarmed, and everything below has to serve the entry that is
-        // actually going to happen.
-        let driving = Driving::of(vlapic::avic_accelerated(vcpu));
-        vcpu.intercept_task_priority(driving.intercepts_task_priority());
-        if driving.hands_over() {
-            // Everything the model is still holding that the hardware can
-            // deliver goes into the backing page, so that the hardware both
-            // delivers each vector and retires it. Nothing is injected below but
-            // the one arrival no controller holds in service, and a failure here
-            // leaves the interrupt in the model for the nomination to carry.
-            if let Err(error) = vlapic::avic_hand_over() {
-                error!(
-                    "exits: the controller could not hand its interrupts to the hardware: {error}"
-                );
+        // Whether the hardware drives this processor's controller follows the
+        // machine's delivery and the guest's own controller at every entry, and
+        // an entry that changes nothing pays two comparisons for it.
+        match vlapic::avic_reconcile(vcpu, self.partition) {
+            Ok(()) => {}
+            Err(VlapicError::Unenterable(error)) => {
+                error!("exits: the guest cannot be entered: {error}");
+                self.left = Left::Stopped;
+                return Flow::Leave;
             }
+            Err(error) => error!("exits: hardware delivery could not be reconciled: {error}"),
         }
+        // What the processor is about to be entered with, which is what every
+        // decision below serves.
+        let driver = vlapic::avic_driver(vcpu);
+        // Software delivery has to see every write of CR8, which hardware
+        // delivery performs in the register page itself.
+        vcpu.intercept_task_priority(driver == Driver::Software);
         // CR8 reads use V_TPR with either delivery mode. A nested guest may
         // have updated the shared controller while the primary block was idle.
         Self::mirror_task_priority(vcpu);
@@ -778,17 +763,16 @@ impl Exits {
         // holding back has to be armed as well as the one it admits — otherwise
         // the guest lowering it is a change nothing on this machine hears about.
         //
-        // Under the acceleration the window is never armed at all: the
-        // pending-interrupt fields are ignored on entry by a processor driving
-        // the controller itself, and leaving one armed would exit on every
-        // window the guest opens. What is nominated there is only what the
-        // hand-over above could not give the hardware — an arrival the legacy pin
-        // brought in, which no controller holds in service — and it is injected
-        // outright the moment the guest is willing, which is all the software
-        // path owes it.
+        // Where the hardware drives the controller the window is never armed at
+        // all: the pending-interrupt fields are ignored on entry by a processor
+        // driving the controller itself, and leaving one armed would exit on
+        // every window the guest opens. What is nominated there is only what
+        // the hardware cannot deliver — an arrival the legacy pin brought in,
+        // which no controller holds in service — and it is injected outright
+        // the moment the guest is willing.
         inject::discard_breakpoints(vcpu, self.software_gif());
-        let mut nomination = vlapic::nominate().unwrap_or_default();
-        if !driving.arms_a_window() {
+        let mut nomination = vlapic::nominate(driver).unwrap_or_default();
+        if driver == Driver::Hardware {
             nomination.blocked = None;
         }
         let (candidate, blocked) = (nomination.deliverable, nomination.blocked);
@@ -825,13 +809,12 @@ impl Exits {
         // in the guest, and one that said it was would be a processor a change
         // to the guest's memory waits for with interrupts already clear.
         self.partition.before_entry(vcpu);
-        // Published last, when everything the entry prepared is in place and
-        // the guest is about to run: from here until the exit, another
-        // processor's own hardware may resolve an interprocessor interrupt to
-        // this one and announce it without raising an exit on either side.
-        if driving.publishes_running() {
-            let _ = vlapic::avic_publish_running();
-        }
+        // Last, when everything the entry prepared is in place: from here on
+        // another processor delivering to this one rings it rather than making
+        // it exit. It stays published across this processor's ordinary exits,
+        // because entering the guest evaluates the register page anyway, and
+        // only a stretch out of the guest withdraws it.
+        let _ = vlapic::avic_present(vcpu);
         Flow::Resume
     }
 
@@ -896,17 +879,13 @@ impl Exits {
     /// for: coming back to it would halt twice for one request, and every wake
     /// would find the same instruction and do it again.
     ///
-    /// The running bit was withdrawn by [`Exits::exit`] and is not withdrawn
-    /// again here. That withdrawal is the half the park protocol pairs with the
-    /// rescan below: it precedes it on this processor in program order, nothing
-    /// between the two publishes the bit — the only thing that does runs after
-    /// everything an entry prepares — and a request that landed either side of
-    /// it is one the rescan finds. Withdrawing a second time would be a locked
-    /// read-modify-write on a line every sender's hardware reads, bought for
-    /// nothing; `vlapic` states the ordering both halves need where the bit is
-    /// withdrawn.
+    /// The running bit is withdrawn first, before the last look at the
+    /// controller: a peer that sets a request bit and then finds this
+    /// processor not running is one that exits and wakes it, and one that
+    /// found it running set the bit before the look that finds it.
     fn halted(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
         completed.apply(vcpu, &mut self.interrupts);
+        let _ = vlapic::avic_absent();
         let vcpu = &*vcpu;
         park(vcpu, || self.wakeable(vcpu));
         Flow::Resume
@@ -923,19 +902,9 @@ impl Exits {
     /// guest whatever it has masked are — a non-maskable interrupt, and a
     /// startup message from another processor.
     ///
-    /// The backing page is consulted whenever the control block's own enable
-    /// bit is set, and that is not the same condition as the acceleration
-    /// being permitted. The permission can be withdrawn for the whole
-    /// machine by any processor, while this one is parked and reaching no
-    /// entry — and the page goes on collecting requests from every peer
-    /// still driving its own block until each of them notices at its next
-    /// entry. Judged by the permission, this processor would park again
-    /// with the only copy of a vector in a page it had stopped consulting
-    /// and the kick that announced it already spent. Judged by the enable
-    /// bit, the entry this answer produces settles the page — it either
-    /// leaves the hardware to deliver what is there or takes the page's
-    /// state into the model, and an entry that clears the enable bit
-    /// instead is one after which this is not asked again.
+    /// Every request counts whoever delivers it — a halted processor is woken
+    /// by what its register page holds, and the hardware delivers out of the
+    /// same banks the model scans.
     ///
     /// A guest whose global interrupt flag is clear takes no maskable
     /// interrupt at all, and holds an `INIT` off, so neither is a reason
@@ -947,9 +916,10 @@ impl Exits {
             || self.interrupts.owed()
             || (!vlapic::running().unwrap_or(true) && inject::gif(vcpu, self.software_gif()))
             || (inject::interrupts_unmasked(vcpu, self.software_gif())
-                && (vlapic::nominate().unwrap_or_default().deliverable.is_some()
-                    || (vlapic::avic_accelerated(vcpu)
-                        && vlapic::avic_deliverable().unwrap_or(false))))
+                && vlapic::nominate(Driver::Software)
+                    .unwrap_or_default()
+                    .deliverable
+                    .is_some())
     }
 
     /// The guest's global interrupt flag where it is kept in software, which is
@@ -966,15 +936,12 @@ impl Exits {
     /// control block's copy, which the processor answers a guest's `CR8` access
     /// from and compares an armed interrupt window against, and the emulated
     /// register the guest writes through the page or a model-specific register.
-    /// Every CR8 write is intercepted while software delivers, so the model
-    /// owns the complete byte. This mirrors its class before entry, giving
-    /// native CR8 reads and interrupt windows the same priority as the model.
-    ///
-    /// Hardware delivery takes the class from its backing page, because AVIC
-    /// also returns CR8 reads from `V_TPR`. The primary block may be stale
-    /// after a shared-controller CR8 write by a nested guest updated only
-    /// its own selected block. The actual primary delivery mode chooses the
-    /// authority.
+    /// The register page holds the complete byte whoever delivers: every CR8
+    /// write is intercepted while software delivers, and the hardware writes
+    /// the page itself while it does. This mirrors its class before entry,
+    /// giving native CR8 reads and interrupt windows the same priority as the
+    /// controller. The primary block may be stale after a CR8 write by a nested
+    /// guest updated only its own selected block.
     ///
     /// Every primary entry mirrors it, including first entry, reset and return
     /// from a nested guest. An unchanged class leaves the clean group alone.
@@ -985,7 +952,7 @@ impl Exits {
     /// the class the interrupt window is armed with and the two have to be the
     /// same nibble of the same rule.
     fn mirror_task_priority(vcpu: &mut Vcpu) {
-        let Ok(priority) = vlapic::held_task_priority(vlapic::avic_accelerated(vcpu)) else {
+        let Ok(priority) = vlapic::task_priority() else {
             return;
         };
         let class = priority.class();
@@ -1015,77 +982,6 @@ fn park(vcpu: &Vcpu, wakeable: impl Fn() -> bool) {
     trace!("exits: the guest halted with nothing to take; waiting for something to give it");
     usb::halt(vcpu, &wakeable);
     let _ = vlapic::set_away(false);
-}
-
-/// Which authority delivers this processor's interrupts for the run about to
-/// happen, and therefore what the entry does about them.
-///
-/// One term, taken from the control block, and the four questions below are all
-/// of what an entry asks it. Written as a value because the term is the one
-/// this loop had wrong. It used to ask the *controller* whether the
-/// acceleration was permitted, which is what [`vlapic::avic_reconcile`] tries
-/// to bring the block to and not what the block ends up carrying — and the two
-/// disagree wherever a transition could not be performed, wherever another
-/// processor demoted the machine a microsecond earlier, and on the boot
-/// processor's first entry, where the activation state is published before any
-/// block names a page.
-///
-/// What that produced was an entry that was half of each: the task priority the
-/// processor really does honour left holding a stale value, so a wrong `CR8`
-/// and an interrupt window judged against the wrong number; the window itself
-/// withdrawn, so a vector the guest's own priority is holding back is armed
-/// nowhere and the guest lowering that priority produces no exit; and the
-/// running bit published for a block with the acceleration off, so a peer's
-/// hardware deposits an interrupt in a page nothing on the software path reads.
-/// One transient failure lost an interrupt and stranded another, and the next
-/// entry did it again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Driving {
-    /// The hardware, which delivers out of the backing page and evaluates the
-    /// priorities there without an exit.
-    Hardware,
-    /// The software, which delivers by injecting into the control block what
-    /// the emulated controller nominates.
-    Software,
-}
-
-impl Driving {
-    /// Which of them the control block leaves driving.
-    ///
-    /// One term is enough because the two authorities own the same registers,
-    /// one at a time: each question below belongs to exactly one of them,
-    /// so every answer is this term or its complement and none of them may
-    /// be decided from anything else.
-    const fn of(accelerated: bool) -> Self {
-        if accelerated {
-            Self::Hardware
-        } else {
-            Self::Software
-        }
-    }
-
-    /// Whether what the model is still holding crosses into the backing page,
-    /// so that the hardware both delivers each vector and retires it.
-    const fn hands_over(self) -> bool {
-        matches!(self, Self::Hardware)
-    }
-
-    /// Whether CR8 writes must exit to update the model's complete byte.
-    const fn intercepts_task_priority(self) -> bool {
-        matches!(self, Self::Software)
-    }
-
-    /// Whether the vector the guest's own priority is holding back is armed, so
-    /// that the guest lowering that priority produces an exit.
-    const fn arms_a_window(self) -> bool {
-        matches!(self, Self::Software)
-    }
-
-    /// Whether this processor says it is in the guest, so that a peer's
-    /// hardware may deliver to it without an exit.
-    const fn publishes_running(self) -> bool {
-        matches!(self, Self::Hardware)
-    }
 }
 
 /// The exit of a debug exception the guest raised.
@@ -1119,48 +1015,4 @@ pub enum ExitError {
     /// could say whether its guest should be running at all.
     #[error(transparent)]
     Vlapic(#[from] VlapicError),
-}
-
-#[cfg(test)]
-mod tests {
-    //! The one decision this loop makes that needs no guest: what an entry does
-    //! about this processor's interrupts. Everything else here runs a control
-    //! block, and a control block cannot be built on a host.
-
-    use super::Driving;
-
-    #[test]
-    fn the_shape_of_an_entry_is_whatever_the_control_block_carries() {
-        // Both rows, question by question, against the block's own answer.
-        let hardware = Driving::of(true);
-        assert_eq!(hardware, Driving::Hardware);
-        assert!(hardware.hands_over());
-        assert!(!hardware.intercepts_task_priority());
-        assert!(!hardware.arms_a_window());
-        assert!(hardware.publishes_running());
-
-        let software = Driving::of(false);
-        assert_eq!(software, Driving::Software);
-        assert!(!software.hands_over());
-        assert!(software.intercepts_task_priority());
-        assert!(software.arms_a_window());
-        assert!(!software.publishes_running());
-    }
-
-    #[test]
-    fn every_decision_an_entry_makes_follows_the_one_term() {
-        // The property that keeps the want and the have from being confused
-        // again: not one of these four may be answered from anything but which
-        // authority the block leaves driving, so each of them differs between the
-        // two. One that stopped differing would be one decided elsewhere, and the
-        // entry would once more be able to be half of each.
-        let (hardware, software) = (Driving::Hardware, Driving::Software);
-        assert_ne!(hardware.hands_over(), software.hands_over());
-        assert_ne!(
-            hardware.intercepts_task_priority(),
-            software.intercepts_task_priority()
-        );
-        assert_ne!(hardware.arms_a_window(), software.arms_a_window());
-        assert_ne!(hardware.publishes_running(), software.publishes_running());
-    }
 }

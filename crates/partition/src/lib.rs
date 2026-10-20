@@ -43,6 +43,7 @@ use core::ops::Range;
 mod asid;
 mod io;
 
+use avic::GuestMemory;
 use cpu::CpuIndex;
 use emulate::{EmulateError, Mmio, MmioError, Outcome as Performed, Region};
 use log::{error, info};
@@ -65,7 +66,7 @@ use svm::{
 };
 use thiserror::Error;
 use vcpu::{AvicProvision, Guest, Host, Vcpu, VcpuError};
-use vlapic::{GuestMemory, Redescribed, RegisterPage, VlapicError};
+use vlapic::VlapicError;
 use x86_64::PhysAddr;
 
 use crate::asid::nested_count;
@@ -374,7 +375,7 @@ impl Partition {
         let window = space.direct_map();
         let avic = match self.avic {
             Some(tables) => Some(AvicProvision {
-                backing_page: vlapic::backing_page()?,
+                backing_page: vlapic::register_page()?,
                 tables,
             }),
             None => None,
@@ -878,57 +879,36 @@ impl Composing<'_> {
     }
 }
 
-/// How the interrupt controllers' register page is described in this guest's
-/// memory.
+/// How the interrupt controllers' register page is withheld from the
+/// hardware.
 ///
-/// The one page whose description follows something that changes while the
-/// guest runs, and the direction the call comes from is the point: what it
-/// should be is the controllers' own to decide, and only the guest knows where
-/// its memory is described. So the decision is made above and handed down here,
-/// at the entry that may have to change it.
+/// What the machine's hardware delivery asks of this guest's memory when it
+/// stops trusting the hardware: the page has been described by the sink the
+/// hardware's redirection needs since boot, and from now on describes nothing,
+/// so that every access to it faults and is answered by the controller model.
 impl GuestMemory for Partition {
-    /// Brings the page to `wanted` and discharges whatever that owed.
+    /// Withholds the page and makes every processor stop using the description
+    /// it replaced.
     ///
-    /// One of the two directions pays and the other does not. Giving the page
-    /// grants permission — an entry that described nothing now describes memory
-    /// the guest may write — and the walker notices a lifted constraint by
-    /// itself, so nothing is owed. Withholding it takes permission away, and
-    /// what the barrier does is stop every processor beginning an access with
-    /// the translation it replaced.
-    ///
-    /// A failure is reported here rather than answered with, because what a
-    /// caller can do about it is decide what to run rather than to look at the
-    /// reason: it is the description of this guest's memory that would not
-    /// move, and this is where that memory is.
-    ///
-    /// A barrier that could not reach every processor is one of those failures,
-    /// and it leaves the page trapped with some processor possibly still
-    /// holding the translation it replaced. That processor is one still
-    /// inside the guest, which is a processor still driving its controller
-    /// out of the page — the state the translation it holds is correct for.
-    /// Every processor that gives the acceleration up does so at an entry,
-    /// and an entry after a barrier has advanced what it compares against
-    /// discards this guest's translations before the guest runs again, so
-    /// the one that matters cannot be missed.
-    fn describe_register_page(&self, wanted: RegisterPage) -> Redescribed {
+    /// A barrier that could not reach every processor leaves the page withheld
+    /// with some processor possibly still holding the translation it replaced.
+    /// That processor is one still inside the guest, still armed, and
+    /// translating the page through to its own register page — which is what
+    /// the model would answer — and the entry that disarms it discards this
+    /// guest's translations first.
+    fn withhold_register_page(&self) -> bool {
         let page = vlapic::apic_page();
-        let moved = match wanted {
-            RegisterPage::Given => self.npt.give(page),
-            RegisterPage::Interposed => self.npt.withhold(page),
-        };
-        let discharged = moved.and_then(|change| {
-            self.npt.barrier(change)?;
-            Ok(change)
-        });
-        match discharged {
-            Ok(Change::None) => Redescribed::Already,
-            Ok(Change::Loosened | Change::Tightened { .. }) => Redescribed::Moved,
+        match self
+            .npt
+            .withhold(page)
+            .and_then(|change| self.npt.barrier(change))
+        {
+            Ok(()) => true,
             Err(cause) => {
                 error!(
-                    "partition: the controllers' register page at {page:#x} could not be described \
-                     as {wanted:?}: {cause}"
+                    "partition: the controllers' register page at {page:#x} could not be withheld:                      {cause}"
                 );
-                Redescribed::Refused
+                false
             }
         }
     }

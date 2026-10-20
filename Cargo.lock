@@ -121,6 +121,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "avic"
+version = "0.1.0"
+dependencies = [
+ "apic",
+ "cpu",
+ "log",
+ "paging",
+ "processor",
+ "spin 0.12.2",
+ "svm",
+ "thiserror",
+ "vcpu",
+ "x86_64",
+]
+
+[[package]]
 name = "base16ct"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -574,6 +590,7 @@ name = "exits"
 version = "0.1.0"
 dependencies = [
  "apic",
+ "avic",
  "bitflags",
  "clock",
  "cpu",
@@ -770,6 +787,7 @@ version = "0.1.0"
 dependencies = [
  "acpi",
  "apic",
+ "avic",
  "clock",
  "config",
  "cpu",
@@ -1040,6 +1058,7 @@ dependencies = [
 name = "nested"
 version = "0.1.0"
 dependencies = [
+ "avic",
  "bitflags",
  "descriptors",
  "emulate",
@@ -1198,6 +1217,7 @@ dependencies = [
 name = "partition"
 version = "0.1.0"
 dependencies = [
+ "avic",
  "config",
  "cpu",
  "emulate",
@@ -2001,6 +2021,7 @@ name = "vlapic"
 version = "0.1.0"
 dependencies = [
  "apic",
+ "avic",
  "bitfield-struct",
  "bitflags",
  "clock",

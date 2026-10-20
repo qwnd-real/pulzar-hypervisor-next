@@ -36,9 +36,20 @@
 //! processor took the exit — which is exactly the shape of the hardware it
 //! stands for.
 //!
+//! # The register file is the hardware's as well
+//!
+//! Each controller keeps its banks, its task priority and its interrupt command
+//! in its processor's register page, which is the page the hardware delivers
+//! out of where the machine lets it drive the controller. So the model and the
+//! hardware share one copy of everything the hardware moves, and turning the
+//! hardware on or off for a processor moves nothing: [`avic`] decides who
+//! delivers, and [`acceleration`](crate::acceleration) is everything that
+//! decision asks of the model.
+//!
 //! # How to read this crate
 //!
-//! Seven directories, each answering one question about the controller:
+//! Six directories and a module, each answering one question about the
+//! controller:
 //!
 //! - `machine` — one controller per processor, and everything true of the
 //!   machine rather than of any one of them: installation, the registry, which
@@ -51,9 +62,9 @@
 //! - `lifecycle` — what becomes of a controller between one guest and the next,
 //!   and what real hardware is owed across it.
 //! - `hardware` — the surface where the guest's registers become physical ones.
-//! - `avic` — the structures hardware-driven delivery runs on, for a processor
-//!   that delivers a guest's interrupts without an exit: the tables and the
-//!   backing pages, built once before any guest runs.
+//! - `acceleration` — what hardware delivery asks of the model: the exits it
+//!   raises, the logical identities its table is built from, and the processors
+//!   it rings.
 //!
 //! `priority` is on its own because it is the one rule everything else
 //! compares against, and it holds no state at all. It is also the one thing
@@ -91,7 +102,7 @@
 
 extern crate alloc;
 
-mod avic;
+mod acceleration;
 mod delivery;
 mod face;
 mod hardware;
@@ -105,14 +116,12 @@ use descriptors::DescriptorError;
 use thiserror::Error;
 
 pub use crate::{
-    avic::{
-        GuestMemory, Redescribed, RegisterPage, accelerated as avic_accelerated, apic_page,
-        backing_page, deliverable as avic_deliverable, hand_over as avic_hand_over,
-        incomplete_ipi as avic_incomplete_ipi, provision, publish_running as avic_publish_running,
-        reconcile as avic_reconcile, take as avic_take, trap_access as avic_trap_access,
+    acceleration::{
+        absent as avic_absent, apic_page, disarm as avic_disarm, driver as avic_driver,
+        incomplete_ipi as avic_incomplete_ipi, present as avic_present, provision,
+        reconcile as avic_reconcile, register_page,
         unaccelerated_refused as avic_unaccelerated_refused,
-        unaccelerated_trap as avic_unaccelerated_trap, unpublish_running as avic_unpublish_running,
-        wake_targets as avic_wake_targets, wider_face as avic_wider_face, x2apic_offered,
+        unaccelerated_trap as avic_unaccelerated_trap,
     },
     delivery::message::deliver_message,
     face::{
@@ -128,14 +137,14 @@ pub use crate::{
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
-            committed, held_task_priority, news, nominate, observe_task_priority,
-            performance_overflowed, raise_nmi, set_away, set_held_task_priority, summons, take_nmi,
+            committed, news, nominate, performance_overflowed, raise_nmi, set_away,
+            set_task_priority_class, summons, take_nmi, task_priority,
         },
-        install::install,
+        install::{install, x2apic_offered},
         ownership::{Joining, bring_up_finished, claim_processor},
         snapshot::{
             Acceleration, Counted, Face, Ledger, Snapshot, StartupPhase, State, Timing,
-            read_backing_page, read_logical_table, read_physical_table, snapshot,
+            read_logical_table, read_physical_table, read_register_page, snapshot,
         },
     },
     priority::Priority,
@@ -196,61 +205,16 @@ pub enum VlapicError {
     /// A processor inside the guest could not be interrupted.
     #[error(transparent)]
     Ipi(#[from] ipi::IpiError),
-    /// The structures hardware-driven delivery runs on were built twice; there
-    /// is one set for the machine.
-    #[error("the interrupt-acceleration structures have already been provisioned")]
-    AlreadyProvisioned,
-    /// They were asked of before they were built.
-    #[error("the interrupt-acceleration structures have not been provisioned")]
-    NotProvisioned,
-    /// The physical table was asked to hold more entries than the run a control
-    /// block can name, which is as many as the twelve-bit index field beside
-    /// its address can reach.
-    #[error(
-        "a physical interrupt table of {entries} entries is more than a control block can name"
-    )]
-    TableTooLarge {
-        /// How many entries were asked for.
-        entries: usize,
-    },
-    /// A startable processor's identifier is beyond the largest index the
-    /// table was sized for, which the table cannot express.
-    #[error("apic id {id} is beyond the physical interrupt table's largest index {max_index}")]
-    IdBeyondTable {
-        /// The identifier that does not fit.
-        id: u32,
-        /// The largest index the table was sized for.
-        max_index: u16,
-    },
-    /// Two processors answer to one identifier, so the physical table has one
-    /// entry for both of them and could name only one of their backing pages.
-    #[error("apic id {id} has already been described in the physical interrupt table")]
-    IdDescribedTwice {
-        /// The identifier described twice.
-        id: u32,
-    },
-    /// The physical table was asked for a largest index the controller mode it
-    /// will be driven in cannot name, which is a table no control block in that
-    /// mode could describe.
-    #[error("a physical interrupt table indexed to {max_index} is beyond the mode's limit {limit}")]
-    IndexBeyondMode {
-        /// The largest index asked for.
-        max_index: u16,
-        /// The largest the mode can name.
-        limit: u16,
-    },
-    /// Arming hardware-driven delivery would have produced a control block the
-    /// processor refuses to enter, so it was left unarmed and this processor's
-    /// interrupts stay the software's to deliver.
-    #[error("hardware delivery cannot be armed: {0}")]
-    AvicRefused(vcpu::Invalid),
-    /// The reserved chunk had no frame left, or the window did not reach one
-    /// it just handed out.
+    /// The reserved chunk had no frame left for a register page, or the window
+    /// did not reach one it just handed out.
     #[error(transparent)]
     Paging(#[from] paging::PagingError),
-    /// A control block refused a change the acceleration asked of it, which
-    /// is the permission map it carries: the structures were being moved at
-    /// an entry boundary, and the block said no.
+    /// Hardware delivery could not be provisioned.
     #[error(transparent)]
-    Vcpu(#[from] vcpu::VcpuError),
+    Avic(#[from] ::avic::AvicError),
+    /// This processor's guest must not be entered: its controller is in the
+    /// older face and cannot be armed, and the register page cannot be
+    /// withheld from the hardware.
+    #[error(transparent)]
+    Unenterable(#[from] ::avic::Unenterable),
 }

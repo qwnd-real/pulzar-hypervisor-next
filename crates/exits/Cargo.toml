@@ -11,6 +11,9 @@ inject = { workspace = true }
 descriptors = { workspace = true }
 dimm = { workspace = true }
 apic = { workspace = true }
+# Which face the hardware drives a processor's controller in, and what the two
+# exits it raises are owed.
+avic = { workspace = true }
 # How long the hypervisor has been running, and by what counter, for a dump of
 # the machine's own numbers.
 clock = { workspace = true }

@@ -1434,6 +1434,16 @@ impl MsrPassthrough {
             write: true,
         }
     }
+
+    /// An access with only reads handed to the guest.
+    #[must_use]
+    pub const fn reads(index: u32) -> Self {
+        Self {
+            index,
+            read: true,
+            write: false,
+        }
+    }
 }
 
 /// The narrowest way this processor can discard one guest's translations.

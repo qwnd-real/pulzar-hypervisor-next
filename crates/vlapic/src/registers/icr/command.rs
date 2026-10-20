@@ -45,6 +45,10 @@ impl Command {
     /// kind that survives until something starts consulting it.
     pub(crate) const WRITABLE_HIGH: u32 = DESTINATION_XAPIC.mask();
 
+    /// The delivery-status bit of the low half: the controller's own report
+    /// that a command has not finished going out, which no guest write sets.
+    pub(crate) const BUSY: u32 = DELIVERY_STATUS.mask();
+
     /// Which bits the whole register may hold in x2APIC.
     ///
     /// The same fields of the low half as the older face, because software
@@ -188,6 +192,9 @@ pub(super) const DELIVERY: Field = Field::new(8, 3);
 /// Whether the destination is an identifier or a logical mask.
 pub(super) const DESTINATION_MODE: Field = Field::new(11, 1);
 
+/// Whether a command is still going out.
+pub(super) const DELIVERY_STATUS: Field = Field::new(12, 1);
+
 /// Assert or de-assert, read only for the INIT de-assert.
 pub(super) const LEVEL: Field = Field::new(14, 1);
 
@@ -228,6 +235,7 @@ mod tests {
         // The delivery-status bit, which this face does not have and this
         // vendor requires to be written as zero.
         assert_eq!(Command::WRITABLE_X2APIC & (1 << 12), 0);
+        assert_eq!(Command::BUSY, 1 << 12);
         // What is left: the same low-half fields as the older face, and the
         // whole of the upper half for the wider destination.
         assert_eq!(Command::WRITABLE_X2APIC, 0xFFFF_FFFF_000C_CFFF);

@@ -293,12 +293,12 @@ fn real(section: &Real) {
     bank("trigger mode", &section.trigger_mode);
 }
 
-/// Hardware-driven delivery: what the control block carries, and what the
-/// machine built for it.
+/// Hardware delivery: what the control block carries, and what the machine
+/// built for it.
 ///
 /// The two are printed beside each other because a disagreement between them is
 /// the thing worth finding: the block is what the processor was entered with,
-/// and the policy is what the acceleration would like to be driving.
+/// and the machine's tables are what every block is built over.
 fn avic(section: &Avic) {
     row("state", &avic_state(section.flags));
     row("register page", &format!("{:#018x}", section.apic_bar));
@@ -308,7 +308,7 @@ fn avic(section: &Avic) {
     );
     row(
         "this processor's page",
-        &format!("{:#018x}", section.own_backing_page),
+        &format!("{:#018x}", section.register_page),
     );
     row(
         "block physical table",
@@ -566,10 +566,6 @@ fn emulated_state(flags: EmulatedFlags) -> String {
         (flags.contains(EmulatedFlags::AWAY), "away"),
         (flags.contains(EmulatedFlags::OWNED), "owned"),
         (
-            flags.contains(EmulatedFlags::AVIC_INHIBITED),
-            "acceleration inhibited",
-        ),
-        (
             flags.contains(EmulatedFlags::DEADLINE_OFFERED),
             "deadline timer offered",
         ),
@@ -580,11 +576,10 @@ fn emulated_state(flags: EmulatedFlags) -> String {
     ])
 }
 
-/// The state of hardware-driven delivery on this processor.
+/// The state of hardware delivery on this processor.
 fn avic_state(flags: AvicFlags) -> String {
     named([
         (flags.contains(AvicFlags::PROVISIONED), "provisioned"),
-        (flags.contains(AvicFlags::OWN_PAGE), "has a page"),
         (flags.contains(AvicFlags::ACCELERATED), "block accelerated"),
         (flags.contains(AvicFlags::WIDER_FACE), "in the wider face"),
         (flags.contains(AvicFlags::BLOCK_ENABLE), "block enable"),
@@ -593,11 +588,6 @@ fn avic_state(flags: AvicFlags) -> String {
             "block x2 enable",
         ),
         (
-            flags.contains(AvicFlags::PROVISIONED) && !flags.contains(AvicFlags::DELIVERABLE_KNOWN),
-            "page unreadable",
-        ),
-        (flags.contains(AvicFlags::DELIVERABLE), "page has something"),
-        (
             flags.contains(AvicFlags::X2APIC_OFFERED),
             "wider face offered",
         ),
@@ -605,10 +595,13 @@ fn avic_state(flags: AvicFlags) -> String {
             flags.contains(AvicFlags::IPI_VIRTUAL),
             "running bits trusted",
         ),
+        (flags.contains(AvicFlags::DEMOTED), "machine demoted"),
         (
-            flags.contains(AvicFlags::MACHINE_INHIBITED),
-            "machine inhibited",
+            flags.contains(AvicFlags::WITHHELD),
+            "register page withheld",
         ),
+        (flags.contains(AvicFlags::ENTRY_VALID), "entry valid"),
+        (flags.contains(AvicFlags::ENTRY_RUNNING), "entry running"),
         (
             flags.contains(AvicFlags::PHYSICAL_TRUNCATED),
             "physical table truncated",

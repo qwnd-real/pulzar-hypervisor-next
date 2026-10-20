@@ -6,6 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# How the controllers' register page is withheld from the hardware when the
+# machine stops trusting it to deliver.
+avic = { workspace = true }
 # Which processor is entering the guest or has left it, which is what the nested
 # tables publish so that a change to the guest's memory can find it inside.
 cpu = { workspace = true }

@@ -26,15 +26,14 @@
 //! about the controller.
 
 use apic::{LVT_ENTRIES, VECTOR_WORDS};
+use avic::PAGE_BYTES;
 use bitflags::bitflags;
+use cpu::ApicId;
 use descriptors::Vector;
-use paging::{DirectMap, chunk};
-use svm::avic::{LogicalApicEntry, PhysicalApicEntry};
 use x86_64::PhysAddr;
 
 use crate::{
     VlapicError,
-    avic::activation,
     hardware::timer,
     lifecycle::ledger::Debts,
     machine::{current, registry},
@@ -84,7 +83,7 @@ pub fn snapshot() -> Result<Snapshot, VlapicError> {
         requested: vlapic.requested(),
         requested_count: vlapic.requested_count(),
         in_service_count: vlapic.in_service_count(),
-        nomination: vlapic.nominate(),
+        nomination: vlapic.nominate(avic::Driver::Software),
         timer_divide: vlapic.timer_divide(),
         timer_initial: vlapic.timer_initial(),
         timer_remaining: timer::remaining(vlapic),
@@ -96,7 +95,7 @@ pub fn snapshot() -> Result<Snapshot, VlapicError> {
         epoch: vlapic.epoch(),
         ledger: Ledger::of(vlapic.ledger().debts()),
         counted: Counted::of(vlapic),
-        acceleration: Acceleration::of(),
+        acceleration: Acceleration::of(vlapic.page_address(), vlapic.apic_id()),
     })
 }
 
@@ -109,107 +108,53 @@ fn bank(slot: impl Fn(usize) -> Option<u32>) -> [u32; VECTOR_WORDS] {
     core::array::from_fn(|index| slot(index).unwrap_or(0))
 }
 
-/// Copies as much of the calling processor's backing page as `into` holds, and
-/// answers how many bytes that was.
+/// Copies the calling processor's register page into `into`.
 ///
-/// The register file the hardware serves the guest out of while it drives the
-/// controller, which is a different set of registers from the model's whenever
-/// the hardware is driving — that being the whole reason a reader wants both.
-///
-/// Not one instant's truth: the processor's own hardware writes this page
-/// without telling anybody, so a bank read early and one read late can
-/// disagree, exactly as they can in the model beside it.
+/// Not one instant's truth: other processors' hardware sets request bits in it
+/// while this runs.
 ///
 /// # Errors
 ///
-/// [`VlapicError::NotProvisioned`] on a machine that built no acceleration,
-/// [`VlapicError::NoLapic`] on a processor that was given no page, or
-/// [`VlapicError::Paging`] if the window does not reach it.
-pub fn read_backing_page(into: &mut [u8]) -> Result<usize, VlapicError> {
-    let policy = activation::policy().ok_or(VlapicError::NotProvisioned)?;
-    let page = activation::own_page()?;
-    let bytes = into.len().min(paging::as_usize(chunk::FRAME_SIZE));
-    let into = &mut into[..bytes];
-    // SAFETY: the page is a frame provisioning allocated out of the reserved
-    // chunk for this processor and never freed, so it is RAM rather than a
-    // device aperture and it outlives this call. Nothing in this crate holds a
-    // Rust reference to it — the accesses that maintain it go through the same
-    // window, a word at a time — and a byte the hardware is writing while this
-    // runs yields what a non-atomic copy of it yields, which is what a
-    // diagnostic asks for and what nothing here decides anything from.
-    unsafe { policy.window.read(page, into) }?;
-    Ok(bytes)
+/// As [`crate::read_msr`].
+pub fn read_register_page(into: &mut [u8; PAGE_BYTES]) -> Result<(), VlapicError> {
+    current()?.page().copy_into(into);
+    Ok(())
 }
 
-/// Copies as many whole entries of the physical table as `into` holds, and
-/// answers how many bytes that was.
-///
-/// One entry per identifier an interrupt may name, each a quadword in the
-/// machine's own order, and the table describes [`Acceleration::max_index`]
-/// plus one of them — so a caller whose buffer is shorter has been given the
-/// first of them and can say so.
-///
-/// # Errors
-///
-/// As [`read_backing_page`], less the processor's own page: this table is the
-/// machine's rather than any one processor's.
-pub fn read_physical_table(into: &mut [u8]) -> Result<usize, VlapicError> {
-    let policy = activation::policy().ok_or(VlapicError::NotProvisioned)?;
-    let entries = (usize::from(policy.max_index) + 1) * size_of::<PhysicalApicEntry>();
-    read_table(
-        policy.window,
-        policy.physical_table,
-        into,
-        entries,
-        size_of::<PhysicalApicEntry>(),
-    )
+/// Copies as many entries of the physical table as `into` holds, answering how
+/// many that was — none on a machine that provisioned no hardware delivery.
+#[must_use]
+pub fn read_physical_table(into: &mut [u64]) -> usize {
+    let Some(machine) = avic::machine() else {
+        return 0;
+    };
+    let mut copied = 0;
+    for (index, slot) in into.iter_mut().enumerate() {
+        let Some(entry) = machine.physical_entry(index) else {
+            break;
+        };
+        *slot = entry.into_bits();
+        copied += 1;
+    }
+    copied
 }
 
-/// Copies as many whole entries of the logical table as `into` holds, and
-/// answers how many bytes that was.
-///
-/// Each is a doubleword in the machine's own order.
-///
-/// # Errors
-///
-/// As [`read_physical_table`].
-pub fn read_logical_table(into: &mut [u8]) -> Result<usize, VlapicError> {
-    let policy = activation::policy().ok_or(VlapicError::NotProvisioned)?;
-    let entries = policy.logical_entries * size_of::<LogicalApicEntry>();
-    read_table(
-        policy.window,
-        policy.logical_table,
-        into,
-        entries,
-        size_of::<LogicalApicEntry>(),
-    )
-}
-
-/// Copies the first `held` bytes of a table into `into`, rounded down to whole
-/// entries of `entry` bytes, and answers how many bytes that was.
-///
-/// Rounded down because a reader given part of an entry would be given a word
-/// that stands for nothing: the tables are runs of fixed-width entries, and
-/// half of one is not a shorter table.
-fn read_table(
-    window: DirectMap,
-    table: PhysAddr,
-    into: &mut [u8],
-    held: usize,
-    entry: usize,
-) -> Result<usize, VlapicError> {
-    let bytes = into.len().min(held) / entry * entry;
-    // SAFETY: the table is frames provisioning allocated out of the reserved
-    // chunk and never freed, so the range is RAM rather than a device aperture
-    // and it outlives this call, and it is reached through the window it was
-    // written through. Nothing in this crate holds a Rust reference to it — the
-    // accesses that maintain it go through the same window, a word at a time —
-    // and an entry another processor is writing while this runs yields what a
-    // non-atomic copy of it yields, which is what a diagnostic asks for and what
-    // nothing here decides anything from. The destination is a distinct borrow of
-    // the caller's own buffer.
-    unsafe { window.read(table, &mut into[..bytes]) }?;
-    Ok(bytes)
+/// Copies as many entries of the logical table as `into` holds, answering how
+/// many that was — none on a machine that provisioned no hardware delivery.
+#[must_use]
+pub fn read_logical_table(into: &mut [u32]) -> usize {
+    let Some(machine) = avic::machine() else {
+        return 0;
+    };
+    let mut copied = 0;
+    for (slot, word) in into.iter_mut().enumerate() {
+        let Some(entry) = machine.logical_entry(slot) else {
+            break;
+        };
+        *word = entry;
+        copied += 1;
+    }
+    copied
 }
 
 /// One processor's emulated controller, as it stood.
@@ -343,14 +288,11 @@ bitflags! {
         /// Its processor has claimed the controller, which is what says the host
         /// is running a guest on it.
         const OWNED = 1 << 6;
-        /// The controller has been demoted back to software delivery by
-        /// something the hardware-driven path reported.
-        const AVIC_INHIBITED = 1 << 7;
         /// The controller this guest was told it has offers the timestamp
         /// deadline timer.
-        const DEADLINE_OFFERED = 1 << 8;
+        const DEADLINE_OFFERED = 1 << 7;
         /// It offers the face reached through model-specific registers.
-        const X2APIC_OFFERED = 1 << 9;
+        const X2APIC_OFFERED = 1 << 8;
     }
 }
 
@@ -374,7 +316,6 @@ impl State {
         state.set(Self::RUNNING, startup.running());
         state.set(Self::AWAY, vlapic.away());
         state.set(Self::OWNED, vlapic.owned());
-        state.set(Self::AVIC_INHIBITED, vlapic.avic_inhibited());
         state.set(Self::DEADLINE_OFFERED, model.deadline());
         state.set(Self::X2APIC_OFFERED, model.x2apic());
         state
@@ -528,11 +469,14 @@ pub struct Counted {
     /// real hardware.
     pub clamped: u32,
     /// Host interrupts this processor sent to make a target look at a request
-    /// the hardware left in its backing page.
+    /// the hardware set in its register page.
     pub kicks: u32,
     /// Host interrupts it sent to make a target look at a request the software
-    /// path accepted into a target's model.
+    /// path set.
     pub nudges: u32,
+    /// Doorbells it rang for a request the software path set in a target the
+    /// hardware drives.
+    pub rings: u32,
 }
 
 impl Counted {
@@ -547,53 +491,55 @@ impl Counted {
             clamped: counts.clamped,
             kicks: counts.wakes.kicks,
             nudges: counts.wakes.nudges,
+            rings: counts.wakes.rings,
         }
     }
 }
 
-/// What the machine built hardware-driven delivery on.
+/// What the machine built hardware delivery on, and this processor's part of
+/// it.
 ///
-/// The policy's side of the acceleration and nothing about any control block:
-/// what a processor was actually entered with is the block's own to say, and
-/// the two differ wherever a transition could not be performed. A machine that
-/// never provisioned any of this has no [`Acceleration`] at all.
+/// A machine that provisioned no hardware delivery has no [`Acceleration`] at
+/// all. What a processor was actually entered with is its control block's to
+/// say, and the dump reads that from the block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Acceleration {
-    /// The backing page this processor's controller registers are served out of
-    /// while the hardware drives it, or `None` where firmware said the
-    /// processor may not be started and it was given none.
-    pub own_page: Option<PhysAddr>,
+    /// This processor's register page.
+    pub register_page: PhysAddr,
     /// The table of the guest's processors.
     pub physical_table: PhysAddr,
     /// The table resolving a logical destination to one of them.
     pub logical_table: PhysAddr,
-    /// The largest valid index the physical table was sized for.
+    /// The largest index the physical table holds.
     pub max_index: u16,
-    /// Whether the silicon's reading of the running bits is trusted, without
-    /// which the bit is never published and every directed interprocessor
-    /// interrupt takes the exit-and-kick path.
+    /// Whether the silicon is trusted with the running bits, without which
+    /// every interrupt between the guest's processors exits.
     pub ipi_virtual: bool,
-    /// Whether the machine has been taken off the accelerated path for the rest
-    /// of its life.
-    pub machine_inhibited: bool,
-    /// Whether a guest on this machine may be given the wider controller face
-    /// at all, which is what the acceleration can drive rather than what
-    /// any one controller is in.
-    pub x2apic_permitted: bool,
+    /// Whether the machine has stopped trusting hardware delivery for good.
+    pub demoted: bool,
+    /// Whether the register page has been withheld from the hardware.
+    pub withheld: bool,
+    /// This processor's physical-table entry, if the table holds one.
+    pub entry: Option<u64>,
 }
 
 impl Acceleration {
     /// What the machine provisioned, or `None` where it provisioned nothing.
-    fn of() -> Option<Self> {
-        let policy = activation::policy()?;
+    fn of(register_page: PhysAddr, apic_id: ApicId) -> Option<Self> {
+        let machine = avic::machine()?;
+        let summary = machine.summary();
         Some(Self {
-            own_page: activation::own_page().ok(),
-            physical_table: policy.physical_table,
-            logical_table: policy.logical_table,
-            max_index: policy.max_index,
-            ipi_virtual: policy.ipi_virtual,
-            machine_inhibited: policy.machine_inhibited,
-            x2apic_permitted: activation::x2avic_permitted(),
+            register_page,
+            physical_table: summary.physical_table,
+            logical_table: summary.logical_table,
+            max_index: summary.policy.max_index(),
+            ipi_virtual: summary.policy.ipi_virtual(),
+            demoted: summary.demoted,
+            withheld: summary.withheld,
+            entry: usize::try_from(apic_id.get())
+                .ok()
+                .and_then(|index| machine.physical_entry(index))
+                .map(svm::avic::PhysicalApicEntry::into_bits),
         })
     }
 }

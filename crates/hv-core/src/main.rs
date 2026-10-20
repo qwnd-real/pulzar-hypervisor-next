@@ -18,16 +18,14 @@
 //! page throughout, and the portal as one too once it has been taken back.
 //!
 //! One page of the chunk is an exception, on a machine whose processors drive
-//! the guest's interrupt controller themselves. The acceleration requires the
+//! the guest's interrupt controller themselves. The hardware requires the
 //! controller's register page to translate to memory the guest may write, and
 //! redirects every access away from it, so the page is given a frame of the
 //! chunk that nothing ever reads — writable, and never read back by anything.
-//! That exception comes and goes: the page is given to the hardware exactly
-//! while no processor is running the guest with the emulated register file as
-//! its controller's authority, and whenever one is it is trapped again and the
-//! emulator answers for it. So the rest of the chunk is an immutable page of
-//! zeroes to the guest for the whole of its life, and this one page is either
-//! that frame or nothing at all.
+//! The exception lasts until the machine stops trusting the hardware, when the
+//! page is withheld for good and the emulator answers for it. So the rest of
+//! the chunk is an immutable page of zeroes to the guest for the whole of its
+//! life, and this one page is either that frame or nothing at all.
 //!
 //! The same entry point is also reachable by starting `pulzar.efi` as an
 //! ordinary UEFI application, in which case the first argument is a firmware
@@ -41,7 +39,6 @@
 // and uACPI's host answers for allocations of its own out of the same one.
 extern crate alloc;
 
-mod avic;
 mod error;
 mod heap;
 mod memory_identity;
@@ -247,16 +244,20 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // The decision about whether the guest's interrupts stay the host's to
     // deliver, taken once where the roster, this processor's own feature words
     // and the face firmware left its controller in are all known.
-    avic::establish(cpu::roster()?, firmware);
-    let policy = avic::policy();
+    let policy = avic::Policy::of_machine(
+        cpu::roster()?,
+        matches!(firmware.interrupts.mode(), Some(apic::Mode::X2Apic)),
+    );
+    policy.describe("core");
     // After the interprocessor interrupts it takes a vector from, and before
     // any other processor is started: a controller has to exist before anything
     // can deliver to it, and before the processor it belongs to does.
     //
     // The policy's answer about the wider controller face goes with it, because
     // this is where the one controller seeded from firmware's own register is
-    // built and firmware may have left that register in it.
-    vlapic::install(firmware, policy.x2apic_offered())?;
+    // built and firmware may have left that register in it. Every processor's
+    // register page is allocated with its controller.
+    vlapic::install(&mut space, firmware, policy.x2apic_offered())?;
     // Running, because this is the processor the guest is entered on. Every
     // other one joins the guest held, however long it has been executing.
     vlapic::claim_processor(here, Joining::Running)?;
@@ -269,20 +270,11 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // processor is started, because each of them joins a guest that has to
     // already exist.
     //
-    // The structures hardware-driven interrupt delivery runs on are built here
-    // when delivery is handed to the hardware: before the guest they describe
-    // has run, and with it the guest's tag the control blocks are composed
-    // with.
+    // The tables hardware delivery runs on are built here when the policy hands
+    // delivery to the hardware: before the guest they describe has run.
     let avic_tables = policy
         .enabled()
-        .then(|| {
-            vlapic::provision(
-                &mut space,
-                policy.max_index(),
-                policy.ipi_virtual(),
-                policy.x2avic_limit(),
-            )
-        })
+        .then(|| vlapic::provision(&mut space, policy))
         .transpose()?;
     // Whether the guest may run guests of its own is a property of this image,
     // and the identifiers those guests would be tagged with are set aside with
@@ -322,18 +314,14 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // longer require it: they report what taking a region over made stricter, and
     // discharging that is what makes every processor stop using what it replaced.
     //
-    // What the policy decides here is only whether the register page has a frame
-    // and a name at all. Which of its two descriptions it holds is not settled
-    // here and does not outlive this function: on a machine whose processors can
-    // drive the controllers, the page follows the acceleration from the first
-    // entry onwards — given to the hardware while it is driving, trapped whenever
-    // the emulated register file is what answers for a controller — and the sink
-    // is where the frame and the name both directions keep come from. On a
-    // machine with no acceleration the page is trapped once, by the registration
-    // below, and stays that way.
+    // On a machine whose processors drive the controllers, the register page is
+    // given to the hardware as the sink its redirection needs, and withheld for
+    // good if the machine stops trusting it. On a machine with no hardware
+    // delivery the page is trapped once, by the registration below, and stays
+    // that way.
     //
     // Either way the page is a region this hypervisor answers for, because an
-    // access the acceleration declines to perform is reported rather than
+    // access the hardware declines to perform is reported rather than
     // performed, and performing one of those means performing it against the
     // same device a fault would have reached.
     if policy.enabled() {

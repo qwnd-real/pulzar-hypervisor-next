@@ -9,6 +9,11 @@
 //! vector into a slot and a bit is written once *for the controller a guest
 //! sees*. Getting it wrong is an interrupt delivered as a different one.
 //!
+//! The arithmetic is [`Vectors`], over any eight words. The controller's own
+//! three banks are eight slots of its register page, where the hardware reads
+//! and writes them as well, and every other set of vectors this crate keeps is
+//! a [`Bitmap`] of its own.
+//!
 //! # Once here is not once in the machine
 //!
 //! The real controller has the same three registers and its own arithmetic for
@@ -72,6 +77,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use avic::Slot;
 use descriptors::Vector;
 
 /// How many 32-bit registers it takes to give all 256 vectors a bit.
@@ -85,7 +91,7 @@ pub(crate) const SLOTS: usize = apic::VECTOR_WORDS;
 /// How many vectors one register describes.
 const PER_SLOT: u8 = 32;
 
-/// One bit per vector, spread across eight registers.
+/// One bit per vector, spread across eight registers of its own.
 #[derive(Debug)]
 pub(crate) struct Bitmap {
     slots: [AtomicU32; SLOTS],
@@ -104,6 +110,26 @@ impl Bitmap {
             slots: [const { AtomicU32::new(0) }; SLOTS],
         }
     }
+}
+
+impl Vectors for Bitmap {
+    fn word(&self, slot: usize) -> &AtomicU32 {
+        &self.slots[slot]
+    }
+}
+
+/// A bank of the register page, whose eight words are the first of eight
+/// consecutive register slots.
+impl Vectors for [Slot; SLOTS] {
+    fn word(&self, slot: usize) -> &AtomicU32 {
+        self[slot].word()
+    }
+}
+
+/// One bit per vector over eight 32-bit words, and every operation on them.
+pub(crate) trait Vectors {
+    /// The word holding the bits of slot `slot`, which is below [`SLOTS`].
+    fn word(&self, slot: usize) -> &AtomicU32;
 
     /// Sets a vector's bit, and says whether it was already set.
     ///
@@ -114,21 +140,21 @@ impl Bitmap {
     ///
     /// Sequentially consistent because this is the store half of the handshake
     /// the module doc states, not merely a bit being published.
-    pub(crate) fn set(&self, vector: Vector) -> bool {
+    fn set(&self, vector: Vector) -> bool {
         let (slot, bit) = place(vector);
-        self.slots[slot].fetch_or(bit, Ordering::SeqCst) & bit != 0
+        self.word(slot).fetch_or(bit, Ordering::SeqCst) & bit != 0
     }
 
     /// Clears a vector's bit, and says whether it had been set.
-    pub(crate) fn clear(&self, vector: Vector) -> bool {
+    fn clear(&self, vector: Vector) -> bool {
         let (slot, bit) = place(vector);
-        self.slots[slot].fetch_and(!bit, Ordering::AcqRel) & bit != 0
+        self.word(slot).fetch_and(!bit, Ordering::AcqRel) & bit != 0
     }
 
     /// Whether a vector's bit is set.
-    pub(crate) fn get(&self, vector: Vector) -> bool {
+    fn get(&self, vector: Vector) -> bool {
         let (slot, bit) = place(vector);
-        self.slots[slot].load(Ordering::Acquire) & bit != 0
+        self.word(slot).load(Ordering::Acquire) & bit != 0
     }
 
     /// The highest-priority vector with its bit set, if any.
@@ -151,9 +177,9 @@ impl Bitmap {
     /// processor that set it either finds this one still watching and rings its
     /// doorbell or is the reason it looks again — but it does mean this is not
     /// a linearisation point and nothing may treat it as one.
-    pub(crate) fn highest(&self) -> Option<Vector> {
+    fn highest(&self) -> Option<Vector> {
         (0..SLOTS).rev().find_map(|slot| {
-            let word = self.slots[slot].load(Ordering::SeqCst);
+            let word = self.word(slot).load(Ordering::SeqCst);
             // The highest set bit of a non-zero word, and nothing at all for an
             // empty one — which is the whole of what makes this total. An
             // arithmetic "thirty-one less the leading zeros" answers `-1` for an
@@ -180,7 +206,7 @@ impl Bitmap {
     /// — which is why the one other place in this crate that walks a bitmap
     /// down to nothing does it with [`Bitmap::highest`] and a clear of its
     /// own, inside a window where this processor's interrupts are held off.
-    pub(crate) fn take_highest(&self) -> Option<Vector> {
+    fn take_highest(&self) -> Option<Vector> {
         loop {
             let vector = self.highest()?;
             if self.clear(vector) {
@@ -199,10 +225,8 @@ impl Bitmap {
     /// a word not yet reached — exactly as [`Bitmap::highest`] can miss
     /// one. Its callers ask it of a bitmap only they write, or of one where
     /// a wrong answer costs a misleading line of diagnostics.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.slots
-            .iter()
-            .all(|slot| slot.load(Ordering::Acquire) == 0)
+    fn is_empty(&self) -> bool {
+        (0..SLOTS).all(|slot| self.word(slot).load(Ordering::Acquire) == 0)
     }
 
     /// How many bits are set, which is how many interrupts this describes.
@@ -210,10 +234,9 @@ impl Bitmap {
     /// A snapshot in the same sense [`Bitmap::is_empty`] is: the count can
     /// include a bit that was cleared before the scan ended and miss one that
     /// was set. Diagnostic only, and that is why.
-    pub(crate) fn count(&self) -> u32 {
-        self.slots
-            .iter()
-            .map(|slot| slot.load(Ordering::Acquire).count_ones())
+    fn count(&self) -> u32 {
+        (0..SLOTS)
+            .map(|slot| self.word(slot).load(Ordering::Acquire).count_ones())
             .sum()
     }
 
@@ -225,62 +248,14 @@ impl Bitmap {
     /// guest bank readbacks, where the offset a slot came from is one of eight
     /// by construction and a zero would be indistinguishable from an empty
     /// register.
-    pub(crate) fn slot(&self, slot: usize) -> Option<u32> {
-        self.slots
-            .get(slot)
-            .map(|word| word.load(Ordering::Acquire))
-    }
-
-    /// Puts one of the eight registers at what another authority was holding,
-    /// whatever this one held.
-    ///
-    /// For a bank that crossed to an authority which then owned it outright:
-    /// the in-service bank of a controller the hardware has been driving is
-    /// retired in the backing page with no exit for this side to hear, so
-    /// what comes back replaces rather than joins what is here.
-    ///
-    /// Not part of the handshake [`Bitmap::set`] and [`Bitmap::highest`] are
-    /// the two halves of, and neither are [`Bitmap::merge`] and
-    /// [`Bitmap::retire`]: all three are performed by the processor the
-    /// controller belongs to at a boundary where its guest is stopped, and
-    /// the next thing to read what they leave is that processor's own scan.
-    ///
-    /// A slot the register file does not have cannot arrive here — the words a
-    /// caller is putting back came out of a bank of this same length — and
-    /// there is nothing to store for one that did.
-    pub(crate) fn put(&self, slot: usize, word: u32) {
-        if let Some(register) = self.slots.get(slot) {
-            register.store(word, Ordering::Release);
-        }
-    }
-
-    /// Adds every bit of `word` to one of the eight registers.
-    ///
-    /// For a bank both authorities may hold something in, where neither one's
-    /// bits may be dropped: a request accepted on the software path while the
-    /// hardware was being taken off the controller is in this bank alone, and
-    /// one the hardware took is in the other.
-    pub(crate) fn merge(&self, slot: usize, word: u32) {
-        if let Some(register) = self.slots.get(slot) {
-            register.fetch_or(word, Ordering::AcqRel);
-        }
-    }
-
-    /// Clears the bits of `word` in one of the eight registers.
-    ///
-    /// For a bank handed to another authority: exactly what that authority took
-    /// is cleared and nothing else, so a bit another processor set after the
-    /// hand-over read the word is one this register file goes on holding.
-    pub(crate) fn retire(&self, slot: usize, word: u32) {
-        if let Some(register) = self.slots.get(slot) {
-            register.fetch_and(!word, Ordering::AcqRel);
-        }
+    fn slot(&self, slot: usize) -> Option<u32> {
+        (slot < SLOTS).then(|| self.word(slot).load(Ordering::Acquire))
     }
 
     /// Clears every bit, which is what reset and INIT leave these.
-    pub(crate) fn reset(&self) {
-        for slot in &self.slots {
-            slot.store(0, Ordering::Release);
+    fn reset(&self) {
+        for slot in 0..SLOTS {
+            self.word(slot).store(0, Ordering::Release);
         }
     }
 
@@ -292,9 +267,9 @@ impl Bitmap {
     /// reset count, exactly as it brackets a reset: an arrival that races
     /// the seeding sees the count move and publishes again into the seeded
     /// register.
-    pub(crate) fn seed(&self, words: &[u32; SLOTS]) {
-        for (slot, word) in self.slots.iter().zip(words) {
-            slot.store(*word, Ordering::Release);
+    fn seed(&self, words: &[u32; SLOTS]) {
+        for (slot, word) in words.iter().enumerate() {
+            self.word(slot).store(*word, Ordering::Release);
         }
     }
 }
@@ -332,9 +307,13 @@ mod tests {
     //! getting it wrong is an interrupt delivered as a different one and
     //! nothing downstream would notice.
 
+    use alloc::boxed::Box;
+    use core::sync::atomic::Ordering;
+
+    use avic::{Bank, Register, RegisterPage};
     use descriptors::Vector;
 
-    use super::{Bitmap, PER_SLOT, SLOTS, place, vector_at};
+    use super::{Bitmap, PER_SLOT, SLOTS, Vectors, place, vector_at};
 
     /// Every vector there is, which is what this module answers for.
     fn all() -> impl Iterator<Item = Vector> {
@@ -452,28 +431,18 @@ mod tests {
     }
 
     #[test]
-    fn a_bank_crosses_between_authorities_a_word_at_a_time() {
-        // The three operations a bank crossing between the two authorities that
-        // may hold it is made of. `put` replaces, because what it comes from
-        // owned the bank outright; `merge` adds, because both sides may hold
-        // something the other never had; `retire` clears exactly what crossed,
-        // so a bit another processor delivered in the meantime stays.
-        let bitmap = Bitmap::new();
-        bitmap.set(Vector::new(1));
-        bitmap.put(0, 0b1100);
-        assert_eq!(bitmap.slot(0), Some(0b1100), "what was held here is gone");
-        bitmap.merge(0, 0b0011);
-        assert_eq!(bitmap.slot(0), Some(0b1111));
-        bitmap.retire(0, 0b0101);
-        assert_eq!(bitmap.slot(0), Some(0b1010));
-        assert_eq!(bitmap.count(), 2);
-        // A slot the register file does not have is not one any of them reaches,
-        // and nothing it holds moves.
-        bitmap.put(SLOTS, !0);
-        bitmap.merge(SLOTS, !0);
-        bitmap.retire(SLOTS, !0);
-        assert_eq!(bitmap.slot(0), Some(0b1010));
-        assert_eq!(bitmap.count(), 2);
+    fn a_register_page_bank_is_the_same_bitmap() {
+        // The bank the hardware reads is the bank the model sets: a write
+        // through either is the other's read.
+        let page = Box::new(RegisterPage::new());
+        let bank = page.bank(Bank::InterruptRequest);
+        assert!(!bank.set(Vector::new(0x41)));
+        let third = Register::at(0x220).expect("the third request register");
+        assert_eq!(page.register(third).load(Ordering::Relaxed), 1 << 1);
+        assert_eq!(bank.highest(), Some(Vector::new(0x41)));
+        assert!(bank.clear(Vector::new(0x41)));
+        assert!(bank.is_empty());
+        assert_eq!(bank.slot(SLOTS), None);
     }
 
     #[test]

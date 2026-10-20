@@ -45,6 +45,8 @@ pub(crate) fn applied(vlapic: &Vlapic) -> Resumption {
         vlapic.discard_nmi();
         let bootstrap = vlapic.base().bootstrap();
         vlapic.startup().initialized(bootstrap);
+        // Held, this processor's identity leaves the logical table.
+        crate::acceleration::relayout();
         if vlapic.diagnostics().say(Report::Initialized) {
             info!(
                 "vlapic: {} reset by an init and {}",
@@ -69,6 +71,8 @@ pub(crate) fn applied(vlapic: &Vlapic) -> Resumption {
             // mode with no interrupt descriptor table, and a non-maskable
             // interrupt the old guest was owed would be the first thing it took.
             vlapic.discard_nmi();
+            // Running again, its identity is one the logical table answers for.
+            crate::acceleration::relayout();
             if vlapic.diagnostics().say(Report::Started) {
                 info!(
                     "vlapic: {} started at page {:#x}",

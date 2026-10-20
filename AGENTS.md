@@ -107,7 +107,8 @@ Nothing in them is part of the project; never cite them from the repository.
 | `exits` | The exit loop: what each guest exit means and how it is answered |
 | `inject` | Event and interrupt delivery into a guest |
 | `emulate` | Decoding and performing a guest instruction on its behalf |
-| `vlapic` | The emulated local APIC a guest sees (software and AVIC paths) |
+| `vlapic` | The emulated local APIC a guest sees, its banks kept in the register page the hardware delivers from |
+| `avic` | Hardware delivery of the guest's interrupts (AVIC): the register pages, the tables, and when a processor drives them |
 | `hypercall` | The `VMMCALL` interface a guest uses to query pulzar |
 | `nested` | A guest running guests of its own (nested SVM) |
 | `pmu` | The guest's performance counters, counted as on a machine of its own |

@@ -64,6 +64,7 @@
 //! the block meanwhile, as it does while its guest's global interrupt flag is
 //! clear.
 
+use avic::Driver;
 use bitflags::bitflags;
 use descriptors::Vector;
 use inject::{Combined, Pending};
@@ -571,7 +572,7 @@ impl Nested {
             }
         }
         let gate = held.gate();
-        if gate == Gate::Closed || !self.interrupt_owed(vcpu) {
+        if gate == Gate::Closed || !self.interrupt_owed() {
             return if waiting {
                 Decision::Window
             } else {
@@ -600,15 +601,15 @@ impl Nested {
     /// An entry of the guest's guest after an exit this hypervisor answered is
     /// the most frequent entry there is, and almost always finds nothing owed;
     /// one load answers it then, where the look it replaces scans two banks of
-    /// the controller and, under the acceleration, the backing page.
-    fn interrupt_owed(&self, vcpu: &Vcpu) -> bool {
+    /// the controller.
+    fn interrupt_owed(&self) -> bool {
         // Before the look, so that whatever arrives during it moves this past
         // what the look answered.
         let news = vlapic::news().ok();
         if news.is_some() && news == self.quiet.get() {
             return false;
         }
-        let owed = interrupt_owed(vcpu);
+        let owed = interrupt_owed();
         if !owed {
             self.quiet.set(news);
         }
@@ -756,13 +757,13 @@ impl Nested {
 }
 
 /// Whether the guest's controller has a maskable interrupt the guest would
-/// take now, against its own task priority: in the model, or — where the
-/// hardware drives the guest's controller — in the backing page, which is the
-/// authority for what the hardware holds and is consulted rather than
-/// harvested while the guest's guest runs.
-fn interrupt_owed(vcpu: &Vcpu) -> bool {
-    vlapic::nominate().is_ok_and(|nomination| nomination.deliverable.is_some())
-        || (vlapic::avic_accelerated(vcpu) && vlapic::avic_deliverable().unwrap_or(false))
+/// take now, against its own task priority.
+///
+/// Everything the controller holds counts, whether or not the hardware drives
+/// it: the hardware never delivers the guest's interrupts into its guest, so
+/// while the guest's guest runs they are this hypervisor's to inject.
+fn interrupt_owed() -> bool {
+    vlapic::nominate(Driver::Software).is_ok_and(|nomination| nomination.deliverable.is_some())
 }
 
 /// The security exception an `INIT` is redirected as.
@@ -778,28 +779,17 @@ const REDIRECTED_INIT: u32 = 1;
 const PAGE_FAULT: Vector = Vector::new(14);
 
 /// Injects the guest's highest deliverable interrupt into its guest, putting
-/// it in service in the guest's controller as a delivery into the guest would:
-/// out of the backing page where the hardware drives the guest's controller,
-/// with what the model holds handed over to it first, and out of the model
-/// otherwise — or where an arrival nothing hands over is left in it.
+/// it in service in the guest's controller as a delivery into the guest would.
 ///
-/// Nothing goes in where the controller no longer has one to give.
+/// The controller's banks are its register page's, so an interrupt taken here
+/// is one the hardware finds in service when it next drives the guest's
+/// controller, and the guest's acknowledgement retires it wherever that is
+/// performed. Nothing goes in where the controller no longer has one to give.
 fn inject_interrupt(vcpu: &mut Vcpu) -> Result<(), VlapicError> {
-    let taken = if vlapic::avic_accelerated(vcpu) {
-        vlapic::avic_hand_over()?;
-        vlapic::avic_take()?
-    } else {
-        None
+    let Some(vector) = vlapic::nominate(Driver::Software)?.deliverable else {
+        return Ok(());
     };
-    let vector = if let Some(vector) = taken {
-        vector
-    } else {
-        let Some(vector) = vlapic::nominate()?.deliverable else {
-            return Ok(());
-        };
-        vlapic::committed(vector)?;
-        vector
-    };
+    vlapic::committed(vector)?;
     vcpu.control_mut().event_injection = Event::interrupt(vector);
     Ok(())
 }

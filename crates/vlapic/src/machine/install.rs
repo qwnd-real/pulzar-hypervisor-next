@@ -14,14 +14,17 @@
 //! deliver an interrupt to a processor inside the guest and has no way to make
 //! it look.
 
-use alloc::boxed::Box;
+use alloc::{boxed::Box, vec::Vec};
 
 use apic::Controller;
+use avic::RegisterPage;
 use log::{info, warn};
+use paging::AddressSpace;
 use snapshot::FirmwareContext;
+use spin::Once;
 
 use crate::{
-    VlapicError, avic,
+    VlapicError,
     delivery::doorbell,
     hardware::{
         mirror::mirror_logical_destination,
@@ -62,16 +65,25 @@ use crate::{
 /// may already *be* in that face — firmware routinely leaves it there — and
 /// whether it may stay is this answer.
 ///
+/// Each processor's register page is allocated here, out of `space`, because a
+/// controller keeps its banks, its task priority and its command in it from
+/// the moment it exists.
+///
 /// # Errors
 ///
 /// [`VlapicError::AlreadyInstalled`] for a second call,
 /// [`VlapicError::MisplacedPage`] on a machine whose firmware put the register
 /// page anywhere but where this hypervisor traps one, [`VlapicError::Cpu`] if
-/// the roster has not been taken, [`VlapicError::Descriptors`] if no vector is
+/// the roster has not been taken, [`VlapicError::Paging`] if the chunk cannot
+/// spare a register page, [`VlapicError::Descriptors`] if no vector is
 /// free for the sources this crate programs onto real hardware or for the
 /// host's own timer deadlines, or [`VlapicError::Apic`] if this processor's own
 /// controller cannot be reached to be asked which one it is.
-pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), VlapicError> {
+pub fn install(
+    space: &mut AddressSpace,
+    firmware: &FirmwareContext,
+    x2apic_offered: bool,
+) -> Result<(), VlapicError> {
     // Asked before anything is acquired so that a second call is cheap and
     // leaves nothing behind. It is also the whole of the check: `install` runs on
     // the boot processor before any other processor exists, so nothing can be
@@ -95,7 +107,7 @@ pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), V
     // for the one seeded below and for every later question about the wider
     // face — the transition a guest writes, and the feature bit `CPUID`
     // reports.
-    avic::activation::permit_x2apic(x2apic_offered);
+    X2APIC_OFFERED.call_once(|| x2apic_offered);
     let local = apic::local()?;
     let here = local.id();
     let roster = cpu::roster()?;
@@ -109,10 +121,16 @@ pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), V
     // two moments would be one that had settled some of its debts one way and
     // the rest the other.
     let extended = local.extended();
+    let pages = roster
+        .entries()
+        .iter()
+        .map(|_| RegisterPage::allocate(space))
+        .collect::<Result<Vec<_>, _>>()?;
     let lapics: Box<[_]> = roster
         .entries()
         .iter()
-        .map(|entry| {
+        .zip(pages)
+        .map(|(entry, (page, address))| {
             Vlapic::new(
                 entry.index(),
                 entry.apic_id(),
@@ -125,6 +143,8 @@ pub fn install(firmware: &FirmwareContext, x2apic_offered: bool) -> Result<(), V
                 entry.startable(),
                 model,
                 extended,
+                page,
+                address,
             )
         })
         .collect();
@@ -233,6 +253,7 @@ fn inherit(vlapic: &Vlapic, firmware: &FirmwareContext) {
         );
     }
     timer::inherit(vlapic, &interrupts.local, firmware.tsc);
+    vlapic.project();
     info!(
         "vlapic: {} inherited firmware's controller in {}, spurious {:#x}, task priority {}",
         vlapic.index(),
@@ -241,3 +262,18 @@ fn inherit(vlapic: &Vlapic, firmware: &FirmwareContext) {
         vlapic.task_priority(),
     );
 }
+
+/// Whether a guest on this machine may be given the controller face its
+/// identifiers are reached through in model-specific registers.
+///
+/// The one statement of it, consulted wherever the answer can be observed: the
+/// face a controller is seeded into, the transition a guest writes, and the
+/// feature bit `CPUID` reports. True until [`install`] records the machine's
+/// answer, which is a window with no controller in it.
+#[must_use]
+pub fn x2apic_offered() -> bool {
+    X2APIC_OFFERED.get().copied().unwrap_or(true)
+}
+
+/// The machine's answer, recorded once by [`install`].
+static X2APIC_OFFERED: Once<bool> = Once::new();

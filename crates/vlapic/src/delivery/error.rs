@@ -39,7 +39,7 @@ use descriptors::Vector;
 use log::warn;
 
 use crate::{
-    delivery::doorbell::nudge,
+    delivery::doorbell::notify,
     machine::diagnostics::Report,
     priority,
     registers::{
@@ -94,7 +94,7 @@ fn deliver(from: &Vlapic, raise: Raise<'_>) {
         }
     };
     match on.accept(vector, Trigger::Edge) {
-        Accepted::Requested | Accepted::Coalesced => nudge(from, on),
+        Accepted::Requested | Accepted::Coalesced => notify(from, on),
         // Nothing is owed for one of these — it came from the controller itself
         // rather than from a real source — so a controller that is not accepting
         // simply does not get its own error interrupt, which is what a

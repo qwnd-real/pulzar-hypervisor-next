@@ -12,28 +12,21 @@
 //! nested page tables and every access to it faults into the emulator, which
 //! performs it against the device below.
 //!
-//! Where the processor serves the page instead — the acceleration driving the
-//! controller out of a backing page of its own — the page is given to the
-//! hardware, the guest's accesses never fault, and most of them never reach
-//! this hypervisor at all. The ones the acceleration will not perform are
-//! reported as an exit that names the offset and the direction, and the exit
-//! path performs them against this same device. So what arrives here is a
-//! subset rather than something different, and nothing below needs to know
-//! which of the two brought it.
+//! Where the processor serves the page instead — the hardware driving the
+//! controller out of its register page — the page is given to the hardware,
+//! the guest's accesses never fault, and most of them never reach this
+//! hypervisor at all. The ones the hardware will not perform are reported as an
+//! exit that names the offset and the direction, and the exit path performs
+//! them against this same device. So what arrives here is a subset rather than
+//! something different, and nothing below needs to know which of the two
+//! brought it — the model's register file *is* the register page, so an access
+//! performed here and one the hardware performed reach the same words. That
+//! holds for a processor still driven by the hardware when the machine
+//! withholds the page from it, too.
 //!
 //! # This face exists only while the controller is in the older mode
 //!
-//! Neither route is taken away when the mode that has a register page is. Which
-//! of the two the page is described as follows the *acceleration*, and it
-//! follows it at runtime: the page is given to the hardware exactly while no
-//! processor of the machine is running the guest with the emulated register
-//! file as its controller's authority, and it is trapped the moment one is. The
-//! controller's mode is deliberately not a term of that, which is what leaves
-//! one description right for every processor — a controller in the wider mode
-//! or switched off does not claim this page at all, so what the page says for
-//! its processor is unobservable.
-//!
-//! So the aperture outlives the mode whichever way the page is described, and
+//! The aperture outlives the mode whichever way the page is described, and
 //! everything reaching it is gated on the controller actually being in that
 //! mode, before an offset is decoded or an error recorded. A guest that has
 //! switched its controller off, or moved it to the model-specific registers,
@@ -103,18 +96,16 @@ use crate::{
 /// whether or not the guest's own accesses are what reach it.
 ///
 /// Where the software model serves the page, every access is trapped, reads
-/// included: the values a guest reads out of its controller are this crate's
-/// answers and never the hardware's. On a machine whose processors can serve
-/// the page themselves the region is described by the sink instead, and the
-/// trap this asks for is `None` — not because the page is never trapped, but
-/// because which of its two descriptions it holds is decided again at every
-/// entry and belongs to the acceleration rather than to this registration.
+/// included. On a machine whose processors serve the page themselves the region
+/// is described by the sink instead, and the trap this asks for is `None`: the
+/// page is given to the hardware until the machine stops trusting it, and
+/// withheld from then on.
 ///
 /// The device is owed either way. While the processor serves the page, the
-/// accesses the acceleration declines to perform come back as an exit naming
-/// the address and the direction, and performing one of those is performing it
-/// against this device; while it does not, every access faults into the same
-/// one.
+/// accesses the hardware declines to perform come back as an exit naming the
+/// address and the direction, and performing one of those is performing it
+/// against this device; once the page is withheld, every access faults into
+/// the same one.
 ///
 /// # Errors
 ///
@@ -124,7 +115,7 @@ pub fn region() -> Result<Region, VlapicError> {
     Ok(Region {
         gpa: PhysAddr::new(ApicBase::DEFAULT_PAGE),
         bytes: PAGE,
-        trap: (!crate::avic::activation::provisioned()).then_some(Trap::Everything),
+        trap: avic::machine().is_none().then_some(Trap::Everything),
         device: Box::new(Aperture(page)),
     })
 }
@@ -202,7 +193,7 @@ impl Device for Page {
         // happen.
         let value = match Access::of(register, vlapic.mode(), vlapic.model()) {
             Access::WriteOnly | Access::Absent => 0,
-            Access::ReadOnly | Access::ReadWrite => register_value(vlapic, register),
+            Access::ReadOnly | Access::ReadWrite => dispatch::read(vlapic, register),
         };
         trace!(
             "vlapic: cpu {} read its {:#05x} register through the page and got {:#010x}",
@@ -342,40 +333,6 @@ fn unclaimed(width: Width) -> Data {
 
 /// How many bytes the widest access the emulator makes carries.
 const VECTOR_BYTES: usize = Width::Vector.bytes();
-
-/// What a register answers with, taken from wherever the register lives.
-///
-/// While the hardware drives the controller, the registers it serves itself
-/// are the backing page's — the processor priority it computes and the three
-/// banks it moves vectors between —
-/// and a read of one of them must not be answered out of a model the hardware
-/// has not been consulting. Everything else is the model's in both worlds: the
-/// hardware completes those writes into the page and exits, and the trap's
-/// bookkeeping carries the value across.
-/// The task priority is already current in the model at each exit, and every
-/// emulated write updates it there and in the backing page. Its read must not
-/// follow a desired acceleration state that the control block has not reached.
-///
-/// The arbitration priority is deliberately not one of them, although it is a
-/// priority and the hardware would otherwise own it. It is the one register
-/// whose read the acceleration *faults* on, which is the architecture saying
-/// the backing page holds no value for it — so an exit that brings one of those
-/// reads here is owed the number the model computes, and a slot that has held
-/// zero since provisioning is not it.
-///
-/// A backing page that cannot be reached falls back to the model's answer
-/// rather than to a value invented here: a guest reading its controller is
-/// owed an answer, and the model's is the nearest true one.
-fn register_value(vlapic: &Vlapic, register: Register) -> u32 {
-    let hardware_owned = register == Register::PROCESSOR_PRIORITY || register.bank().is_some();
-    if hardware_owned
-        && crate::avic::activation::active_for(vlapic)
-        && let Ok(value) = crate::avic::activation::backing_read(register)
-    {
-        return value;
-    }
-    dispatch::read(vlapic, register)
-}
 
 /// What the shape of an access to this page names.
 ///

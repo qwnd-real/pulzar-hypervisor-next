@@ -7,19 +7,24 @@
 //! — the decisions are the controller's, in [`crate::registers`] — so what is
 //! left is finding this processor's controller and reporting what it says.
 
+use avic::Driver;
 use descriptors::Vector;
 use log::trace;
 
 use crate::{
     VlapicError,
-    avic::activation::{self, TaskPriority},
-    face::table::Register,
     machine::current,
     priority::Priority,
     registers::{Nomination, Vlapic},
 };
 
-/// What this processor's controller has for its guest, left where it is.
+/// What this processor's controller has for its guest, left where it is, given
+/// who delivers it on the run about to happen.
+///
+/// Where the hardware delivers, only what it cannot is nominated: a request
+/// that came in through the pin that bypasses the controller. Where the
+/// software does, and wherever the question is whether the guest has anything
+/// to be woken for, it is everything.
 ///
 /// Both answers at once, out of one look at the register file, because the
 /// caller needs both and they are two comparisons against the same state: the
@@ -41,20 +46,20 @@ use crate::{
 /// # Errors
 ///
 /// As [`crate::read_msr`].
-pub fn nominate() -> Result<Nomination, VlapicError> {
-    current().map(Vlapic::nominate)
+pub fn nominate(driver: Driver) -> Result<Nomination, VlapicError> {
+    current().map(|vlapic| vlapic.nominate(driver))
 }
 
 /// How many times something has happened that may have given this processor's
 /// controller an interrupt its guest would take where it had none: a request
-/// accepted from anywhere, a request the hardware put in its backing page, or
-/// one of its registers written on its guest's behalf.
+/// accepted from anywhere, a request the hardware put in its register page and
+/// was woken for, or one of its registers written on its guest's behalf.
 ///
 /// What lets this processor skip a [`nominate`] it already made: one that found
 /// nothing deliverable while this read some value finds nothing again while
 /// this still reads it — so long as the guest has not run in between, because
 /// a running guest moves its own task priority and retires its own interrupts
-/// without this hearing of it, and a running guest under the acceleration is
+/// without this hearing of it, and a running guest the hardware drives is
 /// handed requests by the hardware directly.
 ///
 /// The load half of the same handshake [`nominate`]'s scan takes part in: read
@@ -150,79 +155,31 @@ pub fn performance_overflowed() -> Result<(), VlapicError> {
     Ok(crate::hardware::sources::overflowed(current()?)?)
 }
 
-/// Imports the complete task-priority byte where hardware owned it.
+/// The task priority this processor's guest is running at.
 ///
-/// `accelerated` is the actual state of the primary control block for the run
-/// that just ended. Otherwise the model already owns the byte: every CR8 write
-/// was intercepted, and the control block's four-bit copy cannot replace it.
-///
-/// A failure is deliberately not reported. This runs on every exit before
-/// anything has been decided: a processor with no controller has nothing that
-/// could want the value, and a page that cannot be reached would say so several
-/// thousand times a second — the access that meets the same failure in the
-/// face's own path is what demotes the controller, once, and says so there.
-pub fn observe_task_priority(accelerated: bool) {
-    let Ok(vlapic) = current() else {
-        return;
-    };
-    if TaskPriority::owner(accelerated) == TaskPriority::Backing {
-        let _ = activation::sync_task_priority(vlapic);
-    }
-}
-
-/// The task priority this processor's guest is running at, out of whichever
-/// authority holds it between its runs: the backing page where `accelerated`
-/// says the hardware drives the controller — the guest writes it there without
-/// exiting — and the model otherwise, which every intercepted write updates.
-///
-/// What a hypervisor answering for the guest's task priority while the guest
-/// is not the one running reads: a control-register access of the guest's own
-/// guest, which the guest gave its own task priority to.
+/// Out of the register page, which the guest writes without an exit while the
+/// hardware drives its controller and which every intercepted write updates
+/// otherwise — so it is current at every exit either way.
 ///
 /// # Errors
 ///
 /// As [`crate::read_msr`].
-pub fn held_task_priority(accelerated: bool) -> Result<Priority, VlapicError> {
-    let vlapic = current()?;
-    match TaskPriority::owner(accelerated) {
-        TaskPriority::Backing => {
-            let word = activation::backing_read(Register::TASK_PRIORITY)?;
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "only the low byte of the task priority register carries meaning"
-            )]
-            Ok(Priority::new(word as u8))
-        }
-        TaskPriority::Model => Ok(vlapic.task_priority()),
-    }
+pub fn task_priority() -> Result<Priority, VlapicError> {
+    current().map(Vlapic::task_priority)
 }
 
 /// Sets this processor's guest's task priority to the priority class `class`,
-/// in whichever authority holds it between its runs, as [`held_task_priority`]
-/// reads it.
-///
-/// An explicit CR8 write clears the subclass even when the class is unchanged.
-/// The model takes the class either way. Where the backing page is the
-/// authority the page is what the hardware judges the guest's interrupts
-/// against once it runs again, and the model is what every nomination made
-/// before then consults — so both have to say the same.
+/// as a write of CR8 does: the subclass is cleared even where the class is
+/// unchanged.
 ///
 /// # Errors
 ///
 /// As [`crate::read_msr`].
-pub fn set_held_task_priority(accelerated: bool, class: u8) -> Result<(), VlapicError> {
+pub fn set_task_priority_class(class: u8) -> Result<(), VlapicError> {
     let vlapic = current()?;
     vlapic.heard();
-    let priority = Priority::of_class(class);
-    vlapic.set_task_priority(u32::from(priority.get()));
-    // Keep an inactive backing byte current too: another access in the same
-    // exit may carry it back while a desired transition is still pending.
-    // Only the active authority makes a failed backing write fatal here.
-    let mirrored = activation::backing_write_task_priority(u32::from(priority.get()));
-    match TaskPriority::owner(accelerated) {
-        TaskPriority::Backing => mirrored,
-        TaskPriority::Model => Ok(()),
-    }
+    vlapic.set_task_priority(u32::from(Priority::of_class(class).get()));
+    Ok(())
 }
 
 /// Records whether this processor has stopped looking at its controller.

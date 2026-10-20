@@ -20,6 +20,8 @@ bench = false
 [dependencies]
 acpi = { workspace = true }
 apic = { workspace = true }
+# Whether the hardware may deliver the guest's interrupts, decided at boot.
+avic = { workspace = true }
 clock = { workspace = true }
 # Which of the image's own choices it is built with, the guest running guests
 # of its own among them.

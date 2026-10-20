@@ -1,0 +1,21 @@
+[package]
+name = "avic"
+description = "Hardware delivery of a guest's interrupts: the register pages, the tables, and when a processor drives them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+apic = { workspace = true }
+cpu = { workspace = true }
+log = { workspace = true }
+paging = { workspace = true }
+processor = { workspace = true }
+spin = { workspace = true }
+svm = { workspace = true }
+thiserror = { workspace = true }
+vcpu = { workspace = true }
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

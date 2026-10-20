@@ -6,6 +6,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Who delivers the guest's interrupts, which is what a delivery into its guest
+# asks of its controller.
+avic = { workspace = true }
 bitflags = { workspace = true }
 # Exception vectors, which name the exit codes of the exceptions a guest's
 # guest can be intercepted on.

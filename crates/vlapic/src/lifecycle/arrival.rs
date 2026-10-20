@@ -7,9 +7,9 @@
 //! guest can reach is programmed onto real hardware with the guest's own
 //! vector.
 //!
-//! Which authority the guest is given it through, and whether real hardware may
-//! be acknowledged now, are the whole of what is decided here — [`taken`] is
-//! both — and three things decide them: whether the real controller is holding
+//! How the guest is given it, and whether real hardware may be acknowledged
+//! now, are the whole of what is decided here — [`taken`] is both — and three
+//! things decide them: whether the real controller is holding
 //! the vector in service at all, which is what tells an interrupt it delivered
 //! from one that came in through the pin that bypasses it; the controller's own
 //! record of whether the interrupt arrived level triggered; and the vector,
@@ -22,7 +22,6 @@ use log::{trace, warn};
 
 use crate::{
     VlapicError,
-    avic::activation,
     machine::current,
     priority::Priority,
     registers::{Accepted, Vlapic, icr::Trigger},
@@ -34,9 +33,9 @@ use crate::{
 /// vector that nothing in the hypervisor claimed, which on a machine whose I/O
 /// controllers are passed through means it was meant for the guest.
 ///
-/// Which authority the guest is given it through, and whether real hardware may
-/// be acknowledged now, are the whole of what is decided — [`taken`] is where
-/// both are — and the controller itself is asked for two of the three terms: it
+/// How the guest is given it, and whether real hardware may be acknowledged
+/// now, are the whole of what is decided — [`taken`] is where both are — and
+/// the controller itself is asked for two of the three terms: it
 /// recorded, as it accepted the interrupt, whether the interrupt arrived level
 /// triggered, and it is holding the vector in service if it accepted the
 /// interrupt at all.
@@ -92,13 +91,8 @@ pub fn arrived(vector: Vector) -> Result<(), VlapicError> {
         vlapic.task_priority(),
         vlapic.ledger().debts()
     );
-    match taken(
-        local.in_service(vector),
-        activation::active_for(vlapic),
-        withholdable(vector, level),
-    ) {
+    match taken(local.in_service(vector), withholdable(vector, level)) {
         Taken::Injected => external(vlapic, vector),
-        Taken::Published => return crate::delivery::avic::arrive(vlapic, local, vector, level),
         Taken::Withheld => withhold(vlapic, local, vector),
         Taken::Acknowledged => acknowledge(vlapic, local, vector, level),
     }
@@ -129,57 +123,39 @@ pub fn suppressed(vector: Vector) -> Result<(), VlapicError> {
     Ok(())
 }
 
-/// Which authority an arrival is given to the guest through, and what real
-/// hardware is owed for it.
+/// How an arrival is given to the guest, and what real hardware is owed for it.
 ///
 /// Written as a decision over values because one of its rows is the one this
 /// path must not get wrong, and a row is the kind of thing that can be read
 /// against the states it covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Taken {
-    /// The model, which injects it and holds nothing in service for it, and
-    /// nothing is acknowledged. See [`external`].
+    /// Requested apart from the request bank, injected and held in service by
+    /// nothing, and nothing is acknowledged. See [`external`].
     Injected,
-    /// The backing page the hardware delivers out of, which is where an arrival
-    /// the real controller accepted goes while the hardware drives this
-    /// controller. What real hardware is then owed is decided there, by the
-    /// same rule as here — see [`crate::delivery::avic::arrive`].
-    Published,
-    /// The model, with real hardware's acknowledgement withheld until the guest
-    /// gives its own.
+    /// Requested, with real hardware's acknowledgement withheld until the
+    /// guest gives its own.
     Withheld,
-    /// The model, with real hardware acknowledged at once.
+    /// Requested, with real hardware acknowledged at once.
     Acknowledged,
 }
 
-/// Where one arrival goes, out of the three facts that decide it.
+/// Where one arrival goes, out of the two facts that decide it.
 ///
 /// `held` is whether the real controller is holding the vector in service, and
-/// it is asked first because it is not a question about which authority is
-/// delivering. A controller sets that bit as it accepts an interrupt and clears
-/// it only when acknowledged, so an arrival without it is one the controller
-/// never accepted: it came in through the pin that bypasses it, and no
-/// controller holds one of those — neither the model, which is what
-/// [`Vlapic::arrived_externally`] records, nor the hardware, which has no such
-/// state to keep.
+/// it is asked first. A controller sets that bit as it accepts an interrupt and
+/// clears it only when acknowledged, so an arrival without it is one the
+/// controller never accepted: it came in through the pin that bypasses it, and
+/// no controller holds one of those in service — neither the model nor the
+/// hardware, which holds in service everything it delivers out of the request
+/// bank. That is the row nothing else can repair.
 ///
-/// So the model takes it whichever authority is delivering the rest, and that
-/// is the row nothing else can repair. The hardware holds in service everything
-/// it delivers, so a request published into a backing page for such an arrival
-/// is a bit the guest has no reason to clear: it floors the processor priority
-/// the hardware arbitrates with, and every later interrupt of that class or
-/// lower is refused for as long as the guest lives. The model is the one
-/// authority that can deliver a vector without holding it —
-/// [`Vlapic::committed`] is where — and an injection is not something the
-/// acceleration takes away: the control block's event field is delivered
-/// whatever the enable bits say, and it is the *pending-interrupt* fields
-/// beside it that a processor driving the controller itself ignores.
-const fn taken(held: bool, accelerated: bool, withholdable: bool) -> Taken {
+/// Whether the hardware drives this controller is not a term. The request bank
+/// is the register page's, so an arrival requested there is delivered by
+/// whichever of the two is driving, and acknowledged against the same bank.
+const fn taken(held: bool, withholdable: bool) -> Taken {
     if !held {
         return Taken::Injected;
-    }
-    if accelerated {
-        return Taken::Published;
     }
     if withholdable {
         Taken::Withheld
@@ -205,17 +181,12 @@ const fn taken(held: bool, accelerated: bool, withholdable: bool) -> Taken {
 /// acknowledge the legacy controller is the guest's own handler, which reaches
 /// it through ports nothing here intercepts.
 ///
-/// And the guest's controller is told not to hold it in service when it hands
-/// it over, because the guest will acknowledge the legacy controller and not
-/// this one — see [`Vlapic::arrived_externally`].
-///
-/// The model holds it whether or not the hardware is driving this controller,
-/// and the entry that follows injects it from there. The record above is also
-/// what keeps it out of the backing page: every way the model reaches that page
-/// asks it, and [`taken`] is why they must.
+/// It is requested apart from the request bank, because the guest will
+/// acknowledge the legacy controller and not this one — see
+/// [`Vlapic::accept_external`] — and the entry that follows injects it from
+/// there whether or not the hardware drives this controller.
 fn external(vlapic: &Vlapic, vector: Vector) {
-    vlapic.arrived_externally(vector);
-    match vlapic.accept(vector, Trigger::Edge) {
+    match vlapic.accept_external(vector) {
         Accepted::Resetting => {
             vlapic.diagnostics().dropped();
             warn!(
@@ -364,8 +335,8 @@ fn withhold(vlapic: &Vlapic, local: LocalApic, vector: Vector) {
 #[cfg(test)]
 mod tests {
     //! Two decisions here need no controller, and they are the two that cost
-    //! the *machine* or the guest's whole timer if they are wrong: which
-    //! authority an arrival is given to, and whose acknowledgement may be
+    //! the *machine* or the guest's whole timer if they are wrong: how an
+    //! arrival is given to the guest, and whose acknowledgement may be
     //! withheld.
 
     use descriptors::Vector;
@@ -373,46 +344,20 @@ mod tests {
     use super::{Taken, taken, withholdable};
 
     #[test]
-    fn an_arrival_no_controller_is_holding_is_the_models_whichever_authority_delivers() {
-        // The one arrival a backing page must never be given, and the row every
-        // other term is irrelevant to. The real controller is not holding the
-        // vector, so what the hardware would hold in service as it delivered is
-        // a bit the guest never acknowledges — it acknowledges a legacy
-        // controller instead, through ports nothing intercepts — and the
-        // processor priority that bit imposes refuses every later interrupt of
-        // its class or lower for as long as the guest lives. For firmware
-        // driving its periodic timer through the pin, that is the timer, one
-        // tick in.
-        for accelerated in [false, true] {
-            for withholdable in [false, true] {
-                assert_eq!(
-                    taken(false, accelerated, withholdable),
-                    Taken::Injected,
-                    "accelerated {accelerated}, withholdable {withholdable}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn an_arrival_the_controller_accepted_goes_where_the_delivering_authority_reads_it() {
-        // The hardware owns the guest's delivery while it drives the controller,
-        // so the request goes into the page it reads. What real hardware is owed
-        // is decided again there, out of the same withholding rule, which is why
-        // this row does not turn on it.
+    fn an_arrival_no_controller_is_holding_is_injected_and_owes_nothing() {
+        // The one arrival the request bank must never be given: the hardware
+        // would hold it in service, and the guest acknowledges a legacy
+        // controller for it instead — so the bit would block its class for
+        // good.
         for withholdable in [false, true] {
-            assert_eq!(
-                taken(true, true, withholdable),
-                Taken::Published,
-                "withholdable {withholdable}"
-            );
+            assert_eq!(taken(false, withholdable), Taken::Injected);
         }
     }
 
     #[test]
-    fn the_software_path_withholds_exactly_what_it_may() {
-        assert_eq!(taken(true, false, true), Taken::Withheld);
-        assert_eq!(taken(true, false, false), Taken::Acknowledged);
+    fn an_arrival_the_controller_holds_withholds_exactly_what_it_may() {
+        assert_eq!(taken(true, true), Taken::Withheld);
+        assert_eq!(taken(true, false), Taken::Acknowledged);
     }
 
     #[test]

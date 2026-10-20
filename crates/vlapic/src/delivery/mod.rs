@@ -12,12 +12,10 @@
 //! target may not be looking at its controller. [`doorbell`] is that half, and
 //! the ordering that stops a wakeup being lost is stated there.
 //!
-//! The bit goes into the target's own register file even where the hardware is
-//! driving that controller, so the second half is the same signal in both
-//! cases: what the hardware delivers from is a backing page this crate writes
-//! only on the processor it belongs to, and the exit a host interrupt forces is
-//! what carries the request into it. [`avic`] is where that is argued, along
-//! with everything else the acceleration leaves for the software to finish.
+//! The bit goes into the target's register page, which is where the hardware
+//! delivers from where it drives that controller. So the second half is the
+//! hardware's doorbell for a target inside its guest that the hardware drives,
+//! and a host interrupt for any other: [`doorbell::notify`] chooses.
 //!
 //! # Nothing here fails in a way the guest can see
 //!
@@ -37,7 +35,6 @@
 //! SMI to rendezvous its processors will wait indefinitely for the ones this
 //! controller owns.
 
-pub(crate) mod avic;
 pub(crate) mod doorbell;
 pub(crate) mod error;
 pub(crate) mod message;
@@ -53,7 +50,7 @@ use crate::{
     delivery::{
         arbitration::candidates,
         destination::targets,
-        doorbell::nudge,
+        doorbell::{notify, nudge},
         startup::{initialize, start},
     },
     machine::{diagnostics::Report, ownership},
@@ -224,11 +221,8 @@ fn accept(
         return false;
     }
     match target.accept(vector, trigger) {
-        // It is in the target's register file now, and the target may not be
-        // looking at it. The host interrupt is what tells it whether or not the
-        // hardware is driving that controller: the vector is in the model, which
-        // the hardware does not read, and the exit this forces is what carries it
-        // into the page the hardware does.
+        // It is in the target's register page now, and the target may not be
+        // looking at it.
         Accepted::Requested | Accepted::Coalesced => {
             // Another processor's message asks for this one back; one this
             // processor sent itself was sent from inside its guest, which it
@@ -236,7 +230,7 @@ fn accept(
             if from.index() != target.index() {
                 target.summoned();
             }
-            nudge(from, target);
+            notify(from, target);
             true
         }
         // A vector no controller may deliver is the receiver's to report, and is

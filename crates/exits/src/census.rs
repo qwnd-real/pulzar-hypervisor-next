@@ -193,6 +193,7 @@ impl Census {
             wakes: Wakes {
                 kicks: 0,
                 nudges: 0,
+                rings: 0,
             },
             counted: 0,
             lifetime: 0,
@@ -310,23 +311,25 @@ impl Census {
                 );
             }
         }
-        // Both transports carry the same host interrupt, so what each number
-        // says is where the target will find what it is being woken for: a page
-        // the hardware wrote and could not announce, or a model the software
-        // path accepted into.
+        // What each number says is what set the request a target was made to
+        // look at, and whether that took an exit.
         let sent = self.since(vlapic::wakes());
         for (count, what) in [
             (
                 sent.kicks,
-                "a request the hardware left in its backing page",
+                "host interrupts for a request the hardware set and could not announce",
             ),
             (
                 sent.nudges,
-                "a request the software path accepted into its model",
+                "host interrupts for a request the software path set",
+            ),
+            (
+                sent.rings,
+                "doorbells for a request the software path set, with no exit",
             ),
         ] {
             if count > 0 {
-                info!("exits:   {count} host interrupts to make a target look at {what}");
+                info!("exits:   {count} {what}");
             }
         }
         self.codes = Codes::new();
@@ -352,6 +355,7 @@ impl Census {
         let sent = Wakes {
             kicks: now.kicks.saturating_sub(self.wakes.kicks),
             nudges: now.nudges.saturating_sub(self.wakes.nudges),
+            rings: now.rings.saturating_sub(self.wakes.rings),
         };
         self.wakes = now;
         sent
@@ -458,8 +462,8 @@ mod tests {
 
     #[test]
     fn every_wake_is_named_once_by_the_processor_that_sent_it() {
-        // Four processors, one kick and one nudge each, and the summaries between
-        // them account for those eight wakes exactly once. What each summary
+        // Four processors, one of each wake each, and the summaries between
+        // them account for those twelve wakes exactly once. What each summary
         // differences is its own processor's controller, so a wake belongs to one
         // summary — where a machine-wide counter differenced against a
         // per-processor last-seen value put every wake on the machine into every
@@ -469,11 +473,12 @@ mod tests {
                 let sent = Census::new().since(Wakes {
                     kicks: 1,
                     nudges: 1,
+                    rings: 1,
                 });
-                sent.kicks + sent.nudges
+                sent.kicks + sent.nudges + sent.rings
             })
             .sum();
-        assert_eq!(named, 8);
+        assert_eq!(named, 12);
     }
 
     #[test]
@@ -485,6 +490,7 @@ mod tests {
         let three = Wakes {
             kicks: 3,
             nudges: 0,
+            rings: 0,
         };
         assert_eq!(census.since(three), three);
         assert_eq!(census.since(three), Wakes::default());
@@ -493,11 +499,13 @@ mod tests {
         assert_eq!(
             census.since(Wakes {
                 kicks: 3,
-                nudges: 2
+                nudges: 2,
+                rings: 5
             }),
             Wakes {
                 kicks: 0,
-                nudges: 2
+                nudges: 2,
+                rings: 5
             }
         );
     }

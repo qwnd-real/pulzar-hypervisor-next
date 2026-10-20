@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/acpi",
     "crates/apic",
+    "crates/avic",
     "crates/clock",
     "crates/config",
     "crates/cpu",
@@ -96,6 +97,10 @@ uefi-raw = "0.15.1"
 # the machine's own choices, the transform's seed among them.
 acpi = { path = "crates/acpi" }
 apic = { path = "crates/apic" }
+# Hardware delivery of the guest's interrupts: the register pages the emulated
+# controllers keep their state in, the tables the processor delivers through,
+# and when a processor may drive them.
+avic = { path = "crates/avic" }
 clock = { path = "crates/clock" }
 config = { path = "crates/config" }
 cpu = { path = "crates/cpu" }

@@ -39,7 +39,6 @@ use descriptors::Vector;
 use log::{trace, warn};
 
 use crate::{
-    avic::activation,
     delivery::{self, error},
     face::table::{Bank, Register},
     hardware::{
@@ -111,12 +110,6 @@ pub(crate) fn write(vlapic: &Vlapic, register: Register, value: u32) -> Written 
     match register {
         Register::TASK_PRIORITY => {
             vlapic.set_task_priority(value);
-            // An exit imported any native AVIC write before reaching here.
-            // Keep both copies current even while a requested transition has
-            // not reached the control block. An inactive or absent backing
-            // page is not authoritative and is rebuilt before activation.
-            let _ =
-                activation::backing_write_task_priority(u32::from(vlapic.task_priority().get()));
             Written::Nothing
         }
         Register::LOGICAL_DESTINATION => {
@@ -227,7 +220,7 @@ fn read_indexed(vlapic: &Vlapic, register: Register) -> u32 {
     match Entry::of(register) {
         // An entry this controller does not have is not a register in either
         // face, and no access of a guest's reaches here for one — but the
-        // backing page has a slot for it whatever the faces say, and while the
+        // register page has a slot for it whatever the faces say, and while the
         // hardware drives the controller it answers a read of that slot with no
         // exit at all. So what an absent entry answers with is the masked value
         // a reset leaves one at, which is what every rebuild of that page puts
@@ -381,6 +374,23 @@ pub(crate) enum Written {
     ModeChanged(Transition),
 }
 
+impl Written {
+    /// Whether performing this can have changed a register the model keeps
+    /// and writes into the register page.
+    ///
+    /// Every write but three. An acknowledgement retires an in-service bit and
+    /// a command or a self-interrupt sets request bits, all of them in banks
+    /// the page stores itself, and they are the writes a guest makes most —
+    /// so they are spared the page's rewrite. The processor priority they
+    /// move is kept current where the banks change.
+    const fn reshapes(self) -> bool {
+        !matches!(
+            self,
+            Self::EndOfInterrupt | Self::Command(_) | Self::SelfIpi(_)
+        )
+    }
+}
+
 /// Records that the guest named a register the older face reserves.
 ///
 /// Only that face: reaching a reserved index through the model-specific
@@ -413,7 +423,20 @@ pub(crate) fn illegal_register(vlapic: &Vlapic, offset: u64) {
 /// the memory-mapped command register and one that sent it through a
 /// model-specific register have asked for exactly the same thing, and this is
 /// where that stops being two code paths.
+///
+/// Every write ends here, whichever door it came through — the page, a
+/// model-specific register, or a store the hardware completed and exited for —
+/// so this is also where the register page is brought back to what the model
+/// answers: see [`Vlapic::project`].
 pub(crate) fn acted(vlapic: &Vlapic, written: Written) {
+    perform(vlapic, written);
+    if written.reshapes() {
+        vlapic.project();
+    }
+}
+
+/// What [`acted`] performs before the page is brought up to date.
+fn perform(vlapic: &Vlapic, written: Written) {
     match written {
         Written::Nothing => {}
         // The architecture defines acknowledging nothing as doing nothing, and
@@ -476,7 +499,7 @@ pub(crate) fn acted(vlapic: &Vlapic, written: Written) {
         // interrupts are the hardware's.
         Written::LogicalDestination => {
             mirror_logical_destination(vlapic);
-            settle_logical_table(vlapic);
+            crate::acceleration::relayout();
         }
         Written::ModeChanged(transition) => face_changed(vlapic, transition),
         Written::Command(command) => match lapics() {
@@ -493,56 +516,20 @@ pub(crate) fn acted(vlapic: &Vlapic, written: Written) {
 /// Answers a guest's write of the register that decides which face it reaches
 /// its controller through.
 ///
-/// Three things follow a face change, and every one of them is owed to the
-/// change rather than to the write: real hardware has to be brought across, the
-/// table hardware delivery resolves a logical destination through has to be
-/// settled because only the older face is resolved through it, and the
-/// decisions to demote this controller and to demote the machine have to be
-/// remade — the acceleration's state follows the guest's mode at the next entry
-/// either way, and the reasons it was taken away belong to the mode that was.
+/// Two things follow a face change: real hardware has to be brought across,
+/// and the logical table has to be recomputed, because only controllers in the
+/// older face are resolved through it. Which face the hardware drives the
+/// controller in follows at the next entry.
 ///
-/// Both demotions, and the machine's one is the one that has become
-/// reconsiderable: the register page's description now follows the
-/// acceleration, so returning to it costs nothing that has to be undone. Which
-/// is also what makes this boundary something a guest can drive — see
-/// [`crate::avic::activation::permit_machine`], and the threshold that refuses
-/// to follow one that does.
-///
-/// So a write that changed nothing is answered with nothing. The architecture
-/// explicitly allows one: software that reads this register, changes a field it
-/// is entitled to and writes it back has made no transition, and
-/// [`Vlapic::write_base`] is careful to say so. Acting anyway made the shortest
-/// loop a guest can write into a demotion undone, a backing page rebuilt and a
-/// translation flushed per iteration — because none of the reasons a controller
-/// or a machine is demoted is a statement about the guest at all, and none of
-/// them is re-established by a guest register write.
+/// A write that changed nothing is answered with nothing. The architecture
+/// allows one: software that reads this register, changes a field it is
+/// entitled to and writes it back has made no transition.
 fn face_changed(vlapic: &Vlapic, transition: Transition) {
     if matches!(transition, Transition::Unchanged) {
         return;
     }
-    vlapic.permit_avic();
-    crate::avic::activation::permit_machine();
     entered(vlapic, transition);
-    // Settled here rather than left to the next entry, so that no peer resolves
-    // to an identity the guest has just given up.
-    settle_logical_table(vlapic);
-}
-
-/// Brings the table hardware delivery resolves a logical destination through
-/// into agreement with this controller.
-///
-/// Two of a guest's writes move it — its logical identity, and the face that
-/// decides whether the table names this controller at all — and neither has
-/// anything to do about a failure but say so: the guest's write has succeeded
-/// architecturally, and the table is settled again at the next transition of
-/// the acceleration.
-fn settle_logical_table(vlapic: &Vlapic) {
-    if let Err(error) = activation::observe_logical_identity(vlapic) {
-        warn!(
-            "vlapic: {}'s logical identity could not be published for hardware delivery: {error}",
-            vlapic.index()
-        );
-    }
+    crate::acceleration::relayout();
 }
 
 /// Gives the guest the interrupt it sent itself.
@@ -578,6 +565,39 @@ fn self_ipi(vlapic: &Vlapic, vector: Vector) {
                  {declined:?}",
                 vlapic.index()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Which writes leave the register page to be rewritten.
+
+    use descriptors::Vector;
+
+    use super::Written;
+    use crate::registers::{base::Transition, icr::Command};
+
+    #[test]
+    fn only_the_writes_that_move_nothing_the_model_keeps_skip_the_page() {
+        for written in [
+            Written::EndOfInterrupt,
+            Written::Command(Command::from_bits(0)),
+            Written::SelfIpi(Vector::new(0x40)),
+        ] {
+            assert!(!written.reshapes(), "{written:?}");
+        }
+        for written in [
+            Written::Nothing,
+            Written::LocalVectorTable,
+            Written::Disabled,
+            Written::Timer,
+            Written::TimerStarted,
+            Written::TimerDeadline(1),
+            Written::LogicalDestination,
+            Written::ModeChanged(Transition::Unchanged),
+        ] {
+            assert!(written.reshapes(), "{written:?}");
         }
     }
 }

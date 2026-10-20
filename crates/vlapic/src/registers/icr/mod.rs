@@ -56,6 +56,8 @@ mod legal;
 
 use core::sync::atomic::Ordering;
 
+use avic::Register;
+
 use crate::registers::Vlapic;
 pub(crate) use crate::registers::icr::decode::{Delivery, DestinationMode, Shorthand, Trigger};
 
@@ -66,12 +68,12 @@ pub(crate) struct Command(u64);
 impl Vlapic {
     /// The interrupt command register as it stands.
     ///
-    /// Kept because the older face writes it in two halves and the destination
-    /// has to survive between them. A guest reading it back gets what it wrote,
-    /// which the architecture does not promise but does not forbid, and which
-    /// costs nothing to be honest about.
+    /// Kept in the register page, in the two halves the older face writes it
+    /// in, where the hardware stores a command it sends without an exit. A
+    /// guest reading it back gets what was last written.
     pub(crate) fn command(&self) -> Command {
-        Command::from_bits(self.command.load(Ordering::Acquire))
+        let half = |register| self.page().register(register).load(Ordering::Acquire);
+        Command::from_halves(half(Register::COMMAND_LOW), half(Register::COMMAND_HIGH))
     }
 
     /// Sets the destination half, which sends nothing on its own.
@@ -80,26 +82,42 @@ impl Vlapic {
     /// rather than stored: a guest reading the register back must not find bits
     /// the architecture says read as zero.
     pub(crate) fn set_command_high(&self, value: u32) {
-        let low = self.command().low();
-        self.command.store(
-            Command::from_halves(low, value & Command::WRITABLE_HIGH).bits(),
-            Ordering::Release,
-        );
+        self.page()
+            .register(Register::COMMAND_HIGH)
+            .store(value & Command::WRITABLE_HIGH, Ordering::Release);
     }
 
     /// Sets the half whose write sends the command, and answers with the whole
     /// of what is to be sent.
     pub(crate) fn set_command_low(&self, value: u32) -> Command {
-        let high = self.command().high();
-        let command = Command::from_halves(value & Command::WRITABLE_LOW, high);
-        self.command.store(command.bits(), Ordering::Release);
-        command
+        self.page()
+            .register(Register::COMMAND_LOW)
+            .store(value & Command::WRITABLE_LOW, Ordering::Release);
+        self.command()
     }
 
     /// Sets the whole register at once, which is how x2APIC writes it.
     pub(crate) fn set_command(&self, value: u64) -> Command {
         let command = Command::from_bits(value);
-        self.command.store(command.bits(), Ordering::Release);
+        self.store_command(command);
         command
+    }
+
+    /// Stores both halves of `command`, the low one last.
+    pub(super) fn store_command(&self, command: Command) {
+        self.page()
+            .register(Register::COMMAND_HIGH)
+            .store(command.high(), Ordering::Release);
+        self.page()
+            .register(Register::COMMAND_LOW)
+            .store(command.low(), Ordering::Release);
+    }
+
+    /// Clears the delivery-status bit, which the hardware can leave set on a
+    /// command it started and could not finish.
+    pub(crate) fn clear_command_busy(&self) {
+        self.page()
+            .register(Register::COMMAND_LOW)
+            .fetch_and(!Command::BUSY, Ordering::AcqRel);
     }
 }

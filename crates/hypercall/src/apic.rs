@@ -10,7 +10,7 @@
 //!
 //! # Absence is a value here
 //!
-//! A machine that never provisioned hardware delivery has no backing page, a
+//! A machine that never provisioned hardware delivery has no tables, a
 //! controller in the older face has no logical destination of the wider one's
 //! shape, and a register the host could not read is not a register that holds
 //! zero. So every part of this that may be missing says whether it is there:
@@ -47,10 +47,11 @@ pub struct ApicDump {
     pub real: Real,
     /// The structures hardware-driven delivery runs on.
     pub avic: Avic,
-    /// The whole of this processor's backing page, exactly as it stands: the
-    /// register file the hardware serves the guest out of while it drives the
-    /// controller, with the request, in-service and trigger-mode banks at their
-    /// architectural offsets inside it.
+    /// The whole of this processor's register page, exactly as it stands: where
+    /// the controller keeps its request, in-service and trigger-mode banks, its
+    /// task priority and its interrupt command at their architectural offsets,
+    /// and where the hardware serves every other register from while it drives
+    /// the controller.
     pub backing: [u8; PAGE_BYTES],
     /// The physical table's entries, one per identifier an interrupt may name,
     /// as many of them as the table describes and this buffer can hold.
@@ -323,10 +324,10 @@ pub struct Emulated {
     /// real hardware.
     pub clamped: u32,
     /// Host interrupts this processor sent to make a target look at a request
-    /// the hardware left in its backing page.
+    /// the hardware set in its register page.
     pub kicks: u32,
     /// Host interrupts it sent to make a target look at a request the software
-    /// path accepted into a target's model.
+    /// path set.
     pub nudges: u32,
     /// Which ledger this controller settles real hardware's acknowledgements
     /// through, as [`DebtKind`] encodes it — and therefore which of the debt
@@ -426,14 +427,13 @@ pub struct Real {
 
 impl Wire for Real {}
 
-/// The structures hardware-driven delivery runs on, and whether it is running.
+/// The structures hardware delivery runs on, and whether it is driving this
+/// processor's controller.
 ///
-/// Two authorities are described here and they are worth keeping apart. The
-/// *control block* is what the processor was entered with, and what it says is
-/// what actually happened on the run that has just ended. The *policy* is what
-/// the machine built at boot and would like to be driving: they differ wherever
-/// a transition could not be performed, wherever another processor demoted the
-/// machine, and before the first entry that arms anything.
+/// The *control block* is what the processor was entered with, and says what
+/// actually happened on the run that has just ended. The *machine* is what was
+/// built at boot and whether it is still trusted: a processor's block follows
+/// the machine at its next entry, so the two differ for at most one run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(C)]
 pub struct Avic {
@@ -442,11 +442,10 @@ pub struct Avic {
     /// The guest physical address the control block has the controller's
     /// register page appearing at.
     pub apic_bar: u64,
-    /// The backing page the control block names.
+    /// The register page the control block names.
     pub backing_page: u64,
-    /// The backing page provisioning gave this processor, which is what the
-    /// next armed entry would name.
-    pub own_backing_page: u64,
+    /// This processor's register page.
+    pub register_page: u64,
     /// The logical table the control block names.
     pub logical_table: u64,
     /// The physical table the control block names.
@@ -484,7 +483,7 @@ bitflags! {
         const REAL = 1 << 1;
         /// The state of hardware-driven delivery was read.
         const AVIC = 1 << 2;
-        /// The backing page's bytes were copied.
+        /// The register page's bytes were copied.
         const BACKING = 1 << 3;
         /// The physical table's entries were copied.
         const PHYSICAL = 1 << 4;
@@ -516,14 +515,11 @@ bitflags! {
         const OWNED = 1 << 5;
         /// Firmware described the processor as one that may be started.
         const STARTABLE = 1 << 6;
-        /// The controller has been demoted back to software delivery by
-        /// something the hardware-driven path reported.
-        const AVIC_INHIBITED = 1 << 7;
         /// The controller this guest was told it has offers the timestamp
         /// deadline timer.
-        const DEADLINE_OFFERED = 1 << 8;
+        const DEADLINE_OFFERED = 1 << 7;
         /// It reports the face reached through model-specific registers.
-        const X2APIC_OFFERED = 1 << 9;
+        const X2APIC_OFFERED = 1 << 8;
     }
 
     /// What is true of the machine's own controller that is not one of its
@@ -547,33 +543,33 @@ bitflags! {
         /// The machine built the structures at boot, which is the policy having
         /// chosen hardware delivery for it.
         const PROVISIONED = 1 << 0;
-        /// This processor has a backing page of its own.
-        const OWN_PAGE = 1 << 1;
         /// The control block this processor was entered with carries hardware
         /// delivery.
-        const ACCELERATED = 1 << 2;
+        const ACCELERATED = 1 << 1;
         /// It carries it in the face a guest reaches its controller through
         /// model-specific registers.
-        const WIDER_FACE = 1 << 3;
+        const WIDER_FACE = 1 << 2;
         /// The block's own enable bit.
-        const BLOCK_ENABLE = 1 << 4;
+        const BLOCK_ENABLE = 1 << 3;
         /// The block's enable bit for 32-bit identifiers.
-        const BLOCK_X2_ENABLE = 1 << 5;
-        /// The backing page holds something this guest could take at this
-        /// instant.
-        const DELIVERABLE = 1 << 6;
-        /// That question could be answered at all, which needs the page to have
-        /// been reachable.
-        const DELIVERABLE_KNOWN = 1 << 7;
+        const BLOCK_X2_ENABLE = 1 << 4;
         /// A guest on this machine may be given the wider controller face.
-        const X2APIC_OFFERED = 1 << 8;
-        /// The silicon's reading of the running bits is trusted, without which
-        /// the running bit is never published and every directed interprocessor
-        /// interrupt takes the exit-and-kick path.
-        const IPI_VIRTUAL = 1 << 9;
-        /// The machine has been taken off the accelerated path for the rest of
-        /// its life.
-        const MACHINE_INHIBITED = 1 << 10;
+        const X2APIC_OFFERED = 1 << 5;
+        /// The silicon is trusted with the running bits, without which every
+        /// interrupt between the guest's processors exits and is woken by the
+        /// host.
+        const IPI_VIRTUAL = 1 << 6;
+        /// The machine has stopped trusting hardware delivery, for good.
+        const DEMOTED = 1 << 7;
+        /// The register page has been withheld from the hardware, so every
+        /// access to it is answered by the controller model.
+        const WITHHELD = 1 << 8;
+        /// This processor's physical-table entry lets the hardware deliver into
+        /// its register page.
+        const ENTRY_VALID = 1 << 9;
+        /// It says this processor is inside its guest, so a peer rings it
+        /// rather than exiting.
+        const ENTRY_RUNNING = 1 << 10;
         /// The physical table describes more entries than a dump carries, so
         /// [`ApicDump::physical`] holds the first [`PHYSICAL_ENTRIES`] of them.
         const PHYSICAL_TRUNCATED = 1 << 11;
@@ -785,7 +781,7 @@ impl DebtKind {
 /// machine can really be holding.
 pub const ABSENT: u32 = 0x100;
 
-/// How many bytes of a backing page a dump carries, which is all of it.
+/// How many bytes of a register page a dump carries, which is all of it.
 pub const PAGE_BYTES: usize = 4096;
 
 /// How many slots each of the vector banks has: thirty-two vectors to a slot,

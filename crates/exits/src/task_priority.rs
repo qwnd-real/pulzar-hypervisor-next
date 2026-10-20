@@ -63,10 +63,8 @@ fn access(
     register: u8,
     long_mode: bool,
 ) -> Result<Option<Event>, VlapicError> {
-    // The primary block owns the controller even when an auxiliary block ran.
-    let accelerated = vlapic::avic_accelerated(vcpu);
     if !write {
-        let class = vlapic::held_task_priority(accelerated)?.class();
+        let class = vlapic::task_priority()?.class();
         vcpu.set_gpr(register, u64::from(class));
         return Ok(None);
     }
@@ -76,7 +74,7 @@ fn access(
             0,
         )));
     };
-    vlapic::set_held_task_priority(accelerated, class)?;
+    vlapic::set_task_priority_class(class)?;
     let control = vcpu.control_mut();
     if control.interrupt_control.virtual_tpr() != class {
         control.interrupt_control = control.interrupt_control.with_virtual_tpr(class);

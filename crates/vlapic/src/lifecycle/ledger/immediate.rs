@@ -88,7 +88,10 @@ use core::{
 
 use descriptors::Vector;
 
-use crate::{lifecycle::ledger::Controller, registers::bitmap::Bitmap};
+use crate::{
+    lifecycle::ledger::Controller,
+    registers::bitmap::{Bitmap, Vectors},
+};
 
 /// The debts one processor's real controller is holding, on a machine where an
 /// acknowledgement names the vector it retires.

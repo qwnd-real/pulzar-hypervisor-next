@@ -19,7 +19,6 @@
 
 use apic::{IA32_TSC_DEADLINE, X2APIC_BASE_MSR};
 use log::{trace, warn};
-use vcpu::MsrPassthrough;
 
 use crate::{
     VlapicError,
@@ -131,76 +130,6 @@ pub fn intercepted() -> impl Iterator<Item = u32> {
     (X2APIC_BASE_MSR..=X2APIC_LAST_MSR).chain([ApicBase::MSR, IA32_TSC_DEADLINE])
 }
 
-/// The accesses to the controller's registers the hardware may answer itself
-/// while it drives a controller its guest reaches through model-specific
-/// registers.
-///
-/// The complement of [`intercepted`]'s hold on the same range: interception
-/// has priority over the acceleration — an access this set does not name
-/// exits even while the hardware drives — so everything not named here stays
-/// guarded. Four entries, and the reason for each is its own:
-///
-/// - **The task priority, both directions.** The one register the architecture
-///   has the hardware perform whole. A write updates the backing page and the
-///   control block's own priority field with no exit at all, and a read answers
-///   out of the page, so nothing is left for the host to do either way. This is
-///   the entry the acceleration is worth most for: an operating system moves
-///   this register constantly.
-/// - **The acknowledgement, writes.** Performed without an exit for an
-///   edge-triggered interrupt and *trapped* where the vector being retired is
-///   level triggered, which is not a shortcoming here but the mechanism a
-///   withheld physical acknowledgement is released from. So the entry buys the
-///   exitless case — nearly every interrupt a guest finishes — and the trap it
-///   does not buy is one this hypervisor needs. What makes the trap fire is the
-///   trigger-mode bank of the backing page, which
-///   [`crate::avic::activation::request`] maintains, with a test pinning the
-///   two moving together: passing this register through without that bank is
-///   the acceleration swallowing every acknowledgement the ledger is waiting
-///   for.
-/// - **The interrupt command, writes.** Accelerated only for a fixed delivery
-///   with an edge trigger, and for the destination shorthands and both
-///   destination models under it. Everything else exits — the lowest-priority
-///   mode, and the initialization and start-up messages every guest sends to
-///   bring a second processor up — so this entry buys the steady-state
-///   interprocessor interrupt and not the bring-up. Those exits are the
-///   incomplete-delivery exit rather than an intercepted register write, and
-///   [`crate::delivery::avic`] is what answers them.
-/// - **The self-interrupt, writes.** The architecture allows the write in this
-///   face, and there is no offset in the memory-mapped page it could arrive at
-///   instead, so it is the one register of the set that exists here and nowhere
-///   else.
-///
-/// The command's *read* is deliberately not in the set: it answers live state,
-/// and the exit is the only place the host sees one.
-///
-/// One symbol holds the whole of the policy, which is what lets a machine's
-/// measurement widen or narrow it without touching the transitions that
-/// grant and withdraw it — and [`reintercepted`] is what takes it back.
-pub(crate) fn passthrough() -> impl Iterator<Item = MsrPassthrough> {
-    [
-        MsrPassthrough::both(Register::TASK_PRIORITY.msr()),
-        MsrPassthrough::writes(Register::END_OF_INTERRUPT.msr()),
-        MsrPassthrough::writes(Register::COMMAND_LOW.msr()),
-        MsrPassthrough::writes(Register::SELF_IPI.msr()),
-    ]
-    .into_iter()
-}
-
-/// The indices a transition out of that face has to take back.
-///
-/// Exactly the set [`passthrough`] gave away, derived from it rather than
-/// restated: a widening there has to be a widening here, and restoring an index
-/// nothing granted would be this crate claiming to know the map better than the
-/// one symbol that holds the policy.
-///
-/// The whole range [`intercepted`] names would reach the same map — setting a
-/// permission bit already set changes nothing — but it is a thousand and two
-/// indices on the most expensive step of a face transition, performed with both
-/// interrupt flags clear inside an entry callback, to take back four.
-pub(crate) fn reintercepted() -> impl Iterator<Item = u32> {
-    passthrough().map(|access| access.index)
-}
-
 /// Whether an index is one this crate answers for.
 ///
 /// The whole of the controller's reserved range counts, not merely the indices
@@ -250,14 +179,7 @@ pub(crate) fn read(vlapic: &Vlapic, index: u32, tsc_offset: u64) -> Result<u64, 
     // requires — and this is the rest of that rule: a guest handed a bit the
     // register does not have would be faulted for writing back what it read.
     if register == Register::COMMAND_LOW {
-        let bits = avic_value(vlapic, register).unwrap_or_else(|| vlapic.command().bits());
-        return Ok(bits & Command::WRITABLE_X2APIC);
-    }
-    // The registers the hardware owns while it drives the controller are the
-    // page's while it does, and the page answers them; everything else is
-    // still the model's.
-    if let Some(value) = avic_value(vlapic, register) {
-        return Ok(value);
+        return Ok(vlapic.command().bits() & Command::WRITABLE_X2APIC);
     }
     Ok(u64::from(dispatch::read(vlapic, register)))
 }
@@ -308,9 +230,6 @@ pub(crate) fn write(
         if value & !Command::WRITABLE_X2APIC != 0 {
             return Err(Fault::Reserved);
         }
-        if let Some(written) = avic_write(vlapic, register, value) {
-            return Ok(written);
-        }
         return Ok(Written::Command(vlapic.set_command(value)));
     }
     // Everything else is a 32-bit register whose upper half is reserved.
@@ -330,112 +249,7 @@ pub(crate) fn write(
     if narrow & reserved(model, register) != 0 {
         return Err(Fault::Reserved);
     }
-    // While the hardware drives the controller, a write the permission map
-    // hands back goes where the hardware reads it, with whatever the register
-    // owes beyond the store; the model's path answers only what the hardware
-    // leaves to it.
-    if let Some(written) = avic_write(vlapic, register, value) {
-        return Ok(written);
-    }
     Ok(dispatch::write(vlapic, register, narrow))
-}
-
-/// The value the hardware serves out of the backing page for one of its own
-/// registers while it drives the controller, where that is not what the
-/// model holds.
-///
-/// `None` leaves the answer to the model's path, for the two reasons there
-/// is one: the register is one the model still owns, or the page could not
-/// be reached — in which case the demotion below is the honest answer, and the
-/// model has just been given whatever the page still held, so that it really is
-/// the nearest true state while the control block catches up at the next entry.
-///
-/// One reading of the authority per access, which is what
-/// [`crate::avic::activation::driving`] is for: the controller was resolved by
-/// the entry point above and the state the access is performed against is
-/// resolved here, so the authority this access was authorised under and the
-/// page it lands in cannot be two answers.
-fn avic_value(vlapic: &Vlapic, register: Register) -> Option<u64> {
-    // The model has the exit's TPR byte even when the desired acceleration
-    // differs from the control block. Both faces read that same byte.
-    if register == Register::TASK_PRIORITY {
-        return None;
-    }
-    let activation = crate::avic::activation::driving(vlapic)?;
-    match crate::avic::activation::msr_read(activation, vlapic, register) {
-        Ok(value) => value,
-        Err(error) => {
-            demote(vlapic, register, error);
-            None
-        }
-    }
-}
-
-/// What a write does while the hardware drives the controller, where that is
-/// not what the model's path does.
-///
-/// `None` leaves the write to the model's path, for the same two reasons as
-/// [`avic_value`], and resolves the authority once for the same reason.
-fn avic_write(vlapic: &Vlapic, register: Register, value: u64) -> Option<Written> {
-    // The common write updates both TPR copies regardless of a pending
-    // acceleration transition. Reserved bits were checked before this call.
-    if register == Register::TASK_PRIORITY {
-        return None;
-    }
-    let activation = crate::avic::activation::driving(vlapic)?;
-    match crate::avic::activation::msr_write(activation, vlapic, register, value) {
-        Ok(written) => Some(written),
-        Err(error) => {
-            demote(vlapic, register, error);
-            None
-        }
-    }
-}
-
-/// Demotes the controller to software delivery because its backing page
-/// could not be reached while the hardware was said to drive it, and says
-/// so.
-///
-/// The page is what the claim of driving rests on, so a claim that cannot
-/// reach it is one the processor stops making: the control block's enable
-/// bits follow at the next entry, and the access that discovered the break
-/// is answered by the software path rather than visited on the guest.
-///
-/// A transition rather than a fallback, which is what makes the model the
-/// nearest true state for the answer that follows: the page is carried into it
-/// here, so the guest is not answered out of a task priority it never set nor
-/// out of an in-service bank that stopped tracking its interrupts when the
-/// acceleration was turned on. [`crate::avic::activation::hand_back`] is both
-/// halves of that.
-///
-/// Said once per controller and traced afterwards, exactly as [`refused`] next
-/// door is and for the same reason: the guest chooses how often this is
-/// reached, every line leaves through a polled serial register taken with a
-/// machine-wide lock and interrupts off, and what the line reports needs no
-/// repeating to stay true. The demotion itself is not latched — it is
-/// idempotent, and a controller that has been demoted stays demoted.
-fn demote(vlapic: &Vlapic, register: Register, error: VlapicError) {
-    let carried = crate::avic::activation::hand_back(vlapic);
-    if vlapic.diagnostics().say(Report::Demoted) {
-        warn!(
-            "vlapic: {} could not reach its backing page for {register:?}: {error}; the processor \
-             returns to software delivery, and later failures on this controller are traced rather \
-             than reported",
-            vlapic.index()
-        );
-        if let Err(carried) = carried {
-            warn!(
-                "vlapic: {} could not carry its backing page into the model as it stepped back: \
-                 {carried}; the model answers with what it last held",
-                vlapic.index()
-            );
-        }
-        return;
-    }
-    trace!(
-        "vlapic: {} could not reach its backing page for {register:?}: {error}, carried {carried:?}",
-        vlapic.index()
-    );
 }
 
 /// Translates a physical deadline into the timestamp domain the guest reads.
@@ -575,11 +389,10 @@ mod tests {
     //! shape.
 
     use apic::{IA32_TSC_DEADLINE, X2APIC_BASE_MSR};
-    use vcpu::MsrPassthrough;
 
     use super::{
         Access, ApicBase, Command, Fault, addressable, claims, guest_deadline, intercepted,
-        passthrough, physical_deadline, reintercepted, reserved,
+        physical_deadline, reserved,
     };
     use crate::{
         hardware::model,
@@ -602,52 +415,6 @@ mod tests {
         // by the guest against the machine's own controller.
         for index in intercepted() {
             assert!(claims(index), "{index:#x} is trapped and unclaimed");
-        }
-    }
-
-    #[test]
-    fn the_passthrough_set_is_the_accelerated_accesses_and_nothing_else() {
-        // Written out as literals so that an access moving fails a test rather
-        // than moving with it: the task priority in both directions, and the
-        // three writes the architecture has the hardware perform — two of them
-        // only for part of what a guest may write. The command's read is
-        // deliberately absent — it answers live state, and the exit is where
-        // the host sees one.
-        //
-        // The acknowledgement is the entry that costs something if it is wrong
-        // in either direction: taking it out is an exit on every interrupt the
-        // guest finishes, and leaving it in without the trigger-mode bank that
-        // makes a level acknowledgement trap is every withheld physical
-        // acknowledgement lost.
-        assert!(passthrough().eq([
-            MsrPassthrough::both(0x808),
-            MsrPassthrough::writes(0x80B),
-            MsrPassthrough::writes(0x830),
-            MsrPassthrough::writes(0x83F),
-        ]));
-    }
-
-    #[test]
-    fn what_a_transition_takes_back_is_what_it_gave_away() {
-        // Derived from the one set rather than restated, which is what makes a
-        // widening of the grant a widening of the restoration: an index granted
-        // and not taken back is a register of the *host's* controller the guest
-        // reaches with no exit once the acceleration is off.
-        assert!(reintercepted().eq(passthrough().map(|access| access.index)));
-        assert!(reintercepted().eq([0x808, 0x80B, 0x830, 0x83F]));
-    }
-
-    #[test]
-    fn every_register_passed_through_is_one_this_crate_answers_for() {
-        // An index passed through and unclaimed would be executed by the guest
-        // against the machine's own controller — the sharp end of the same
-        // disagreement the test above guards in the other direction.
-        for access in passthrough() {
-            assert!(
-                claims(access.index),
-                "{:#x} is passed through and unclaimed",
-                access.index
-            );
         }
     }
 

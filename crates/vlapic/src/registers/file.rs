@@ -2,16 +2,17 @@
 //! it stands for, and the reset count every other module publishes against.
 //!
 //! The fields the rest of this tree reaches through named operations are
-//! declared in [`crate::registers`]; what is here is the three things that
-//! touch nearly all of them at once — construction, seeding and reset — plus
-//! the four facts about a controller that are fixed when it is built and cannot
-//! change afterwards.
+//! declared in [`crate::registers`]; what is here is the things that touch
+//! nearly all of them at once — construction, seeding, reset, and writing the
+//! model's own registers into the register page — plus the facts about a
+//! controller that are fixed when it is built and cannot change afterwards.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use apic::{Extended, LocalState};
+use avic::{Bank, MASKED_ENTRY, Register, RegisterPage, Slot};
 use cpu::{ApicId, CpuIndex};
-use x86_64::instructions::interrupts;
+use x86_64::{PhysAddr, instructions::interrupts};
 
 use crate::{
     hardware::{model::Model, timer::HostTimer},
@@ -20,7 +21,7 @@ use crate::{
     registers::{
         Phase, Startup, Vlapic,
         base::ApicBase,
-        bitmap::Bitmap,
+        bitmap::{Bitmap, SLOTS, Vectors},
         error::ErrorStatus,
         icr::Command,
         identity::{DESTINATION_FORMAT_MASK, FLAT_DESTINATION_FORMAT, LOGICAL_DESTINATION_MASK},
@@ -47,6 +48,13 @@ impl Vlapic {
     /// [`Model`] because it is not part of the controller the guest is given —
     /// the guest is told the space is absent, and that is what keeps the
     /// registers this hypervisor uses out of its reach.
+    ///
+    /// `page` is the processor's register page, at `page_address`; nothing else
+    /// may store into it but this controller and the hardware.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one controller is built from one roster entry, the machine's model and its own page, and every one of these is fixed for its life"
+    )]
     pub(crate) fn new(
         index: CpuIndex,
         apic_id: ApicId,
@@ -54,6 +62,8 @@ impl Vlapic {
         startable: bool,
         model: Model,
         extended: Extended,
+        page: &'static RegisterPage,
+        page_address: PhysAddr,
     ) -> Self {
         let this = Self {
             index,
@@ -61,11 +71,9 @@ impl Vlapic {
             startable,
             model,
             base: AtomicU64::new(ApicBase::reset(bootstrap).bits()),
-            request: Bitmap::new(),
-            in_service: Bitmap::new(),
-            trigger_mode: Bitmap::new(),
+            page,
+            page_address,
             external: Bitmap::new(),
-            task_priority: AtomicU32::new(0),
             logical_destination: AtomicU32::new(0),
             destination_format: AtomicU32::new(FLAT_DESTINATION_FORMAT),
             spurious: AtomicU32::new(SPURIOUS_RESET),
@@ -74,7 +82,6 @@ impl Vlapic {
             timer_initial: AtomicU32::new(0),
             timer_frequency: AtomicU64::new(0),
             host_timer: HostTimer::new(),
-            command: AtomicU64::new(0),
             errors: ErrorStatus::new(),
             ledger: Ledger::new(extended),
             epoch: AtomicU64::new(0),
@@ -84,7 +91,6 @@ impl Vlapic {
             nmi: AtomicU8::new(0),
             summons: AtomicU32::new(0),
             owned: AtomicBool::new(false),
-            avic_inhibited: AtomicBool::new(false),
             diagnostics: Diagnostics::new(),
             reported: AtomicU64::new(NOTHING_REPORTED),
         };
@@ -137,6 +143,7 @@ impl Vlapic {
     /// the seeded file, exactly as one racing a reset does.
     pub(crate) fn seed(&self, firmware: &LocalState, base: u64) {
         self.between_epochs(|| self.seeded(firmware, base));
+        self.project();
     }
 
     /// The seeding itself, with nothing said about who else can see it.
@@ -158,10 +165,10 @@ impl Vlapic {
         let base = ApicBase::seeded(
             base,
             self.base().bootstrap(),
-            crate::avic::activation::x2avic_permitted(),
+            crate::machine::install::x2apic_offered(),
         );
         self.base.store(base.bits(), Ordering::Release);
-        self.task_priority.store(
+        self.page.register(Register::TASK_PRIORITY).store(
             firmware.task_priority & TASK_PRIORITY_MASK,
             Ordering::Release,
         );
@@ -187,13 +194,12 @@ impl Vlapic {
         // the one register that hands a guest firmware's reserved bits — the
         // delivery-status bit above all, which a guest reading the register and
         // writing back what it read would then be faulted for.
-        self.command.store(
+        self.store_command(Command::from_bits(
             firmware.command & Command::seedable(base.mode()),
-            Ordering::Release,
-        );
+        ));
         self.errors.seed(firmware.error_status);
-        self.request.seed(&firmware.interrupt_request);
-        self.trigger_mode.seed(&firmware.trigger_mode);
+        self.request().seed(&firmware.interrupt_request);
+        self.trigger_mode().seed(&firmware.trigger_mode);
     }
 
     /// Where this controller sits in the roster.
@@ -220,6 +226,31 @@ impl Vlapic {
     /// The controller this guest was told it has.
     pub(crate) const fn model(&self) -> Model {
         self.model
+    }
+
+    /// Where this controller's register page is.
+    pub(crate) const fn page_address(&self) -> PhysAddr {
+        self.page_address
+    }
+
+    /// The register page itself.
+    pub(crate) const fn page(&self) -> &'static RegisterPage {
+        self.page
+    }
+
+    /// The interrupt request bank.
+    pub(super) fn request(&self) -> &[Slot; SLOTS] {
+        self.page.bank(Bank::InterruptRequest)
+    }
+
+    /// The in-service bank.
+    pub(super) fn in_service(&self) -> &[Slot; SLOTS] {
+        self.page.bank(Bank::InService)
+    }
+
+    /// The trigger-mode bank.
+    pub(super) fn trigger_mode(&self) -> &[Slot; SLOTS] {
+        self.page.bank(Bank::TriggerMode)
     }
 
     /// The error status register and its write-then-read protocol.
@@ -262,15 +293,18 @@ impl Vlapic {
     /// see [`Vlapic::discard_nmi`].
     pub(crate) fn reset_registers(&self) {
         self.between_epochs(|| self.clear());
+        self.project();
     }
 
     /// The clearing itself, with nothing said about who else can see it.
     fn clear(&self) {
-        self.request.reset();
-        self.in_service.reset();
-        self.trigger_mode.reset();
+        self.request().reset();
+        self.in_service().reset();
+        self.trigger_mode().reset();
         self.external.reset();
-        self.task_priority.store(0, Ordering::Release);
+        self.page
+            .register(Register::TASK_PRIORITY)
+            .store(0, Ordering::Release);
         self.logical_destination.store(0, Ordering::Release);
         self.destination_format
             .store(FLAT_DESTINATION_FORMAT, Ordering::Release);
@@ -280,13 +314,53 @@ impl Vlapic {
         }
         self.timer_divide.store(0, Ordering::Release);
         self.timer_initial.store(0, Ordering::Release);
-        self.command.store(0, Ordering::Release);
+        self.store_command(Command::from_bits(0));
         self.errors.reset();
-        // A reset is one of the two boundaries at which a demotion is
-        // reconsidered: whatever the hardware-driven path reported is state
-        // of the guest that was, and the guest that comes out of the reset
-        // is entitled to the acceleration.
-        self.avic_inhibited.store(false, Ordering::Relaxed);
+    }
+
+    /// Writes every register the model keeps into the register page, in the
+    /// shape the face the controller is in gives it.
+    ///
+    /// What the hardware answers a read of those registers with while it drives
+    /// the controller, and what makes an access answered by the hardware and
+    /// one answered by the model the same answer. Called after everything
+    /// that can change one of them: every write a guest makes, whichever
+    /// door it came through, and reset and seeding. All of them every time,
+    /// because which registers a write moves is not always the one it names
+    /// — a software disable masks the whole local vector table, a timer
+    /// mode change clears the initial count, a face change reshapes the
+    /// identifier — and a store of a dozen words already in the cache costs
+    /// less than knowing.
+    ///
+    /// A local vector table entry is written as the guest wrote it: the two
+    /// bits the real source reports are answered only by the model, which reads
+    /// them from the source at the moment of the read. An entry this controller
+    /// does not have holds the masked value a reset leaves one at.
+    pub(crate) fn project(&self) {
+        let mode = self.mode();
+        let store = |register: Register, value: u32| {
+            self.page.register(register).store(value, Ordering::Release);
+        };
+        store(Register::ID, self.id_register(mode));
+        store(Register::VERSION, self.version());
+        store(
+            Register::LOGICAL_DESTINATION,
+            self.logical_destination(mode),
+        );
+        store(Register::DESTINATION_FORMAT, self.destination_format());
+        store(Register::SPURIOUS, self.spurious());
+        store(Register::ERROR_STATUS, self.errors.read());
+        for entry in Entry::ALL {
+            let value = if self.model.has(entry) {
+                self.lvt(entry).into_bits()
+            } else {
+                MASKED_ENTRY
+            };
+            store(entry.register(), value);
+        }
+        store(Register::TIMER_INITIAL_COUNT, self.timer_initial());
+        store(Register::TIMER_DIVIDE, self.timer_divide());
+        self.refresh_priority();
     }
 
     /// Publishes a set of stores as one step, as far as anything delivering
@@ -340,37 +414,6 @@ impl Vlapic {
     /// boundary — so the count cannot be moving as it is read.
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
-    }
-
-    /// Whether this controller has been demoted back to software delivery.
-    pub(crate) fn avic_inhibited(&self) -> bool {
-        self.avic_inhibited.load(Ordering::Relaxed)
-    }
-
-    /// Demotes this controller back to software delivery.
-    ///
-    /// What an exit handler does when the hardware-driven path reports
-    /// something it cannot answer for: the control block's enable bit follows
-    /// at the next entry, and the guest keeps running on the software path
-    /// with no discontinuity it can see.
-    ///
-    /// Relaxed, as the read is, and that is the whole of what this flag needs:
-    /// it publishes nothing but itself — every reader acts on the boolean and
-    /// on nothing written before it — and both the write and the read are
-    /// made by the processor whose controller this is, at the exit and
-    /// entry boundaries of one guest.
-    pub(crate) fn inhibit_avic(&self) {
-        self.avic_inhibited.store(true, Ordering::Relaxed);
-    }
-
-    /// Allows the acceleration again, at a boundary that re-establishes the
-    /// reasons it was taken away.
-    ///
-    /// Called when the guest changes which face its controller answers
-    /// through: the demotion is a statement about the guest that was, and a
-    /// guest that walks its faces is entitled to have the decision remade.
-    pub(crate) fn permit_avic(&self) {
-        self.avic_inhibited.store(false, Ordering::Relaxed);
     }
 }
 

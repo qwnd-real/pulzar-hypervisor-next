@@ -760,8 +760,11 @@ const fn keep(first: NonZeroU64, _: NonZeroU64) -> NonZeroU64 {
 }
 
 /// Runs `slice` with the calling processor away from its controller, so that
-/// anything sent to its guest meanwhile interrupts the slice.
+/// anything sent to its guest meanwhile interrupts the slice — including an
+/// interrupt a peer's hardware delivers, which exits and wakes this processor
+/// only once it no longer says it is running its guest.
 fn away<T>(slice: impl FnOnce() -> T) -> T {
+    let _ = vlapic::avic_absent();
     let _ = vlapic::set_away(true);
     let result = slice();
     let _ = vlapic::set_away(false);

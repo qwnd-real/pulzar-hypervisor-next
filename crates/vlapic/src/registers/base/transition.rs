@@ -20,6 +20,7 @@ use crate::{
     registers::{
         Vlapic,
         base::{ApicBase, BOOTSTRAP, GLOBAL_ENABLE, Mode, RESERVED_LOW, X2APIC_ENABLE},
+        icr::Command,
     },
 };
 
@@ -106,7 +107,7 @@ impl Vlapic {
         // its own architecture gives for reaching for a feature it has none
         // of. The check the processor's own report provides sits in
         // [`ApicBase::written`]; this one is the policy's.
-        if let Some(refused) = offered(from, to, crate::avic::activation::x2avic_permitted()) {
+        if let Some(refused) = offered(from, to, crate::machine::install::x2apic_offered()) {
             return Err(refused);
         }
         if from == to {
@@ -126,8 +127,7 @@ impl Vlapic {
             // — and the destination half of the command register has no
             // equivalent to carry over.
             self.logical_destination.store(0, Ordering::Release);
-            self.command
-                .store(self.command().low().into(), Ordering::Release);
+            self.store_command(Command::from_bits(self.command().low().into()));
         }
         Ok(Transition::Preserved)
     }

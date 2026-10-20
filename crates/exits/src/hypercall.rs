@@ -30,7 +30,7 @@
 //! value in a dump is state of the guest's own or of the hardware serving it,
 //! and the buffer is memory the caller named and is checked to be its to
 //! write. Some of those values are addresses of this hypervisor's own pages —
-//! the backing page and tables hardware delivery runs on, the composed tables
+//! the register page and tables hardware delivery runs on, the composed tables
 //! and permission maps a guest's guest runs with — which a guest can name but
 //! not reach.
 //!
@@ -70,7 +70,7 @@ use nested::{Nested, census::INTERCEPTED_CODES};
 use npt::nested::NptFormat;
 use paging::chunk;
 use partition::{Addressing, AsidBlock, Partition};
-use svm::ControlArea;
+use svm::{ControlArea, avic::PhysicalApicEntry};
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 use vlapic::{Acceleration, Face, Ledger, Snapshot, StartupPhase, State, Timing};
 
@@ -546,13 +546,11 @@ fn source(local: LocalApic, source: Source) -> SourceState {
     state
 }
 
-/// The state of hardware-driven delivery, from the two authorities that have a
-/// say in it.
+/// The state of hardware delivery: what this processor's control block was
+/// entered with, and what the machine built and whether it still trusts it.
 ///
-/// The control block is what this processor was entered with, and so what
-/// actually happened on the run that has just ended; the policy is what the
-/// machine built and would like to be driving. Both are carried because they
-/// can disagree, and a disagreement is the thing a reader is looking for.
+/// A processor's block follows the machine at its next entry, so a reader
+/// finding the two disagreeing has caught that one run.
 fn avic(
     vcpu: &Vcpu,
     acceleration: Option<Acceleration>,
@@ -561,27 +559,36 @@ fn avic(
 ) -> Avic {
     let control = vcpu.control();
     let block = control.interrupt_control;
-    let deliverable = vlapic::avic_deliverable().ok();
+    let face = avic::face(vcpu);
+    let entry = acceleration
+        .and_then(|acceleration| acceleration.entry)
+        .map(PhysicalApicEntry::from_bits);
     let mut flags = AvicFlags::empty();
     flags.set(AvicFlags::PROVISIONED, acceleration.is_some());
-    flags.set(
-        AvicFlags::OWN_PAGE,
-        acceleration.is_some_and(|acceleration| acceleration.own_page.is_some()),
-    );
-    flags.set(AvicFlags::ACCELERATED, vlapic::avic_accelerated(vcpu));
-    flags.set(AvicFlags::WIDER_FACE, vlapic::avic_wider_face(vcpu));
+    flags.set(AvicFlags::ACCELERATED, face.is_some());
+    flags.set(AvicFlags::WIDER_FACE, face == Some(avic::Face::X2Avic));
     flags.set(AvicFlags::BLOCK_ENABLE, block.avic_enable());
     flags.set(AvicFlags::BLOCK_X2_ENABLE, block.x2avic_enable());
-    flags.set(AvicFlags::DELIVERABLE_KNOWN, deliverable.is_some());
-    flags.set(AvicFlags::DELIVERABLE, deliverable.unwrap_or(false));
     flags.set(AvicFlags::X2APIC_OFFERED, vlapic::x2apic_offered());
     flags.set(
         AvicFlags::IPI_VIRTUAL,
         acceleration.is_some_and(|acceleration| acceleration.ipi_virtual),
     );
     flags.set(
-        AvicFlags::MACHINE_INHIBITED,
-        acceleration.is_some_and(|acceleration| acceleration.machine_inhibited),
+        AvicFlags::DEMOTED,
+        acceleration.is_some_and(|acceleration| acceleration.demoted),
+    );
+    flags.set(
+        AvicFlags::WITHHELD,
+        acceleration.is_some_and(|acceleration| acceleration.withheld),
+    );
+    flags.set(
+        AvicFlags::ENTRY_VALID,
+        entry.is_some_and(|entry| entry.valid()),
+    );
+    flags.set(
+        AvicFlags::ENTRY_RUNNING,
+        entry.is_some_and(|entry| entry.is_running()),
     );
     // What the table describes against what a dump can hold: a reader that was
     // handed the first five hundred entries of a longer table has to be told that
@@ -595,7 +602,7 @@ fn avic(
         flags,
         apic_bar: control.avic_apic_bar,
         backing_page: control.avic_backing_page,
-        own_backing_page: address(acceleration.and_then(|acceleration| acceleration.own_page)),
+        register_page: address(vlapic::register_page().ok()),
         logical_table: control.avic_logical_table,
         physical_table: control.avic_physical_table.address().as_u64(),
         policy_physical_table: address(
@@ -609,49 +616,68 @@ fn avic(
     }
 }
 
-/// Copies this processor's backing page into the dump, and says whether it
+/// Copies this processor's register page into the dump, and says whether it
 /// landed.
 ///
 /// # Errors
 ///
-/// As [`Buffer::section`]. A page the host could not read is not an error at
-/// all: the section is left absent, which is what a machine that provisioned no
-/// hardware delivery has.
+/// As [`Buffer::section`]. A page the host could not reach is not an error at
+/// all: the section is left absent.
 fn backing(buffer: &Buffer<'_>) -> Result<bool, Status> {
     let mut page = [0; PAGE_BYTES];
-    let Ok(bytes) = vlapic::read_backing_page(&mut page) else {
+    if vlapic::read_register_page(&mut page).is_err() {
         return Ok(false);
-    };
-    buffer.section(offset_of!(ApicDump, backing), &page[..bytes])?;
+    }
+    buffer.section(offset_of!(ApicDump, backing), &page)?;
     Ok(true)
 }
 
-/// Copies the physical table's entries into the dump, and says how many landed.
+/// Copies the physical table's entries into the dump, and says how many landed
+/// — `None` on a machine that built no table.
 ///
 /// # Errors
 ///
 /// As [`backing`].
 fn physical(buffer: &Buffer<'_>) -> Result<Option<usize>, Status> {
-    let mut entries = [0; PHYSICAL_ENTRIES * size_of::<u64>()];
-    let Ok(bytes) = vlapic::read_physical_table(&mut entries) else {
+    let mut entries = [0; PHYSICAL_ENTRIES];
+    let copied = vlapic::read_physical_table(&mut entries);
+    if copied == 0 {
         return Ok(None);
-    };
-    buffer.section(offset_of!(ApicDump, physical), &entries[..bytes])?;
-    Ok(Some(bytes / size_of::<u64>()))
+    }
+    let mut bytes = [0; PHYSICAL_ENTRIES * size_of::<u64>()];
+    let (words, _) = bytes.as_chunks_mut::<{ size_of::<u64>() }>();
+    for (word, entry) in words.iter_mut().zip(&entries[..copied]) {
+        *word = entry.to_le_bytes();
+    }
+    buffer.section(
+        offset_of!(ApicDump, physical),
+        &bytes[..copied * size_of::<u64>()],
+    )?;
+    Ok(Some(copied))
 }
 
-/// Copies the logical table's entries into the dump, and says how many landed.
+/// Copies the logical table's entries into the dump, and says how many landed
+/// — `None` on a machine that built no table.
 ///
 /// # Errors
 ///
 /// As [`backing`].
 fn logical(buffer: &Buffer<'_>) -> Result<Option<usize>, Status> {
-    let mut entries = [0; LOGICAL_ENTRIES * size_of::<u32>()];
-    let Ok(bytes) = vlapic::read_logical_table(&mut entries) else {
+    let mut entries = [0; LOGICAL_ENTRIES];
+    let copied = vlapic::read_logical_table(&mut entries);
+    if copied == 0 {
         return Ok(None);
-    };
-    buffer.section(offset_of!(ApicDump, logical), &entries[..bytes])?;
-    Ok(Some(bytes / size_of::<u32>()))
+    }
+    let mut bytes = [0; LOGICAL_ENTRIES * size_of::<u32>()];
+    let (words, _) = bytes.as_chunks_mut::<{ size_of::<u32>() }>();
+    for (word, entry) in words.iter_mut().zip(&entries[..copied]) {
+        *word = entry.to_le_bytes();
+    }
+    buffer.section(
+        offset_of!(ApicDump, logical),
+        &bytes[..copied * size_of::<u32>()],
+    )?;
+    Ok(Some(copied))
 }
 
 /// Writes what the calling processor holds for its guest's guests into the
@@ -1397,7 +1423,6 @@ fn flags(state: State) -> EmulatedFlags {
         (State::RUNNING, EmulatedFlags::RUNNING),
         (State::AWAY, EmulatedFlags::AWAY),
         (State::OWNED, EmulatedFlags::OWNED),
-        (State::AVIC_INHIBITED, EmulatedFlags::AVIC_INHIBITED),
         (State::DEADLINE_OFFERED, EmulatedFlags::DEADLINE_OFFERED),
         (State::X2APIC_OFFERED, EmulatedFlags::X2APIC_OFFERED),
     ] {

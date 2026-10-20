@@ -1,47 +1,49 @@
 //! What the controller has been given, what it has handed over, and what it is
 //! still holding.
 //!
-//! The three bitmaps and the operations that move a vector between them. Which
+//! The three banks and the operations that move a vector between them. Which
 //! processor may perform which is the division of labour [`crate::registers`]
 //! states: any processor may accept an interrupt into a controller, and only
 //! the processor the controller belongs to may take one out again.
+//!
+//! The banks are the register page's, so the hardware is one more party to
+//! that division while it drives the controller: it takes requests into
+//! service and retires them on the owning processor's behalf, and sets request
+//! bits on behalf of every other.
 
 use core::sync::atomic::Ordering;
 
+use avic::Driver;
 use descriptors::Vector;
 use log::{Level, log_enabled, trace};
 
 use crate::{
     lifecycle::ledger::Controller,
     priority::{self, Priority},
-    registers::{Vlapic, icr::Trigger},
+    registers::{Vlapic, bitmap::Vectors, icr::Trigger},
 };
 
 impl Vlapic {
     /// One slot of the interrupt-request register, as the guest reads it, or
     /// `None` for a slot the register does not have.
     pub(crate) fn request_slot(&self, slot: usize) -> Option<u32> {
-        self.request.slot(slot)
+        self.request().slot(slot)
     }
 
     /// One slot of the in-service register.
     pub(crate) fn in_service_slot(&self, slot: usize) -> Option<u32> {
-        self.in_service.slot(slot)
+        self.in_service().slot(slot)
     }
 
     /// One slot of the trigger-mode register.
     pub(crate) fn trigger_mode_slot(&self, slot: usize) -> Option<u32> {
-        self.trigger_mode.slot(slot)
+        self.trigger_mode().slot(slot)
     }
 
-    /// One slot of the record of which requested vectors came in through the
-    /// pin that bypasses this controller.
+    /// One slot of the requests that came in through the pin that bypasses
+    /// this controller.
     ///
-    /// Not a register the guest has: it is this crate's own note that an
-    /// arrival is one the guest will acknowledge to a legacy controller
-    /// rather than to this one — see [`Vlapic::arrived_externally`] — and
-    /// it is asked about wherever a request is about to be given to
-    /// something that would hold it in service.
+    /// Not a register the guest has: see [`Vlapic::accept_external`].
     pub(crate) fn external_slot(&self, slot: usize) -> Option<u32> {
         self.external.slot(slot)
     }
@@ -76,6 +78,31 @@ impl Vlapic {
     /// report is made from a caller that holds both controllers.
     #[must_use]
     pub(crate) fn accept(&self, vector: Vector, trigger: Trigger) -> Accepted {
+        self.publish(vector, || {
+            match trigger {
+                Trigger::Level => self.trigger_mode().set(vector),
+                Trigger::Edge => self.trigger_mode().clear(vector),
+            };
+            self.request().set(vector)
+        })
+    }
+
+    /// Accepts an interrupt that came in through the pin that bypasses this
+    /// controller.
+    ///
+    /// Requested apart from the request bank, because the guest acknowledges a
+    /// legacy controller for it and nothing else: the model injects it and
+    /// holds nothing in service for it, where the hardware delivering out of
+    /// the request bank would hold it in service for good. Refused on the same
+    /// terms as any other interrupt.
+    #[must_use]
+    pub(crate) fn accept_external(&self, vector: Vector) -> Accepted {
+        self.publish(vector, || self.external.set(vector))
+    }
+
+    /// Publishes an interrupt into this controller with `set`, which answers
+    /// whether its request bit was already set, against the reset count.
+    fn publish(&self, vector: Vector, set: impl Fn() -> bool) -> Accepted {
         // The controller never sets a request bit in the illegal range.
         if !priority::legal(vector) {
             return Accepted::Illegal;
@@ -94,11 +121,7 @@ impl Vlapic {
                 // sender down with it.
                 return Accepted::Resetting;
             };
-            match trigger {
-                Trigger::Level => self.trigger_mode.set(vector),
-                Trigger::Edge => self.trigger_mode.clear(vector),
-            };
-            let coalesced = self.request.set(vector);
+            let coalesced = set();
             if self.epoch.load(Ordering::SeqCst) == epoch {
                 // A request already there was counted when it was made.
                 return if coalesced {
@@ -127,7 +150,12 @@ impl Vlapic {
         self.news.load(Ordering::SeqCst)
     }
 
-    /// What this controller has for its guest, left where it is.
+    /// What this controller has for its guest, left where it is, given who
+    /// delivers it.
+    ///
+    /// Where the hardware delivers, it takes the request bank into service on
+    /// its own, so what is nominated is only what it cannot deliver: a request
+    /// that came in through the pin that bypasses the controller.
     ///
     /// Deliberately does not consume anything. Whether the guest can actually
     /// be given an interrupt is not this controller's to know — the
@@ -144,8 +172,8 @@ impl Vlapic {
     /// the file twice would let a vector be admitted by one and refused by the
     /// other on state that moved in between — and the caller puts the two in
     /// the control block together.
-    pub(crate) fn nominate(&self) -> Nomination {
-        let look = self.look();
+    pub(crate) fn nominate(&self, driver: Driver) -> Nomination {
+        let look = self.look(driver);
         let nomination = look.nomination();
         self.report(&look, nomination);
         nomination
@@ -158,11 +186,16 @@ impl Vlapic {
     /// this is a snapshot rather than a linearisation point — see
     /// [`crate::registers::bitmap::Bitmap::highest`] for what that does and
     /// does not promise.
-    fn look(&self) -> Look {
+    fn look(&self, driver: Driver) -> Look {
+        let external = self.external.highest();
+        let requested = match driver {
+            Driver::Hardware => external,
+            Driver::Software => self.request().highest().max(external),
+        };
         Look {
             accepting: self.accepting(),
-            requested: self.request.highest(),
-            in_service: self.in_service.highest(),
+            requested,
+            in_service: self.in_service().highest(),
             task: self.task_priority(),
         }
     }
@@ -241,55 +274,28 @@ impl Vlapic {
     ///
     /// Called only after the injection has been established to have happened,
     /// and only by the processor this controller belongs to — which is the only
-    /// one that ever clears a request bit.
+    /// one that ever clears a request bit. Answers whether the vector really
+    /// was still requested, which is a consistency check rather than a
+    /// race.
     ///
-    /// The request bit is cleared before the in-service bit is set, matching
-    /// the controller's transition order. A concurrent reader can briefly see
-    /// neither bit. Answers whether the vector really was still requested,
-    /// which is a consistency check rather than a race: only this processor
-    /// clears a request bit, and it does not do so between a nomination and the
-    /// commitment.
-    ///
-    /// One kind of arrival is given to the guest and *not* held in service, and
-    /// it is the one no controller holds: an external interrupt, answered by an
-    /// acknowledge cycle to a legacy controller that the guest acknowledges
-    /// directly. Holding one would leave a bit the guest has no reason to
-    /// clear, blocking its whole interrupt-priority class for as long as
-    /// the guest lives.
-    ///
-    /// # While the hardware drives, that arrival is the only thing that gets here
-    ///
-    /// Everything else the model holds is given to the backing page at the
-    /// entry — [`crate::avic::activation::hand_over`] — precisely so that
-    /// it is not injected: an interrupt put into the guest through the
-    /// control block while the hardware owns the controller is one the
-    /// hardware never sees. It does not raise the priority the hardware
-    /// arbitrates with, so a lower-priority vector can be delivered on top
-    /// of its handler; and the guest's acknowledgement of it is performed
-    /// against the page, where its bit was never set, so the bit this sets
-    /// would be one nothing ever retires.
+    /// A request that came in through the pin that bypasses the controller is
+    /// taken first and held in service by nothing: the guest acknowledges a
+    /// legacy controller for it.
     pub(crate) fn committed(&self, vector: Vector) -> bool {
-        if !self.request.clear(vector) {
+        if self.external.clear(vector) {
+            return true;
+        }
+        if !self.request().clear(vector) {
             return false;
         }
-        if !self.external.clear(vector) {
-            self.in_service.set(vector);
-        }
+        self.in_service().set(vector);
+        self.refresh_priority();
         true
-    }
-
-    /// Records that the next delivery of `vector` reached this guest through
-    /// the pin that bypasses its controller.
-    ///
-    /// Set before the vector is requested, so that the commitment which follows
-    /// cannot find the request without also finding this.
-    pub(crate) fn arrived_externally(&self, vector: Vector) {
-        self.external.set(vector);
     }
 
     /// Whether anything is requested at all, whatever its priority.
     pub(crate) fn requested(&self) -> Option<Vector> {
-        self.request.highest()
+        self.request().highest().max(self.external.highest())
     }
 
     /// Acknowledges the interrupt the guest is servicing, and says which it
@@ -320,68 +326,38 @@ impl Vlapic {
     /// out of the guest, and the guest runs nowhere else.
     #[must_use]
     pub(crate) fn end_of_interrupt(&self, controller: &impl Controller) -> Option<Vector> {
-        let vector = self.in_service.take_highest()?;
+        let vector = self.in_service().take_highest()?;
+        self.refresh_priority();
         self.ledger.release(vector, controller);
         Some(vector)
     }
 
+    /// Retires `vector` from the in-service bank where it is still there, and
+    /// releases what real hardware is owed for it.
+    ///
+    /// For an acknowledgement the hardware reported rather than performed in
+    /// full: it names the vector, and may or may not have cleared its bit
+    /// before it exited.
+    pub(crate) fn acknowledged(&self, vector: Vector, controller: &impl Controller) {
+        if self.in_service().clear(vector) {
+            self.refresh_priority();
+        }
+        self.ledger.release(vector, controller);
+    }
+
+    /// The highest vector in service, if any.
+    pub(crate) fn servicing(&self) -> Option<Vector> {
+        self.in_service().highest()
+    }
+
     /// How many interrupts are requested and not yet taken.
     pub(crate) fn requested_count(&self) -> u32 {
-        self.request.count()
+        self.request().count() + self.external.count()
     }
 
     /// How many the guest has taken and not yet acknowledged.
     pub(crate) fn in_service_count(&self) -> u32 {
-        self.in_service.count()
-    }
-
-    /// Stops holding what another authority has taken over, for one slot of the
-    /// banks.
-    ///
-    /// The entry half of a hand-over to the hardware, performed after the page
-    /// holds the bits and never before: one taken out of here first is one
-    /// nothing would deliver if the page could not be reached.
-    ///
-    /// Exactly the bits that crossed. A request another processor delivered
-    /// after the hand-over read the word is one this controller is still
-    /// holding, and the doorbell that announced it is what brings this
-    /// processor back to look.
-    ///
-    /// The trigger modes are deliberately not cleared. Nothing in this crate
-    /// reads a trigger-mode bit back — the level-or-edge decision comes from
-    /// the real controller's own record — and the bank is the guest's
-    /// readback of how its controller accepted an interrupt, which handing
-    /// the interrupt to the hardware does not undo.
-    pub(crate) fn handed_over(&self, slot: usize, requests: u32, in_service: u32) {
-        self.request.retire(slot, requests);
-        self.in_service.retire(slot, in_service);
-    }
-
-    /// Puts one slot of the three banks back into the model, in the terms each
-    /// of them is owed by the authority that has been driving.
-    ///
-    /// The in-service bank is **taken**, in place of what the model holds.
-    /// While the hardware drove it was the only authority for it: the
-    /// guest's acknowledgement retires a bit there with no exit for this
-    /// side to hear, and nothing puts one here while the requests are the
-    /// hardware's. Adding instead would keep every bit the guest
-    /// acknowledged in that window, and each of them floors this
-    /// controller's processor priority for as long as its guest lives.
-    ///
-    /// The requests and the trigger modes are **added**, because the model can
-    /// hold one the page never had: an interrupt accepted on the software path
-    /// between the exit that ended the acceleration and the entry that carries
-    /// the page back is here and nowhere else.
-    pub(crate) fn carry_back(
-        &self,
-        slot: usize,
-        in_service: u32,
-        trigger_modes: u32,
-        requests: u32,
-    ) {
-        self.in_service.put(slot, in_service);
-        self.trigger_mode.merge(slot, trigger_modes);
-        self.request.merge(slot, requests);
+        self.in_service().count()
     }
 }
 
