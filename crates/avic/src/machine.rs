@@ -25,8 +25,10 @@
 //! that lands while it is in the host is ignored, and entering the guest
 //! evaluates the page anyway. It is withdrawn only where the processor stops
 //! entering its guest for a while — a halt, its guest's own guest, the host's
-//! own work run in the guest's place — and before the halt's last look at the
-//! page, which is what a peer's wake depends on.
+//! own work run in the guest's place — and before the last look at the page
+//! that decides to stop, which is what a peer's wake depends on: a request the
+//! hardware set while the bit stood is one that look finds, and one set after
+//! it is one whose sender exits and wakes this processor.
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -273,11 +275,12 @@ impl Machine {
     }
 
     /// Takes hardware delivery off this processor, for a processor whose guest
-    /// has been reset and will not run until it is started again.
+    /// is being reset, or has been and will not run until it is started again.
     ///
     /// Its entry stops being valid, so a peer's hardware no longer delivers
-    /// fixed interrupts into a controller its guest has not switched on, and
-    /// the software path refuses them as a real controller would.
+    /// fixed interrupts into a register page being cleared or into a controller
+    /// its guest has not switched on, and the software path refuses them as a
+    /// real controller would. The next entry arms it again.
     pub fn disarm(&self, vcpu: &mut Vcpu, cpu: CpuIndex) {
         let Some(seat) = self.seat(cpu) else {
             return;
@@ -303,9 +306,9 @@ impl Machine {
     /// to halt, to run its guest's guest, or to run the host's own work in the
     /// guest's place.
     ///
-    /// Before a halt's last look at the register page, because a peer that sets
-    /// a request bit and then finds the processor not running is what makes it
-    /// exit and wake the processor.
+    /// Before the last look at the register page that decides any of those,
+    /// because a peer that sets a request bit and then finds the processor not
+    /// running is what makes it exit and wake the processor.
     pub fn absent(&self, cpu: CpuIndex) {
         if let Some(seat) = self.seat(cpu) {
             self.leave(seat);

@@ -57,6 +57,7 @@ use crate::{
     priority,
     registers::{
         Accepted, StartupPage, Vlapic,
+        base::Mode,
         error::Errors,
         icr::{Command, Delivery, Trigger},
     },
@@ -153,9 +154,9 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
         // the register file, so it deliberately does not go through the
         // acceptance that would refuse it. That is right for a controller its
         // guest has *software*-disabled, which the architecture says still takes
-        // one; it is wider than the architecture allows for one whose guest has
-        // switched it off through the base register, which takes nothing at all.
-        // So is INIT and so is a start-up message, and the deviation is stated
+        // one; one whose guest has switched it off through the base register
+        // takes nothing at all, and refuses it — see [`raise`]. INIT and a
+        // start-up message are wider than that, and the deviation is stated
         // where the modes are: [`crate::registers::base`].
         Delivery::NonMaskable => {
             for target in targets(from, lapics, command) {
@@ -275,9 +276,19 @@ fn accept(
 }
 
 /// Gives one processor a non-maskable interrupt, and makes sure it notices.
+///
+/// A controller its guest switched off through the base register takes no
+/// message at all, and this one is not needed to restart its processor the way
+/// an INIT and a start-up message are: it is refused, and recorded as a message
+/// nobody accepted.
 fn raise(from: &Vlapic, target: &Vlapic) {
     if !ownership::owns(target) {
         refused(from, target, Delivery::NonMaskable);
+        return;
+    }
+    if target.mode() == Mode::Disabled {
+        target.diagnostics().declined();
+        error::noticed(from, Errors::SEND_ACCEPT);
         return;
     }
     target.raise_nmi();

@@ -99,7 +99,7 @@ pub fn reconcile(vcpu: &mut Vcpu, memory: &impl GuestMemory) -> Result<(), Vlapi
     Ok(())
 }
 
-/// Takes hardware delivery off this processor, whose guest has been reset and
+/// Takes hardware delivery off this processor, whose guest is being reset or
 /// waits to be started.
 ///
 /// # Errors
@@ -126,8 +126,8 @@ pub fn present(vcpu: &Vcpu) -> Result<(), VlapicError> {
 }
 
 /// Says this processor is not running its guest for a while: before a halt's
-/// last look at its controller, before its guest's guest runs, and before the
-/// host runs work of its own in the guest's place.
+/// last look at its controller, before the look that decides its guest's guest
+/// runs, and before the host runs work of its own in the guest's place.
 ///
 /// # Errors
 ///

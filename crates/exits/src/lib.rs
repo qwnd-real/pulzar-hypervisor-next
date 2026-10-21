@@ -147,6 +147,10 @@ pub struct Exits {
     nested: Option<Nested>,
     /// This processor's share of what is known of the guest's address spaces.
     ntos: ntos::Cpu,
+    /// Whether the last entry left an interrupt from the legacy pin for a
+    /// deadline of the host's to retry, which the next one has to renew or
+    /// take off.
+    retrying: bool,
     left: Left,
     census: Census,
 }
@@ -172,6 +176,7 @@ impl Exits {
             mtrrs: Mtrrs::seed(),
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
+            retrying: false,
             left: Left::Stopped,
             census: Census::new(),
         }
@@ -201,6 +206,7 @@ impl Exits {
             mtrrs: Mtrrs::seed(),
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
+            retrying: false,
             left: Left::Stopped,
             census: Census::new(),
         }
@@ -242,10 +248,6 @@ impl Exits {
             while !self.startable(vcpu)? {
                 tpm::present(false);
                 usb::present(false);
-                // A reset guest's controller is software-disabled and takes no
-                // fixed interrupt until it is started again, so no peer's
-                // hardware may deliver one into its page meanwhile.
-                vlapic::avic_disarm(vcpu)?;
                 vlapic::hold()?;
             }
             tpm::present(true);
@@ -343,6 +345,16 @@ impl Exits {
     /// that ran here before is dropped with it — an interrupt owed to a
     /// processor that has since been reset is owed to nobody.
     fn startable(&mut self, vcpu: &mut Vcpu) -> Result<bool, ExitError> {
+        // Taken off the hardware before an INIT clears the register file, and
+        // kept off for as long as the processor waits to be started. A peer's
+        // hardware sets request bits in the page with no regard for the reset
+        // count the software path publishes against, so one landing while the
+        // banks are cleared would outlive the reset; and a reset guest's
+        // controller is software-disabled and takes no fixed interrupt until
+        // it is started again. The entry after a start arms it afresh.
+        if !vlapic::running()? {
+            vlapic::avic_disarm(vcpu)?;
+        }
         match vlapic::settle()? {
             Resumption::Carry => Ok(true),
             Resumption::Wait => Ok(false),
@@ -659,6 +671,17 @@ impl Exits {
         if let Some(nested) = self.nested.as_mut()
             && let Some(slot) = nested.inner()
         {
+            // Withdrawn before the guest's controller is last asked whether it
+            // holds anything that ends its guest's run, because the hardware
+            // re-evaluates the register page only on an entry of the guest
+            // itself. A peer's hardware that sets a request bit and then finds
+            // this processor running sends a doorbell this processor, in the
+            // host, ignores — and counts nothing the scan below could notice.
+            // So a request that lands before the withdrawal is one the scan
+            // finds, and one after it is one whose sender exits and wakes this
+            // processor. The guest's own entry, if the scan sends this
+            // processor there instead, publishes the bit again.
+            let _ = vlapic::avic_absent();
             match Self::enter_inner(
                 nested,
                 slot,
@@ -668,12 +691,9 @@ impl Exits {
                 &mut self.ntos,
             ) {
                 // The guest's guest runs, and the guest's own controller is not
-                // the one running: a peer delivering to it has to exit and wake
-                // this processor rather than ring a guest that is not there.
-                Ok(Entered::Inner) => {
-                    let _ = vlapic::avic_absent();
-                    return Flow::Resume;
-                }
+                // the one running: a peer delivering to it exits and wakes this
+                // processor rather than ringing a guest that is not there.
+                Ok(Entered::Inner) => return Flow::Resume,
                 Ok(Entered::Guest) => {}
                 Ok(Entered::Reset) => {
                     self.left = Left::Held;
@@ -769,7 +789,8 @@ impl Exits {
         // every window the guest opens. What is nominated there is only what
         // the hardware cannot deliver — an arrival the legacy pin brought in,
         // which no controller holds in service — and it is injected outright
-        // the moment the guest is willing.
+        // the moment the guest is willing; until then a deadline of the host's
+        // is what brings this processor back to try again.
         inject::discard_breakpoints(vcpu, self.software_gif());
         let mut nomination = vlapic::nominate(driver).unwrap_or_default();
         if driver == Driver::Hardware {
@@ -778,7 +799,7 @@ impl Exits {
         let (candidate, blocked) = (nomination.deliverable, nomination.blocked);
         let injected = self
             .interrupts
-            .commit(vcpu, candidate, blocked, self.software_gif());
+            .commit(vcpu, nomination, self.software_gif());
         // Only when there was something to decide about. Every exit reaches
         // here, and a guest with nothing owed would otherwise describe that
         // several thousand times a second — but an entry that had a candidate,
@@ -798,6 +819,17 @@ impl Exits {
         }
         if let Injected::Interrupt(vector) = injected {
             let _ = vlapic::committed(vector);
+        }
+        // Looked at again only where one was nominated, which is rare: the one
+        // just injected may not have been the last.
+        let external = driver == Driver::Hardware
+            && nomination.external
+            && vlapic::nominate(driver).is_ok_and(|nomination| nomination.external);
+        if external || self.retrying {
+            self.retrying = external;
+            if let Err(error) = vlapic::retry_external(external) {
+                trace!("exits: an interrupt from the legacy pin waits for the next exit: {error}");
+            }
         }
         // Where a change to the guest's memory made on another processor is
         // honoured: this processor says it is going into the guest, and is told
@@ -899,8 +931,9 @@ impl Exits {
     /// holding back does not wake a halted processor on real hardware either,
     /// and a guest cannot lower that priority while it is halted. So a vector
     /// that is merely pending is not a reason, and the two things that reach a
-    /// guest whatever it has masked are — a non-maskable interrupt, and a
-    /// startup message from another processor.
+    /// guest whatever it has masked are — a non-maskable interrupt, whether it
+    /// is already this loop's or still held by the controller for another
+    /// processor that sent it, and a startup message from another processor.
     ///
     /// Every request counts whoever delivers it — a halted processor is woken
     /// by what its register page holds, and the hardware delivers out of the
@@ -914,6 +947,7 @@ impl Exits {
         // A directly queued exception lives in EVENTINJ rather than Pending.
         vcpu.primary_control().event_injection.valid()
             || self.interrupts.owed()
+            || vlapic::nmi_owed().unwrap_or(false)
             || (!vlapic::running().unwrap_or(true) && inject::gif(vcpu, self.software_gif()))
             || (inject::interrupts_unmasked(vcpu, self.software_gif())
                 && vlapic::nominate(Driver::Software)

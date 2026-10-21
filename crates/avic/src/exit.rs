@@ -246,7 +246,7 @@ mod tests {
     fn a_processor_with_extended_traps_completes_writes_to_those_entries_only() {
         for offset in (0..PAGE_BYTES as u64).step_by(REGISTER_STRIDE as usize) {
             let register = Register::at(offset).expect("inside the page");
-            if (0x500..0x540).contains(&offset) {
+            if (0x500..0x580).contains(&offset) {
                 assert_eq!(access(register, false, true), Access::Accelerated);
                 assert_eq!(access(register, true, true), Access::Trap);
             } else {

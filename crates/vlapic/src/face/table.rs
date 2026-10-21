@@ -35,7 +35,7 @@
 //!
 //! # Limitations
 //!
-//! The extended APIC register space AMD defines at 0x400–0x530 is not offered
+//! The extended APIC register space AMD defines at 0x400–0x570 is not offered
 //! to the guest, and that is a requirement rather than an omission: two of its
 //! registers are how this hypervisor settles what real hardware is holding on
 //! the guest's behalf — see [`crate::lifecycle::ledger::immediate`] — so a

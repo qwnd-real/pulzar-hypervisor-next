@@ -12,11 +12,14 @@ pub enum HostSource {
     Vtpm,
     /// The USB host controllers' layer.
     Xhci,
+    /// The exit loop, retrying an interrupt the legacy pin brought in that the
+    /// guest's interrupt flag is holding shut.
+    External,
 }
 
 impl HostSource {
     /// How many sources there are.
-    const COUNT: usize = 2;
+    const COUNT: usize = 3;
 
     /// Its place among the deadlines.
     const fn index(self) -> usize {
@@ -65,7 +68,8 @@ impl Appointments {
 mod tests {
     use super::*;
 
-    const SOURCES: [HostSource; HostSource::COUNT] = [HostSource::Vtpm, HostSource::Xhci];
+    const SOURCES: [HostSource; HostSource::COUNT] =
+        [HostSource::Vtpm, HostSource::Xhci, HostSource::External];
 
     #[test]
     fn nothing_is_set_at_first() {

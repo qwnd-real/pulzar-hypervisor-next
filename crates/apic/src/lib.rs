@@ -831,6 +831,28 @@ impl LocalApic {
         self.extended().usable().then(|| Specific::new(self))
     }
 
+    /// Sends this processor an interrupt on `vector`, from any context.
+    ///
+    /// Addressed by the self shorthand rather than by this processor's
+    /// identifier, which is what makes it safe from the handler of a
+    /// non-maskable interrupt: that handler may have interrupted a send between
+    /// the destination and the low half of the command, and this writes no
+    /// destination for the interrupted send to then go out with.
+    ///
+    /// # Errors
+    ///
+    /// [`ApicError::IllegalVector`] if no controller may deliver `vector`, or
+    /// [`ApicError::CommandStuck`] if a previous command has still not left.
+    pub fn send_self(self, vector: Vector) -> Result<(), ApicError> {
+        let mode = self.mode();
+        let access = access_through(mode, self.installed.page);
+        let bits = Command::new(Delivery::Fixed(vector), Target::Myself).bits(mode)?;
+        // SAFETY: `bits` came from a `Command`, which can only describe
+        // combinations the architecture defines, and its target is the self
+        // shorthand.
+        unsafe { access.send_shorthand(bits) }
+    }
+
     /// Sends `command`.
     ///
     /// # Errors

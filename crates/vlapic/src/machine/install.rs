@@ -163,12 +163,13 @@ pub fn install(
     // because both cells are written once and never cleared, a failure between
     // them would be permanent and a retry would find the page already there.
     let doorbell = doorbell::acquire()?;
-    // Only in the image that has something to keep a deadline of its own for —
-    // the TPM's scheduler, or the USB host controllers' tick: a vector claimed
-    // is one a guest's source may no longer be armed with.
-    if config::VTPM || config::XHCI {
-        timer::claim_host_vector()?;
-    }
+    // In every image: the exit loop keeps a deadline of its own for an
+    // interrupt the legacy pin brought in while the hardware drives a
+    // controller, besides the TPM's scheduler and the USB host controllers'
+    // tick where the image has them. A vector claimed is one a guest's source
+    // may no longer be armed with, and this one is the first the host's own
+    // class gives up.
+    timer::claim_host_vector()?;
 
     let page = registry::publish(lapics);
     doorbell::publish(doorbell);

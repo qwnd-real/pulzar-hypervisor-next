@@ -991,8 +991,8 @@ fn unclaimed(interrupt: &Interrupt) {
     // its guest is given one on the way back in, which is where the
     // architecture's blocking rules can be honoured.
     if interrupt.vector() == Vector::NON_MASKABLE {
-        if vlapic::raise_nmi().is_err() {
-            serial::emergency(format_args!("core: ignoring unclaimed {interrupt}"));
+        if let Err(error) = vlapic::raise_nmi() {
+            serial::emergency(format_args!("core: unclaimed {interrupt}: {error}"));
         }
         return;
     }

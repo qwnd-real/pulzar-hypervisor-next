@@ -125,6 +125,63 @@ pub fn host_deadline_due(source: HostSource) -> bool {
     })
 }
 
+/// Keeps a deadline of [`HostSource::External`]'s on this processor's timer
+/// for as long as `waiting` says an interrupt the legacy pin brought in is
+/// held back by the guest's interrupt flag, and takes it off once nothing is.
+///
+/// Such an interrupt is injected, because the hardware delivers only out of
+/// the register page and that page has no place for it; but while the hardware
+/// drives the controller the processor ignores the interrupt window the
+/// software path would arm instead, and the guest sets its flag without an
+/// exit. So nothing would make this processor look at the interrupt again
+/// until something unrelated made it exit. The deadline does, a short while
+/// later, and is renewed for as long as the interrupt waits — which costs an
+/// exit per period only while the guest runs with its flag clear and a legacy
+/// interrupt pending. Asked again with `waiting` clear once, to take the
+/// deadline off, and not at all after that.
+///
+/// # Errors
+///
+/// As [`set_host_deadline`]. The caller then has only the exits it would have
+/// had anyway.
+pub fn retry_external(waiting: bool) -> Result<(), VlapicError> {
+    let vlapic = current()?;
+    let host = vlapic.host_timer();
+    let armed = host.retrying.load(Ordering::Relaxed);
+    if !waiting && !armed {
+        return Ok(());
+    }
+    let bit = HostSource::External.bit();
+    // A deadline that has passed is gone; one that has not is still counting
+    // towards the retry this needs, or is one to take off.
+    if armed && host.due.load(Ordering::Acquire) & bit == 0 {
+        if !waiting {
+            set_host_deadline(HostSource::External, None)?;
+            host.retrying.store(false, Ordering::Relaxed);
+        }
+        return Ok(());
+    }
+    host.due.fetch_and(!bit, Ordering::AcqRel);
+    host.retrying.store(false, Ordering::Relaxed);
+    if waiting {
+        let rates = rates(vlapic).ok_or(VlapicError::NoHostDeadline)?;
+        let deadline =
+            processor::timestamp().saturating_add(rates.timestamp.ticks_ceil(EXTERNAL_RETRY_NANOS));
+        set_host_deadline(HostSource::External, Some(deadline))?;
+        host.retrying.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// How long after an interrupt the legacy pin brought in was found held back
+/// it is looked at again.
+///
+/// Short against the periods the legacy timer runs at, which is what such an
+/// interrupt nearly always is, and long against an exit, so that a guest
+/// spending a while with its flag clear pays a few exits for it rather than a
+/// storm.
+const EXTERNAL_RETRY_NANOS: u64 = 50_000;
+
 /// Claims the vector the host's deadlines arrive on.
 ///
 /// Once, before anything can arm the timer with it. In the top priority
@@ -288,6 +345,9 @@ pub(crate) struct HostTimer {
     /// the timer has been given back: it was raised before the real timer
     /// stopped.
     stray: AtomicBool,
+    /// Whether [`retry_external`] has a deadline set that has not been taken
+    /// off. Only this processor reads or writes it.
+    retrying: AtomicBool,
     /// The deadline and the guest's timer, while the real timer is the host's.
     kept: Mutex<Option<Held>>,
 }
@@ -299,6 +359,7 @@ impl HostTimer {
             held: AtomicBool::new(false),
             due: AtomicU8::new(0),
             stray: AtomicBool::new(false),
+            retrying: AtomicBool::new(false),
             kept: Mutex::new(None),
         }
     }

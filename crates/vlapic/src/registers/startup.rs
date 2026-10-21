@@ -106,6 +106,15 @@ impl Vlapic {
         self.summons.load(Ordering::Acquire)
     }
 
+    /// Whether a non-maskable interrupt is outstanding, taking nothing.
+    ///
+    /// Sequentially consistent for the reason [`Vlapic::take_nmi`] is: a
+    /// halt's last look reads this after storing that it is away, and the
+    /// sender stores the count before reading that flag.
+    pub(crate) fn nmi_owed(&self) -> bool {
+        self.nmi.load(Ordering::SeqCst) != 0
+    }
+
     /// Takes the outstanding non-maskable interrupt, if there is one.
     ///
     /// Sequentially consistent on both halves of the update, for the same

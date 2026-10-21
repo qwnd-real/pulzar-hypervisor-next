@@ -103,8 +103,12 @@ impl Register {
     pub const EXTENDED_LVT: Self = Self(0x500);
 
     /// How many extended interrupt local vector table entries the architecture
-    /// defines.
-    pub const EXTENDED_LVT_ENTRIES: u32 = 4;
+    /// defines: eight, at 0x500 through 0x570, whatever count a controller's
+    /// extended feature register reports. The hardware gives every one of the
+    /// eight the same treatment while it drives a controller, so a write to
+    /// any of them is completed before the exit on a processor that reports
+    /// it, and is never one the guest is still at.
+    pub const EXTENDED_LVT_ENTRIES: u32 = 8;
 
     /// The register a byte offset into the page names, if any.
     ///
@@ -415,7 +419,7 @@ mod tests {
         page.reset_extended();
         for offset in (0..PAGE_BYTES as u64).step_by(0x10) {
             let register = Register::at(offset).expect("inside the page");
-            let expected = if (0x500..0x540).contains(&offset) {
+            let expected = if (0x500..0x580).contains(&offset) {
                 MASKED_ENTRY
             } else {
                 0

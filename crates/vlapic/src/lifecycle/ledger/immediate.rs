@@ -75,11 +75,14 @@
 //!
 //! Nothing else needs it. No operation here reads a hardware register and then
 //! writes one that depends on what it said, which is what the other arm's
-//! masking exists for. And the one interleaving left — this processor's own
+//! masking exists for — the enable bits share their registers a word at a
+//! time, and the controller's own setter holds interrupts off across its
+//! read and write. And the one interleaving left — this processor's own
 //! interrupt handler recording a debt while one of these runs — cannot touch
-//! the same vector: the controller will not deliver a vector it is already
-//! holding in service, and it will not deliver one whose bit this arm has
-//! cleared.
+//! the same vector until the write that frees it: the controller will not
+//! deliver a vector it is still holding in service, nor one whose bit this arm
+//! has cleared. So every record is changed before that write, and an arrival
+//! the write lets through records itself afresh after it.
 
 use core::{
     fmt::{self, Display, Formatter},
@@ -144,19 +147,27 @@ impl Immediate {
     /// back and the line, if it is still asserted, is delivered to a guest
     /// that will now take it.
     ///
-    /// The bit is cleared only once hardware has been reached. A controller
-    /// that could not be reached has done nothing, and a debt whose bit was
-    /// cleared against a write that never happened is a real in-service
-    /// entry with nothing left that names it.
+    /// Nothing is cleared unless hardware can be reached. A controller that
+    /// could not be reached does nothing, and a debt whose bit was cleared
+    /// against a write that never happened is a real in-service entry with
+    /// nothing left that names it.
+    ///
+    /// Where it can be, the bit is cleared *before* the write, while hardware
+    /// still keeps the vector from arriving: held in service, or refused by its
+    /// enable bit. The write is what lets a still-asserted line arrive again at
+    /// once, into this processor's own handler, which records a fresh debt or
+    /// a fresh block for it — and a bit cleared after the write would be that
+    /// fresh record erased, leaving a vector in service that no acknowledgement
+    /// retires, or a vector refused that nothing gives back.
     pub(crate) fn release(&self, vector: Vector, controller: &impl Controller) {
         if self.owed.get(vector) {
             if controller.reachable() {
-                controller.retire(vector);
                 self.owed.clear(vector);
+                controller.retire(vector);
             }
         } else if self.blocked.get(vector) && controller.reachable() {
-            controller.set_enabled(vector, true);
             self.blocked.clear(vector);
+            controller.set_enabled(vector, true);
         }
     }
 
@@ -659,6 +670,103 @@ mod tests {
         let owing = ledger.settle(&controller);
         assert!(owing.is_empty());
         assert!(controller.held().is_empty() && controller.refusing().is_empty());
+    }
+
+    /// A controller whose every write lets a line its device still asserts
+    /// arrive again at once, into this processor's own handler — which records
+    /// the fresh debt, or refuses the arrival and blocks it again, against
+    /// `ledger` before the write returns.
+    struct Reasserting<'l> {
+        hardware: Hardware,
+        ledger: &'l Immediate,
+        /// Whether the guest is refusing what arrives.
+        refusing: bool,
+    }
+
+    impl Controller for Reasserting<'_> {
+        fn in_service_top(&self) -> Option<Vector> {
+            unreachable!("this arm never asks what is highest; it names its vector");
+        }
+
+        fn end_of_interrupt(&self) {
+            unreachable!("an acknowledgement taking no vector would retire the wrong one");
+        }
+
+        fn retire(&self, vector: Vector) {
+            self.hardware.retire(vector);
+            self.arrive(vector);
+        }
+
+        fn set_enabled(&self, vector: Vector, enabled: bool) {
+            self.hardware.set_enabled(vector, enabled);
+            if enabled {
+                self.arrive(vector);
+            }
+        }
+
+        fn reachable(&self) -> bool {
+            true
+        }
+
+        fn exclusively<T>(&self, settling: impl FnOnce() -> T) -> T {
+            settling()
+        }
+    }
+
+    impl Reasserting<'_> {
+        /// The line arriving again, as the arrival path records it.
+        fn arrive(&self, vector: Vector) {
+            self.hardware.held.borrow_mut().push(vector);
+            self.ledger.owe(vector);
+            if self.refusing {
+                self.ledger.abandon(vector, &self.hardware);
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_arrives_again_inside_the_acknowledgement_keeps_its_debt() {
+        // The acknowledgement is what lets the line arrive again, and it does so
+        // before the write returns. A debt cleared after the write is that fresh
+        // arrival's debt erased, and the guest's next acknowledgement would then
+        // find nothing to pay while hardware holds the vector in service.
+        let ledger = Immediate::new();
+        let controller = Reasserting {
+            hardware: Hardware::new(&[LOW]),
+            ledger: &ledger,
+            refusing: false,
+        };
+        ledger.owe(LOW);
+
+        ledger.release(LOW, &controller);
+        assert!(ledger.owes(LOW), "the fresh arrival is owed");
+        assert_eq!(controller.hardware.held(), [LOW]);
+
+        ledger.release(LOW, &controller.hardware);
+        assert!(controller.hardware.held().is_empty());
+        assert!(ledger.owing().is_empty());
+    }
+
+    #[test]
+    fn a_line_refused_again_inside_the_unblock_stays_blocked() {
+        // Giving the block back is what lets the line arrive again. A guest still
+        // refusing it blocks it again from inside the write, and a block cleared
+        // after the write would leave the vector refused with nothing recording
+        // that it has to be given back.
+        let ledger = Immediate::new();
+        let hardware = Hardware::new(&[LOW]);
+        ledger.owe(LOW);
+        ledger.abandon(LOW, &hardware);
+        let controller = Reasserting {
+            hardware,
+            ledger: &ledger,
+            refusing: true,
+        };
+
+        ledger.release(LOW, &controller);
+        assert_eq!(controller.hardware.refusing(), [LOW]);
+        let owing = ledger.owing();
+        assert_eq!((owing.owed, owing.blocked), (0, 1), "the block is recorded");
     }
 
     #[test]

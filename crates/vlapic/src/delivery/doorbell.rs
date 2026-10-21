@@ -137,6 +137,25 @@ pub(super) fn nudge(from: &Vlapic, target: &Vlapic) {
     from.diagnostics().nudged();
 }
 
+/// Rings this processor's own doorbell, from any context — the handler of a
+/// non-maskable interrupt included.
+///
+/// For a handler that has just left this processor something to look at and
+/// may have interrupted a halt's last look, which found nothing, before the
+/// halt began. Interrupts are masked across that stretch and a non-maskable
+/// interrupt is not, so the look cannot be repeated; a ring left pending is
+/// held by the mask and breaks the halt the instant it begins.
+///
+/// # Errors
+///
+/// [`VlapicError::NotInstalled`] before the doorbell was published, or
+/// whatever sending it reported.
+pub(crate) fn rouse() -> Result<(), VlapicError> {
+    let doorbell = DOORBELL.get().ok_or(VlapicError::NotInstalled)?;
+    doorbell.send_self(RING)?;
+    Ok(())
+}
+
 /// Sends the doorbell interrupt to `target`, retrying the one failure a retry
 /// can cure.
 ///

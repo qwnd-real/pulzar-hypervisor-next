@@ -52,6 +52,11 @@
 //! guest's task priority currently admits it, and the priority armed with it is
 //! that vector's own. The comparison is then made where the register lives.
 //!
+//! One kind of interrupt is not compared at all: one that came in through the
+//! pin that bypasses the controller, which the task priority does not mask. A
+//! window armed for one ignores the task priority, so that only the guest's
+//! flag holds it shut.
+//!
 //! # An interrupted delivery is owed back
 //!
 //! An intercept can happen part-way through the processor delivering an event —
@@ -112,7 +117,7 @@ use log::{trace, warn};
 use processor::SvmFeatures;
 use svm::{CleanBits, Event, EventKind, control::InterruptControl, intercept::Intercepts1};
 use vcpu::{BlockId, Vcpu};
-use vlapic::Priority;
+use vlapic::{Nomination, Priority};
 use x86_64::registers::{
     debug::{BreakpointCondition, DebugAddressRegisterNumber, Dr6Flags, Dr7Value},
     rflags::RFlags,
@@ -333,29 +338,35 @@ impl Pending {
 
     /// Decides what the guest takes on its next entry, and puts it there.
     ///
-    /// `deliverable` is the highest-priority vector the controller says the
-    /// guest should take now, already checked against its task priority — or
-    /// `None` if it should take nothing. The answer says what was actually
-    /// injected, because a candidate is only consumed if it went in: the
-    /// controller must not move a vector from requested to in-service for an
-    /// injection that did not happen.
+    /// `nomination` is the controller's answer. Its deliverable vector is the
+    /// highest-priority one the guest should take now, already checked against
+    /// its task priority — or `None` if it should take nothing. The answer says
+    /// what was actually injected, because a candidate is only consumed if it
+    /// went in: the controller must not move a vector from requested to
+    /// in-service for an injection that did not happen.
     ///
-    /// `blocked` is the highest-priority vector the controller has that only
-    /// the guest's task priority may be holding back, and is what an
-    /// interrupt window is armed for. It is a wider question than
-    /// `deliverable` on purpose: the guest changes that priority without
+    /// Its blocked vector is the highest-priority one the controller has that
+    /// only the guest's task priority may be holding back, and is what an
+    /// interrupt window is armed for. It is a wider question than the
+    /// deliverable one on purpose: the guest changes that priority without
     /// exiting, so a window armed only for what the priority already admits
-    /// would leave the guest lowering it and nothing noticing.
+    /// would leave the guest lowering it and nothing noticing. Where both came
+    /// in through the pin that bypasses the controller, the window ignores the
+    /// task priority, as the pin does.
     ///
     /// `software_gif` is the guest's global interrupt flag where it is kept in
     /// software, as [`gif`] takes it.
     pub fn commit(
         &mut self,
         vcpu: &mut Vcpu,
-        deliverable: Option<Vector>,
-        blocked: Option<Vector>,
+        nomination: Nomination,
         software_gif: Option<bool>,
     ) -> Injected {
+        let Nomination {
+            deliverable,
+            blocked,
+            external,
+        } = nomination;
         let injected = self.choose(vcpu, deliverable, software_gif);
         // Armed whenever the controller is holding something the guest has not
         // been given, whichever of the two things is holding it back — its
@@ -375,7 +386,7 @@ impl Pending {
         let waiting = blocked
             .filter(|_| !matches!(injected, Injected::Interrupt(_)))
             .filter(|_| gif(vcpu, software_gif) || keeps_gif(vcpu));
-        self.arm_window(vcpu, waiting);
+        self.arm_window(vcpu, waiting.map(|vector| Window { vector, external }));
         // The one state a guest does not recover from, checked where it would
         // have to arise: something is waiting for the guest and the block says
         // nothing is. It cannot arise now that the window is read back rather
@@ -546,7 +557,7 @@ impl Pending {
     /// between the two halves of the delivery rule into an unbounded exit
     /// loop rather than a bounded one: the window exit fired, the interrupt
     /// was refused, and the entry that followed changed nothing at all.
-    fn arm_window(&mut self, vcpu: &mut Vcpu, waiting: Option<Vector>) {
+    fn arm_window(&mut self, vcpu: &mut Vcpu, waiting: Option<Window>) {
         let iret =
             self.blocking == Blocking::Iret && self.nmi_blocked && self.awaiting_iret.is_none();
         let armed = armed_for(vcpu);
@@ -560,25 +571,34 @@ impl Pending {
         let changed = armed != waiting;
         if changed {
             match waiting {
-                Some(vector) => trace!(
+                Some(Window {
+                    vector,
+                    external: false,
+                }) => trace!(
                     "inject: arming the interrupt window for {vector} at priority {:#x}",
                     Priority::of(vector).class()
                 ),
+                Some(Window {
+                    vector,
+                    external: true,
+                }) => trace!("inject: arming the interrupt window for external {vector}"),
                 None => trace!("inject: withdrawing the interrupt window"),
             }
         }
         let control = vcpu.primary_control_mut();
         control.interrupt_control = match waiting {
-            Some(vector) => control
+            Some(Window { vector, external }) => control
                 .interrupt_control
                 .with_virtual_irq_pending(true)
                 .with_virtual_vector(vector.number())
-                .with_virtual_priority(Priority::of(vector).class()),
+                .with_virtual_priority(Priority::of(vector).class())
+                .with_ignore_virtual_tpr(external),
             None => control
                 .interrupt_control
                 .with_virtual_irq_pending(false)
                 .with_virtual_vector(0)
-                .with_virtual_priority(0),
+                .with_virtual_priority(0)
+                .with_ignore_virtual_tpr(false),
         };
         control
             .intercept_1
@@ -824,19 +844,30 @@ pub fn interrupts_unmasked(vcpu: &Vcpu, software_gif: Option<bool>) -> bool {
     gif(vcpu, software_gif) && vcpu.primary_save().rflags & INTERRUPT_FLAG != 0
 }
 
-/// The vector this block's interrupt window is armed for, or `None` if none is.
+/// What an interrupt window is armed for: a vector, and whether it came in
+/// through the pin that bypasses the controller, which the guest's task
+/// priority does not hold back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Window {
+    vector: Vector,
+    external: bool,
+}
+
+/// What this block's interrupt window is armed for, or `None` if it is not.
 ///
 /// Asked of the block rather than remembered beside it, because the field is
 /// not only written here: the processor clears the pending bit as it delivers
 /// the virtual interrupt, and a hypervisor this one is running under does the
 /// same when it hands an exit up. The vector comes back out as well as the
 /// fact, because the priority armed beside it is that vector's own — so a
-/// window armed for some other vector is one that has to be rewritten.
-fn armed_for(vcpu: &Vcpu) -> Option<Vector> {
+/// window armed for some other vector, or with the other answer about the
+/// task priority, is one that has to be rewritten.
+fn armed_for(vcpu: &Vcpu) -> Option<Window> {
     let control = vcpu.primary_control().interrupt_control;
-    control
-        .virtual_irq_pending()
-        .then(|| Vector::new(control.virtual_vector()))
+    control.virtual_irq_pending().then(|| Window {
+        vector: Vector::new(control.virtual_vector()),
+        external: control.ignore_virtual_tpr(),
+    })
 }
 
 /// Records a guest entered with an interrupt waiting for it and no window armed

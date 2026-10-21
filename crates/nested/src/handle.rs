@@ -246,7 +246,9 @@ impl Nested {
     /// is running that guest as far as the guest can tell, and parks for both:
     ///
     /// - something the guest is owed itself that would end its guest's run or
-    ///   be delivered into it, as its next entry decides;
+    ///   be delivered into it, as its next entry decides — a non-maskable
+    ///   interrupt still held by the controller for the processor that sent it
+    ///   among them, which that entry takes first;
     /// - an `INIT` the guest's processor was sent, which that entry answers
     ///   too, or a shutdown of the guest's processor;
     /// - an event of the guest's guest's own to be delivered;
@@ -271,7 +273,8 @@ impl Nested {
         matches!(
             self.decide(vcpu, pending, slot, true),
             Decision::Exit(_) | Decision::Inject(_)
-        ) || !vlapic::running().unwrap_or(true)
+        ) || vlapic::nmi_owed().unwrap_or(false)
+            || !vlapic::running().unwrap_or(true)
             || pending.shutdown()
             || control.event_injection.valid()
             || held.has_interrupted()

@@ -128,7 +128,9 @@ pub use crate::{
         mmio::region,
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
-    hardware::timer::{HostSource, adjust_deadline, host_deadline_due, set_host_deadline},
+    hardware::timer::{
+        HostSource, adjust_deadline, host_deadline_due, retry_external, set_host_deadline,
+    },
     lifecycle::{
         arrival::{arrived, suppressed},
         hold, redirect_init, running, settle,
@@ -137,7 +139,7 @@ pub use crate::{
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
-            committed, news, nominate, performance_overflowed, raise_nmi, set_away,
+            committed, news, nmi_owed, nominate, performance_overflowed, raise_nmi, set_away,
             set_task_priority_class, summons, take_nmi, task_priority,
         },
         install::{install, x2apic_offered},

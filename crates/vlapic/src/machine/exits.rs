@@ -13,6 +13,7 @@ use log::trace;
 
 use crate::{
     VlapicError,
+    delivery::doorbell,
     machine::current,
     priority::Priority,
     registers::{Nomination, Vlapic},
@@ -130,17 +131,38 @@ pub fn summons() -> Result<u32, VlapicError> {
     current().map(Vlapic::summons)
 }
 
+/// Whether this processor's guest is owed a non-maskable interrupt, taking
+/// nothing.
+///
+/// What a halted processor asks among the things it is woken for: one wakes a
+/// halted processor whatever its interrupt flag says, and the next entry is
+/// what takes it.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`].
+pub fn nmi_owed() -> Result<bool, VlapicError> {
+    current().map(Vlapic::nmi_owed)
+}
+
 /// Records that this processor's guest is owed a non-maskable interrupt.
 ///
 /// Called from the host's own handler for one that arrived while the host was
 /// running — in the window between a world switch restoring host state and the
 /// next entry — which the host takes and the guest is still owed.
 ///
+/// The processor may have been about to halt. Its last look found nothing,
+/// interrupts are masked from that look until the halt begins, and this
+/// handler runs regardless — so it leaves a ring of this processor's own
+/// doorbell pending, which the halt is broken by the moment it begins.
+///
 /// # Errors
 ///
-/// As [`crate::read_msr`].
+/// As [`crate::read_msr`], or [`VlapicError::Ipi`] if the ring could not be
+/// left; the interrupt is owed either way.
 pub fn raise_nmi() -> Result<(), VlapicError> {
-    current().map(Vlapic::raise_nmi)
+    current()?.raise_nmi();
+    doorbell::rouse()
 }
 
 /// Raises the performance counters' interrupt in this processor's guest, for

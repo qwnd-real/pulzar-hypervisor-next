@@ -184,6 +184,32 @@ impl Ipi {
         Ok(())
     }
 
+    /// Sends this to the processor running it, from any context — the handler
+    /// of a non-maskable interrupt included.
+    ///
+    /// What such a handler uses to make sure an interrupt is pending once it
+    /// returns: masking holds the arrival off until the interrupted code
+    /// unmasks, and a halt that begins in the same instruction is broken by
+    /// it. Nothing here takes a lock or writes a destination another send may
+    /// have been part-way through: the debt is an atomic, and the command goes
+    /// out by the self shorthand.
+    ///
+    /// # Errors
+    ///
+    /// [`IpiError::NotInstalled`] before [`install`], or whatever writing the
+    /// command reported.
+    pub fn send_self(&self, payload: NonZeroU64) -> Result<(), IpiError> {
+        let state = state()?;
+        let local = apic::local()?;
+        // SAFETY: anything sending an interprocessor interrupt has attached,
+        // since attaching comes before a processor unmasks or sends anything,
+        // so its `GS` base points at its own block.
+        let here = unsafe { cpu::current() }.index();
+        state.mailbox(self.slot, here).owe(payload, self.merge);
+        local.send_self(self.vector)?;
+        Ok(())
+    }
+
     /// Sends this to every attached processor but the one sending, and returns
     /// without waiting.
     ///

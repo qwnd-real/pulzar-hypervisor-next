@@ -76,11 +76,19 @@ impl Vlapic {
     /// of which is in reach from inside an acceptance. So this refuses the
     /// vector and says so, and [`crate::delivery::error`] is where the
     /// report is made from a caller that holds both controllers.
+    ///
+    /// An edge-triggered arrival on a vector real hardware is still owed an
+    /// acknowledgement for leaves the trigger-mode bit set. Both fold into the
+    /// one request bit, so the interrupt the guest takes stands for the level
+    /// one as well, and that one's acknowledgement is what the bit is for: the
+    /// hardware delivering out of the page exits for an acknowledgement only
+    /// where the bit is set, and the exit is the only thing that pays the debt.
     #[must_use]
     pub(crate) fn accept(&self, vector: Vector, trigger: Trigger) -> Accepted {
         self.publish(vector, || {
             match trigger {
                 Trigger::Level => self.trigger_mode().set(vector),
+                Trigger::Edge if self.ledger.owes(vector) => false,
                 Trigger::Edge => self.trigger_mode().clear(vector),
             };
             self.request().set(vector)
@@ -157,6 +165,12 @@ impl Vlapic {
     /// its own, so what is nominated is only what it cannot deliver: a request
     /// that came in through the pin that bypasses the controller.
     ///
+    /// Such a request is nominated ahead of the request bank and against
+    /// neither priority. The pin hands the processor the legacy controller's
+    /// vector directly, so the task priority does not mask it and nothing in
+    /// service outranks it — the arbitration those two take part in is the
+    /// request bank's, which the pin never reaches.
+    ///
     /// Deliberately does not consume anything. Whether the guest can actually
     /// be given an interrupt is not this controller's to know — the
     /// processor may have an event already being delivered, or a
@@ -187,14 +201,13 @@ impl Vlapic {
     /// [`crate::registers::bitmap::Bitmap::highest`] for what that does and
     /// does not promise.
     fn look(&self, driver: Driver) -> Look {
-        let external = self.external.highest();
-        let requested = match driver {
-            Driver::Hardware => external,
-            Driver::Software => self.request().highest().max(external),
-        };
         Look {
             accepting: self.accepting(),
-            requested,
+            external: self.external.highest(),
+            requested: match driver {
+                Driver::Hardware => None,
+                Driver::Software => self.request().highest(),
+            },
             in_service: self.in_service().highest(),
             task: self.task_priority(),
         }
@@ -228,8 +241,9 @@ impl Vlapic {
         // distinguishable as any vector is and there are two hundred and
         // fifty-six of those.
         let processor = look.processor_priority();
+        let requested = look.external.or(look.requested);
         let bits = u64::from(look.accepting)
-            | u64::from(number(look.requested)) << 1
+            | u64::from(number(requested)) << 1
             | u64::from(number(look.in_service)) << 10
             | u64::from(number(nomination.deliverable)) << 19
             | u64::from(look.task.get()) << 32
@@ -238,7 +252,7 @@ impl Vlapic {
             return;
         }
         let (task, in_service) = (look.task.get(), look.in_service);
-        match (look.accepting, look.requested, nomination.deliverable) {
+        match (look.accepting, requested, nomination.deliverable) {
             (false, _, _) => trace!(
                 "vlapic: {} is not accepting interrupts: mode {:?}, software {}",
                 self.index(),
@@ -394,11 +408,20 @@ pub struct Nomination {
     /// processor report a window the guest cannot take anything through, and
     /// every exit would arm it again.
     pub blocked: Option<Vector>,
+    /// Whether both of those came in through the pin that bypasses the
+    /// controller, which no priority holds back: a window armed for one has to
+    /// open whatever the guest's task priority is.
+    pub external: bool,
 }
 
 /// Everything one [`Nomination`] is decided from, read once.
 struct Look {
     accepting: bool,
+    /// The highest request that came in through the pin that bypasses the
+    /// controller.
+    external: Option<Vector>,
+    /// The highest request in the bank, where the model is the one delivering
+    /// out of it.
     requested: Option<Vector>,
     in_service: Option<Vector>,
     task: Priority,
@@ -407,12 +430,23 @@ struct Look {
 impl Look {
     /// What this look nominates.
     fn nomination(&self) -> Nomination {
-        let Some(vector) = self.requested.filter(|_| self.accepting) else {
+        if !self.accepting {
+            return Nomination::default();
+        }
+        if let Some(vector) = self.external {
+            return Nomination {
+                deliverable: Some(vector),
+                blocked: Some(vector),
+                external: true,
+            };
+        }
+        let Some(vector) = self.requested else {
             return Nomination::default();
         };
         Nomination {
             deliverable: priority::deliverable(vector, self.processor_priority()).then_some(vector),
             blocked: priority::deliverable(vector, self.servicing()).then_some(vector),
+            external: false,
         }
     }
 
@@ -492,3 +526,96 @@ const fn number(vector: Option<Vector>) -> u16 {
 /// What [`number`] answers when there is no vector, which is the one value
 /// outside a vector's range that nine bits hold.
 const NO_VECTOR: u16 = 1 << 8;
+
+#[cfg(test)]
+mod tests {
+    //! What one look at a register file nominates: the two answers for the
+    //! request bank, and the request the legacy pin brought in, which no
+    //! priority holds back.
+
+    use descriptors::Vector;
+
+    use super::{Look, Nomination};
+    use crate::priority::Priority;
+
+    /// A look at an accepting controller with nothing in it.
+    fn empty() -> Look {
+        Look {
+            accepting: true,
+            external: None,
+            requested: None,
+            in_service: None,
+            task: Priority::NONE,
+        }
+    }
+
+    fn external(vector: u8) -> Nomination {
+        let vector = Some(Vector::new(vector));
+        Nomination {
+            deliverable: vector,
+            blocked: vector,
+            external: true,
+        }
+    }
+
+    #[test]
+    fn a_request_the_pin_brought_in_is_held_back_by_no_priority() {
+        for (task, in_service) in [
+            (Priority::new(0x40), None),
+            (Priority::NONE, Some(Vector::new(0x40))),
+            (Priority::new(0xF0), Some(Vector::new(0xFE))),
+        ] {
+            let look = Look {
+                external: Some(Vector::new(0x30)),
+                in_service,
+                task,
+                ..empty()
+            };
+            assert_eq!(look.nomination(), external(0x30), "{task} {in_service:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_the_pin_brought_in_goes_before_the_bank() {
+        let look = Look {
+            external: Some(Vector::new(0x30)),
+            requested: Some(Vector::new(0x80)),
+            ..empty()
+        };
+        assert_eq!(look.nomination(), external(0x30));
+    }
+
+    #[test]
+    fn the_bank_is_held_back_by_both_priorities_as_before() {
+        let look = Look {
+            requested: Some(Vector::new(0x30)),
+            task: Priority::new(0x40),
+            ..empty()
+        };
+        assert_eq!(
+            look.nomination(),
+            Nomination {
+                deliverable: None,
+                blocked: Some(Vector::new(0x30)),
+                external: false,
+            }
+        );
+        let look = Look {
+            requested: Some(Vector::new(0x30)),
+            in_service: Some(Vector::new(0x35)),
+            ..empty()
+        };
+        assert_eq!(look.nomination(), Nomination::default());
+    }
+
+    #[test]
+    fn a_controller_that_is_not_accepting_nominates_nothing() {
+        let look = Look {
+            accepting: false,
+            external: Some(Vector::new(0x30)),
+            requested: Some(Vector::new(0x80)),
+            ..empty()
+        };
+        assert_eq!(look.nomination(), Nomination::default());
+    }
+}

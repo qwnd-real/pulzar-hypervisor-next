@@ -19,23 +19,25 @@
 //! had no on-chip controller. Everything that goes through
 //! [`Vlapic::accept`](crate::registers::Vlapic::accept) honours that.
 //!
-//! Three messages do not go through it, and this is a deliberate deviation
-//! rather than an oversight: a non-maskable interrupt, an INIT and a start-up
-//! message are delivered to the *processor* rather than into the register file,
-//! and this crate delivers them whatever the mode. What they are refused for is
-//! a *software* disable — the enable bit of the spurious-vector register —
-//! which the architecture says leaves all three deliverable, so refusing them
-//! there would be the error in the other direction.
+//! Two messages do not go through it, and this is a deliberate deviation
+//! rather than an oversight: an INIT and a start-up message are delivered to
+//! the *processor* rather than into the register file, and this crate delivers
+//! them whatever the mode. A non-maskable interrupt is delivered to the
+//! processor too, but only by a controller that is switched on. None of the
+//! three is refused for a *software* disable — the enable bit of the
+//! spurious-vector register — which the architecture says leaves all three
+//! deliverable, so refusing them there would be the error in the other
+//! direction.
 //!
 //! The reason for the deviation is that a processor whose guest switched its
 //! controller off is still a processor that guest may reset and restart, and
-//! the only way it can be restarted is one of those three messages. Software
-//! that shuts a controller down on its way out — which is what an operating
-//! system does before handing the machine to a new kernel — would otherwise
-//! leave every processor it had shut down unstartable, with nothing in the
-//! architecture saying it should be. What a guest can get out of the deviation
-//! is a non-maskable interrupt in a state hardware would not have delivered one
-//! in, which is a message it sent itself.
+//! the only way it can be restarted is those two messages. Software that shuts
+//! a controller down on its way out — which is what an operating system does
+//! before handing the machine to a new kernel — would otherwise leave every
+//! processor it had shut down unstartable, with nothing in the architecture
+//! saying it should be; and the architecture's own reset clears the enable bit
+//! of a processor that is then started exactly this way. A non-maskable
+//! interrupt restarts nothing, so it is refused as the architecture says.
 //!
 //! # Which writes are refused
 //!

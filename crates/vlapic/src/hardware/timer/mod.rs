@@ -99,7 +99,7 @@ use log::{Level, log_enabled, trace, warn};
 pub use crate::hardware::timer::{
     appointments::HostSource,
     deadline::adjust_deadline,
-    host::{host_deadline_due, set_host_deadline},
+    host::{host_deadline_due, retry_external, set_host_deadline},
 };
 pub(crate) use crate::hardware::timer::{
     deadline::arm_deadline,

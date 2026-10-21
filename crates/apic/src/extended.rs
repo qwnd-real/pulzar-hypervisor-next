@@ -53,6 +53,7 @@ use core::fmt::{self, Display, Formatter};
 use bitflags::bitflags;
 use descriptors::Vector;
 use processor::Features;
+use x86_64::instructions::interrupts;
 
 use crate::{
     LocalApic, deliverable,
@@ -185,21 +186,28 @@ impl Specific {
     /// reserves, and it is an architectural exception: no controller may be
     /// told to deliver on it, so there is nothing to decide and nothing here
     /// ever writes a reserved field.
+    ///
+    /// Thirty-two vectors share a register, so the change is a read and a
+    /// write of the whole word, and this processor's interrupts are held off
+    /// across the two: a handler that changed another vector's bit in between
+    /// would have its change overwritten with what was read before it.
     pub fn set_enabled(self, vector: Vector, enabled: bool) {
         if !deliverable(vector) {
             return;
         }
         let access = self.local.access();
         let (register, bit) = register::word(Register::INTERRUPT_ENABLE, vector.number());
-        let held = access.read(register);
-        let next = if enabled { held | bit } else { held & !bit };
-        // SAFETY: the register is one of the eight the bank is spread across on
-        // a controller that reported the bank, `word` cannot name anything
-        // outside it, and every bit of this register is one software may write —
-        // the sixteen the architecture reserves belong to vectors the check
-        // above has already refused, so what is written back is what was read
-        // with one bit of a writable field changed.
-        unsafe { access.write(register, next) };
+        interrupts::without_interrupts(|| {
+            let held = access.read(register);
+            let next = if enabled { held | bit } else { held & !bit };
+            // SAFETY: the register is one of the eight the bank is spread across
+            // on a controller that reported the bank, `word` cannot name anything
+            // outside it, and every bit of this register is one software may
+            // write — the sixteen the architecture reserves belong to vectors the
+            // check above has already refused, so what is written back is what
+            // was read with one bit of a writable field changed.
+            unsafe { access.write(register, next) };
+        });
     }
 }
 

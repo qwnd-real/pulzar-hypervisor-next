@@ -509,8 +509,9 @@ impl Access {
     /// interrupt — or an `INIT` — delivered to the wrong processor, so the
     /// whole of it runs with this processor's maskable interrupts held off.
     /// A non-maskable interrupt can still interpose, and a handler that
-    /// sent a command from there would break this; nothing in this image
-    /// does.
+    /// sent a command from there through this would break it; one that has to
+    /// send from there uses [`Access::send_shorthand`], which leaves the
+    /// destination alone.
     ///
     /// x2APIC needs no exclusion at all, because the command is one
     /// model-specific register and one write. What it needs instead is a fence:
@@ -555,6 +556,42 @@ impl Access {
                 unsafe { Msr::new(X2APIC_COMMAND_MSR).write(command) };
                 Ok(())
             }
+        }
+    }
+
+    /// Sends a command addressed by a destination shorthand, from any context —
+    /// the handler of a non-maskable interrupt included, which may have
+    /// interrupted [`Access::send`] between its two writes.
+    ///
+    /// The older interface is written the low half alone: a shorthand reads no
+    /// destination, so the half another command may have written and not yet
+    /// sent with is left as it was, and that command goes where it was meant
+    /// to once its own low half is written. x2APIC is one write, which nothing
+    /// can interrupt part-way.
+    ///
+    /// # Errors
+    ///
+    /// As [`Access::send`].
+    ///
+    /// # Safety
+    ///
+    /// As [`Access::send`], and the command's destination shorthand field must
+    /// be set.
+    pub(crate) unsafe fn send_shorthand(self, command: u64) -> Result<(), ApicError> {
+        match self {
+            Self::Mapped(page) => interrupts::without_interrupts(|| {
+                self.settle()?;
+                // SAFETY: the caller vouches for the command, and its shorthand
+                // makes the destination half the processor would read with it
+                // irrelevant; the previous command has left, and no other
+                // sender on this processor but a non-maskable interrupt's can
+                // have reached the register since, which writes no destination
+                // either.
+                unsafe { page.write(Register::COMMAND_LOW, truncate(command)) };
+                Ok(())
+            }),
+            // SAFETY: forwarded to the caller; one write is the whole command.
+            Self::Msr => unsafe { self.send(command) },
         }
     }
 
