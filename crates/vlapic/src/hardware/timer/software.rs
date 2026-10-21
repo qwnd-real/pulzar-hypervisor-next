@@ -772,4 +772,139 @@ mod tests {
             Plan::Release(Restart::Stopped)
         );
     }
+
+    mod props {
+        //! The arithmetic and the counting over every rate, count and sequence
+        //! of reloads, reconfigurations and elapsed time.
+
+        use apic::{Divisor, TimerMode as HardwareMode};
+        use clock::Frequency;
+        use proptest::prelude::*;
+
+        use super::{Expiry, Rates, Software, VECTOR};
+
+        /// Every divide the register can select.
+        const DIVISORS: [Divisor; 8] = [
+            Divisor::By1,
+            Divisor::By2,
+            Divisor::By4,
+            Divisor::By8,
+            Divisor::By16,
+            Divisor::By32,
+            Divisor::By64,
+            Divisor::By128,
+        ];
+
+        /// A timestamp counter of `timestamp` hertz and a timer no faster than
+        /// it, which is every machine this runs on.
+        fn rates(timestamp: u64, timer: u64) -> Rates {
+            Rates {
+                timestamp: Frequency::from_hz(timestamp).expect("not zero"),
+                timer: Frequency::from_hz(timer.min(timestamp)).expect("not zero"),
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            /// The guest writes its initial count.
+            Reload(u32),
+            /// The guest selects a counting mode, masked or not, at a divide.
+            Configure {
+                periodic: bool,
+                masked: bool,
+                divisor: usize,
+            },
+            /// Time passes and the timer's expiries are taken.
+            Advance(u64),
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                (0_u32..5_000).prop_map(Step::Reload),
+                (any::<bool>(), any::<bool>(), 0..DIVISORS.len()).prop_map(
+                    |(periodic, masked, divisor)| Step::Configure {
+                        periodic,
+                        masked,
+                        divisor
+                    }
+                ),
+                (0_u64..2_000_000).prop_map(Step::Advance),
+            ]
+        }
+
+        proptest! {
+            /// A whole number of divided ticks converted to a span and back is
+            /// itself, so a count carried into software runs out when the
+            /// real one would have; a countdown is never zero and never
+            /// shorter than the span it stands for.
+            #[test]
+            fn conversions_round_trip_at_every_rate(
+                ticks in 0_u64..=u64::from(u32::MAX),
+                divisor in 0..DIVISORS.len(),
+                timestamp in 1_000_000_u64..10_000_000_000,
+                timer in 1_000_000_u64..10_000_000_000,
+            ) {
+                let rates = rates(timestamp, timer);
+                let divisor = DIVISORS[divisor];
+                prop_assert_eq!(rates.ticks(rates.span(ticks, divisor), divisor), ticks);
+                let span = rates.span(ticks, Divisor::By1);
+                let countdown = rates.countdown(span);
+                prop_assert!(countdown >= 1);
+                if span > 0 && u64::from(countdown) < u64::from(u32::MAX) {
+                    prop_assert!(rates.span(u64::from(countdown), Divisor::By1) >= span);
+                }
+            }
+
+            /// However the guest drives it, the software timer reads what a
+            /// real one would: never more than it was started from, never
+            /// zero while a periodic count runs, nothing still due once its
+            /// expiries are taken, a one-shot stopped by its expiry, and an
+            /// expiry that delivers exactly while the entry is unmasked.
+            #[test]
+            fn the_software_timer_counts_as_hardware_does(
+                steps in proptest::collection::vec(step(), 0..64),
+            ) {
+                let rates = rates(3_000_000_000, 100_000_000);
+                let timer = Software::stopped();
+                let mut now = 1_000_000_u64;
+                let mut periodic = false;
+                let mut masked = false;
+                timer.configure(now, rates, Some(VECTOR), HardwareMode::OneShot, Divisor::By1);
+                for step in steps {
+                    match step {
+                        Step::Reload(count) => {
+                            prop_assert!(timer.reload(now, count).is_ok());
+                        }
+                        Step::Configure { periodic: wanted, masked: hidden, divisor } => {
+                            periodic = wanted;
+                            masked = hidden;
+                            let mode = if periodic { HardwareMode::Periodic } else { HardwareMode::OneShot };
+                            timer.configure(now, rates, (!masked).then_some(VECTOR), mode, DIVISORS[divisor]);
+                        }
+                        Step::Advance(span) => {
+                            now += span;
+                            let was_running = timer.next(rates).is_some();
+                            match timer.catch_up(now, rates) {
+                                Some(Expiry::Delivers(vector)) => {
+                                    prop_assert!(!masked);
+                                    prop_assert_eq!(vector, VECTOR);
+                                }
+                                Some(Expiry::Masked) => prop_assert!(masked),
+                                None => {}
+                            }
+                            prop_assert!(timer.next(rates).is_none_or(|next| next > now));
+                            if !periodic && was_running && timer.next(rates).is_none() {
+                                prop_assert_eq!(timer.remaining(now, rates), 0);
+                            }
+                        }
+                    }
+                    let remaining = timer.remaining(now, rates);
+                    prop_assert!(remaining <= timer.initial.get());
+                    if periodic && timer.next(rates).is_some() {
+                        prop_assert!(remaining >= 1);
+                    }
+                }
+            }
+        }
+    }
 }

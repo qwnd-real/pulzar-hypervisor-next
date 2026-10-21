@@ -16,7 +16,7 @@ use crate::{
     delivery::doorbell,
     machine::current,
     priority::Priority,
-    registers::{Nomination, Vlapic},
+    registers::{Nomination, Vlapic, cr8_intercepted},
 };
 
 /// What this processor's controller has for its guest, left where it is, given
@@ -201,6 +201,39 @@ pub fn set_task_priority_class(class: u8) -> Result<(), VlapicError> {
     let vlapic = current()?;
     vlapic.heard();
     vlapic.set_task_priority(u32::from(Priority::of_class(class).get()));
+    Ok(())
+}
+
+/// Whether this processor's guest has to exit on a write of CR8 on the run
+/// `driver` is about to deliver for.
+///
+/// Only where software delivers and the task priority has a subclass the
+/// control block's four-bit copy cannot carry; every other write is taken up
+/// from that copy by [`observe_task_priority_class`] at the next exit.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`].
+pub fn task_priority_intercepted(driver: Driver) -> Result<bool, VlapicError> {
+    current().map(|vlapic| cr8_intercepted(driver, vlapic.task_priority()))
+}
+
+/// Takes up the task priority class this processor's guest left in its control
+/// block's copy, which is what a write of CR8 that did not exit changed.
+///
+/// The first thing an exit of the guest owes its controller, before anything
+/// answering the exit reads the task priority. Where the copy agrees with the
+/// controller, nothing happens.
+///
+/// # Errors
+///
+/// As [`crate::read_msr`].
+pub fn observe_task_priority_class(class: u8) -> Result<(), VlapicError> {
+    let vlapic = current()?;
+    if vlapic.observe_task_priority_class(class) {
+        // A lowered priority may let through what the old one held back.
+        vlapic.heard();
+    }
     Ok(())
 }
 

@@ -286,6 +286,23 @@ impl Ledger {
         }
     }
 
+    /// Whether real hardware is holding `vector` in service on this guest's
+    /// behalf, whatever is still expected of the guest about it.
+    ///
+    /// Wider than [`Ledger::owes`]: a debt the guest has acknowledged and that
+    /// waits for its turn at the top, and one nothing will acknowledge, are
+    /// both still in service on the real controller. What a caller learns from
+    /// it is that the real controller cannot have delivered `vector` just now:
+    /// an in-service vector holds its whole priority class off, its own
+    /// included (volume 2, section 16.6.4), so an arrival on it came in
+    /// through the pin that bypasses the controller.
+    pub(crate) fn holds(&self, vector: Vector) -> bool {
+        match self {
+            Self::Deferred(deferred) => deferred.holds(vector),
+            Self::Immediate(immediate) => immediate.owes(vector),
+        }
+    }
+
     /// Settles everything real hardware is owed for a guest that will not be
     /// acknowledging any of it, and says what is left.
     ///

@@ -23,8 +23,11 @@
 //!   the processor intercepts whatever that map says. Those reach the machine's
 //!   own register, and one the machine does not have is a fault the guest
 //!   takes.
-//! - Writes of CR8 while interrupt delivery is in software, which update the
-//!   controller's whole task-priority byte and the control block's class.
+//! - Writes of CR8 while interrupt delivery is in software and the guest's task
+//!   priority has a subclass the control block's four-bit copy cannot carry,
+//!   which update the controller's whole task-priority byte and the control
+//!   block's class. Every other write of CR8 runs without an exit, and the
+//!   class it left in the control block is taken up at the next exit.
 //! - The two exits a hardware-driven interrupt controller raises: an
 //!   inter-processor delivery the hardware could not finish, completed by the
 //!   rule its failure names, and a register access it does not implement,
@@ -423,6 +426,14 @@ impl Exits {
         // waits out in full.
         self.partition.after_exit();
         self.census.record(vcpu);
+        // A write of CR8 the guest made without exiting changed only the
+        // control block's copy of its task priority, so the controller takes
+        // it up before anything answering this exit can read its own. Where
+        // the hardware delivers, it kept the two in step itself and this
+        // finds nothing to do.
+        let _ = vlapic::observe_task_priority_class(
+            vcpu.primary_control().interrupt_control.virtual_tpr(),
+        );
         // This processor is out of the guest and consults its controller below
         // before going back in, so nothing needs to interrupt it to make it
         // look.
@@ -720,9 +731,13 @@ impl Exits {
         // What the processor is about to be entered with, which is what every
         // decision below serves.
         let driver = vlapic::avic_driver(vcpu);
-        // Software delivery has to see every write of CR8, which hardware
-        // delivery performs in the register page itself.
-        vcpu.intercept_task_priority(driver == Driver::Software);
+        // Software delivery has to see a write of CR8 only while the task
+        // priority has a subclass the control block's copy cannot carry; every
+        // other write is taken up from that copy at the next exit. Hardware
+        // delivery performs every write in the register page itself.
+        vcpu.intercept_task_priority(
+            vlapic::task_priority_intercepted(driver).unwrap_or(driver == Driver::Software),
+        );
         // CR8 reads use V_TPR with either delivery mode. A nested guest may
         // have updated the shared controller while the primary block was idle.
         Self::mirror_task_priority(vcpu);
@@ -970,12 +985,16 @@ impl Exits {
     /// control block's copy, which the processor answers a guest's `CR8` access
     /// from and compares an armed interrupt window against, and the emulated
     /// register the guest writes through the page or a model-specific register.
-    /// The register page holds the complete byte whoever delivers: every CR8
-    /// write is intercepted while software delivers, and the hardware writes
-    /// the page itself while it does. This mirrors its class before entry,
-    /// giving native CR8 reads and interrupt windows the same priority as the
-    /// controller. The primary block may be stale after a CR8 write by a nested
-    /// guest updated only its own selected block.
+    /// The register page holds the complete byte whoever delivers once an exit
+    /// has taken up the class the guest left in the copy: while software
+    /// delivers, a CR8 write either exits — because the byte has a subclass —
+    /// or changes only the copy, which every primary exit reads back first;
+    /// and the hardware writes the page itself while it delivers (AMD64
+    /// Architecture Programmer's Manual, volume 2, section 15.29.3.1). This
+    /// mirrors its class before entry, giving native CR8 reads and interrupt
+    /// windows the same priority as the controller. The primary block may be
+    /// stale after a CR8 write by a nested guest updated only its own selected
+    /// block.
     ///
     /// Every primary entry mirrors it, including first entry, reset and return
     /// from a nested guest. An unchanged class leaves the clean group alone.

@@ -533,10 +533,10 @@ mod tests {
             // zero and nothing else.
             (0x80B, u32::MAX),
             (0x828, u32::MAX),
-            // The priority byte, the spurious vector with its enable bit, and
-            // the divide's three non-adjacent bits.
+            // The priority byte, the spurious vector with its enable and focus
+            // bits, and the divide's three non-adjacent bits.
             (0x808, 0xFFFF_FF00),
-            (0x80F, 0xFFFF_FE00),
+            (0x80F, 0xFFFF_FC00),
             (0x83E, 0xFFFF_FFF4),
             // The count, every bit of which is the guest's.
             (0x838, 0),

@@ -637,9 +637,10 @@ impl Vcpu {
 
     /// Selects interception of primary CR8 writes.
     ///
-    /// Software delivery must observe every write, including one that keeps
-    /// the priority class but clears the subclass. Hardware delivery performs
-    /// that update in the backing page and forbids this intercept.
+    /// Software delivery asks for it while the emulated task priority has a
+    /// subclass, which a write that keeps the priority class still clears and
+    /// which nothing but an exit can show it. Hardware delivery performs that
+    /// update in the backing page and forbids this intercept.
     pub fn intercept_task_priority(&mut self, intercepted: bool) {
         if intercept_task_priority(self.primary_control_mut(), intercepted) {
             self.soil_block(BlockId::Primary, CleanBits::INTERCEPTS);

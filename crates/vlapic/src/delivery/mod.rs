@@ -144,10 +144,17 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
         }
         Delivery::Fixed => {
             // Each target answers for itself, so what any one of them made of it
-            // is nothing the others or the sender depend on: a fixed interrupt
-            // names the processors it names, and one that refuses has refused.
+            // is nothing the others depend on: a fixed interrupt names the
+            // processors it names, and one that refuses has refused. Every one
+            // of them is offered it whatever the others answered, and what the
+            // sender is owed is decided from all of the answers together.
+            let mut named = Named::default();
             for target in targets(from, lapics, command) {
-                accept(from, target, delivery, command.vector(), command.trigger());
+                let taken = accept(from, target, delivery, command.vector(), command.trigger());
+                named.offered(target.index() == from.index(), taken);
+            }
+            if named.unaccepted() {
+                error::noticed(from, Errors::SEND_ACCEPT);
             }
         }
         // A non-maskable interrupt is delivered to the processor rather than to
@@ -158,20 +165,24 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
         // takes nothing at all, and refuses it — see [`raise`]. INIT and a
         // start-up message are wider than that, and the deviation is stated
         // where the modes are: [`crate::registers::base`].
+        //
+        // A message of any of the three that names no processor at all was
+        // accepted by none, which the sender is told as it is of a fixed one.
         Delivery::NonMaskable => {
-            for target in targets(from, lapics, command) {
+            to_each(from, targets(from, lapics, command), |target| {
                 raise(from, target);
-            }
+            });
         }
         Delivery::Init => {
-            for target in targets(from, lapics, command) {
+            to_each(from, targets(from, lapics, command), |target| {
                 initialize(from, target);
-            }
+            });
         }
         Delivery::Startup => {
-            for target in targets(from, lapics, command) {
-                start(from, target, StartupPage::new(command.vector().number()));
-            }
+            let page = StartupPage::new(command.vector().number());
+            to_each(from, targets(from, lapics, command), |target| {
+                start(from, target, page);
+            });
         }
         // Deliberately not delivered, and this is a limitation of the machine
         // Pulzar presents rather than an oversight.
@@ -195,6 +206,61 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
                 );
             }
         }
+    }
+}
+
+/// Performs `deliver` on every processor in `named`, and records against the
+/// sender a message that named none.
+///
+/// A message no controller was there to take is one no controller accepted,
+/// which is what the sender's send-accept error reports (AMD64 Architecture
+/// Programmer's Manual, volume 2, figure 16-16).
+fn to_each<'a>(
+    from: &Vlapic,
+    named: impl Iterator<Item = &'a Vlapic>,
+    mut deliver: impl FnMut(&'a Vlapic),
+) {
+    let mut any = false;
+    for target in named {
+        deliver(target);
+        any = true;
+    }
+    if !any {
+        error::noticed(from, Errors::SEND_ACCEPT);
+    }
+}
+
+/// What became of a fixed interrupt across the processors it named, as far as
+/// the sender's send-accept error is concerned.
+///
+/// The error says that a message the controller sent was not accepted by any
+/// other controller (volume 2, figure 16-16): so it is owed when nothing took
+/// the interrupt, and not when the only processor named was the sender itself,
+/// which is no other controller to have refused it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Named {
+    /// Whether a processor other than the sender was named.
+    others: bool,
+    /// Whether the sender named itself.
+    sender: bool,
+    /// Whether any processor named took it.
+    accepted: bool,
+}
+
+impl Named {
+    /// Records one processor the interrupt was offered to.
+    const fn offered(&mut self, sender: bool, accepted: bool) {
+        if sender {
+            self.sender = true;
+        } else {
+            self.others = true;
+        }
+        self.accepted |= accepted;
+    }
+
+    /// Whether the sender is owed its send-accept error.
+    const fn unaccepted(self) -> bool {
+        !self.accepted && (self.others || !self.sender)
     }
 }
 
@@ -346,5 +412,48 @@ fn refused_by_all(from: &Vlapic, delivery: Delivery, command: Command) {
             from.index(),
             command.vector()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! When the sender of a fixed interrupt is owed its send-accept error,
+    //! over every way the processors it named can answer.
+
+    use super::Named;
+
+    /// What the sender is owed after offering the interrupt to processors
+    /// that are or are not the sender and that did or did not take it.
+    fn owed(offers: &[(bool, bool)]) -> bool {
+        let mut named = Named::default();
+        for &(sender, accepted) in offers {
+            named.offered(sender, accepted);
+        }
+        named.unaccepted()
+    }
+
+    #[test]
+    fn a_message_nobody_was_there_to_take_is_owed_the_error() {
+        assert!(owed(&[]));
+    }
+
+    #[test]
+    fn a_message_one_processor_took_is_owed_nothing() {
+        assert!(!owed(&[(false, true)]));
+        assert!(!owed(&[(false, false), (false, true), (false, false)]));
+        assert!(!owed(&[(true, true), (false, false)]));
+    }
+
+    #[test]
+    fn a_message_every_other_processor_refused_is_owed_the_error() {
+        assert!(owed(&[(false, false)]));
+        assert!(owed(&[(false, false), (false, false)]));
+        assert!(owed(&[(true, false), (false, false)]));
+    }
+
+    #[test]
+    fn a_message_only_to_the_sender_is_never_another_controllers_refusal() {
+        assert!(!owed(&[(true, false)]));
+        assert!(!owed(&[(true, true)]));
     }
 }

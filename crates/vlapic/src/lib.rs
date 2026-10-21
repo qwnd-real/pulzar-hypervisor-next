@@ -20,12 +20,13 @@
 //!
 //! The *sources* are not. The timer is the real timer, programmed with the
 //! guest's own divide, count and mode, because there is nothing to be gained by
-//! counting the same numbers twice — and the same will hold for the rest of the
-//! local vector table. What is never passed through is a vector: the real entry
-//! carries a vector this crate claimed, so that an arrival is unambiguous, and
-//! the guest's own vector is what gets injected. The one time the timer is not
-//! the guest's is while the host has a deadline of its own on it; the guest's
-//! timer is then counted in software, answering exactly as the real one would.
+//! counting the same numbers twice — and the same holds for the rest of the
+//! local vector table. Each real entry carries the guest's own vector, so an
+//! arrival needs no translation; the vectors the host keeps for itself are
+//! refused as a source's vector, and `hardware::sources` is where that is
+//! argued. The one time the timer is not the guest's is while the host has a
+//! deadline of its own on it; the guest's timer is then counted in software,
+//! answering exactly as the real one would.
 //!
 //! # One page, every processor
 //!
@@ -81,7 +82,11 @@
 //! what a command asks for, which processors a destination names, what an entry
 //! becomes on real hardware, which writes are ordered against hardware, what a
 //! debt becomes, and the whole of the priority arithmetic and the startup state
-//! machine.
+//! machine. What keeps state across many steps is checked against a model of
+//! the hardware over arbitrary sequences of them: both ledgers against a real
+//! controller and a guest, the bitmaps against a set, the software timer
+//! against the counting a real one does, and the control block's copy of the
+//! task priority against the architecture's own register.
 //!
 //! What has no test is what needs a controller, and no host
 //! test can have one: a controller is built from a roster entry,
@@ -139,8 +144,9 @@ pub use crate::{
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
-            committed, news, nmi_owed, nominate, performance_overflowed, raise_nmi, set_away,
-            set_task_priority_class, summons, take_nmi, task_priority,
+            committed, news, nmi_owed, nominate, observe_task_priority_class,
+            performance_overflowed, raise_nmi, set_away, set_task_priority_class, summons,
+            take_nmi, task_priority, task_priority_intercepted,
         },
         install::{install, x2apic_offered},
         ownership::{Joining, bring_up_finished, claim_processor},

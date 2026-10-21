@@ -5,9 +5,11 @@
 //! with what the controller has noticed. It answers with what the guest's last
 //! *write* latched. The write is a command rather than data — the value written
 //! is discarded, and in x2APIC only zero may be written at all — and it does
-//! three things at once: it clears whatever was previously latched, it latches
-//! everything detected since the previous write, and it re-arms the error
-//! interrupt. A guest that reads without writing first therefore reads a stale
+//! two things at once: it clears whatever was previously latched, and it
+//! latches everything detected since the previous write. It also re-arms the
+//! error interrupt, which is this controller's own bound on an error storm
+//! rather than something the architecture states (see [`ErrorStatus`]'s
+//! recording). A guest that reads without writing first therefore reads a stale
 //! answer, and one that reads twice with no write between them reads the same
 //! answer twice.
 //!
@@ -69,9 +71,12 @@ bitflags! {
     pub(crate) struct Errors: u32 {
         /// No processor accepted a message this controller sent.
         ///
-        /// Two things reach it, and both really are a message nobody took: one
-        /// aimed at a processor this hypervisor does not run, and a redirectable
-        /// one offered to every processor it named and refused by all of them.
+        /// Everything that reaches it really is a message nobody took: one
+        /// aimed at a processor this hypervisor does not run, one whose
+        /// destination names no processor at all, and a fixed or redirectable
+        /// one that every processor it named refused. A message addressed to
+        /// the sender alone never reaches it, because the architecture defines
+        /// it as a refusal by another controller.
         ///
         /// A doorbell that could not be sent is deliberately *not* one of them.
         /// The message was accepted — the request bit is set in a controller that
@@ -171,11 +176,13 @@ impl ErrorStatus {
     /// Records an error the controller noticed.
     ///
     /// The answer is whether this is the first error since the register was
-    /// last re-armed, which is what decides whether an error interrupt
-    /// should be raised. A storm must raise one interrupt rather than one
-    /// per error: the architecture re-arms the triggering mechanism only on
-    /// a write to the register, so every error after the first raises
-    /// nothing until the guest writes again.
+    /// last written, which is what decides whether an error interrupt
+    /// should be raised. That rule is this controller's, not one the
+    /// architecture states — AMD says only that a detected error raises the
+    /// interrupt under its entry's mask (volume 2, section 16.4.6) — and it
+    /// is the one that bounds a storm: a guest whose sends keep failing gets
+    /// one interrupt per write of the register rather than one per failure,
+    /// which every handler that reads the register performs anyway.
     ///
     /// No separate armed flag is needed, because the pending set already is one
     /// — it is empty exactly when the register has been written and nothing has

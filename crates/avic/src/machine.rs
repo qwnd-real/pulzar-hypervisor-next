@@ -290,6 +290,23 @@ impl Machine {
         }
     }
 
+    /// Stops every peer's hardware delivering into this processor's register
+    /// page, ahead of the disarm its next entry performs.
+    ///
+    /// For a processor whose guest has just switched its controller off, from
+    /// the exit that did it: the register file is about to be cleared, and a
+    /// request a peer's hardware set after the clear would outlive it into
+    /// whatever the guest switches back on. The entry is invalidated exactly as
+    /// a disarm invalidates it — the hardware ignores an invalid entry for a
+    /// broadcast and exits for one it was directed at — and the block itself
+    /// is left for the next entry, which finds the controller switched off and
+    /// disarms it.
+    pub fn withdraw(&self, cpu: CpuIndex) {
+        if let Some(seat) = self.seat(cpu) {
+            self.withdraw_seat(seat);
+        }
+    }
+
     /// Says this processor is entering its guest with the hardware driving its
     /// controller, so that a peer delivering to it rings it rather than
     /// exiting. The last thing an entry does.
@@ -419,6 +436,13 @@ impl Machine {
         }
     }
 
+    /// Invalidates the entry of the processor in `seat`, and with it the
+    /// running bit — see [`Machine::withdraw`].
+    fn withdraw_seat(&self, seat: &Seat) {
+        self.physical.invalidate(seat.apic_id);
+        seat.running.store(false, Ordering::Relaxed);
+    }
+
     /// Withdraws that the processor in `seat` is running, if it said so.
     fn leave(&self, seat: &Seat) {
         if seat.running.load(Ordering::Relaxed) {
@@ -509,8 +533,7 @@ impl Machine {
                 block.grant(false).map_err(Demotion::Registers)?;
             }
             block.enable(None, 0);
-            self.physical.invalidate(seat.apic_id);
-            seat.running.store(false, Ordering::Relaxed);
+            self.withdraw_seat(seat);
             trace!("avic: {:?} disarmed", seat.apic_id);
             return Ok(());
         };
@@ -962,6 +985,45 @@ mod tests {
             "disarming withdraws running with valid"
         );
         // The record of the bit went with it, so a later arrival publishes again.
+        assert_eq!(
+            machine.settle(&mut block, &seat, Mode::XApic, &memory),
+            Ok(())
+        );
+        machine.arrive(&seat, true);
+        assert_eq!(promises(&machine), VALID | RUNNING);
+    }
+
+    #[test]
+    fn a_withdrawn_processor_takes_no_hardware_delivery_until_it_is_armed_again() {
+        let (machine, seat) = build(x2avic());
+        let memory = Memory::new(true);
+        let mut block = Fake::default();
+        assert_eq!(
+            machine.settle(&mut block, &seat, Mode::XApic, &memory),
+            Ok(())
+        );
+        machine.arrive(&seat, true);
+        assert_eq!(promises(&machine), VALID | RUNNING);
+
+        // The guest switched its controller off: peers must stop delivering at
+        // once, while the block waits for the next entry to disarm it.
+        machine.withdraw_seat(&seat);
+        assert_eq!(promises(&machine), 0, "neither valid nor running");
+        assert!(!machine.running(ID));
+        assert_eq!(
+            face(block.enables()),
+            Some(Face::XAvic),
+            "the block is untouched"
+        );
+
+        // The next entry finds the controller off and disarms the block; the
+        // one after it, back on, arms it and publishes it again.
+        assert_eq!(
+            machine.settle(&mut block, &seat, Mode::Disabled, &memory),
+            Ok(())
+        );
+        assert_eq!(face(block.enables()), None);
+        assert_eq!(promises(&machine), 0);
         assert_eq!(
             machine.settle(&mut block, &seat, Mode::XApic, &memory),
             Ok(())

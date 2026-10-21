@@ -1,9 +1,13 @@
 //! CR8 accesses to the primary guest's interrupt controller.
 //!
-//! Software delivery intercepts every primary write so that the model retains
-//! the full TPR byte across unrelated exits. A nested guest whose hypervisor
-//! leaves interrupt masking unvirtualized reaches the same controller through
-//! this handler, with its own selected registers and control block.
+//! Software delivery intercepts a primary write only while the controller's
+//! task priority has a subclass, which a write of CR8 clears and the control
+//! block's four-bit copy cannot show: there the write has to reach the model
+//! for the full byte to stay exact. Every other primary write runs without an
+//! exit and is taken up from the copy at the next one. A nested guest whose
+//! hypervisor leaves interrupt masking unvirtualized reaches the same
+//! controller through this handler, with its own selected registers and
+//! control block.
 
 use descriptors::Vector;
 use log::error;

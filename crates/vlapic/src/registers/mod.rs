@@ -100,7 +100,7 @@ pub(crate) use crate::registers::{
     interrupts::Accepted,
     spurious::SPURIOUS_WRITABLE,
     startup::{Phase, Startup},
-    task_priority::TASK_PRIORITY_MASK,
+    task_priority::{TASK_PRIORITY_MASK, cr8_intercepted},
     timer::TIMER_DIVIDE_MASK,
 };
 pub use crate::registers::{interrupts::Nomination, startup::StartupPage};

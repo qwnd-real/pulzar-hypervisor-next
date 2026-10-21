@@ -112,6 +112,16 @@ pub fn disarm(vcpu: &mut Vcpu) -> Result<(), VlapicError> {
     Ok(())
 }
 
+/// Stops every peer's hardware delivering into `vlapic`'s register page, for a
+/// controller its guest is switching off from the exit being answered.
+///
+/// Nothing at all on a machine that provisioned no hardware delivery.
+pub(crate) fn withdraw(vlapic: &Vlapic) {
+    if let Some(machine) = avic::machine() {
+        machine.withdraw(vlapic.index());
+    }
+}
+
 /// Says this processor is entering its guest, so that a peer's hardware rings
 /// it rather than exiting. The last thing an entry does.
 ///
@@ -173,7 +183,12 @@ pub fn incomplete_ipi(exit: IncompleteIpiExit) -> Result<(), VlapicError> {
             delivery::send(sender, lapics.all(), command);
             sender.clear_command_busy();
         }
-        Completion::Wake => wake(sender, lapics.all(), Resolved::of(command, sender.mode())),
+        Completion::Wake => wake(
+            sender,
+            lapics.all(),
+            Resolved::of(command, sender.mode()),
+            command.vector(),
+        ),
         Completion::Discard => {
             error::noticed(sender, Errors::SEND_ILLEGAL_VECTOR);
             sender.clear_command_busy();
@@ -289,11 +304,23 @@ fn report_invalid_page(sender: &Vlapic, machine: &Machine, exit: IncompleteIpiEx
 
 /// Wakes every target of a command the hardware delivered and could not
 /// announce.
-fn wake(from: &Vlapic, lapics: &[Vlapic], resolved: Resolved) {
+///
+/// The hardware sets the request bit in every valid destination's page before
+/// it exits for the ones that are not running (AMD64 Architecture
+/// Programmer's Manual, volume 2, section 15.29.6.1, steps 5 and 6), and the
+/// exit names only one of them. So a processor the command may have named is
+/// owed a wake only while `vector` is still requested in its page: a
+/// processor the hardware did not deliver to never had the bit, and one that
+/// has already taken the interrupt is one that ran — which is what the wake is
+/// for. Without that, every logically addressed or broadcast interrupt that
+/// found one processor halted would wake every halted processor on the
+/// machine.
+fn wake(from: &Vlapic, lapics: &[Vlapic], resolved: Resolved, vector: Vector) {
     let machine = avic::machine();
     for target in lapics {
         let running = machine.is_some_and(|machine| machine.running(target.apic_id()));
         if resolved.names(target.apic_id())
+            && target.requests(vector)
             && owed(
                 target.index() == from.index(),
                 ownership::owns(target),

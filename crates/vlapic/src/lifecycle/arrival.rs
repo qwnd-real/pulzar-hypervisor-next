@@ -10,8 +10,9 @@
 //! How the guest is given it, and whether real hardware may be acknowledged
 //! now, are the whole of what is decided here — [`taken`] is both — and three
 //! things decide them: whether the real controller is holding
-//! the vector in service at all, which is what tells an interrupt it delivered
-//! from one that came in through the pin that bypasses it; the controller's own
+//! the vector in service for this arrival rather than for a debt it already
+//! had, which is what tells an interrupt it delivered from one that came in
+//! through the pin that bypasses it; the controller's own
 //! record of whether the interrupt arrived level triggered; and the vector,
 //! because an acknowledgement withheld in the priority class the host keeps for
 //! itself would hold the host's own interrupts off with it.
@@ -91,7 +92,11 @@ pub fn arrived(vector: Vector) -> Result<(), VlapicError> {
         vlapic.task_priority(),
         vlapic.ledger().debts()
     );
-    match taken(local.in_service(vector), withholdable(vector, level)) {
+    match taken(
+        local.in_service(vector),
+        vlapic.ledger().holds(vector),
+        withholdable(vector, level),
+    ) {
         Taken::Injected => external(vlapic, vector),
         Taken::Withheld => withhold(vlapic, local, vector),
         Taken::Acknowledged => acknowledge(vlapic, local, vector, level),
@@ -140,7 +145,7 @@ enum Taken {
     Acknowledged,
 }
 
-/// Where one arrival goes, out of the two facts that decide it.
+/// Where one arrival goes, out of the three facts that decide it.
 ///
 /// `held` is whether the real controller is holding the vector in service, and
 /// it is asked first. A controller sets that bit as it accepts an interrupt and
@@ -150,11 +155,21 @@ enum Taken {
 /// hardware, which holds in service everything it delivers out of the request
 /// bank. That is the row nothing else can repair.
 ///
+/// `owed` is whether the bit was already set before this arrival, held for a
+/// debt of the guest's. Then the bit says nothing about this arrival: an
+/// in-service vector holds off its whole priority class, its own included, so
+/// the controller cannot have delivered it again, and what arrived on that
+/// number came in through the pin as well — an external interrupt whose
+/// legacy controller happens to be programmed with a vector a level-triggered
+/// source of the guest's is already using. Taken for the controller's own, it
+/// would be acknowledged, retiring the debt's vector under a driver still
+/// quieting its line.
+///
 /// Whether the hardware drives this controller is not a term. The request bank
 /// is the register page's, so an arrival requested there is delivered by
 /// whichever of the two is driving, and acknowledged against the same bank.
-const fn taken(held: bool, withholdable: bool) -> Taken {
-    if !held {
+const fn taken(held: bool, owed: bool, withholdable: bool) -> Taken {
+    if !held || owed {
         return Taken::Injected;
     }
     if withholdable {
@@ -349,15 +364,29 @@ mod tests {
         // would hold it in service, and the guest acknowledges a legacy
         // controller for it instead — so the bit would block its class for
         // good.
-        for withholdable in [false, true] {
-            assert_eq!(taken(false, withholdable), Taken::Injected);
+        for owed in [false, true] {
+            for withholdable in [false, true] {
+                assert_eq!(taken(false, owed, withholdable), Taken::Injected);
+            }
         }
     }
 
     #[test]
     fn an_arrival_the_controller_holds_withholds_exactly_what_it_may() {
-        assert_eq!(taken(true, true), Taken::Withheld);
-        assert_eq!(taken(true, false), Taken::Acknowledged);
+        assert_eq!(taken(true, false, true), Taken::Withheld);
+        assert_eq!(taken(true, false, false), Taken::Acknowledged);
+    }
+
+    #[test]
+    fn an_arrival_on_a_vector_held_for_a_debt_came_in_through_the_pin() {
+        // The in-service bit is the debt's, set before this arrival: the
+        // controller cannot deliver a vector it holds in service, so what
+        // arrived is an external interrupt that shares the number. Acknowledging
+        // it would retire the debt's vector instead, and withholding it would
+        // owe a second debt for one bit.
+        for withholdable in [false, true] {
+            assert_eq!(taken(true, true, withholdable), Taken::Injected);
+        }
     }
 
     #[test]

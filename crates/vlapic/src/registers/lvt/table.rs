@@ -37,23 +37,23 @@ impl Vlapic {
     /// processor, and the remote-IRR bit says a level-triggered interrupt from
     /// this pin has been accepted and not yet acknowledged.
     ///
-    /// The mask bit is answered from the stored entry, with one exception, and
-    /// the exception is the only case the architecture has: hardware masks the
-    /// performance-counter entry itself when the counter overflows, so a guest
-    /// that armed that source and read it back unmasked would be told a source
-    /// is live that hardware has already stopped.
-    ///
-    /// Nowhere else, because everywhere else the real entry may be masked for a
-    /// reason of this hypervisor's rather than of the architecture's — a
-    /// delivery mode or a vector it refuses to put on hardware, or a
-    /// programming failure — and answering with that would be a mask bit the
-    /// guest never wrote. Software changes one field of one of these registers
-    /// by reading the whole of it, changing the field and writing it back, so
-    /// an invented mask bit does not merely mislead: the guest's next write
-    /// stores it, and the source is off for good with the guest's own
-    /// registers saying it asked for that. Where a configuration is refused,
-    /// the log is what says so and the register file says nothing —
+    /// The mask bit is answered from the stored entry, always. The real entry
+    /// may be masked for a reason of this hypervisor's rather than of the
+    /// architecture's — a delivery mode or a vector it refuses to put on
+    /// hardware, or a programming failure — and answering with that would be a
+    /// mask bit the guest never wrote. Software changes one field of one of
+    /// these registers by reading the whole of it, changing the field and
+    /// writing it back, so an invented mask bit does not merely mislead: the
+    /// guest's next write stores it, and the source is off for good with the
+    /// guest's own registers saying it asked for that. Where a configuration is
+    /// refused, the log is what says so and the register file says nothing —
     /// [`crate::hardware::sources`] carries that as a limitation.
+    ///
+    /// That includes the performance-counter entry. AMD's controller does not
+    /// mask it when a counter overflows (volume 2, sections 13.2.3.2 and
+    /// 16.4.3: an overflow raises the interrupt under the mask, and what stops
+    /// counting is the counters' own freeze), so a guest written for this
+    /// controller never unmasks it in its handler and must not find it masked.
     pub(crate) fn lvt_readback(&self, entry: Entry) -> Lvt {
         let stored = self.lvt(entry);
         let Some(source) = sources::source_of(entry) else {
@@ -62,11 +62,7 @@ impl Vlapic {
         let Ok(real) = apic::local().and_then(|local| local.source(source)) else {
             return stored;
         };
-        let overflowed = matches!(entry, Entry::Performance) && real.is_masked();
-        stored
-            .with_send_pending(real.pending())
-            .with_remote_irr(entry.is_pin() && real.remote_irr())
-            .with_masked(stored.masked() || overflowed)
+        reported(entry, stored, real.pending(), real.remote_irr())
     }
 
     /// Takes a write to a local-vector-table entry, and answers with what the
@@ -105,6 +101,18 @@ impl Vlapic {
     }
 }
 
+/// What a guest reads from `entry`, which holds `stored`, while its real source
+/// reports a delivery `pending` and, for a pin, a level interrupt awaiting its
+/// acknowledgement as `remote_irr`.
+///
+/// Everything but the two report bits is the stored entry's, the mask bit
+/// included; remote IRR exists only in the two pin entries.
+const fn reported(entry: Entry, stored: Lvt, pending: bool, remote_irr: bool) -> Lvt {
+    stored
+        .with_send_pending(pending)
+        .with_remote_irr(entry.is_pin() && remote_irr)
+}
+
 /// Whether going from one value of an entry to another stops a source that was
 /// delivering.
 ///
@@ -134,8 +142,31 @@ mod tests {
 
     use descriptors::Vector;
 
-    use super::masking;
-    use crate::registers::lvt::Lvt;
+    use super::{masking, reported};
+    use crate::registers::lvt::{Entry, Lvt};
+
+    #[test]
+    fn a_readback_takes_its_mask_from_the_guest_and_its_reports_from_the_source() {
+        // Every entry, both mask states, both report bits: the mask is the
+        // guest's whatever the source says, and the performance-counter entry
+        // is not masked by an overflow on this controller.
+        for entry in Entry::ALL {
+            for masked in [false, true] {
+                for (pending, remote) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let stored = Lvt::new()
+                        .with_vector(Vector::new(0x40))
+                        .with_masked(masked);
+                    let read = reported(entry, stored, pending, remote);
+                    assert_eq!(read.masked(), masked, "{entry:?}");
+                    assert_eq!(read.vector(), Vector::new(0x40), "{entry:?}");
+                    assert_eq!(read.send_pending(), pending, "{entry:?}");
+                    assert_eq!(read.remote_irr(), remote && entry.is_pin(), "{entry:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_a_write_that_stops_a_delivering_source_is_ordered_against_hardware() {

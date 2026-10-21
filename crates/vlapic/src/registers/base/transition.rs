@@ -151,8 +151,16 @@ impl Vlapic {
     /// is this processor's because the write being taken came out of the guest
     /// running here — the same thing that makes quieting the sources and
     /// stopping the timer legitimate.
+    ///
+    /// Hardware delivery from the other processors is withdrawn before the
+    /// register file is cleared, for the reason an INIT is disarmed before its
+    /// reset: a peer's hardware sets request bits in the page with no regard
+    /// for the reset count, so one it set after the clear would survive into
+    /// the controller the guest next switches on, which a switched-off
+    /// controller is not entitled to hold.
     fn switched_off(&self, next: ApicBase) -> Transition {
         let quiet = sources::quiesce(self) & timer::disarm(self);
+        crate::acceleration::withdraw(self);
         let debts = interrupts::without_interrupts(|| {
             self.base.store(next.bits(), Ordering::Release);
             self.reset_registers();

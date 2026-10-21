@@ -26,6 +26,16 @@
 //! it needs no state anywhere, and it is deterministic, so the same interrupt
 //! keeps arriving on the same processor and its handler's working set stays
 //! where it is.
+//!
+//! # The focus first, because that rule is the architecture's
+//!
+//! One part of the choice is not left to the platform. A processor that is
+//! already servicing the vector, or already has it requested, is its *focus*,
+//! and with focus checking enabled in its spurious-vector register the focus
+//! always takes the interrupt (AMD64 Architecture Programmer's Manual, volume
+//! 2, section 16.6.2). That rule reads only the two banks, which are exact
+//! whoever is delivering, so it is applied as written: the focus is offered the
+//! interrupt before the rotation, and the rotation never offers it twice.
 
 use descriptors::Vector;
 
@@ -56,7 +66,32 @@ pub(super) fn candidates<'a>(
     named: impl Iterator<Item = &'a Vlapic> + Clone,
     vector: Vector,
 ) -> impl Iterator<Item = &'a Vlapic> {
-    offered(named.filter(|target| target.accepting()), vector)
+    arbitrated(
+        named.filter(|target| target.accepting()),
+        vector,
+        move |target| target.focus_of(vector),
+        |one, other| one.index() == other.index(),
+    )
+}
+
+/// The order a redirectable interrupt is offered in: the first candidate that
+/// is the interrupt's focus, where one is, and then the rotation [`offered`]
+/// gives, with that focus left out of it.
+///
+/// `same` says whether two candidates are one processor, which is how the focus
+/// is kept from being offered the interrupt twice: a focus that refused it has
+/// refused it, and asking again would only ask it to refuse again.
+fn arbitrated<T: Copy>(
+    eligible: impl Iterator<Item = T> + Clone,
+    vector: Vector,
+    focus: impl Fn(T) -> bool,
+    same: impl Fn(T, T) -> bool,
+) -> impl Iterator<Item = T> {
+    let focus = eligible.clone().find(|candidate| focus(*candidate));
+    focus.into_iter().chain(
+        offered(eligible, vector)
+            .filter(move |candidate| !focus.is_some_and(|focus| same(focus, *candidate))),
+    )
 }
 
 /// The order a redirectable interrupt is offered to the processors that may
@@ -84,9 +119,12 @@ mod tests {
     //! Over numbers rather than controllers: the rule is a rotation, and a
     //! controller cannot be built without a machine to put it in.
 
-    use descriptors::Vector;
+    use alloc::vec::Vec;
 
-    use super::offered;
+    use descriptors::Vector;
+    use proptest::prelude::*;
+
+    use super::{arbitrated, offered};
 
     /// Four processors, named by something a test can compare.
     const ELIGIBLE: [u32; 4] = [10, 11, 12, 13];
@@ -94,6 +132,61 @@ mod tests {
     /// The walk, as a collected list.
     fn walk(eligible: &[u32], vector: u8) -> alloc::vec::Vec<u32> {
         offered(eligible.iter().copied(), Vector::new(vector)).collect()
+    }
+
+    /// The walk with the processors in `focused` being the interrupt's focus.
+    fn arbitrate(eligible: &[u32], vector: u8, focused: &[u32]) -> Vec<u32> {
+        arbitrated(
+            eligible.iter().copied(),
+            Vector::new(vector),
+            |candidate| focused.contains(&candidate),
+            |one, other| one == other,
+        )
+        .collect()
+    }
+
+    #[test]
+    fn the_focus_is_offered_the_interrupt_first_and_once() {
+        // Vector 0x30 would start the rotation at the first processor; the
+        // focus is the third, and is asked before it and never again after.
+        assert_eq!(arbitrate(&ELIGIBLE, 0x30, &[12]), [12, 10, 11, 13]);
+        // The first of several foci in the order the destination names them.
+        assert_eq!(arbitrate(&ELIGIBLE, 0x31, &[13, 11]), [11, 12, 13, 10]);
+    }
+
+    #[test]
+    fn without_a_focus_the_rotation_is_the_whole_answer() {
+        for vector in 0..=u8::MAX {
+            assert_eq!(arbitrate(&ELIGIBLE, vector, &[]), walk(&ELIGIBLE, vector));
+        }
+    }
+
+    #[test]
+    fn a_focus_that_is_not_eligible_is_not_offered_anything() {
+        // A focus is chosen among the processors that may take the interrupt,
+        // never from outside them.
+        assert_eq!(arbitrate(&ELIGIBLE, 0x30, &[99]), walk(&ELIGIBLE, 0x30));
+        assert!(arbitrate(&[], 0x30, &[10]).is_empty());
+    }
+
+    proptest! {
+        /// Whatever the set, the vector and which of them are its foci, every
+        /// eligible processor is offered the interrupt exactly once, and the
+        /// first one asked is the first focus where there is one.
+        #[test]
+        fn every_candidate_is_offered_once_and_the_focus_first(
+            count in 0_usize..12,
+            vector in any::<u8>(),
+            focus in proptest::collection::vec(any::<bool>(), 12),
+        ) {
+            let eligible: Vec<u32> = (0..count).map(|id| u32::try_from(id).unwrap_or(0)).collect();
+            let focused: Vec<u32> = eligible.iter().copied().filter(|id| focus[*id as usize]).collect();
+            let walked = arbitrate(&eligible, vector, &focused);
+            let mut sorted = walked.clone();
+            sorted.sort_unstable();
+            prop_assert_eq!(&sorted, &eligible);
+            prop_assert_eq!(walked.first().copied(), focused.first().copied().or_else(|| walk(&eligible, vector).first().copied()));
+        }
     }
 
     #[test]

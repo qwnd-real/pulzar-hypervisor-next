@@ -769,6 +769,122 @@ mod tests {
         assert_eq!((owing.owed, owing.blocked), (0, 1), "the block is recorded");
     }
 
+    mod model {
+        //! The ledger against a controller that retires by name and refuses by
+        //! vector, over any sequence of arrivals, refusals, takings,
+        //! acknowledgements and resets.
+        //!
+        //! Asserted: it retires only what the guest acknowledged or nothing
+        //! was going to, it says it holds exactly what the controller holds,
+        //! it refuses exactly the vectors it blocked, and a reset hands the
+        //! next guest a controller holding and refusing nothing.
+
+        use alloc::vec::Vec;
+
+        use descriptors::Vector;
+        use proptest::prelude::*;
+
+        use super::{Act, Hardware, Immediate};
+
+        /// Five vectors, some of which share a priority class: this arm does
+        /// not care which is highest.
+        const VECTORS: [Vector; 5] = [
+            Vector::new(0x31),
+            Vector::new(0x35),
+            Vector::new(0x52),
+            Vector::new(0x84),
+            Vector::new(0x8A),
+        ];
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Arrive(usize),
+            Refuse(usize),
+            Take,
+            Acknowledge,
+            Reset,
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                (0..VECTORS.len()).prop_map(Step::Arrive),
+                (0..VECTORS.len()).prop_map(Step::Refuse),
+                Just(Step::Take),
+                Just(Step::Acknowledge),
+                Just(Step::Reset),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn the_ledger_retires_what_it_may_and_holds_what_hardware_holds(
+                steps in proptest::collection::vec(step(), 0..96),
+            ) {
+                let ledger = Immediate::new();
+                let controller = Hardware::new(&[]);
+                let mut requested: Vec<Vector> = Vec::new();
+                let mut servicing: Vec<Vector> = Vec::new();
+                let mut licensed: Vec<Vector> = Vec::new();
+                let mut acts = 0;
+                for step in steps {
+                    match step {
+                        Step::Arrive(index) | Step::Refuse(index) => {
+                            let vector = VECTORS[index];
+                            // Held already, or refused by its enable bit: the
+                            // controller delivers neither.
+                            if controller.held().contains(&vector)
+                                || controller.refusing().contains(&vector)
+                            {
+                                continue;
+                            }
+                            controller.held.borrow_mut().push(vector);
+                            ledger.owe(vector);
+                            if matches!(step, Step::Refuse(_)) {
+                                licensed.push(vector);
+                                ledger.abandon(vector, &controller);
+                            } else {
+                                requested.push(vector);
+                            }
+                        }
+                        Step::Take => {
+                            if let Some(vector) = requested.pop() {
+                                servicing.push(vector);
+                            }
+                        }
+                        Step::Acknowledge => {
+                            if let Some(vector) = servicing.pop() {
+                                licensed.push(vector);
+                                ledger.release(vector, &controller);
+                            }
+                        }
+                        Step::Reset => {
+                            licensed.append(&mut requested);
+                            licensed.append(&mut servicing);
+                            let owing = ledger.settle(&controller);
+                            prop_assert!(owing.is_empty(), "{}", owing);
+                            prop_assert!(controller.held().is_empty());
+                            prop_assert!(controller.refusing().is_empty());
+                        }
+                    }
+                    for act in controller.acts().split_off(acts) {
+                        if let Act::Retired(vector) = act {
+                            prop_assert!(
+                                licensed.contains(&vector),
+                                "{} was retired with no licence to retire it",
+                                vector
+                            );
+                        }
+                    }
+                    acts = controller.acts().len();
+                    for vector in VECTORS {
+                        prop_assert_eq!(ledger.owes(vector), controller.held().contains(&vector));
+                    }
+                    prop_assert_eq!(ledger.owing().blocked as usize, controller.refusing().len());
+                }
+            }
+        }
+    }
+
     #[test]
     fn debts_report_only_what_is_not_zero() {
         // The record a machine with no serial port is read by, so what it says has

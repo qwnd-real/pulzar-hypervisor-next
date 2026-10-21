@@ -291,6 +291,63 @@ mod tests {
         )
     }
 
+    mod props {
+        //! The matching rules over every identifier and destination, against
+        //! the architecture's own statement of them (AMD64 Architecture
+        //! Programmer's Manual, volume 2, sections 16.6.1 and 16.14).
+
+        use proptest::prelude::*;
+
+        use super::{cluster, flat, logical, physical, wide};
+        use crate::registers::base::Mode;
+
+        proptest! {
+            /// An x2APIC processor's derived logical identifier names it and
+            /// names no processor of another cluster; its own identifier names
+            /// it physically and nothing else does.
+            #[test]
+            fn an_x2apic_processor_answers_to_its_own_identifiers(
+                id in 0_u32..(1 << 20),
+                other in 0_u32..(1 << 20),
+            ) {
+                let target = wide(id);
+                prop_assert!(logical(target, Mode::X2Apic, target.logical_id));
+                prop_assert!(physical(target, Mode::X2Apic, id));
+                prop_assert_eq!(physical(target, Mode::X2Apic, other), other == id);
+                if other >> 4 != id >> 4 {
+                    prop_assert!(!logical(target, Mode::X2Apic, wide(other).logical_id));
+                }
+            }
+
+            /// The flat model matches on any shared bit, and the cluster model
+            /// on the cluster and then any shared member, whatever the eight
+            /// bits are — the all-ones destination being every processor.
+            #[test]
+            fn the_older_face_matches_as_its_two_models_say(
+                id in any::<u8>(),
+                ldr in any::<u8>(),
+                destination in any::<u8>(),
+            ) {
+                let broadcast = destination == u8::MAX;
+                let destination = u32::from(destination);
+                let ldr_bits = u32::from(ldr);
+                prop_assert_eq!(
+                    logical(flat(u32::from(id), ldr), Mode::XApic, destination),
+                    broadcast || destination & ldr_bits != 0
+                );
+                prop_assert_eq!(
+                    logical(cluster(u32::from(id), ldr), Mode::XApic, destination),
+                    broadcast
+                        || (destination >> 4 == ldr_bits >> 4 && destination & ldr_bits & 0xF != 0)
+                );
+                prop_assert_eq!(
+                    physical(flat(u32::from(id), ldr), Mode::XApic, destination),
+                    broadcast || destination == u32::from(id)
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_physical_destination_names_one_processor_in_either_face() {
         for face in [Mode::XApic, Mode::X2Apic] {

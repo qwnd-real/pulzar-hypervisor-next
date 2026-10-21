@@ -445,6 +445,80 @@ mod tests {
         assert_eq!(bank.slot(SLOTS), None);
     }
 
+    mod model {
+        //! Every operation against a plain set of vectors, over any sequence
+        //! of them: what the bitmap answers is what the set answers.
+
+        use alloc::collections::BTreeSet;
+
+        use descriptors::Vector;
+        use proptest::prelude::*;
+
+        use super::{Bitmap, SLOTS, Vectors};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            Set(u8),
+            Clear(u8),
+            Take,
+            Reset,
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                any::<u8>().prop_map(Step::Set),
+                any::<u8>().prop_map(Step::Clear),
+                Just(Step::Take),
+                Just(Step::Reset),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn a_bitmap_is_the_set_of_vectors_it_was_given(
+                steps in proptest::collection::vec(step(), 0..128),
+            ) {
+                let bitmap = Bitmap::new();
+                let mut set = BTreeSet::new();
+                for step in steps {
+                    match step {
+                        Step::Set(number) => {
+                            prop_assert_eq!(bitmap.set(Vector::new(number)), !set.insert(number));
+                        }
+                        Step::Clear(number) => {
+                            prop_assert_eq!(bitmap.clear(Vector::new(number)), set.remove(&number));
+                        }
+                        Step::Take => {
+                            let highest = set.last().copied();
+                            if let Some(number) = highest {
+                                set.remove(&number);
+                            }
+                            prop_assert_eq!(bitmap.take_highest(), highest.map(Vector::new));
+                        }
+                        Step::Reset => {
+                            bitmap.reset();
+                            set.clear();
+                        }
+                    }
+                    prop_assert_eq!(bitmap.highest(), set.last().copied().map(Vector::new));
+                    prop_assert_eq!(bitmap.count() as usize, set.len());
+                    prop_assert_eq!(bitmap.is_empty(), set.is_empty());
+                    for number in 0..=u8::MAX {
+                        prop_assert_eq!(bitmap.get(Vector::new(number)), set.contains(&number));
+                    }
+                    // The words a guest reads back are the set's, slot by slot.
+                    for slot in 0..SLOTS {
+                        let expected = set
+                            .iter()
+                            .filter(|number| usize::from(**number) / 32 == slot)
+                            .fold(0_u32, |word, number| word | 1 << (number % 32));
+                        prop_assert_eq!(bitmap.slot(slot), Some(expected));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_seeded_bitmap_reads_back_what_hardware_was_holding() {
         let bitmap = Bitmap::new();

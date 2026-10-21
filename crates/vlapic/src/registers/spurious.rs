@@ -8,6 +8,8 @@
 
 use core::sync::atomic::Ordering;
 
+use descriptors::Vector;
+
 use crate::registers::{Vlapic, base::Mode, lvt::MASKED};
 
 impl Vlapic {
@@ -77,10 +79,32 @@ impl Vlapic {
     pub(crate) fn accepting(&self) -> bool {
         self.mode() != Mode::Disabled && self.software_enabled()
     }
+
+    /// Whether this controller is the focus of a lowest-priority interrupt on
+    /// `vector`, which it then takes ahead of every other candidate.
+    ///
+    /// AMD64 Architecture Programmer's Manual, volume 2, section 16.6.2: with
+    /// focus checking enabled — the spurious-vector register's FCC bit clear —
+    /// a controller that already has `vector` in service or requested can
+    /// always accept it. Both banks are the register page's, so the answer is
+    /// as current whoever is delivering into it.
+    pub(crate) fn focus_of(&self, vector: Vector) -> bool {
+        focusing(self.spurious()) && (self.requests(vector) || self.services(vector))
+    }
+}
+
+/// Whether a spurious-vector register holding `spurious` leaves focus checking
+/// on, which is its FCC bit being clear.
+pub(crate) const fn focusing(spurious: u32) -> bool {
+    spurious & FOCUS_CHECKING_DISABLED == 0
 }
 
 /// The bit that makes a controller deliver anything at all.
 const SOFTWARE_ENABLE: u32 = 1 << 8;
+
+/// FCC: set, it stops a controller already holding a lowest-priority vector
+/// from being chosen for it ahead of the arbitration.
+const FOCUS_CHECKING_DISABLED: u32 = 1 << 9;
 
 /// The spurious-interrupt vector register's reset value: every vector bit set
 /// and the controller software-disabled.
@@ -88,12 +112,44 @@ pub(crate) const SPURIOUS_RESET: u32 = 0xFF;
 
 /// What software may set in the spurious-interrupt vector register.
 ///
-/// The vector and the software-enable bit. Focus-processor checking and
-/// end-of-interrupt broadcast suppression are both refused: the first has no
-/// meaning on any processor this runs on, and the second is reported
-/// unsupported in the version register because the broadcast is performed by
-/// hardware this hypervisor passes through.
+/// The vector, the software-enable bit and focus checking, which are the three
+/// fields AMD defines (volume 2, figure 16-17); bits 31:10 are MBZ. End-of-
+/// interrupt broadcast suppression is not among them on the controller this
+/// crate presents, and the version register reports it unsupported as well,
+/// because the broadcast is performed by hardware this hypervisor passes
+/// through.
 ///
 /// Reached by the model-specific-register face as well, which has to fault on
 /// exactly the bits this drops.
-pub(crate) const SPURIOUS_WRITABLE: u32 = 0x1FF;
+pub(crate) const SPURIOUS_WRITABLE: u32 = 0x3FF;
+
+#[cfg(test)]
+mod tests {
+    //! The register's shape as AMD defines it (volume 2, figure 16-17).
+
+    use super::{
+        FOCUS_CHECKING_DISABLED, SOFTWARE_ENABLE, SPURIOUS_RESET, SPURIOUS_WRITABLE, focusing,
+    };
+
+    #[test]
+    fn the_vector_the_enable_and_focus_checking_are_the_whole_register() {
+        assert_eq!(
+            SPURIOUS_WRITABLE,
+            0xFF | SOFTWARE_ENABLE | FOCUS_CHECKING_DISABLED
+        );
+        assert_eq!(SPURIOUS_WRITABLE, 0x3FF, "bits 31:10 are MBZ");
+        // Every bit the register defines survives a write, so a guest reads
+        // back what it wrote; nothing above them does.
+        for bit in 0..u32::BITS {
+            let value = 1 << bit;
+            assert_eq!(value & SPURIOUS_WRITABLE != 0, bit < 10, "bit {bit}");
+        }
+    }
+
+    #[test]
+    fn focus_checking_is_on_unless_its_bit_turns_it_off() {
+        assert!(focusing(SPURIOUS_RESET), "reset leaves focus checking on");
+        assert!(focusing(SOFTWARE_ENABLE | 0xFF));
+        assert!(!focusing(FOCUS_CHECKING_DISABLED | SOFTWARE_ENABLE | 0xFF));
+    }
+}

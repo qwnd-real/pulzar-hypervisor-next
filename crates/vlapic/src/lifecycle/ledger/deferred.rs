@@ -258,9 +258,10 @@ impl Deferred {
     }
 
     /// Whether real hardware is holding `vector` for this guest, whether or not
-    /// anything is expected to acknowledge it.
-    fn holds(&self, vector: Vector) -> bool {
-        self.owed.get(vector) || self.abandoned.get(vector)
+    /// anything is expected to acknowledge it — the guest's acknowledgement
+    /// that is waiting for its turn at the top included.
+    pub(crate) fn holds(&self, vector: Vector) -> bool {
+        self.owed.get(vector) || self.abandoned.get(vector) || self.released.get(vector)
     }
 
     /// Pays every debt the guest has released that real hardware is holding at
@@ -403,6 +404,11 @@ mod tests {
         /// Takes another interrupt, which nests above what is already held.
         fn accepted(&self, vector: Vector) {
             self.held.borrow_mut().push(vector);
+        }
+
+        /// Whether it is holding `vector` in service.
+        fn holds(&self, vector: Vector) -> bool {
+            self.held.borrow().contains(&vector)
         }
     }
 
@@ -790,6 +796,151 @@ mod tests {
         ledger.release(HIGHER, &controller);
         assert_eq!(controller.paid(), [LOW]);
         assert!(ledger.owing().is_empty());
+    }
+
+    mod model {
+        //! The ledger between a guest and a real controller, both modelled as
+        //! the architecture has them, over any sequence of arrivals, refusals,
+        //! takings and acknowledgements.
+        //!
+        //! What is asserted is the whole of what the ledger promises: it never
+        //! retires a vector the guest has not acknowledged, it says it holds
+        //! exactly what the real controller holds for the guest, and a guest
+        //! that acknowledges everything it was given leaves the real
+        //! controller holding only what it refused.
+
+        use alloc::vec::Vec;
+
+        use descriptors::Vector;
+        use proptest::prelude::*;
+
+        use super::{Controller, Deferred, Holding};
+        use crate::priority::Priority;
+
+        /// Five vectors of five priority classes, so that arrivals nest.
+        const VECTORS: [Vector; 5] = [
+            Vector::new(0x31),
+            Vector::new(0x42),
+            Vector::new(0x53),
+            Vector::new(0x64),
+            Vector::new(0x75),
+        ];
+
+        #[derive(Clone, Copy, Debug)]
+        enum Step {
+            /// A level-triggered interrupt arrives, owed until acknowledged.
+            Arrive(usize),
+            /// One arrives that the guest's controller refuses.
+            Refuse(usize),
+            /// The guest takes its highest request its priority admits.
+            Take,
+            /// The guest acknowledges what it is servicing.
+            Acknowledge,
+        }
+
+        fn step() -> impl Strategy<Value = Step> {
+            prop_oneof![
+                (0..VECTORS.len()).prop_map(Step::Arrive),
+                (0..VECTORS.len()).prop_map(Step::Refuse),
+                Just(Step::Take),
+                Just(Step::Acknowledge),
+            ]
+        }
+
+        /// Whether a controller whose highest in-service vector is `top` can
+        /// be delivered `vector` at all: only a higher class than the one it
+        /// is servicing gets through.
+        fn admits(top: Option<Vector>, vector: Vector) -> bool {
+            top.is_none_or(|top| Priority::of(vector).class() > Priority::of(top).class())
+        }
+
+        /// The guest's side: what it has requested and what it is servicing.
+        #[derive(Default)]
+        struct Guest {
+            requested: Vec<Vector>,
+            servicing: Vec<Vector>,
+        }
+
+        impl Guest {
+            /// Takes the highest request its in-service priority admits.
+            fn take(&mut self) -> bool {
+                let Some(&vector) = self.requested.iter().max() else {
+                    return false;
+                };
+                if !admits(self.servicing.last().copied(), vector) {
+                    return false;
+                }
+                self.requested.retain(|requested| *requested != vector);
+                self.servicing.push(vector);
+                true
+            }
+        }
+
+        proptest! {
+            #[test]
+            fn the_ledger_pays_what_was_acknowledged_and_holds_what_hardware_holds(
+                steps in proptest::collection::vec(step(), 0..96),
+            ) {
+                let ledger = Deferred::new();
+                let controller = Holding::new(&[]);
+                let mut guest = Guest::default();
+                let mut acknowledged: Vec<Vector> = Vec::new();
+                let mut refused: Vec<Vector> = Vec::new();
+                let mut paid = 0;
+                for step in steps {
+                    match step {
+                        Step::Arrive(index) | Step::Refuse(index) => {
+                            let vector = VECTORS[index];
+                            if !admits(controller.in_service_top(), vector) {
+                                continue;
+                            }
+                            controller.accepted(vector);
+                            ledger.owe(vector);
+                            if matches!(step, Step::Refuse(_)) {
+                                ledger.abandon(vector);
+                                refused.push(vector);
+                            } else {
+                                guest.requested.push(vector);
+                            }
+                        }
+                        Step::Take => {
+                            guest.take();
+                        }
+                        Step::Acknowledge => {
+                            if let Some(vector) = guest.servicing.pop() {
+                                acknowledged.push(vector);
+                                ledger.release(vector, &controller);
+                            }
+                        }
+                    }
+                    for vector in controller.paid().split_off(paid) {
+                        prop_assert!(
+                            acknowledged.contains(&vector),
+                            "{} was retired before the guest acknowledged it",
+                            vector
+                        );
+                        acknowledged.retain(|acked| *acked != vector);
+                    }
+                    paid = controller.paid().len();
+                    for vector in VECTORS {
+                        prop_assert_eq!(ledger.holds(vector), controller.holds(vector), "{}", vector);
+                    }
+                }
+                // The guest finishes everything it was given.
+                while guest.take() || !guest.servicing.is_empty() {
+                    if let Some(vector) = guest.servicing.pop() {
+                        ledger.release(vector, &controller);
+                    }
+                }
+                for vector in VECTORS {
+                    prop_assert_eq!(ledger.holds(vector), controller.holds(vector), "{}", vector);
+                }
+                if refused.is_empty() {
+                    prop_assert!(ledger.owing().is_empty(), "{}", ledger.owing());
+                    prop_assert_eq!(controller.in_service_top(), None);
+                }
+            }
+        }
     }
 
     #[test]

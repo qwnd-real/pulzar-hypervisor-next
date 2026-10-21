@@ -83,14 +83,33 @@ impl Vlapic {
     /// one as well, and that one's acknowledgement is what the bit is for: the
     /// hardware delivering out of the page exits for an acknowledgement only
     /// where the bit is set, and the exit is the only thing that pays the debt.
+    ///
+    /// The debt is asked about again after the bit is cleared, and the bit put
+    /// back if one has appeared, because the two are separate words and the
+    /// debt is recorded by the owning processor while any other may be
+    /// accepting an edge here. Asked only before, an arrival of the level
+    /// interrupt landing between the question and the clear — its debt
+    /// recorded, its bit set — would have the bit cleared under it for good.
+    /// The clear reads the level arrival's set, which was released after its
+    /// debt was recorded, so the second question sees the debt; what is left
+    /// is the instant between the clear and the set, which only a guest
+    /// sharing one vector between an interprocessor interrupt and a
+    /// level-triggered device could meet.
     #[must_use]
     pub(crate) fn accept(&self, vector: Vector, trigger: Trigger) -> Accepted {
         self.publish(vector, || {
             match trigger {
-                Trigger::Level => self.trigger_mode().set(vector),
-                Trigger::Edge if self.ledger.owes(vector) => false,
-                Trigger::Edge => self.trigger_mode().clear(vector),
-            };
+                Trigger::Level => {
+                    self.trigger_mode().set(vector);
+                }
+                Trigger::Edge if self.ledger.owes(vector) => {}
+                Trigger::Edge => {
+                    self.trigger_mode().clear(vector);
+                    if self.ledger.owes(vector) {
+                        self.trigger_mode().set(vector);
+                    }
+                }
+            }
             self.request().set(vector)
         })
     }
@@ -310,6 +329,23 @@ impl Vlapic {
     /// Whether anything is requested at all, whatever its priority.
     pub(crate) fn requested(&self) -> Option<Vector> {
         self.request().highest().max(self.external.highest())
+    }
+
+    /// The highest vector in the request bank itself, leaving out what came in
+    /// through the pin that bypasses the controller — which is what the
+    /// architecture's interrupt-request register holds.
+    pub(crate) fn highest_request(&self) -> Option<Vector> {
+        self.request().highest()
+    }
+
+    /// Whether `vector`'s bit is set in the request bank.
+    pub(crate) fn requests(&self, vector: Vector) -> bool {
+        self.request().get(vector)
+    }
+
+    /// Whether `vector`'s bit is set in the in-service bank.
+    pub(crate) fn services(&self, vector: Vector) -> bool {
+        self.in_service().get(vector)
     }
 
     /// Acknowledges the interrupt the guest is servicing, and says which it
