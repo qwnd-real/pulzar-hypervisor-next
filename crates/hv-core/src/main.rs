@@ -263,7 +263,12 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     vlapic::claim_processor(here, Joining::Running)?;
     // Beside the controllers and for the same reason: every processor's
     // counters must have somewhere to be before the first of them is claimed.
-    pmu::install()?;
+    // Not where the image leaves the counters to the guest as they are, and
+    // then nothing is ever claimed and every question asked of them is
+    // answered with nothing.
+    if config::PMU {
+        pmu::install()?;
+    }
 
     // After the block, because enabling virtualization snapshots host state that
     // includes the `GS` base a block is reached through, and before any other
@@ -696,7 +701,9 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
 
     let mut vcpu = partition.attach(host, space)?;
     // Before the first entry: from here on the counters count only the guest.
-    pmu::claim();
+    if config::PMU {
+        pmu::claim();
+    }
     vcpu.primary_control_mut().intercept_1 |= Intercepts1::CPUID | Intercepts1::INVLPGA;
     vcpu.primary_control_mut().intercept_2 = vcpu.primary_control().intercept_2.with_flags(
         Intercepts2Flags::VMMCALL
@@ -742,11 +749,13 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
 /// everything about the host's — one set per core, shared with the sibling
 /// thread — so guest writes must not reach the host's copies. The guest's
 /// performance counters answer for the third: their selects must reach the
-/// machine qualified so that nothing of this hypervisor's is counted.
+/// machine qualified so that nothing of this hypervisor's is counted — except
+/// in the image that leaves them to the guest as they are, where its accesses
+/// reach them directly.
 fn answered_msrs() -> impl Iterator<Item = u32> {
     vlapic::intercepted()
         .chain(exits::mtrr::intercepted())
-        .chain(pmu::intercepted())
+        .chain(config::PMU.then(pmu::intercepted).into_iter().flatten())
 }
 
 /// Puts the state firmware was running with into a virtual processor, with the

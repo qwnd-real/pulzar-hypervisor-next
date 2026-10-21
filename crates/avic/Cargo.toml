@@ -7,6 +7,9 @@ publish.workspace = true
 
 [dependencies]
 apic = { workspace = true }
+# Whether this image lets the machine's hardware deliver the guest's
+# interrupts, one of the machine's own choices.
+config = { workspace = true }
 cpu = { workspace = true }
 log = { workspace = true }
 paging = { workspace = true }

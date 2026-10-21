@@ -75,3 +75,20 @@ pub const XHCI: bool = cfg!(feature = "xhci");
 /// Off unless the image is built with the `trusted-guest` feature. Off, a
 /// guest can use those commands on its own memory and nothing else.
 pub const TRUSTED_GUEST: bool = cfg!(feature = "trusted-guest");
+
+/// Whether the guest's performance counters are kept for it: their selects
+/// and controls answered here, so that they count only what the guest runs,
+/// and the work done here in its place counted as the instructions it stands
+/// for.
+///
+/// On unless the image is built with the `pmu-passthrough` feature. Off, the
+/// guest reaches the machine's counters with no exit, and they count whatever
+/// the processor runs while they are armed — this hypervisor included.
+pub const PMU: bool = !cfg!(feature = "pmu-passthrough");
+
+/// Whether the machine's hardware may deliver the guest's interrupts itself.
+///
+/// On unless the image is built with the `no-avic` feature. Off, the hardware
+/// is never given the guest's controllers, and every interrupt is delivered by
+/// this hypervisor from the emulated controllers.
+pub const AVIC: bool = !cfg!(feature = "no-avic");

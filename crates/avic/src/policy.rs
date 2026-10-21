@@ -40,9 +40,13 @@ pub struct Policy {
 
 impl Policy {
     /// The policy for this machine, out of its roster, its processor's feature
-    /// words, and whether firmware left its controller in x2APIC.
+    /// words, whether firmware left its controller in x2APIC, and whether the
+    /// image lets the hardware deliver at all.
     #[must_use]
     pub fn of_machine(roster: &Roster, firmware_x2apic: bool) -> Self {
+        if !config::AVIC {
+            return Self::software();
+        }
         let max_apic_id = roster
             .entries()
             .iter()

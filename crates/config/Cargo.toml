@@ -27,5 +27,13 @@ xhci = []
 # included.
 trusted-guest = []
 
+# Leaves the machine's performance counters to the guest as they are, rather
+# than counting for it as a machine of its own would.
+pmu-passthrough = []
+
+# Leaves the guest's interrupts to software: the machine's hardware is never
+# given the guest's controllers, and every interrupt exits to be delivered.
+no-avic = []
+
 [lints]
 workspace = true
