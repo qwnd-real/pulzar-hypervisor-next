@@ -251,7 +251,7 @@ pub(crate) fn port(vcpu: &mut Vcpu, deliver: &mut impl Deliver) -> Option<Asleep
     }
     let width = access.operand_bytes().and_then(IoWidth::from_bytes)?;
     ::idle::machine()?.port(access.port())?;
-    Completion::new(vcpu, next_rip).apply_port(vcpu, deliver, access.port(), width.bytes());
+    instruction::port(vcpu, deliver, next_rip, access.port(), width.bytes());
     Some(Asleep::Port {
         port: access.port(),
         width,

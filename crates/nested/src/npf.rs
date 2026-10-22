@@ -384,6 +384,23 @@ mod tests {
     }
 
     #[test]
+    fn a_source_watch_affects_new_leaves_but_not_the_previously_composed_value() {
+        let l1 = PhysAddr::new(0x5000);
+        let leaf = guests(0x5000, 4096, true);
+        let before = answer(0x5000, Level::Page, 0x5000, Access::all());
+        let installed = composed(PAT_AT_RESET, &leaf, &before, l1, l1);
+        let tracked = Leaf {
+            access: before.access.difference(Access::WRITE),
+            tracked: true,
+            ..before
+        };
+        let rebuilt = composed(PAT_AT_RESET, &leaf, &tracked, l1, l1);
+        assert!(installed.access.contains(Access::WRITE));
+        assert!(!rebuilt.access.contains(Access::WRITE));
+        assert_eq!(installed.frame, rebuilt.frame);
+    }
+
+    #[test]
     fn the_leaf_is_marked_supervisor_where_the_guests_is() {
         let l1 = PhysAddr::new(0x5000);
         let here = answer(0x5000, Level::Page, 0x5000, Access::all());

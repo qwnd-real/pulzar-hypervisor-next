@@ -14,7 +14,7 @@ use crate::deliver::Deliver;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Completion {
     next_rip: u64,
-    retirement: emulate::Retirement,
+    retirement: emulate::InstructionRetirement,
     /// Whether completing the instruction counts it as retired in the guest's
     /// performance counters.
     counted: bool,
@@ -25,7 +25,7 @@ impl Completion {
     pub(crate) fn new(vcpu: &Vcpu, next_rip: u64) -> Self {
         Self {
             next_rip,
-            retirement: emulate::Retirement::prepare(vcpu),
+            retirement: emulate::InstructionRetirement::prepare(vcpu),
             counted: true,
         }
     }
@@ -52,26 +52,20 @@ impl Completion {
             debug_trap(vcpu, deliver);
         }
     }
+}
 
-    /// As [`Completion::apply`], for a port instruction whose access was
-    /// performed here, `bytes` wide at `port`: the guest's port breakpoints
-    /// trap after it as they would after the processor's own.
-    pub(crate) fn apply_port(
-        self,
-        vcpu: &mut Vcpu,
-        deliver: &mut impl Deliver,
-        port: u16,
-        bytes: u8,
-    ) {
-        if self.counted {
-            pmu::retired(vcpu);
-        }
-        if self
-            .retirement
-            .complete_port(vcpu, self.next_rip, port, bytes)
-        {
-            debug_trap(vcpu, deliver);
-        }
+/// Completes an idle-port read with full port-breakpoint capture.
+pub(crate) fn port(
+    vcpu: &mut Vcpu,
+    deliver: &mut impl Deliver,
+    next_rip: u64,
+    port: u16,
+    bytes: u8,
+) {
+    let retirement = emulate::Retirement::prepare(vcpu);
+    pmu::retired(vcpu);
+    if retirement.complete_port(vcpu, next_rip, port, bytes) {
+        debug_trap(vcpu, deliver);
     }
 }
 
@@ -92,6 +86,19 @@ pub(crate) fn performed(vcpu: &mut Vcpu, outcome: &emulate::Outcome) {
 /// guest's tables `nested`, where the guest that exited is a guest's guest
 /// running with nested paging of the guest's.
 pub(crate) fn completion(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    nested: Option<NestedTables>,
+) -> Result<Completion, EmulateError> {
+    if let Some(next_rip) = emulate::supplied(vcpu) {
+        return Ok(Completion::new(vcpu, next_rip));
+    }
+    decoded(vcpu, partition, nested)
+}
+
+/// Keeps faultable memory capture and decoding off hardware-nRIP completions.
+#[inline(never)]
+fn decoded(
     vcpu: &Vcpu,
     partition: &Partition,
     nested: Option<NestedTables>,

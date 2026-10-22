@@ -501,18 +501,19 @@ impl Vcpu {
         self.host
     }
 
-    /// Runs the guest until `exits` says to stop.
+    /// Runs the guest until `handler` says to stop.
     ///
-    /// `exits` is called twice per exit. At [`RunPhase::Exit`] the host's own
+    /// [`RunHandler::exited`] runs when the host's own
     /// state is back in the processor and both interrupt flags — the global one
     /// and the ordinary one — are set, so it may do anything the hypervisor can
     /// normally do, including taking an interrupt, which is how an interrupt
-    /// that arrived while the guest was running reaches the host's handler. At
-    /// [`RunPhase::Enter`] the global flag is clear, because that call is the
-    /// last decision before the guest runs and nothing may arrive between the
-    /// decision and the entry; the ordinary flag is set there too, and is set
-    /// when this returns, but with the global flag clear it delivers nothing —
-    /// so an [`RunPhase::Enter`] callback must not wait for an interrupt.
+    /// that arrived while the guest was running reaches the host's handler.
+    /// [`RunHandler::entering`] runs with the global flag clear, because it is
+    /// the last decision before the guest runs and nothing may arrive
+    /// between the decision and the entry; the ordinary flag is set there
+    /// too, and is set when this returns, but with the global flag clear it
+    /// delivers nothing — so an entry handler must not wait for an
+    /// interrupt.
     ///
     /// # Errors
     ///
@@ -532,10 +533,7 @@ impl Vcpu {
     ///
     /// The guest state in the block must describe a guest this hypervisor is
     /// entitled to run: entering one is handing it the processor.
-    pub unsafe fn run(
-        &mut self,
-        mut callback: impl FnMut(&mut Self, RunPhase) -> Flow,
-    ) -> Result<(), VcpuError> {
+    pub unsafe fn run(&mut self, handler: &mut impl RunHandler) -> Result<(), VcpuError> {
         if let Some(invalid) = self.validate() {
             return Err(VcpuError::Invalid(invalid));
         }
@@ -554,7 +552,7 @@ impl Vcpu {
             // restores GIF on the successful path; the early return below
             // restores it explicitly.
             unsafe { switch::disable_global_interrupts() };
-            if callback(self, RunPhase::Enter) == Flow::Leave {
+            if handler.entering(self) == Flow::Leave {
                 // SAFETY: GIF was cleared immediately above and no VMRUN has
                 // occurred to restore it.
                 unsafe { switch::enable_global_interrupts() };
@@ -591,7 +589,7 @@ impl Vcpu {
                     self.validate().unwrap_or(Invalid::Unexplained),
                 ));
             }
-            if callback(self, RunPhase::Exit) == Flow::Leave {
+            if handler.exited(self) == Flow::Leave {
                 return Ok(());
             }
         }
@@ -1130,6 +1128,11 @@ fn intercept_task_priority(control: &mut ControlArea, intercepted: bool) -> bool
 /// whether it changed.
 fn intercept_write(control: &mut ControlArea, write: ExitCode, intercepted: bool) -> bool {
     let before = control.intercept_bitmap();
+    // Unchanged CR3/CR8 policy needs one bit test, not two copied bitmaps and
+    // a general aggregate comparison on every entry.
+    if before.intercepts(write) == intercepted {
+        return false;
+    }
     let after = if intercepted {
         before.with(write)
     } else {
@@ -1142,7 +1145,20 @@ fn intercept_write(control: &mut ControlArea, write: ExitCode, intercepted: bool
     true
 }
 
-/// Which side of a guest transition [`Vcpu::run`] is invoking its callback.
+/// Phase-specific decisions around a guest world switch.
+///
+/// Separate methods let each phase specialize without a shared dispatch or
+/// stack frame. Both run on the physical processor that owns `vcpu`.
+pub trait RunHandler {
+    /// Prepares the final guest block with GIF clear; must not wait for
+    /// interrupts.
+    fn entering(&mut self, vcpu: &mut Vcpu) -> Flow;
+
+    /// Answers the exit after host state and interrupt delivery are restored.
+    fn exited(&mut self, vcpu: &mut Vcpu) -> Flow;
+}
+
+/// Which side of a service guest transition is invoking its callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPhase {
     /// The control block is prepared and the guest is about to be entered.

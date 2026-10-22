@@ -120,7 +120,7 @@ use partition::{Addressing, Partition};
 use portal::Portal;
 use svm::{CleanBits, Event, ExitCode};
 use thiserror::Error;
-use vcpu::{AuxiliarySlot, BlockId, Flow, RunPhase, Vcpu, VcpuError};
+use vcpu::{AuxiliarySlot, BlockId, Flow, RunHandler, Vcpu, VcpuError};
 use vlapic::{Resumption, VlapicError};
 use x86_64::instructions::interrupts;
 
@@ -162,6 +162,47 @@ pub struct Exits {
     retrying: bool,
     left: Left,
     census: Census,
+}
+
+impl RunHandler for Exits {
+    #[inline]
+    fn entering(&mut self, vcpu: &mut Vcpu) -> Flow {
+        let flow = self.enter(vcpu);
+        // Last, after both event commitment and the final block selection.
+        if pmu::ENABLED && flow == Flow::Resume {
+            let svme = self
+                .nested
+                .as_ref()
+                .is_some_and(|nested| nested.svm().enabled());
+            pmu::entering(vcpu, svme, avic::face(vcpu).is_some());
+        }
+        flow
+    }
+
+    #[inline]
+    fn exited(&mut self, vcpu: &mut Vcpu) -> Flow {
+        // First, before level dispatch or any exit-specific service work.
+        if pmu::ENABLED {
+            pmu::exited(vcpu);
+        }
+        let flow = if let Some(nested) = self.nested.as_ref()
+            && let Some(slot) = nested.inner()
+        {
+            self.exit_inner(vcpu, slot)
+        } else {
+            self.exit(vcpu)
+        };
+        if flow == Flow::Resume {
+            // INS may hold a destination NPT mapping during the port access.
+            // Deferred aliases are installed only after those guards are gone.
+            if let Err(error) = dimm::service::reconcile(self.partition) {
+                return self.reconfiguration_failed(&error);
+            }
+            tpm::safe_point(vcpu);
+            usb::safe_point();
+        }
+        flow
+    }
 }
 
 impl Exits {
@@ -269,68 +310,7 @@ impl Exits {
             // at any point up to the entry itself.
             // SAFETY: forwarded to the caller, whose obligations are
             // `Vcpu::run`'s in full.
-            let ran = unsafe {
-                vcpu.run(|vcpu, phase| match phase {
-                    RunPhase::Enter => {
-                        let flow = self.enter(vcpu);
-                        // Last, once the block to enter is settled: which level
-                        // runs is what the counters are armed for.
-                        if flow == Flow::Resume {
-                            let svme = self
-                                .nested
-                                .as_ref()
-                                .is_some_and(|nested| nested.svm().enabled());
-                            pmu::entering(vcpu, svme, avic::face(vcpu).is_some());
-                        }
-                        flow
-                    }
-                    // Decided here rather than inside `exit`, because an exit of
-                    // the guest's guest owes nothing to anything that path does
-                    // first, and not even its frame is worth setting up for it.
-                    RunPhase::Exit => {
-                        // First: nothing this hypervisor does from here is the
-                        // guest's to count.
-                        pmu::exited(vcpu);
-                        let flow = if let Some(nested) = self.nested.as_mut()
-                            && let Some(slot) = nested.inner()
-                        {
-                            let guest = inner::Guest {
-                                partition: self.partition,
-                                pending: &mut self.interrupts,
-                                virtualization: &mut self.virtualization,
-                                mtrrs: &mut self.mtrrs,
-                                census: &self.census,
-                                ntos: &mut self.ntos,
-                                monitor: &mut self.monitor,
-                            };
-                            let flow = inner::exit(nested, slot, vcpu, guest);
-                            if flow == Flow::Leave {
-                                self.left = Left::Stopped;
-                            }
-                            flow
-                        } else {
-                            self.exit(vcpu)
-                        };
-                        // The safe point: the exit is answered, the guest at
-                        // either level is saved whole and parked, and nothing is
-                        // held — so the TPM may run here in its place. Never on
-                        // the way out of the guest for good.
-                        if flow == Flow::Resume {
-                            // INS can hold a destination NPT mapping during the
-                            // port operation. Install deferred controller aliases
-                            // here, after every instruction/memory lock is gone.
-                            if let Err(error) = dimm::service::reconcile(self.partition) {
-                                error!("exits: DIMM alias reconfiguration failed: {error}");
-                                self.left = Left::Stopped;
-                                return Flow::Leave;
-                            }
-                            tpm::safe_point(vcpu);
-                            usb::safe_point();
-                        }
-                        flow
-                    }
-                })
-            };
+            let ran = unsafe { vcpu.run(self) };
             // The block a guest's guest runs with is built here from one the
             // guest's own entry check has already judged, so a refusal of it is
             // this hypervisor's mistake and is named as one.
@@ -347,6 +327,38 @@ impl Exits {
                 return Err(ExitError::Stopped);
             }
         }
+    }
+
+    /// Answers an inner exit without constructing the primary handler's frame.
+    #[inline(never)]
+    fn exit_inner(&mut self, vcpu: &mut Vcpu, slot: AuxiliarySlot) -> Flow {
+        let Some(nested) = self.nested.as_mut() else {
+            self.left = Left::Stopped;
+            return Flow::Leave;
+        };
+        let guest = inner::Guest {
+            partition: self.partition,
+            pending: &mut self.interrupts,
+            virtualization: &mut self.virtualization,
+            mtrrs: &mut self.mtrrs,
+            census: &self.census,
+            ntos: &mut self.ntos,
+            monitor: &mut self.monitor,
+        };
+        let flow = inner::exit(nested, slot, vcpu, guest);
+        if flow == Flow::Leave {
+            self.left = Left::Stopped;
+        }
+        flow
+    }
+
+    /// Keeps fatal service diagnostics off continuing exit stack frames.
+    #[cold]
+    #[inline(never)]
+    fn reconfiguration_failed(&mut self, error: &dimm::service::ServiceError) -> Flow {
+        error!("exits: DIMM alias reconfiguration failed: {error}");
+        self.left = Left::Stopped;
+        Flow::Leave
     }
 
     /// Whether this processor's guest may be entered, having applied whatever
@@ -709,6 +721,7 @@ impl Exits {
         clippy::too_many_lines,
         reason = "one sequence of decisions, each of which depends on what the ones before it                   left in the control block and in the controller"
     )]
+    #[inline(never)]
     fn enter(&mut self, vcpu: &mut Vcpu) -> Flow {
         if self.interrupts.shutdown() {
             self.left = Left::Stopped;
@@ -902,10 +915,10 @@ impl Exits {
         // honoured: this processor says it is going into the guest, and is told
         // whether anything has been made stricter since it was last in there — in
         // which case the entry discards what it cached of this guest's
-        // translations. One relaxed store, one fence, one relaxed load and a
-        // comparison, and it is deliberately after the acceleration has been
-        // reconciled above: a processor waiting for that transition is not yet
-        // in the guest, and one that said it was would be a processor a change
+        // translations. The publication, fence and epoch checks deliberately
+        // follow acceleration reconciliation: a processor waiting for that
+        // transition is not yet in the guest, and one that said it was would
+        // be a processor a change
         // to the guest's memory waits for with interrupts already clear.
         self.partition.before_entry(vcpu);
         // Last, when everything the entry prepared is in place: from here on

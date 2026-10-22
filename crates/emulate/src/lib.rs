@@ -102,7 +102,7 @@ pub use crate::{
     },
     plan::Fault,
     port::Ports,
-    retire::Retirement,
+    retire::{InstructionRetirement, Retirement},
     value::{Data, Width},
     wait::{Monitored, Waited, monitor, waited},
     watched::{Watched, watched},
@@ -254,8 +254,13 @@ impl Mmio {
     }
 }
 
-/// The address after the instruction, where the processor supplied one.
-fn supplied(vcpu: &Vcpu) -> Option<u64> {
+/// The sequential instruction address supplied by hardware for this exit.
+///
+/// Capability and exit class determine validity; zero is a valid address.
+/// Callers can query this before constructing a guest-memory view, retaining
+/// full instruction decoding when hardware does not supply the address.
+#[must_use]
+pub fn supplied(vcpu: &Vcpu) -> Option<u64> {
     supplied_value(
         vcpu.reason()?,
         processor::svm()?.features.contains(SvmFeatures::NEXT_RIP),

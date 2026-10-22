@@ -170,7 +170,7 @@ impl Configuration {
 }
 
 /// A complete requested alias state, including disabling its decode.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct AliasUpdate {
     pub(super) base: Option<PhysAddr>,
     pub(super) generation: u64,

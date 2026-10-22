@@ -45,6 +45,7 @@ const SMALL: usize = 256;
 /// Serves one memory command.
 ///
 /// Every outcome is a [`Reply`]: nothing here stops the guest.
+#[inline]
 pub(crate) fn serve(
     vcpu: &Vcpu,
     partition: &Partition,
@@ -57,6 +58,37 @@ pub(crate) fn serve(
     ) else {
         return reply(Status::Denied, 0, 0);
     };
+    // An empty transfer still obeys space authorization, but cannot fetch,
+    // store or translate anything. Do not capture live PKRU or construct
+    // linear views for a request with no memory access.
+    if empty_transfer(request.command, request.length) {
+        return reply(Status::Ok, 0, 0);
+    }
+    if request.command == Command::TRANSLATE_GVA {
+        return translated(vcpu, target, request);
+    }
+    transfer(vcpu, own, target, request)
+}
+
+/// Keeps faultable addressing and page-walk scratch off no-access replies.
+#[inline(never)]
+fn translated(vcpu: &Vcpu, target: Viewed<'_>, request: &MemoryRequest) -> Reply {
+    let addressing = Addressing::from_vcpu(vcpu);
+    let walked = Linear::new(
+        target,
+        if request.root == 0 {
+            addressing
+        } else {
+            addressing.with_root(request.root)
+        },
+    );
+    translate(&walked, request.target)
+}
+
+/// Keeps page-sized staging and transfer scratch off no-access and translation
+/// replies. The views have already passed the same space authorization.
+#[inline(never)]
+fn transfer(vcpu: &Vcpu, own: Viewed<'_>, target: Viewed<'_>, request: &MemoryRequest) -> Reply {
     let addressing = Addressing::from_vcpu(vcpu);
     let caller = Linear::new(own, addressing);
     // Zero names the caller's own tables, which `addressing` already is.
@@ -71,7 +103,6 @@ pub(crate) fn serve(
     let length = request.length;
     let (source, sink) = (request.target, request.buffer);
     match request.command {
-        Command::TRANSLATE_GVA => translate(&walked, request.target),
         Command::READ_GPA => moved(
             length,
             (source, sink),
@@ -99,6 +130,15 @@ pub(crate) fn serve(
         // The decoder hands over the five commands above and no others.
         _ => reply(Status::UnknownCommand, 0, 0),
     }
+}
+
+/// Only transfer commands have a no-access zero-length completion.
+const fn empty_transfer(command: Command, length: u64) -> bool {
+    length == 0
+        && matches!(
+            command,
+            Command::READ_GPA | Command::READ_GVA | Command::WRITE_GPA | Command::WRITE_GVA
+        )
 }
 
 /// The space the partition knows a call's space by.
@@ -202,10 +242,28 @@ const fn reply(status: Status, value: u64, extent: u64) -> Reply {
 mod tests {
     //! How a transfer is cut and where it stops.
 
-    use hypercall::Status;
+    use hypercall::{Command, Status};
     use memory::{MemoryError, Written};
 
-    use super::{PAGE, PAGE_BYTES, copy, room};
+    use super::{PAGE, PAGE_BYTES, copy, empty_transfer, room};
+
+    #[test]
+    fn only_zero_length_transfers_skip_address_capture() {
+        for command in [
+            Command::READ_GPA,
+            Command::READ_GVA,
+            Command::WRITE_GPA,
+            Command::WRITE_GVA,
+        ] {
+            assert!(empty_transfer(command, 0));
+            for length in [1, PAGE, u64::MAX] {
+                assert!(!empty_transfer(command, length));
+            }
+        }
+        for command in [Command::TRANSLATE_GVA, Command::APIC_DUMP] {
+            assert!(!empty_transfer(command, 0));
+        }
+    }
 
     #[test]
     fn a_piece_ends_at_the_nearer_page_boundary_of_the_two_sides() {

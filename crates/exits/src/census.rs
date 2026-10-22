@@ -15,7 +15,7 @@
 //! exits, which is the one case the counters cannot describe and their absence
 //! can.
 
-use log::info;
+use log::{Level, LevelFilter, STATIC_MAX_LEVEL, info, log_enabled};
 use svm::{ExitCode, avic::IpiFailure};
 use vcpu::Vcpu;
 use vlapic::Wakes;
@@ -23,8 +23,8 @@ use vlapic::Wakes;
 /// One processor's exit counts since the last summary, and its counts by code
 /// since it entered its guest.
 ///
-/// The second set is what a reader asking after the fact is owed, and costs an
-/// addition beside the first on every exit.
+/// The lifetime set is what a reader asking after the fact is owed. The
+/// summary's window is counted only when Info logging is compiled in.
 #[derive(Debug)]
 pub(crate) struct Census {
     /// Exits by code since the last summary.
@@ -159,6 +159,13 @@ impl Codes {
 }
 
 impl Census {
+    /// Whether a summary can be logged in this build. A constant so quiet
+    /// images omit window counting, sparse lookups, scans and resets.
+    const WINDOW_ENABLED: bool = matches!(
+        STATIC_MAX_LEVEL,
+        LevelFilter::Info | LevelFilter::Debug | LevelFilter::Trace
+    );
+
     /// Exits between summaries. Large enough that the summary itself is not
     /// what the guest is spending its time on, small enough that a guest which
     /// is stuck says so within seconds.
@@ -208,12 +215,11 @@ impl Census {
     /// that is not moving.
     pub(crate) fn record(&mut self, vcpu: &Vcpu) {
         let code = vcpu.primary_control().exit_code;
-        self.codes.count(code);
-        self.lifetime_codes.count(code);
-        self.counted = self.counted.saturating_add(1);
-        self.lifetime = self.lifetime.saturating_add(1);
-        if self.counted >= Self::INTERVAL {
-            self.summarize(vcpu);
+        if self.count(code) {
+            if log_enabled!(Level::Info) {
+                self.summarize(vcpu);
+            }
+            self.reset();
         }
     }
 
@@ -238,6 +244,9 @@ impl Census {
     /// counted as the commonest legitimate cause it is the one thing in the
     /// summary a reader could not see.
     pub(crate) fn incomplete_ipi(&mut self, reported: u32) {
+        if !Self::WINDOW_ENABLED {
+            return;
+        }
         let index = match IpiFailure::from_bits(reported) {
             Some(cause) => cause.into_bits() as usize,
             None => Self::UNDEFINED_IPI,
@@ -249,16 +258,29 @@ impl Census {
 
     /// Counts an unaccelerated register access by the slot it named.
     pub(crate) fn noaccel(&mut self, offset: u16) {
+        if !Self::WINDOW_ENABLED {
+            return;
+        }
         let index = usize::from(offset >> 4);
         if let Some(count) = self.noaccel.get_mut(index) {
             *count = count.saturating_add(1);
         }
     }
 
-    /// Writes one summary and starts counting afresh.
-    ///
-    /// The lifetime total is not reset: it is what says whether a processor
-    /// which has gone quiet ever ran at all.
+    /// Counts one exit, answering whether the diagnostic window is complete.
+    fn count(&mut self, code: ExitCode) -> bool {
+        self.lifetime_codes.count(code);
+        self.lifetime = self.lifetime.saturating_add(1);
+        if !Self::WINDOW_ENABLED {
+            return false;
+        }
+        self.codes.count(code);
+        self.counted = self.counted.saturating_add(1);
+        self.counted >= Self::INTERVAL
+    }
+
+    /// Writes one summary. Called only when its log target is enabled, so
+    /// filtering it out also avoids the scans and controller queries.
     fn summarize(&mut self, vcpu: &Vcpu) {
         let save = vcpu.primary_save();
 
@@ -332,6 +354,11 @@ impl Census {
                 info!("exits:   {count} {what}");
             }
         }
+    }
+
+    /// Starts a new window even when runtime filtering withheld its summary.
+    /// Lifetime counts remain available to a dump whether or not logging runs.
+    fn reset(&mut self) {
         self.codes = Codes::new();
         self.incomplete_ipi.fill(0);
         self.noaccel.fill(0);
@@ -364,10 +391,8 @@ impl Census {
 
 #[cfg(test)]
 mod tests {
-    //! Which bucket an incomplete delivery is counted in, and what a summary
-    //! makes of the wakes its processor has sent. Those are the two decisions
-    //! here that need no guest: everything else this type does is counting, and
-    //! what it counts is an exit code the architecture assigns.
+    //! Lifetime counting, static window policy, diagnostic buckets and wake
+    //! differences without entering a guest.
 
     use svm::{ExitCode, avic::IpiFailure};
     use vlapic::Wakes;
@@ -398,6 +423,96 @@ mod tests {
                 .iter()
                 .all(|&(code, count)| count == 1 && code.bits() < 0x1000 + SPARSE as u64)
         );
+        let first = codes.sparse()[0].0;
+        codes.count(first);
+        assert_eq!(codes.sparse()[0], (first, 2));
+    }
+
+    #[test]
+    fn dense_and_sparse_counts_saturate_without_wrapping() {
+        let mut codes = Codes::new();
+        codes.count(ExitCode::CPUID);
+        codes.count(ExitCode::NPF);
+        codes.dense[0x72] = u64::MAX - 1;
+        codes.sparse[0].1 = u64::MAX - 1;
+        for _ in 0..2 {
+            codes.count(ExitCode::CPUID);
+            codes.count(ExitCode::NPF);
+        }
+        assert_eq!(codes.dense()[0x72], u64::MAX);
+        assert_eq!(codes.sparse(), [(ExitCode::NPF, u64::MAX)]);
+    }
+
+    #[test]
+    fn window_resets_keep_lifetime_totals_and_sparse_codes() {
+        let mut census = Census::new();
+        let exits = 2 * Census::INTERVAL + 1;
+        for _ in 0..exits {
+            if census.count(ExitCode::NPF) {
+                census.reset();
+            }
+        }
+        assert_eq!(census.lifetime(), exits);
+        assert_eq!(census.lifetime_codes().sparse(), [(ExitCode::NPF, exits)]);
+        assert_eq!(census.counted, u64::from(Census::WINDOW_ENABLED));
+        if Census::WINDOW_ENABLED {
+            assert_eq!(census.codes.sparse(), [(ExitCode::NPF, 1)]);
+        } else {
+            assert!(census.codes.sparse().is_empty());
+            assert!(census.codes.dense().iter().all(|&count| count == 0));
+        }
+    }
+
+    #[test]
+    fn lifetime_total_includes_untracked_sparse_codes_and_saturates() {
+        let mut census = Census::new();
+        for code in 0..=SPARSE as u64 {
+            census.count(ExitCode::from_bits(0x1000 + code));
+        }
+        assert_eq!(census.lifetime(), SPARSE as u64 + 1);
+        assert_eq!(census.lifetime_codes().sparse().len(), SPARSE);
+        census.lifetime = u64::MAX - 1;
+        census.count(ExitCode::CPUID);
+        census.count(ExitCode::CPUID);
+        assert_eq!(census.lifetime(), u64::MAX);
+        assert_eq!(census.lifetime_codes().dense()[0x72], 2);
+    }
+
+    #[test]
+    fn diagnostic_windows_follow_static_info_availability() {
+        let mut census = Census::new();
+        census.incomplete_ipi(u32::MAX);
+        census.noaccel(0x20);
+        census.noaccel(u16::MAX);
+        let expected = u32::from(Census::WINDOW_ENABLED);
+        assert_eq!(census.incomplete_ipi[Census::UNDEFINED_IPI], expected);
+        assert_eq!(census.noaccel[2], expected);
+        assert_eq!(census.noaccel.iter().sum::<u32>(), expected);
+    }
+
+    #[test]
+    fn statically_disabled_windows_are_not_touched_even_when_due() {
+        if !Census::WINDOW_ENABLED {
+            let mut census = Census::new();
+            census.counted = Census::INTERVAL;
+            census.codes.count(ExitCode::NPF);
+            census.incomplete_ipi.fill(1);
+            census.noaccel.fill(1);
+            for _ in 0..Census::INTERVAL {
+                assert!(!census.count(ExitCode::NPF));
+                census.incomplete_ipi(u32::MAX);
+                census.noaccel(0x20);
+            }
+            assert_eq!(census.counted, Census::INTERVAL);
+            assert_eq!(census.codes.sparse(), [(ExitCode::NPF, 1)]);
+            assert_eq!(census.incomplete_ipi, [1; Census::IPI_FAILURES]);
+            assert_eq!(census.noaccel, [1; Census::NOACCEL_SLOTS]);
+            assert_eq!(census.lifetime(), Census::INTERVAL);
+            assert_eq!(
+                census.lifetime_codes().sparse(),
+                [(ExitCode::NPF, Census::INTERVAL)]
+            );
+        }
     }
 
     /// How often a bucket has been counted.
@@ -417,7 +532,11 @@ mod tests {
             IpiFailure::UnacceleratedIpi,
         ] {
             census.incomplete_ipi(cause.into_bits());
-            assert_eq!(counted(&census, cause.into_bits() as usize), 1, "{cause:?}");
+            assert_eq!(
+                counted(&census, cause.into_bits() as usize),
+                u32::from(Census::WINDOW_ENABLED),
+                "{cause:?}"
+            );
         }
     }
 
@@ -432,7 +551,10 @@ mod tests {
         for reported in [6, 7, 0x1FF, u32::MAX] {
             census.incomplete_ipi(reported);
         }
-        assert_eq!(counted(&census, Census::UNDEFINED_IPI), 4);
+        assert_eq!(
+            counted(&census, Census::UNDEFINED_IPI),
+            4 * u32::from(Census::WINDOW_ENABLED)
+        );
         assert_eq!(
             counted(
                 &census,

@@ -325,6 +325,9 @@ impl Composer {
     /// trees, the guest's pages watched for them and what watching has cost
     /// the guest's own tables, and what has happened since they were made.
     pub fn describe(&self, npt: &Npt, who: &str) {
+        if !log::log_enabled!(log::Level::Info) {
+            return;
+        }
         let (trees, held, flushed) = {
             let clock = self.roots.lock();
             self.roots.census(&clock)

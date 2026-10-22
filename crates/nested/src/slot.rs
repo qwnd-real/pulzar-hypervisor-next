@@ -38,8 +38,10 @@
 //! kept with the count of those writes and of what the guest's memory has
 //! been made stricter in: while both read the same, the guest names the same
 //! maps, and its port map was found where it can be handed over as it is, the
-//! maps are what they were. A copied port map is copied again at every entry,
-//! because nothing reports a change to what was copied. What a slot holds
+//! maps are what they were. A copied port map with a guest source is copied
+//! again at every entry, because not every change to its source is reported.
+//! A map containing only this hypervisor's required ports is immutable and
+//! kept against the partition's port-permission generation. What a slot holds
 //! outlasts the block of the guest's it was built for, because what it
 //! depends on is the guest's maps alone.
 
@@ -658,13 +660,15 @@ impl Slot {
             .contains(Intercepts1::IOIO_PROT)
             .then_some(self.iopm12);
         if let Some(built) = self.built
-            && built.msr12 == msr12
-            && built.io12 == io12
-            && built.io_generation == partition.io_generation()
-            && built.tightened == partition.tightened()
-            && (msr12.is_none() || Some(built.rewritten) == rewritten(partition))
+            && built.current(
+                msr12,
+                io12,
+                partition.io_generation(),
+                partition.tightened(),
+                || rewritten(partition),
+            )
         {
-            if partition.io_intercepted() {
+            if !built.io_current() {
                 self.port_map(window, partition, io12)?;
             }
             return Ok(built.maps);
@@ -728,8 +732,12 @@ impl Slot {
         Ok(maps)
     }
 
-    /// Builds an owned union on every entry while the partition protects
-    /// ports. Only an unprotected partition may use the guest's map directly.
+    /// Builds an owned union for protected ports or a source that cannot be
+    /// handed to hardware. A mutable owned map is refreshed on every entry.
+    ///
+    /// A source-page watch alone cannot make this copy reusable: it does not
+    /// revoke writable leaves already installed in composed NPT, and direct
+    /// guest VMCB write-back stores do not report source-page writes.
     fn port_map(
         &self,
         window: DirectMap,
@@ -806,6 +814,34 @@ impl Slot {
             everywhere = composing.settle_pending(compose::keeps).is_ok();
         }
         everywhere
+    }
+}
+
+impl Built {
+    /// Whether the existing cache key still describes this entry's maps.
+    ///
+    /// A mutable owned port map is refreshed separately even on a key hit.
+    fn current(
+        self,
+        msr12: Option<PhysAddr>,
+        io12: Option<PhysAddr>,
+        io_generation: u64,
+        tightened: u64,
+        rewritten: impl FnOnce() -> Option<u64>,
+    ) -> bool {
+        self.msr12 == msr12
+            && self.io12 == io12
+            && self.io_generation == io_generation
+            && self.tightened == tightened
+            && (msr12.is_none() || rewritten() == Some(self.rewritten))
+    }
+
+    /// Whether a key hit can reuse the port map without reading a source.
+    ///
+    /// An unprotected cached map is direct, so hardware sees source writes.
+    /// A protected map is reusable only without a mutable guest source.
+    const fn io_current(self) -> bool {
+        !self.maps.l0_io || self.io12.is_none()
     }
 }
 
@@ -983,12 +1019,13 @@ fn promote(recent: &mut [AuxiliarySlot; SLOTS], at: usize) -> AuxiliarySlot {
 
 #[cfg(test)]
 mod tests {
-    //! The order slots are reused in, which is all of this that needs no
-    //! processor.
+    //! Slot reuse and permission-map cache decisions without a processor.
 
+    use svm::{ControlArea, intercept::Intercepts1};
     use vcpu::AuxiliarySlot;
+    use x86_64::PhysAddr;
 
-    use super::{SLOTS, promote};
+    use super::{Built, Maps, SLOTS, page, promote};
 
     #[test]
     fn the_slot_used_longest_ago_goes_first() {
@@ -1015,5 +1052,133 @@ mod tests {
         );
         assert_eq!(promote(&mut recent, 0), AuxiliarySlot::Second);
         assert_eq!(recent[0], AuxiliarySlot::Second);
+    }
+
+    fn built(msr12: Option<PhysAddr>, io12: Option<PhysAddr>, l0_io: bool) -> Built {
+        Built {
+            msr12,
+            io12,
+            io_generation: u64::from(l0_io),
+            maps: Maps {
+                msr: PhysAddr::new(0x1000),
+                io: 0x2000,
+                l0_io,
+            },
+            tightened: 3,
+            rewritten: 5,
+        }
+    }
+
+    #[test]
+    fn every_source_base_and_intercept_enable_transition_misses_the_key() {
+        let sources = [
+            None,
+            Some(PhysAddr::new(0x8000)),
+            Some(PhysAddr::new(0xc000)),
+        ];
+        for msr12 in sources {
+            for io12 in sources {
+                let cached = built(msr12, io12, true);
+                for next_msr in sources {
+                    for next_io in sources {
+                        assert_eq!(
+                            cached.current(next_msr, next_io, 1, 3, || Some(5)),
+                            msr12 == next_msr && io12 == next_io,
+                            "{msr12:?}/{io12:?} -> {next_msr:?}/{next_io:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_required_port_generation_and_memory_tightening_invalidates() {
+        for msr12 in [None, Some(PhysAddr::new(0x8000))] {
+            for io12 in [None, Some(PhysAddr::new(0xc000))] {
+                let cached = built(msr12, io12, true);
+                for generation in [0, 1, 2, u64::MAX] {
+                    for tightened in [0, 2, 3, 4, u64::MAX] {
+                        assert_eq!(
+                            cached.current(msr12, io12, generation, tightened, || Some(5)),
+                            generation == 1 && tightened == 3
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reported_writes_and_watch_loss_invalidate_every_cached_msr_source() {
+        for io12 in [None, Some(PhysAddr::new(0xc000))] {
+            let msr12 = Some(PhysAddr::new(0x8000));
+            let cached = built(msr12, io12, true);
+            for rewritten in [None, Some(0), Some(4), Some(5), Some(6), Some(u64::MAX)] {
+                assert_eq!(
+                    cached.current(msr12, io12, 1, 3, || rewritten),
+                    rewritten == Some(5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_direct_or_source_free_port_maps_are_reusable_on_a_key_hit() {
+        for l0_io in [false, true] {
+            for msr12 in [None, Some(PhysAddr::new(0x8000))] {
+                for io12 in [None, Some(PhysAddr::new(0xc000))] {
+                    let cached = built(msr12, io12, l0_io);
+                    assert!(cached.current(msr12, io12, u64::from(l0_io), 3, || Some(5)));
+                    assert_eq!(cached.io_current(), !l0_io || io12.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_base_and_unchanged_generations_never_authorize_a_mutable_port_copy_hit() {
+        let io12 = Some(PhysAddr::new(0xc000));
+        let cached = built(None, io12, true);
+        for rewritten in [None, Some(0), Some(5), Some(6), Some(u64::MAX)] {
+            assert!(cached.current(None, io12, 1, 3, || rewritten));
+            assert!(
+                !cached.io_current(),
+                "mutable contents must be read even when no source write was reported"
+            );
+        }
+    }
+
+    #[test]
+    fn map_bases_ignore_only_the_architecturally_ignored_low_bits() {
+        let base = PhysAddr::new(0xc000);
+        for low in 0..svm::PAGE_BYTES {
+            assert_eq!(page(base.as_u64() + low as u64), base);
+        }
+        assert_ne!(page(base.as_u64() + svm::PAGE_BYTES as u64), base);
+        let mut control = ControlArea::zeroed();
+        control.io_permissions = base.as_u64() + 1;
+        let source = |control: &ControlArea| {
+            control
+                .intercept_1
+                .contains(Intercepts1::IOIO_PROT)
+                .then(|| page(control.io_permissions))
+        };
+        assert_eq!(source(&control), None);
+        control.intercept_1 = Intercepts1::IOIO_PROT;
+        assert_eq!(source(&control), Some(base));
+    }
+
+    #[test]
+    fn unrelated_or_source_free_maps_do_not_load_the_source_write_generation() {
+        let msr12 = Some(PhysAddr::new(0x8000));
+        let io12 = Some(PhysAddr::new(0xc000));
+        let cached = built(msr12, io12, true);
+        let needless = || panic!("the source write generation is not needed");
+        assert!(!cached.current(None, io12, 1, 3, needless));
+        assert!(!cached.current(msr12, None, 1, 3, needless));
+        assert!(!cached.current(msr12, io12, 2, 3, needless));
+        assert!(!cached.current(msr12, io12, 1, 4, needless));
+        assert!(built(None, io12, true).current(None, io12, 1, 3, needless));
     }
 }

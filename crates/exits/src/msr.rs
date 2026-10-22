@@ -159,13 +159,16 @@ impl Virtualization {
         if let Some(register) = Timestamp::of(msr) {
             return timestamp(vcpu, register, deliver, completed);
         }
+        if let Some(register) = Hidden::of(msr) {
+            return self.hidden(vcpu, register, nested, deliver, completed);
+        }
         if vlapic::claims(msr) {
             return controller(vcpu, msr, deliver, completed);
         }
         if mtrr::claims(msr) {
             return ranges(vcpu, mtrrs, msr, deliver, completed);
         }
-        if pmu::claims(msr) {
+        if pmu::ENABLED && pmu::claims(msr) {
             return performance(vcpu, msr, deliver, completed);
         }
         if msr == AVIC_DOORBELL {
@@ -175,17 +178,26 @@ impl Virtualization {
             trace!("exits: refused the guest's access to the interrupt doorbell");
             return refuse(vcpu, deliver);
         }
-        let Some(register) = Hidden::of(msr) else {
-            if msrpm_position(msr).is_some() {
-                // Every bit this hypervisor sets in the permission map is set for
-                // one of the registers answered here, so a register the map covers
-                // arriving here is the map disagreeing with this handler rather
-                // than anything the guest did.
-                error!("exits: unexpected intercepted MSR {msr:#x}");
-                return Flow::Leave;
-            }
-            return passthrough(vcpu, msr, deliver, completed);
-        };
+        if msrpm_position(msr).is_some() {
+            // Every bit this hypervisor sets in the permission map is set for
+            // one of the registers answered here, so a register the map covers
+            // arriving here is the map disagreeing with this handler rather
+            // than anything the guest did.
+            error!("exits: unexpected intercepted MSR {msr:#x}");
+            return Flow::Leave;
+        }
+        passthrough(vcpu, msr, deliver, completed)
+    }
+
+    /// Answers a register held in the guest's virtualization shadow.
+    fn hidden(
+        &mut self,
+        vcpu: &mut Vcpu,
+        register: Hidden,
+        nested: Option<&mut Nested>,
+        deliver: &mut impl Deliver,
+        completed: Completion,
+    ) -> Flow {
         let answered = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
             MsrAccess::Read => {
                 let value = self.read(vcpu, register, nested.as_deref());
@@ -780,7 +792,23 @@ mod tests {
         AUTOMATIC_IBRS, ENHANCED_TLBI, INTERRUPTIBLE_WBINVD, MCOMMIT, UPPER_ADDRESS_IGNORE,
     };
 
-    use super::{EferFlags, LMA, LME, SVME, check_efer, offset_adjustment, offset_for_timestamp};
+    use super::{
+        AVIC_DOORBELL, EFER, EferFlags, Hidden, IA32_PAT, LMA, LME, SVM_KEY, SVME, Timestamp,
+        VM_CR, VM_HSAVE_PA, check_efer, offset_adjustment, offset_for_timestamp,
+    };
+
+    #[test]
+    fn early_shadow_routes_are_disjoint_from_every_other_owner() {
+        for msr in [VM_CR, SVM_KEY, VM_HSAVE_PA, EFER, IA32_PAT] {
+            assert!(Hidden::of(msr).is_some());
+            assert!(Timestamp::of(msr).is_none());
+            assert!(!vlapic::claims(msr));
+            assert!(!crate::mtrr::claims(msr));
+            // The PMU's cheap negative path must not initialize the machine.
+            assert!(!pmu::claims(msr));
+            assert_ne!(msr, AVIC_DOORBELL);
+        }
+    }
 
     #[test]
     fn efer_feature_bits_follow_the_supplied_processor_profile() {

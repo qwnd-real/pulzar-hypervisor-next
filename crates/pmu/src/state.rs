@@ -16,12 +16,12 @@
 //! - **The control block.** Where the processor keeps a guest's counters for
 //!   it, it swaps them, the retired-instructions counter included, at every
 //!   entry and exit. That needs the interrupt they raise delivered into the
-//!   guest without an exit, which only interrupt acceleration does, and it only
-//!   serves the guest: its guest runs in a block of its own, and moving the
-//!   counters at every switch between the two would cost more than it saves. So
-//!   the block holds them only for an entry of the guest whose block the
-//!   acceleration drives, and only until the guest first runs a guest of its
-//!   own.
+//!   guest without an exit; this implementation uses interrupt acceleration's
+//!   delivery path. It only serves the guest: its guest runs in a block of its
+//!   own, and moving the counters at every switch between the two would cost
+//!   more than it saves. So the block holds them only for an entry of the guest
+//!   whose block the acceleration drives, and only until the guest first runs a
+//!   guest of its own.
 //!
 //! # What is counted that the hardware did not count
 //!
@@ -44,6 +44,7 @@
 //! counters where the guest asked for that, and raises the counter's
 //! interrupt — which the caller delivers.
 
+use bitflags::bitflags;
 use svm::{CleanBits, ExitCode};
 use vcpu::{BlockId, Vcpu};
 
@@ -65,6 +66,9 @@ pub(crate) struct Pmu {
     global: u64,
     /// Whether the guest enabled the retired-instructions counter.
     instructions: bool,
+    /// Whether any configuration can charge an emulated retirement. Updated
+    /// only when the guest changes selectors, global control or `IRPerf`.
+    retirement_work: Work,
     /// Where the counters are.
     location: Location,
     /// The level the machine's counters are armed for, which is the level of
@@ -107,6 +111,17 @@ struct Window {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault;
 
+bitflags! {
+    /// Software accounting that may change state without a configuration write.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct Work: u8 {
+        /// Save IRPerf across an exit or discard an interrupted measurement.
+        const EXIT = 1 << 0;
+        /// Charge an emulated instruction to IRPerf or a retired-event counter.
+        const RETIREMENT = 1 << 1;
+    }
+}
+
 impl Pmu {
     /// Takes over the counters as this processor's firmware left them: the
     /// selects and the global control are the guest's from here on, and the
@@ -117,7 +132,7 @@ impl Pmu {
             selectors[index] =
                 Selector::from_bits(hardware::read(machine, Register::Select(index)));
         }
-        let pmu = Self {
+        let mut pmu = Self {
             selectors,
             global: if machine.global() {
                 hardware::read(machine, Register::GlobalControl)
@@ -126,6 +141,7 @@ impl Pmu {
             },
             instructions: machine.instructions()
                 && hardware::read(machine, Register::Configuration) & IRPERF_ENABLE != 0,
+            retirement_work: Work::empty(),
             location: Location::Registers,
             level: Level::Guest,
             svme: false,
@@ -134,8 +150,22 @@ impl Pmu {
             ledger: Ledger::EMPTY,
             window: None,
         };
+        pmu.refresh_retirement_work(machine);
         pmu.program_registers(machine);
         pmu
+    }
+
+    /// A conservative summary, published while the processor's PMU is locked.
+    /// Qualifiers, privilege and frozen state may suppress a charge, but cannot
+    /// create one that an inactive configuration did not request.
+    pub(crate) fn work(&self) -> Work {
+        let mut work = Work::empty();
+        work.set(
+            Work::EXIT,
+            self.window.is_some() || (self.location == Location::Registers && self.instructions),
+        );
+        work |= self.retirement_work;
+        work
     }
 
     /// Prepares the entry `vcpu` is about to make, for a guest whose
@@ -162,12 +192,7 @@ impl Pmu {
         } else if self.window.is_some() && owes(vcpu) {
             self.window = None;
         }
-        let location =
-            if machine.virtualized() && level == Level::Guest && accelerated && !self.nested {
-                Location::Block
-            } else {
-                Location::Registers
-            };
+        let location = location(machine, level, accelerated, self.nested);
         if location != self.location {
             self.relocate(machine, vcpu, location, level, svme);
         } else if (level, svme) != (self.level, self.svme) {
@@ -336,7 +361,7 @@ impl Pmu {
 
     /// What the guest reads from one of the registers answered here.
     pub(crate) fn read(&self, machine: &Machine, msr: u32) -> Result<u64, Fault> {
-        match Answered::of(machine, msr).ok_or(Fault)? {
+        match Answered::of(msr, || machine).ok_or(Fault)? {
             Answered::Select(index) => Ok(self.selectors[index].into_bits()),
             Answered::GlobalControl => Ok(self.global),
             Answered::Configuration => probe::read(msr).map_err(|_| Fault),
@@ -359,13 +384,29 @@ impl Pmu {
     ) -> Result<bool, Fault> {
         let level = Level::of(vcpu.selected());
         let charge = self.retirement(machine, level, vcpu.save().cpl);
-        match Answered::of(machine, msr).ok_or(Fault)? {
+        match Answered::of(msr, || machine).ok_or(Fault)? {
             Answered::Select(index) => self.write_select(machine, vcpu, index, value)?,
             Answered::GlobalControl => self.write_global(machine, vcpu, value)?,
             Answered::Configuration => self.write_configuration(machine, value)?,
         }
+        self.refresh_retirement_work(machine);
         let (amounts, instructions) = charge;
         Ok(self.add(machine, vcpu, amounts, instructions))
+    }
+
+    /// Recomputes configuration-dependent retirement work only after a
+    /// successful write, not on the entry/exit path.
+    fn refresh_retirement_work(&mut self, machine: &Machine) {
+        self.retirement_work.set(
+            Work::RETIREMENT,
+            self.instructions
+                || machine.indices().any(|index| {
+                    let select = self.selectors[index];
+                    select.enabled()
+                        && (!machine.global() || self.global & (1 << index) != 0)
+                        && select.config().retired_instructions()
+                }),
+        );
     }
 
     /// Stores a write of select `index`.
@@ -408,17 +449,41 @@ impl Pmu {
         value: u64,
     ) -> Result<(), Fault> {
         let register = Register::GlobalControl;
-        let kept = hardware::read(machine, register);
-        if !hardware::accepts(machine, register, value) {
+        self.store_global(
+            machine,
+            value,
+            || hardware::read(machine, register),
+            |value| hardware::accepts(machine, register, value),
+            |value| hardware::write(machine, register, value),
+        )?;
+        if self.location == Location::Block {
+            self.program_block(machine, vcpu);
+        }
+        Ok(())
+    }
+
+    /// Validates the guest's unmasked global control before publishing it and
+    /// leaves the physical register holding the value its location needs.
+    fn store_global(
+        &mut self,
+        machine: &Machine,
+        value: u64,
+        read: impl FnOnce() -> u64,
+        accepts: impl FnOnce(u64) -> bool,
+        write: impl FnOnce(u64),
+    ) -> Result<(), Fault> {
+        // Only block mode borrows a host register that must be restored. In
+        // register mode its final value is entirely determined by the guest.
+        let kept = (self.location == Location::Block).then(read);
+        if !accepts(value) {
             return Err(Fault);
         }
         self.global = value;
-        match self.location {
-            Location::Registers => hardware::write(machine, register, self.armed_global(machine)),
-            Location::Block => {
-                hardware::write(machine, register, kept);
-                self.program_block(machine, vcpu);
-            }
+        let desired = kept.unwrap_or_else(|| self.armed_global(machine));
+        // A successful validation already wrote `value`. Global control is an
+        // enable bitmap, not a command or a write-one-to-clear register.
+        if desired != value {
+            write(desired);
         }
         Ok(())
     }
@@ -745,22 +810,39 @@ enum Answered {
 
 impl Answered {
     /// The register `msr` names, if it is one answered on this machine.
-    fn of(machine: &Machine, msr: u32) -> Option<Self> {
+    ///
+    /// Rejects indices outside the entire possible set before asking for the
+    /// machine, so unrelated accesses cannot initialize or probe the counters.
+    fn of<'a>(msr: u32, machine: impl FnOnce() -> &'a Machine) -> Option<Self> {
         let legacy = msr.wrapping_sub(hardware::LEGACY_SELECT) as usize;
         let extended = msr.wrapping_sub(hardware::EXTENDED_SELECT) as usize;
-        match msr {
-            _ if legacy < LEGACY_SELECTS => Some(Self::Select(legacy)),
-            _ if machine.extended()
-                && extended.is_multiple_of(2)
-                && extended / 2 < machine.counters =>
-            {
-                Some(Self::Select(extended / 2))
+        let answered = match msr {
+            _ if legacy < LEGACY_SELECTS => Self::Select(legacy),
+            _ if extended.is_multiple_of(2) && extended / 2 < COUNTERS => {
+                Self::Select(extended / 2)
             }
-            hardware::GLOBAL_CONTROL if machine.global() => Some(Self::GlobalControl),
-            hardware::HARDWARE_CONFIGURATION if machine.instructions() => Some(Self::Configuration),
+            hardware::GLOBAL_CONTROL => Self::GlobalControl,
+            hardware::HARDWARE_CONFIGURATION => Self::Configuration,
+            _ => return None,
+        };
+        let machine = machine();
+        match answered {
+            Self::Select(index)
+                if legacy < LEGACY_SELECTS || (machine.extended() && index < machine.counters) =>
+            {
+                Some(answered)
+            }
+            Self::GlobalControl if machine.global() => Some(answered),
+            Self::Configuration if machine.instructions() => Some(answered),
             _ => None,
         }
     }
+}
+
+/// Whether the register is answered here, without reading the machine for an
+/// index that no PMU can own.
+pub(crate) fn claims<'a>(msr: u32, machine: impl FnOnce() -> &'a Machine) -> bool {
+    Answered::of(msr, machine).is_some()
 }
 
 /// Every register answered here on this machine.
@@ -778,6 +860,16 @@ pub(crate) fn intercepted(machine: &Machine) -> impl Iterator<Item = u32> {
                 .instructions()
                 .then_some(hardware::HARDWARE_CONFIGURATION),
         )
+}
+
+/// Where counters may reside for this entry. Without a delivery path that
+/// carries hardware overflows directly to this guest, block mode loses PMIs.
+fn location(machine: &Machine, level: Level, accelerated: bool, nested: bool) -> Location {
+    if machine.virtualized() && level == Level::Guest && accelerated && !nested {
+        Location::Block
+    } else {
+        Location::Registers
+    }
 }
 
 /// Whether an exit of the guest is one of its instructions, which a handler
@@ -822,3 +914,395 @@ const FROZEN: u64 = 1 << 59;
 /// Every bit the global status defines: the six overflows, the branch-record
 /// freeze and the counters' freeze.
 const STATUS: u64 = 0x3F | 1 << 58 | FROZEN;
+
+#[cfg(test)]
+mod tests {
+    //! Ownership parity, global-control validation and safe block eligibility.
+
+    use alloc::vec::Vec;
+    use core::cell::{Cell, RefCell};
+
+    use super::{Answered, Fault, Location, Pmu, Window, Work, claims, intercepted, location};
+    use crate::{
+        hardware,
+        ledger::Ledger,
+        machine::{COUNTERS, Facilities, Machine},
+        selector::{Level, Selector},
+    };
+
+    fn machine(counters: usize, facilities: Facilities) -> Machine {
+        Machine {
+            counters,
+            facilities,
+            limit: (1 << 48) - 1,
+        }
+    }
+
+    fn pmu(location: Location, level: Level, svme: bool) -> Pmu {
+        Pmu {
+            selectors: [Selector::new(); COUNTERS],
+            global: 0,
+            instructions: false,
+            retirement_work: Work::empty(),
+            location,
+            level,
+            svme,
+            retired: None,
+            nested: false,
+            ledger: Ledger::EMPTY,
+            window: None,
+        }
+    }
+
+    const RETIRED_EVENT: u64 = 0xC0;
+    const OTHER_EVENT: u64 = 0x76;
+    const UNIT_MASK_ONE: u64 = 1 << 8;
+
+    #[test]
+    fn every_intercept_and_answer_has_the_same_owner_on_every_machine_profile() {
+        for flags in 0..=Facilities::all().bits() {
+            for counters in 1..=COUNTERS {
+                let machine = machine(counters, Facilities::from_bits_retain(flags));
+                let owned: Vec<_> = intercepted(&machine).collect();
+                for msr in &owned {
+                    assert!(claims(*msr, || &machine), "{msr:#x}: {machine:?}");
+                    assert!(Answered::of(*msr, || &machine).is_some());
+                }
+                // This complete MSRPM window contains all PMU-owned indices.
+                // Include the other window's global-control register separately.
+                for msr in hardware::LEGACY_SELECT..=0xC001_1FFF {
+                    assert_eq!(
+                        claims(msr, || &machine),
+                        owned.contains(&msr),
+                        "{msr:#x}: {machine:?}"
+                    );
+                }
+                for msr in 0xC000_0000..=0xC000_1FFF {
+                    assert_eq!(
+                        claims(msr, || &machine),
+                        owned.contains(&msr),
+                        "{msr:#x}: {machine:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aliases_decode_to_the_same_counter_and_counter_reads_are_not_owned() {
+        let machine = machine(COUNTERS, Facilities::EXTENDED);
+        for index in 0..COUNTERS {
+            let offset = u32::try_from(index).unwrap();
+            let extended = hardware::EXTENDED_SELECT + 2 * offset;
+            assert_eq!(
+                Answered::of(extended, || &machine),
+                Some(Answered::Select(index))
+            );
+            assert!(!claims(extended + 1, || &machine));
+            if index < 4 {
+                assert_eq!(
+                    Answered::of(hardware::LEGACY_SELECT + offset, || &machine),
+                    Some(Answered::Select(index))
+                );
+                assert!(!claims(hardware::LEGACY_SELECT + 4 + offset, || &machine));
+            }
+        }
+    }
+
+    #[test]
+    fn a_nonowner_never_asks_for_the_machine_even_at_wrapping_boundaries() {
+        for msr in [
+            0,
+            u32::MAX,
+            hardware::LEGACY_SELECT - 1,
+            hardware::LEGACY_SELECT + 4,
+            hardware::EXTENDED_SELECT - 1,
+            hardware::EXTENDED_SELECT + 1,
+            hardware::EXTENDED_SELECT + 12,
+            hardware::GLOBAL_CONTROL - 1,
+            hardware::GLOBAL_CONTROL + 1,
+            hardware::HARDWARE_CONFIGURATION - 1,
+            hardware::HARDWARE_CONFIGURATION + 1,
+            0xC000_0080,
+            0x277,
+            0xC001_0114,
+            0xC001_0117,
+        ] {
+            assert!(!claims(msr, || panic!(
+                "nonowner {msr:#x} read the machine"
+            )));
+        }
+    }
+
+    #[test]
+    fn block_mode_requires_delivery_to_the_primary_and_no_nested_history() {
+        for virtualized in [false, true] {
+            let facilities = if virtualized {
+                Facilities::VIRTUALIZED
+            } else {
+                Facilities::empty()
+            };
+            let machine = machine(COUNTERS, facilities);
+            for level in [Level::Guest, Level::Inner] {
+                for accelerated in [false, true] {
+                    for nested in [false, true] {
+                        let expected =
+                            virtualized && level == Level::Guest && accelerated && !nested;
+                        assert_eq!(
+                            location(&machine, level, accelerated, nested) == Location::Block,
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_retirement_work_implies_no_charge_at_any_level_or_privilege() {
+        for global in [false, true] {
+            let machine = machine(
+                COUNTERS,
+                if global {
+                    Facilities::GLOBAL
+                } else {
+                    Facilities::empty()
+                },
+            );
+            for enabled in [false, true] {
+                for allowed in [false, true] {
+                    for retired in [false, true] {
+                        for instructions in [false, true] {
+                            let mut pmu = pmu(Location::Registers, Level::Guest, false);
+                            pmu.instructions = instructions;
+                            pmu.global = u64::from(allowed);
+                            pmu.selectors[0] = Selector::from_bits(if retired {
+                                RETIRED_EVENT
+                            } else {
+                                OTHER_EVENT
+                            })
+                            .with_enabled(enabled)
+                            .with_user(true)
+                            .with_system(true);
+                            pmu.refresh_retirement_work(&machine);
+                            let expected =
+                                instructions || enabled && retired && (!global || allowed);
+                            assert_eq!(pmu.work().contains(Work::RETIREMENT), expected);
+                            if !expected {
+                                for level in [Level::Guest, Level::Inner] {
+                                    for cpl in 0..=3 {
+                                        assert_eq!(
+                                            pmu.retirement(&machine, level, cpl),
+                                            ([0; COUNTERS], 0)
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retirement_work_stays_conservative_across_qualifiers_and_privilege() {
+        let machine = machine(COUNTERS, Facilities::GLOBAL);
+        for host in [false, true] {
+            for guest in [false, true] {
+                for level in [Level::Guest, Level::Inner] {
+                    for svme in [false, true] {
+                        let mut pmu = pmu(Location::Registers, level, svme);
+                        pmu.global = 1;
+                        pmu.selectors[0] = Selector::from_bits(RETIRED_EVENT)
+                            .with_enabled(true)
+                            .with_host_only(host)
+                            .with_guest_only(guest);
+                        pmu.refresh_retirement_work(&machine);
+                        assert!(pmu.work().contains(Work::RETIREMENT));
+                        assert_eq!(pmu.retirement(&machine, level, 0), ([0; COUNTERS], 0));
+                        assert_eq!(pmu.retirement(&machine, level, 3), ([0; COUNTERS], 0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exit_work_tracks_irperf_location_and_measurement_lifetime() {
+        let mut pmu = pmu(Location::Registers, Level::Guest, false);
+        assert!(!pmu.work().contains(Work::EXIT));
+        pmu.instructions = true;
+        assert!(pmu.work().contains(Work::EXIT));
+        pmu.location = Location::Block;
+        assert!(!pmu.work().contains(Work::EXIT));
+        pmu.window = Some(Window {
+            site: crate::ledger::Site::Cpuid {
+                leaf: 0,
+                subleaf: 0,
+            },
+            counters: [None; COUNTERS],
+            instructions: Some(0),
+        });
+        assert!(pmu.work().contains(Work::EXIT));
+        pmu.instructions = false;
+        assert!(pmu.work().contains(Work::EXIT));
+        pmu.window = None;
+        assert!(!pmu.work().contains(Work::EXIT));
+    }
+
+    #[test]
+    fn retirement_work_changes_only_with_successful_counting_configuration() {
+        let machine = machine(COUNTERS, Facilities::GLOBAL);
+        let mut pmu = pmu(Location::Registers, Level::Guest, false);
+        pmu.selectors[0] = Selector::from_bits(RETIRED_EVENT).with_enabled(true);
+        pmu.global = 1;
+        pmu.refresh_retirement_work(&machine);
+        assert!(pmu.work().contains(Work::RETIREMENT));
+        pmu.global = 0;
+        pmu.refresh_retirement_work(&machine);
+        assert!(!pmu.work().contains(Work::RETIREMENT));
+        pmu.instructions = true;
+        pmu.refresh_retirement_work(&machine);
+        assert!(pmu.work().contains(Work::RETIREMENT));
+        pmu.instructions = false;
+        pmu.global = 1;
+        pmu.selectors[0] = pmu.selectors[0].with_enabled(false);
+        pmu.refresh_retirement_work(&machine);
+        assert!(!pmu.work().contains(Work::RETIREMENT));
+        pmu.selectors[0] =
+            Selector::from_bits(pmu.selectors[0].into_bits() | UNIT_MASK_ONE).with_enabled(true);
+        pmu.refresh_retirement_work(&machine);
+        assert!(!pmu.work().contains(Work::RETIREMENT));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Access {
+        Read,
+        Probe(u64),
+        Write(u64),
+    }
+
+    fn store(
+        pmu: &mut Pmu,
+        machine: &Machine,
+        value: u64,
+        physical: &Cell<u64>,
+        accesses: &RefCell<Vec<Access>>,
+    ) -> Result<(), Fault> {
+        pmu.store_global(
+            machine,
+            value,
+            || {
+                accesses.borrow_mut().push(Access::Read);
+                physical.get()
+            },
+            |value| {
+                accesses.borrow_mut().push(Access::Probe(value));
+                if value & !machine.all() != 0 {
+                    return false;
+                }
+                physical.set(value);
+                true
+            },
+            |value| {
+                accesses.borrow_mut().push(Access::Write(value));
+                physical.set(value);
+            },
+        )
+    }
+
+    #[test]
+    fn an_equal_global_write_still_validates_and_only_elides_an_equal_final_write() {
+        let machine = machine(COUNTERS, Facilities::GLOBAL);
+        let mut pmu = pmu(Location::Registers, Level::Guest, false);
+        pmu.global = 3;
+        let physical = Cell::new(3);
+        let accesses = RefCell::new(Vec::new());
+        assert_eq!(store(&mut pmu, &machine, 3, &physical, &accesses), Ok(()));
+        assert_eq!(accesses.into_inner(), [Access::Probe(3)]);
+        assert_eq!(physical.get(), 3);
+        assert_eq!(pmu.global, 3);
+    }
+
+    #[test]
+    fn register_global_writes_keep_the_guest_value_but_program_the_actual_level() {
+        let machine = machine(COUNTERS, Facilities::GLOBAL);
+        let guest = Selector::new().with_host_only(true).with_enabled(true);
+        let inner = Selector::new().with_guest_only(true).with_enabled(true);
+        for level in [Level::Guest, Level::Inner] {
+            for svme in [false, true] {
+                let mut pmu = pmu(Location::Registers, level, svme);
+                pmu.selectors[0] = guest;
+                pmu.selectors[1] = inner;
+                let physical = Cell::new(0);
+                let accesses = RefCell::new(Vec::new());
+                assert_eq!(store(&mut pmu, &machine, 3, &physical, &accesses), Ok(()));
+                let desired = if !svme {
+                    0
+                } else if level == Level::Guest {
+                    1
+                } else {
+                    2
+                };
+                assert_eq!(
+                    accesses.into_inner(),
+                    [Access::Probe(3), Access::Write(desired)]
+                );
+                assert_eq!(physical.get(), desired);
+                assert_eq!(pmu.global, 3);
+                // Retirement keeps the old-state enable semantics even though
+                // qualification, rather than EN, chooses the physical bitmap.
+                assert_eq!(
+                    pmu.armed(&machine, usize::from(level == Level::Inner), level, svme),
+                    svme
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn block_global_writes_restore_the_host_only_if_validation_changed_it() {
+        let machine = machine(COUNTERS, Facilities::GLOBAL);
+        for kept in [0, 3, 5] {
+            let mut pmu = pmu(Location::Block, Level::Guest, false);
+            let physical = Cell::new(kept);
+            let accesses = RefCell::new(Vec::new());
+            assert_eq!(store(&mut pmu, &machine, 3, &physical, &accesses), Ok(()));
+            let mut expected = alloc::vec![Access::Read, Access::Probe(3)];
+            if kept != 3 {
+                expected.push(Access::Write(kept));
+            }
+            assert_eq!(accesses.into_inner(), expected);
+            assert_eq!(physical.get(), kept);
+            assert_eq!(pmu.global, 3);
+        }
+    }
+
+    #[test]
+    fn failed_global_validation_neither_commits_nor_finalizes_even_when_masked() {
+        let machine = machine(COUNTERS, Facilities::GLOBAL);
+        for location in [Location::Registers, Location::Block] {
+            let mut pmu = pmu(location, Level::Guest, false);
+            pmu.global = 2;
+            // SVME is clear, so qualifiers would mask these bits from the final
+            // bitmap. The full guest value must nevertheless be probed.
+            pmu.selectors[0] = Selector::new().with_guest_only(true);
+            let physical = Cell::new(2);
+            let accesses = RefCell::new(Vec::new());
+            let reserved = 1 << COUNTERS;
+            assert_eq!(
+                store(&mut pmu, &machine, reserved, &physical, &accesses),
+                Err(Fault)
+            );
+            let expected = if location == Location::Block {
+                alloc::vec![Access::Read, Access::Probe(reserved)]
+            } else {
+                alloc::vec![Access::Probe(reserved)]
+            };
+            assert_eq!(accesses.into_inner(), expected);
+            assert_eq!(physical.get(), 2);
+            assert_eq!(pmu.global, 2);
+        }
+    }
+}

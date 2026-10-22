@@ -333,13 +333,15 @@ impl Enclave {
             },
         };
         let run = || {
-            // Nothing of the TPM's is the guest's to count.
-            pmu::quiet(|| {
+            let mut run = || {
                 // SAFETY: the guest is the TPM's, whose control block this
                 // crate built over memory of its own and whose every exit
                 // beyond computing is intercepted.
                 unsafe { service.run(on, &mut answer) }
-            })
+            };
+            // Only a virtualized PMU excludes service guests. Pass-through
+            // leaves physical counting uninterrupted, here as everywhere else.
+            if pmu::ENABLED { pmu::quiet(run) } else { run() }
         };
         // SAFETY: the caller guarantees `enable` ran here. Nothing the slice
         // runs writes `XCR0`: the guest's `XSETBV` exits and is a fault, and

@@ -16,19 +16,6 @@ const STANDARD_FEATURES: u32 = 0x1;
 /// support and whether the operating system enabled it.
 const STRUCTURED_EXTENDED_FEATURES: u32 = 0x7;
 
-/// The extended state enumeration leaf. Its size fields are evaluated against
-/// the processor's current `XCR0`, which remains the guest's value across an
-/// SVM exit in this hypervisor.
-const EXTENDED_STATE: u32 = 0xD;
-
-/// The subleaf that advertises which user state components exist and the size
-/// required by the components currently enabled in `XCR0`.
-const EXTENDED_STATE_INFO: u32 = 0;
-
-/// The subleaf that advertises XSAVE instruction support and the size of the
-/// state enabled in `XCR0` and `IA32_XSS`.
-const EXTENDED_STATE_INSTRUCTIONS: u32 = 1;
-
 /// The hypervisor-present bit in that word.
 const HYPERVISOR_PRESENT: u32 = 1 << 31;
 
@@ -109,14 +96,18 @@ pub(crate) fn exit(
     // it costs besides is what the instruction costs run natively, which is
     // where a machine of the guest's own would have run it.
     pmu::cpuid(vcpu, leaf, subleaf);
+    // Leaf 0DH needs this live query, not a cached answer: its enabled-state
+    // sizes depend on the current XCR0/IA32_XSS configuration. SVM leaves the
+    // guest's XCR0 in place; none of the masking below changes xstate or queries
+    // it again.
     let mut result = processor::cpuid(leaf, subleaf);
+    control_features(
+        leaf,
+        subleaf,
+        Cr4Flags::from_bits_retain(vcpu.save().cr4),
+        &mut result,
+    );
     if leaf == STANDARD_FEATURES {
-        result.ecx &= !OSXSAVE;
-        if Cr4Flags::from_bits_retain(vcpu.save().cr4).contains(Cr4Flags::OSXSAVE)
-            && result.ecx & XSAVE != 0
-        {
-            result.ecx |= OSXSAVE;
-        }
         // The wider controller face is withheld wherever the interrupt
         // acceleration exists but cannot drive it: a guest offered the face
         // would enter a mode whose deliveries fall back to software at the
@@ -134,23 +125,6 @@ pub(crate) fn exit(
         }) {
             result.edx |= APIC;
         }
-    }
-    if leaf == STRUCTURED_EXTENDED_FEATURES && subleaf == 0 {
-        result.ecx &= !OSPKE;
-        if Cr4Flags::from_bits_retain(vcpu.save().cr4).contains(Cr4Flags::PROTECTION_KEY_USER)
-            && result.ecx & PKU != 0
-        {
-            result.ecx |= OSPKE;
-        }
-    }
-    // Leaf 0DH is deliberately passed through unchanged. SVM does not save
-    // `XCR0` in the VMCB, so this processor is still running with the guest's
-    // `XCR0` when the intercepted `CPUID` executes; the hardware therefore
-    // supplies the enabled-state sizes in EBX and the related fields directly.
-    if leaf == EXTENDED_STATE
-        && matches!(subleaf, EXTENDED_STATE_INFO | EXTENDED_STATE_INSTRUCTIONS)
-    {
-        result = processor::cpuid(leaf, subleaf);
     }
     if leaf == EXTENDED_FEATURES {
         result.ecx &= !EXTENDED_APIC_SPACE;
@@ -186,6 +160,23 @@ pub(crate) fn answer(
     Flow::Resume
 }
 
+/// Replaces hardware's current control-register feature bits with the guest's,
+/// without changing the live extended-state enumeration answer.
+fn control_features(leaf: u32, subleaf: u32, cr4: Cr4Flags, result: &mut CpuidResult) {
+    if leaf == STANDARD_FEATURES {
+        result.ecx &= !OSXSAVE;
+        if cr4.contains(Cr4Flags::OSXSAVE) && result.ecx & XSAVE != 0 {
+            result.ecx |= OSXSAVE;
+        }
+    }
+    if leaf == STRUCTURED_EXTENDED_FEATURES && subleaf == 0 {
+        result.ecx &= !OSPKE;
+        if cr4.contains(Cr4Flags::PROTECTION_KEY_USER) && result.ecx & PKU != 0 {
+            result.ecx |= OSPKE;
+        }
+    }
+}
+
 /// The low half of a register, which is the whole of what a leaf number is —
 /// and of what an address space identifier is.
 ///
@@ -195,4 +186,152 @@ pub(crate) fn answer(
 pub(crate) fn low(value: u64) -> u32 {
     let [a, b, c, d, ..] = value.to_le_bytes();
     u32::from_le_bytes([a, b, c, d])
+}
+
+#[cfg(test)]
+mod tests {
+    //! Control-register feature masking and preservation of live xstate
+    //! answers.
+
+    use nested::advertise::Advertised;
+    use processor::{CpuidResult, MemoryEncryption, Svm, SvmFeatures};
+    use x86_64::registers::control::Cr4Flags;
+
+    use super::{
+        OSPKE, OSXSAVE, PKU, STANDARD_FEATURES, STRUCTURED_EXTENDED_FEATURES, XSAVE,
+        control_features, low,
+    };
+
+    /// The extended-state enumeration leaf, left live and unmasked.
+    const EXTENDED_STATE: u32 = 0xD;
+
+    #[test]
+    fn osxsave_and_ospke_require_both_guest_enablement_and_static_support() {
+        for (leaf, capability, enabled, flag) in [
+            (STANDARD_FEATURES, XSAVE, OSXSAVE, Cr4Flags::OSXSAVE),
+            (
+                STRUCTURED_EXTENDED_FEATURES,
+                PKU,
+                OSPKE,
+                Cr4Flags::PROTECTION_KEY_USER,
+            ),
+        ] {
+            for supported in [false, true] {
+                for guest_enabled in [false, true] {
+                    for host_enabled in [false, true] {
+                        let original = CpuidResult {
+                            eax: u32::MAX,
+                            ebx: u32::MAX,
+                            ecx: !(capability | enabled)
+                                | if supported { capability } else { 0 }
+                                | if host_enabled { enabled } else { 0 },
+                            edx: u32::MAX,
+                        };
+                        let mut result = original;
+                        control_features(
+                            leaf,
+                            0,
+                            if guest_enabled {
+                                flag
+                            } else {
+                                Cr4Flags::empty()
+                            },
+                            &mut result,
+                        );
+                        assert_eq!(result.ecx & enabled != 0, supported && guest_enabled);
+                        assert_eq!(
+                            result,
+                            CpuidResult {
+                                ecx: result.ecx & enabled | original.ecx & !enabled,
+                                ..original
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structured_feature_subleaves_other_than_zero_are_unchanged() {
+        let original = CpuidResult {
+            eax: u32::MAX,
+            ebx: u32::MAX,
+            ecx: u32::MAX,
+            edx: u32::MAX,
+        };
+        for subleaf in [1, 2, u32::MAX] {
+            let mut result = original;
+            control_features(
+                STRUCTURED_EXTENDED_FEATURES,
+                subleaf,
+                Cr4Flags::empty(),
+                &mut result,
+            );
+            assert_eq!(result, original);
+        }
+    }
+
+    #[test]
+    fn live_xstate_sizes_and_component_masks_survive_control_and_nested_policy() {
+        let host = Svm {
+            revision: 1,
+            asids: 32,
+            features: SvmFeatures::all(),
+            encryption: MemoryEncryption::empty(),
+        };
+        // EBX is hardware's live XCR0 size on subleaf 0 and its combined
+        // XCR0/XSS size on subleaf 1. Disabled components and XSAVES support
+        // change the supplied words, never the pass-through policy.
+        for subleaf in [0, 1, 2, 63] {
+            for original in [
+                CpuidResult {
+                    eax: 0,
+                    ebx: 0,
+                    ecx: 0,
+                    edx: 0,
+                },
+                CpuidResult {
+                    eax: 3,
+                    ebx: 576,
+                    ecx: 832,
+                    edx: 0,
+                },
+                CpuidResult {
+                    eax: 7,
+                    ebx: 832,
+                    ecx: 2_688,
+                    edx: 0,
+                },
+                CpuidResult {
+                    eax: 15,
+                    ebx: 2_688,
+                    ecx: 0x100,
+                    edx: 1,
+                },
+                CpuidResult {
+                    eax: u32::MAX,
+                    ebx: u32::MAX,
+                    ecx: u32::MAX,
+                    edx: u32::MAX,
+                },
+            ] {
+                for cr4 in [Cr4Flags::empty(), Cr4Flags::OSXSAVE, Cr4Flags::all()] {
+                    for composed in [false, true] {
+                        let mut result = original;
+                        control_features(EXTENDED_STATE, subleaf, cr4, &mut result);
+                        Advertised::new(&host, 16, composed).answer(EXTENDED_STATE, &mut result);
+                        assert_eq!(result, original);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leaf_and_subleaf_inputs_use_only_the_low_register_half() {
+        assert_eq!(low(0xFFFF_FFFF_0000_000D), EXTENDED_STATE);
+        assert_eq!(low(0xFFFF_FFFF_0000_0001), 1);
+        assert_eq!(low(u64::MAX), u32::MAX);
+    }
 }

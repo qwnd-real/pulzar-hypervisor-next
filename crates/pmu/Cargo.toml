@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 bitfield-struct = { workspace = true }
 bitflags = { workspace = true }
+# Whether the image owns the guest's counters or leaves them untouched.
+config = { workspace = true }
 # Which processor is asking, which is which counters it means.
 cpu = { workspace = true }
 log = { workspace = true }

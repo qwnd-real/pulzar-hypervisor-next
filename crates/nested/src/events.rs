@@ -69,6 +69,7 @@ use bitflags::bitflags;
 use descriptors::Vector;
 use inject::{Combined, Pending};
 use log::warn;
+use memory::NestedTables;
 use partition::{Addressing, Partition};
 use processor::SvmFeatures;
 use svm::{
@@ -90,6 +91,23 @@ pub struct Interrupted {
     pub event: Event,
     /// The address its delivery pushes, for an event an instruction raised.
     pub next_rip: Option<u64>,
+}
+
+impl Interrupted {
+    /// Captures only valid events, resolving a return address only where the
+    /// instruction-raised event needs one. A failed resolution records nothing.
+    fn capture(
+        event: Event,
+        next_rip: impl FnOnce() -> Result<u64, emulate::EmulateError>,
+    ) -> Result<Option<Self>, emulate::EmulateError> {
+        if !event.valid() {
+            return Ok(None);
+        }
+        let next_rip = inject::raised_by_instruction(event)
+            .then(next_rip)
+            .transpose()?;
+        Ok(Some(Self { event, next_rip }))
+    }
 }
 
 /// Which level an entry runs, once the guest's own events have been looked at.
@@ -416,29 +434,21 @@ impl Nested {
     ///
     /// [`NestedError::Emulate`] if the instruction that raised the event could
     /// not be decoded for the address after it.
+    #[inline]
     pub fn harvest(
         &mut self,
         vcpu: &Vcpu,
         partition: &Partition,
         slot: AuxiliarySlot,
     ) -> Result<(), NestedError> {
-        let event = vcpu.control().exit_interrupt_info;
-        if !event.valid() {
-            return Ok(());
+        if let Some(interrupted) = Interrupted::capture(vcpu.control().exit_interrupt_info, || {
+            if let Some(next_rip) = emulate::supplied(vcpu) {
+                return Ok(next_rip);
+            }
+            decoded_event(vcpu, partition, self.tables(slot))
+        })? {
+            self.slots.slot_mut(slot).interrupt(interrupted);
         }
-        let next_rip = if inject::raised_by_instruction(event) {
-            let addressing = Addressing::from_vcpu(vcpu);
-            Some(
-                partition.with_running_memory(self.tables(slot), addressing, |guest| {
-                    emulate::next_rip(vcpu, guest)
-                })?,
-            )
-        } else {
-            None
-        };
-        self.slots
-            .slot_mut(slot)
-            .interrupt(Interrupted { event, next_rip });
         Ok(())
     }
 
@@ -778,6 +788,17 @@ const REDIRECTED_INIT: u32 = 1;
 /// The page fault's vector.
 const PAGE_FAULT: Vector = Vector::new(14);
 
+/// Keeps faultable addressing capture and decoding out of ordinary harvests.
+#[inline(never)]
+fn decoded_event(
+    vcpu: &Vcpu,
+    partition: &Partition,
+    nested: Option<NestedTables>,
+) -> Result<u64, emulate::EmulateError> {
+    let addressing = Addressing::from_vcpu(vcpu);
+    partition.with_running_memory(nested, addressing, |guest| emulate::next_rip(vcpu, guest))
+}
+
 /// Injects the guest's highest deliverable interrupt into its guest, putting
 /// it in service in the guest's controller as a delivery into the guest would.
 ///
@@ -845,7 +866,12 @@ mod tests {
     use processor::SvmFeatures;
     use svm::{ControlArea, Event, ExitCode, control::InterruptControl, intercept::Intercepts1};
 
-    use super::{Gate, Intercepted, PAGE_FAULT, Request, Virtualized, WINDOW, intercepted_exit};
+    use super::{
+        Gate, Intercepted, Interrupted, PAGE_FAULT, Request, Virtualized, WINDOW, intercepted_exit,
+    };
+
+    /// The two exceptions whose interrupted delivery needs a sequential RIP.
+    const INSTRUCTION_TRAPS: [Vector; 2] = [Vector::new(3), Vector::new(4)];
 
     /// An exit the processor took for an instruction it fetched four bytes of.
     fn taken(code: ExitCode) -> ControlArea {
@@ -886,6 +912,89 @@ mod tests {
         let exit = intercepted_exit(code, general, None, Event::none(), &taken(ExitCode::NPF));
         assert_eq!(exit.fetched.0, 0, "a general protection fault reports none");
         assert_eq!(exit.next_rip, 0);
+    }
+
+    #[test]
+    fn invalid_events_never_resolve_a_return_address() {
+        for event in [
+            Event::none(),
+            Event::software(Vector::new(0x80)).with_valid(false),
+            Event::exception(INSTRUCTION_TRAPS[0]).with_valid(false),
+            Event::exception(INSTRUCTION_TRAPS[1]).with_valid(false),
+        ] {
+            assert_eq!(
+                Interrupted::capture(event, || panic!("no event needs no instruction address")),
+                Ok(None)
+            );
+        }
+    }
+
+    #[test]
+    fn only_instruction_raised_events_resolve_their_return_address() {
+        for vector in 0..=u8::MAX {
+            for event in [
+                Event::interrupt(Vector::new(vector)),
+                Event::exception(Vector::new(vector)),
+                Event::software(Vector::new(vector)),
+            ] {
+                let mut resolved = 0;
+                let interrupted = Interrupted::capture(event, || {
+                    resolved += 1;
+                    Ok(0x1002)
+                })
+                .unwrap()
+                .unwrap();
+                let instruction = inject::raised_by_instruction(event);
+                assert_eq!(resolved, usize::from(instruction));
+                assert_eq!(interrupted.event, event);
+                assert_eq!(interrupted.next_rip, instruction.then_some(0x1002));
+            }
+        }
+        let event = Event::nmi();
+        assert_eq!(
+            Interrupted::capture(event, || panic!("an NMI needs no instruction address")),
+            Ok(Some(Interrupted {
+                event,
+                next_rip: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn an_instruction_events_return_address_can_be_zero() {
+        for event in [
+            Event::software(Vector::new(0x80)),
+            Event::exception(INSTRUCTION_TRAPS[0]),
+            Event::exception(INSTRUCTION_TRAPS[1]),
+        ] {
+            assert_eq!(
+                Interrupted::capture(event, || Ok(0)),
+                Ok(Some(Interrupted {
+                    event,
+                    next_rip: Some(0),
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_faultable_return_address_failure_is_preserved_without_recording_an_event() {
+        for error in [
+            emulate::EmulateError::Memory(memory::MemoryError::NestedRefused { gpa: 0x5000 }),
+            emulate::EmulateError::Memory(memory::MemoryError::Untranslated { linear: 0x1000 }),
+            emulate::EmulateError::Fault(emulate::Fault::page(0x1000, 0b100)),
+        ] {
+            let event = Event::software(Vector::new(0x80));
+            let mut resolved = 0;
+            assert_eq!(
+                Interrupted::capture(event, || {
+                    resolved += 1;
+                    Err(error)
+                }),
+                Err(error)
+            );
+            assert_eq!(resolved, 1);
+        }
     }
 
     #[test]

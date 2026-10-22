@@ -343,7 +343,8 @@ pub(crate) unsafe fn enter(block: &mut Block, primary: PhysAddr) {
 pub(crate) unsafe fn disable_global_interrupts() {
     // SAFETY: the caller guarantees SVM is enabled and owns the obligation to
     // restore GIF if VMRUN will not do so.
-    unsafe { core::arch::asm!("clgi", options(nomem, nostack, preserves_flags)) };
+    // Memory clobbering keeps final entry publication inside the GIF boundary.
+    unsafe { core::arch::asm!("clgi", options(nostack, preserves_flags)) };
 }
 
 /// Restores delivery of physical interrupts after an aborted guest entry.
@@ -355,7 +356,8 @@ pub(crate) unsafe fn disable_global_interrupts() {
 pub(crate) unsafe fn enable_global_interrupts() {
     // SAFETY: the caller guarantees SVM is enabled and GIF was cleared on this
     // processor for an entry which is no longer going to execute.
-    unsafe { core::arch::asm!("stgi", options(nomem, nostack, preserves_flags)) };
+    // Memory clobbering prevents interrupt-visible stores moving past STGI.
+    unsafe { core::arch::asm!("stgi", options(nostack, preserves_flags)) };
 }
 
 const _: () = assert!(

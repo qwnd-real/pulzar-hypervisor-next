@@ -5,14 +5,25 @@
 //! intercepted before publication; moving an MMIO alias is staged until its
 //! new page has been trapped. Native transaction completion remains masked
 //! until all transport helpers finish, then carries the virtual interrupt.
+//!
+//! The owner mutex serializes both setting and clearing the reconcile flag.
+//! Callbacks publish pending aliases and sticky failures before unlocking. A
+//! reconcile keeps the flag set while trapping an alias without the owner lock,
+//! then clears it under that lock only for the completed request and with no
+//! failure. A producer before that clear is either included or leaves a newer
+//! generation pending; a producer after it sets the flag again. An idle acquire
+//! load can precede a concurrent publication, but cannot consume or erase work.
 
 mod config;
 mod native;
 
+#[cfg(test)]
+mod tests;
+
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use config::Configuration;
+use config::{AliasUpdate, Configuration};
 use emulate::{Capability, Commit, Data, Device, Hardware, Read, Region, Trap, Write};
 use paging::{AddressSpace, PagingError};
 use partition::{Partition, PartitionError};
@@ -36,6 +47,7 @@ use crate::{
 pub struct Owned {
     descriptor: Descriptor,
     active: AtomicBool,
+    reconcile_required: AtomicBool,
     state: Mutex<State>,
 }
 
@@ -79,6 +91,7 @@ impl Owned {
         Ok(Arc::new(Self {
             descriptor,
             active: AtomicBool::new(false),
+            reconcile_required: AtomicBool::new(false),
             state: Mutex::new(State {
                 physical,
                 configuration,
@@ -195,7 +208,11 @@ pub fn input(port: u16, width: IoWidth) -> Option<u32> {
             return None;
         }
         let result = state.port_input(port, width);
-        Some(state.record(result).unwrap_or(u32::MAX))
+        Some(
+            state
+                .record(result, &owner.reconcile_required)
+                .unwrap_or(u32::MAX),
+        )
     })
 }
 
@@ -211,7 +228,7 @@ pub fn output(port: u16, width: IoWidth, value: u32) -> bool {
             return false;
         }
         let result = state.port_output(port, width, value);
-        state.record(result);
+        state.record(result, &owner.reconcile_required);
         true
     })
 }
@@ -226,39 +243,52 @@ pub fn output(port: u16, width: IoWidth, value: u32) -> bool {
 ///
 /// Reports native access failures or an alias page that cannot be interposed.
 /// The guest must not resume after an error.
+#[inline]
 pub fn reconcile(partition: &Partition) -> Result<(), ServiceError> {
     let Some(owners) = OWNERS.get() else {
         return Ok(());
     };
+    if !owners
+        .iter()
+        .any(|owner| owner.reconcile_required.load(Ordering::Acquire))
+    {
+        return Ok(());
+    }
+    reconcile_pending(partition, owners)
+}
+
+// Keep the allocation/barrier transaction and its large frame off idle exits.
+#[cold]
+#[inline(never)]
+fn reconcile_pending(partition: &Partition, owners: &[Arc<Owned>]) -> Result<(), ServiceError> {
     let _reconfiguring = RECONFIGURATION.lock();
     for owner in owners {
         let pending = {
             let mut state = owner.state.lock();
-            if let Some(error) = state.failure.take() {
-                state.failure = Some(ServiceError::Faulted);
-                return Err(error);
-            }
+            check_failure(&mut state.failure)?;
             let pending = state.configuration.pending_alias.map(|update| {
                 (
-                    update.base,
-                    update.generation,
+                    update,
                     update
                         .base
                         .is_some_and(|base| state.aliases.contains(&base)),
                 )
             });
-            if pending.is_some_and(|(base, _, trapped)| base.is_some() && !trapped)
+            if pending.is_some_and(|(update, trapped)| update.base.is_some() && !trapped)
                 && state.aliases.try_reserve(1).is_err()
             {
-                state.failure = Some(ServiceError::Faulted);
+                state.record(
+                    Err::<(), _>(ServiceError::Faulted),
+                    &owner.reconcile_required,
+                );
                 return Err(ServiceError::OutOfMemory);
             }
             pending
         };
-        let Some((base, generation, trapped)) = pending else {
+        let Some((update, trapped)) = pending else {
             continue;
         };
-        if let Some(base) = base
+        if let Some(base) = update.base
             && !trapped
         {
             let result = (|| {
@@ -268,24 +298,25 @@ pub fn reconcile(partition: &Partition) -> Result<(), ServiceError> {
                 Ok::<(), ServiceError>(())
             })();
             if let Err(error) = result {
-                owner
-                    .state
-                    .lock()
-                    .failure
-                    .get_or_insert(ServiceError::Faulted);
+                owner.state.lock().record(
+                    Err::<(), _>(ServiceError::Faulted),
+                    &owner.reconcile_required,
+                );
                 return Err(error);
             }
         }
         let mut state = owner.state.lock();
-        if let Some(base) = base
+        if let Some(base) = update.base
             && !trapped
         {
             state.aliases.push(base);
         }
-        if state.configuration.alias_generation == generation {
-            state.configuration.alias = base;
-            state.configuration.pending_alias = None;
-        }
+        let State {
+            configuration,
+            failure,
+            ..
+        } = &mut *state;
+        finish_alias(configuration, failure, &owner.reconcile_required, update)?;
     }
     Ok(())
 }
@@ -346,14 +377,8 @@ struct State {
 }
 
 impl State {
-    fn record<T>(&mut self, result: Result<T, ServiceError>) -> Option<T> {
-        match result {
-            Ok(value) => Some(value),
-            Err(error) => {
-                self.failure.get_or_insert(error);
-                None
-            }
-        }
+    fn record<T>(&mut self, result: Result<T, ServiceError>, required: &AtomicBool) -> Option<T> {
+        record(required, &self.configuration, &mut self.failure, result)
     }
 
     fn engine_at(&self, port: u16) -> Option<(Engine, u8)> {
@@ -725,7 +750,9 @@ impl Device for AliasDevice {
                     }
                     Alias::Acpi => alias_read(&mut state, page_offset(offset)),
                 };
-                *byte = state.record(result).unwrap_or(u8::MAX);
+                *byte = state
+                    .record(result, &self.owner.reconcile_required)
+                    .unwrap_or(u8::MAX);
             }
             Data::from_u64(u64::from_le_bytes(bytes), access.width())
         })
@@ -757,7 +784,7 @@ impl Device for AliasDevice {
                     Alias::Acpi if !alias_visible => Ok(()),
                     Alias::Acpi => alias_write(&mut state, page_offset(offset), byte),
                 };
-                state.record(result);
+                state.record(result, &self.owner.reconcile_required);
             }
             if let Some((offset, byte)) = control {
                 let result = if alias_visible {
@@ -765,7 +792,7 @@ impl Device for AliasDevice {
                 } else {
                     Ok(())
                 };
-                state.record(result);
+                state.record(result, &self.owner.reconcile_required);
             }
             Commit::Discard
         })
@@ -801,6 +828,53 @@ impl AliasDevice {
             }
         })
     }
+}
+
+// Called with the owner mutex held, including after partially failed operands.
+fn record<T>(
+    required: &AtomicBool,
+    configuration: &Configuration,
+    failure: &mut Option<ServiceError>,
+    result: Result<T, ServiceError>,
+) -> Option<T> {
+    let value = match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            failure.get_or_insert(error);
+            None
+        }
+    };
+    if configuration.pending_alias.is_some() || failure.is_some() {
+        required.store(true, Ordering::Release);
+    }
+    value
+}
+
+fn check_failure(failure: &mut Option<ServiceError>) -> Result<(), ServiceError> {
+    if let Some(error) = failure.take() {
+        *failure = Some(ServiceError::Faulted);
+        return Err(error);
+    }
+    Ok(())
+}
+
+// Called with the owner mutex held after the trap's visibility barrier. A
+// failure arriving during that unlocked work is fatal before alias publication.
+fn finish_alias(
+    configuration: &mut Configuration,
+    failure: &mut Option<ServiceError>,
+    required: &AtomicBool,
+    update: AliasUpdate,
+) -> Result<(), ServiceError> {
+    check_failure(failure)?;
+    // Include the base so even a full generation-counter wrap cannot commit a
+    // different latest alias using this completed trap.
+    if configuration.pending_alias == Some(update) {
+        configuration.alias = update.base;
+        configuration.pending_alias = None;
+        required.store(false, Ordering::Release);
+    }
+    Ok(())
 }
 
 fn alias_read(state: &mut State, offset: u16) -> Result<u8, ServiceError> {

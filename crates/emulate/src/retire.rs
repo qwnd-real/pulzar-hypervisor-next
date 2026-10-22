@@ -33,6 +33,42 @@ pub(crate) struct DebugState {
     pub(crate) shadow: bool,
 }
 
+/// Pre-instruction debug controls for a completion with no memory or port
+/// access.
+///
+/// Address breakpoints cannot match such an instruction. Only TF and the
+/// branch-step control must survive its effects; live DR0–DR3 and their mask
+/// MSRs are deliberately not read.
+#[derive(Clone, Copy, Debug)]
+pub struct InstructionRetirement {
+    single_step: bool,
+}
+
+impl InstructionRetirement {
+    /// Captures TF and branch-step policy before the instruction changes state.
+    #[must_use]
+    pub fn prepare(vcpu: &Vcpu) -> Self {
+        Self::capture(vcpu.save().rflags, branch_step(vcpu))
+    }
+
+    /// Completes a successful non-memory instruction and reports a debug trap.
+    #[must_use]
+    #[inline]
+    pub fn complete(self, vcpu: &mut Vcpu, next_rip: u64) -> bool {
+        vcpu.save_mut().rip = next_rip;
+        matches!(
+            finish(vcpu, true, self.single_step, 0, self.single_step),
+            Outcome::DebugTrap { .. }
+        )
+    }
+
+    const fn capture(flags: u64, branch_step: bool) -> Self {
+        Self {
+            single_step: flags & RFlags::TRAP_FLAG.bits() != 0 && !branch_step,
+        }
+    }
+}
+
 /// The debug controls in effect before this instruction's emulated effects.
 #[derive(Clone, Copy, Debug)]
 pub struct Retirement {
@@ -188,26 +224,42 @@ impl Retirement {
     /// Publishes completed effects, preserving fault/restart RIP for partial
     /// REP.
     pub(crate) fn finish(self, cpu: &mut impl Cpu, completed: bool) -> Outcome {
-        if completed {
-            cpu.save_mut().rflags &= !RFlags::RESUME_FLAG.bits();
-        }
-        let debug = self.traps(completed);
-        if debug {
-            let step = if self.single_step {
-                Dr6Flags::STEP.bits()
-            } else {
-                0
-            };
-            cpu.save_mut().dr6 = (cpu.save().dr6 & !BREAKPOINT_STATUS) | self.matched | step;
-        }
-        cpu.retired(completed, debug);
-        if debug {
-            Outcome::DebugTrap { completed }
-        } else if completed {
-            Outcome::Stepped
+        finish(
+            cpu,
+            completed,
+            self.single_step,
+            self.matched,
+            self.traps(completed),
+        )
+    }
+}
+
+/// Publishes the same architectural retirement boundary for every capture.
+fn finish(
+    cpu: &mut impl Cpu,
+    completed: bool,
+    single_step: bool,
+    matched: u64,
+    debug: bool,
+) -> Outcome {
+    if completed {
+        cpu.save_mut().rflags &= !RFlags::RESUME_FLAG.bits();
+    }
+    if debug {
+        let step = if single_step {
+            Dr6Flags::STEP.bits()
         } else {
-            Outcome::Repeating
-        }
+            0
+        };
+        cpu.save_mut().dr6 = (cpu.save().dr6 & !BREAKPOINT_STATUS) | matched | step;
+    }
+    cpu.retired(completed, debug);
+    if debug {
+        Outcome::DebugTrap { completed }
+    } else if completed {
+        Outcome::Stepped
+    } else {
+        Outcome::Repeating
     }
 }
 
@@ -219,7 +271,22 @@ pub(crate) fn state(vcpu: &Vcpu) -> DebugState {
     } else {
         [0; 4]
     };
-    let branch_step = if save.rflags & RFlags::TRAP_FLAG.bits() == 0 {
+    DebugState {
+        addresses,
+        masks: if save.dr7 & BREAKPOINT_ENABLE != 0 {
+            address_masks()
+        } else {
+            [0; 4]
+        },
+        branch_step: branch_step(vcpu),
+        shadow: vcpu.control().interrupt_state.interrupt_shadow(),
+    }
+}
+
+/// Reads only the control that can turn TF into branch-only stepping.
+fn branch_step(vcpu: &Vcpu) -> bool {
+    let save = vcpu.save();
+    if save.rflags & RFlags::TRAP_FLAG.bits() == 0 {
         false
     } else if vcpu.control().virtualization_control.last_branch_record() {
         save.dbgctl & BRANCH_STEP != 0
@@ -228,16 +295,6 @@ pub(crate) fn state(vcpu: &Vcpu) -> DebugState {
         // DebugCtl is architectural on the supported AMD processors and ordinary
         // SVM exits preserve it when branch-record virtualization is disabled.
         unsafe { Msr::new(DEBUG_CONTROL).read() & BRANCH_STEP != 0 }
-    };
-    DebugState {
-        addresses,
-        masks: if save.dr7 & BREAKPOINT_ENABLE != 0 {
-            address_masks()
-        } else {
-            [0; 4]
-        },
-        branch_step,
-        shadow: vcpu.control().interrupt_state.interrupt_shadow(),
     }
 }
 
@@ -300,7 +357,7 @@ mod tests {
         rflags::RFlags,
     };
 
-    use super::{BREAKPOINT_STATUS, Retirement};
+    use super::{BREAKPOINT_STATUS, InstructionRetirement, Retirement};
     use crate::{
         Outcome, Width,
         machine::{Cpu, tests::Machine},
@@ -346,6 +403,75 @@ mod tests {
             compatibility,
             Machine::long_mode(),
         ]
+    }
+
+    #[test]
+    fn instruction_capture_matches_full_retirement_without_operand_accesses() {
+        for mut cpu in modes() {
+            for flags in [
+                RFlags::empty(),
+                RFlags::TRAP_FLAG,
+                RFlags::RESUME_FLAG,
+                RFlags::TRAP_FLAG | RFlags::RESUME_FLAG | RFlags::CARRY_FLAG,
+            ] {
+                for branch_step in [false, true] {
+                    for shadow in [false, true] {
+                        cpu.save_mut().rflags = flags.bits();
+                        cpu.save_mut().dr6 =
+                            (Dr6Flags::TRAP0 | Dr6Flags::STEP | Dr6Flags::ACCESS_DETECTED).bits();
+                        cpu.debug.branch_step = branch_step;
+                        cpu.debug.shadow = shadow;
+                        watch(
+                            &mut cpu,
+                            0x1234,
+                            BreakpointCondition::DataReadsWrites,
+                            BreakpointSize::Length4B,
+                        );
+                        let small = InstructionRetirement::capture(flags.bits(), branch_step);
+                        let full = Retirement::capture(&cpu);
+                        let mut expected = cpu.clone();
+                        let mut actual = cpu.clone();
+                        assert_eq!(
+                            super::finish(
+                                &mut actual,
+                                true,
+                                small.single_step,
+                                0,
+                                small.single_step
+                            ),
+                            full.finish(&mut expected, true)
+                        );
+                        assert_eq!(actual.save().rflags, expected.save().rflags);
+                        assert_eq!(actual.save().dr6, expected.save().dr6);
+                        assert_eq!(actual.debug.shadow, expected.debug.shadow);
+                    }
+                }
+            }
+        }
+        assert_eq!(size_of::<InstructionRetirement>(), 1);
+    }
+
+    #[test]
+    fn instruction_controls_survive_instruction_effects() {
+        let mut cpu = Machine::long_mode();
+        cpu.save_mut().rflags = (RFlags::TRAP_FLAG | RFlags::RESUME_FLAG).bits();
+        let prepared = InstructionRetirement::capture(cpu.save().rflags, false);
+        cpu.debug.branch_step = true;
+        assert_eq!(
+            super::finish(
+                &mut cpu,
+                true,
+                prepared.single_step,
+                0,
+                prepared.single_step
+            ),
+            Outcome::DebugTrap { completed: true }
+        );
+        assert_eq!(
+            cpu.save().dr6 & Dr6Flags::STEP.bits(),
+            Dr6Flags::STEP.bits()
+        );
+        assert_eq!(cpu.save().rflags & RFlags::RESUME_FLAG.bits(), 0);
     }
 
     #[test]
