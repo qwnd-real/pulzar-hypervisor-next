@@ -87,6 +87,12 @@ pub enum TpmError {
         /// How the TPM2 table says it is started.
         method: StartMethod,
     },
+    /// The ACPI start function ran but did not accept the command.
+    #[error("the TPM's ACPI start function refused the command with {value:#x}")]
+    StartFailed {
+        /// The integer returned by the start function.
+        value: u64,
+    },
     /// The TPM2 table gives no control area.
     #[error("the tpm2 table gives no control area")]
     NoControlArea,

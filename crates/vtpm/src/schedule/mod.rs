@@ -51,7 +51,10 @@
 //! Once the TPM's interface is presented, the processor it was presented on
 //! carries the tick for good, polling the interface on it whether or not
 //! there is work: the guest's commands are found by the poll, and nothing
-//! else. A processor whose guest halts serves the tick from its halt.
+//! else. A processor whose guest sleeps serves the tick from its sleep, or
+//! at [`safe_point`] after a monitored wait ends at the tick's interrupt.
+//! A monitored poll offers work to peers but leaves a local forced slice for
+//! that safe point, never running the TPM inside the monitored sleep.
 //!
 //! # Deadlines
 //!
@@ -147,18 +150,20 @@ pub fn safe_point(on: &Vcpu) {
 /// The TPM runs until the guest is wakeable, however long that is: the guest
 /// asked to sleep. A monitored wait is the exception, lending nothing, because
 /// a store to memory ends it and nothing would notice one during a slice —
-/// such a wait has had its quantum already. The caller has said it is away
-/// from its controller, which is what makes anything that would wake the
-/// guest interrupt the TPM too.
+/// such a wait lends only a bounded quantum through [`wait`]. The caller has
+/// said it is away from its controller, which is what makes anything that would
+/// wake the guest interrupt the TPM too.
 ///
 /// A processor carrying the tick serves it here as well, as it falls due, so
 /// a sleeping guest does not stop the tick. Only one whose guest lent its time
 /// stands parked, and is offered work as one: a monitored wait is still its
-/// guest's time, given up only for the quantum it already had.
+/// guest's time, never an unbounded idle slice. Its poll offers work to peers,
+/// leaving a local forced slice for [`safe_point`] after the wait ends.
 pub fn halt(on: &Vcpu, wait: &Wait<'_>, wakeable: &impl Fn() -> bool) {
-    let scheduler = SCHEDULER.get().filter(|_| wait.lends());
+    let scheduler = SCHEDULER.get();
+    let lends = wait.lends();
     let here = here();
-    if let Some(scheduler) = scheduler {
+    if let Some(scheduler) = scheduler.filter(|_| lends) {
         scheduler.stand(here, PARKED);
     }
     // Whether the tick fell due, as the last look at it found: a look takes
@@ -171,14 +176,21 @@ pub fn halt(on: &Vcpu, wait: &Wait<'_>, wakeable: &impl Fn() -> bool) {
     loop {
         if let Some(scheduler) = scheduler
             && due.take()
+            && scheduler.tick(here)
         {
-            scheduler.tick(on, here);
+            if lends {
+                scheduler.forced(on, here);
+            } else {
+                // No IPI to ourselves and no work-based sleep readiness:
+                // the next tick wakes the wait, whose safe point takes this.
+                scheduler.seats[here].call();
+            }
         }
         if wakeable() {
             break;
         }
         if let Some(scheduler) = scheduler
-            && scheduler.available()
+            && idle_work(lends, || scheduler.available())
         {
             scheduler.seats[here]
                 .flags
@@ -201,9 +213,16 @@ pub fn halt(on: &Vcpu, wait: &Wait<'_>, wakeable: &impl Fn() -> bool) {
             }
             continue;
         }
-        wait.until(|| ticked() || wakeable() || scheduler.is_some_and(Scheduler::available));
+        // Work alone must not keep a monitored wait awake: it cannot run a
+        // halt's slice. A tick consumed here is served on the next turn; one
+        // that wakes and ends the wait is left for the exit's safe point.
+        wait.until(|| {
+            ticked()
+                || wakeable()
+                || idle_work(lends, || scheduler.is_some_and(Scheduler::available))
+        });
     }
-    if let Some(scheduler) = scheduler {
+    if let Some(scheduler) = scheduler.filter(|_| lends) {
         scheduler.stand(here, GUEST);
     }
 }
@@ -475,6 +494,20 @@ impl Seat {
             _ => Standing::Absent,
         }
     }
+
+    /// Records a request for this processor's time, without interrupting it.
+    fn call(&self) {
+        self.flags.fetch_or(CALLED, Ordering::Release);
+    }
+
+    /// Takes a pending call and the tick's local choice as one forced slice.
+    /// The tick is consulted even when a call is already pending, and calls
+    /// arriving during it remain for the next safe point.
+    fn take_forced(&self, tick: impl FnOnce() -> bool) -> bool {
+        let flags = self.flags.fetch_and(TICKING, Ordering::AcqRel);
+        let picked = flags & TICKING != 0 && tick();
+        flags & CALLED != 0 || picked
+    }
 }
 
 impl Scheduler {
@@ -482,19 +515,19 @@ impl Scheduler {
     /// for, at position `here`.
     #[cold]
     fn serve(&self, on: &Vcpu, here: usize) {
-        let flags = self.seats[here].flags.fetch_and(TICKING, Ordering::AcqRel);
-        if flags & TICKING != 0 && vlapic::host_deadline_due(HostSource::Vtpm) {
-            self.tick(on, here);
-        }
-        if flags & CALLED != 0 {
+        if self.seats[here]
+            .take_forced(|| vlapic::host_deadline_due(HostSource::Vtpm) && self.tick(here))
+        {
             self.forced(on, here);
         }
     }
 
     /// The tick, on the processor at `here`: the interface polled where this
     /// processor carries it, armed again while there is work or an interface,
-    /// and a processor found for work that has waited too long.
-    fn tick(&self, on: &Vcpu, here: usize) {
+    /// and a processor found for work that has waited too long. Answers
+    /// whether this processor was chosen for a forced slice, which the caller
+    /// runs or leaves for a safe point.
+    fn tick(&self, here: usize) -> bool {
         self.counts.ticks.fetch_add(1, Ordering::Relaxed);
         // A processor that carried the tick for earlier work lets it lapse.
         let duty = self.duty.load(Ordering::Acquire) == here + 1;
@@ -509,15 +542,14 @@ impl Scheduler {
                 self.seats[here]
                     .flags
                     .fetch_and(!TICKING, Ordering::Relaxed);
+                false
             }
             Tick::Again { starving } => {
                 self.arm_tick(here, now);
                 if starving {
                     self.counts.starving.fetch_add(1, Ordering::Relaxed);
                 }
-                if starving && self.offer(here, None, true) {
-                    self.forced(on, here);
-                }
+                starving && self.offer(here, None, true)
             }
         }
     }
@@ -660,9 +692,7 @@ impl Scheduler {
     /// whatever the interrupt takes it out of finds it.
     fn call(&self, position: usize) {
         self.counts.calls.fetch_add(1, Ordering::Relaxed);
-        self.seats[position]
-            .flags
-            .fetch_or(CALLED, Ordering::Release);
+        self.seats[position].call();
         if let Some(target) = self.roster.entries().get(position).map(cpu::Entry::index) {
             // A processor that is not online has no guest to give time from,
             // and the tick asks another.
@@ -783,6 +813,12 @@ fn changed(before: Option<u32>, now: Result<u32, VlapicError>) -> bool {
     matches!((before, now), (Some(before), Ok(now)) if before != now)
 }
 
+/// Whether available work may use this sleep's idle time, both to run a
+/// halt's slice and to keep the processor from sleeping for work it can run.
+fn idle_work(lends: bool, available: impl FnOnce() -> bool) -> bool {
+    lends && available()
+}
+
 /// [`Scheduler::work`] while there is no work.
 const IDLE: u64 = 0;
 
@@ -801,3 +837,151 @@ const GUEST: u8 = 1;
 
 /// A processor halted, because its guest is.
 const PARKED: u8 = 2;
+
+#[cfg(test)]
+mod tests {
+    //! Deferred calls and tick choices share one safe-point slice without
+    //! borrowing a monitored sleep or suppressing peer offers.
+
+    use core::cell::Cell;
+
+    use super::{CALLED, GUEST, Ordering, Pick, Seat, Standing, TICKING, idle_work, policy};
+
+    #[test]
+    fn halt_work_requires_both_lent_time_and_available_work() {
+        for (lends, available, expected) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(idle_work(lends, || available), expected);
+        }
+    }
+
+    #[test]
+    fn a_monitored_self_choice_waits_for_one_safe_point_slice() {
+        let seat = Seat::new();
+        seat.standing.store(GUEST, Ordering::Relaxed);
+        seat.flags.store(TICKING, Ordering::Relaxed);
+        assert_eq!(
+            policy::pick(1, |_| seat.standing(), 0, None, 10, 10),
+            Some(Pick::Force(0))
+        );
+        seat.call();
+        assert_eq!(seat.flags.load(Ordering::Relaxed), TICKING | CALLED);
+        assert_eq!(seat.standing(), Standing::Guest { rested: 0 });
+        assert!(!idle_work(false, || {
+            panic!("deferred work must not keep a monitored wait awake")
+        }));
+        assert!(seat.take_forced(|| {
+            matches!(
+                policy::pick(1, |_| seat.standing(), 0, None, 10, 10),
+                Some(Pick::Force(0))
+            )
+        }));
+        seat.rested.store(10, Ordering::Relaxed);
+        assert!(
+            !seat.take_forced(|| {
+                policy::pick(1, |_| seat.standing(), 0, None, 11, 10).is_some()
+            })
+        );
+        assert_eq!(seat.flags.load(Ordering::Relaxed), TICKING);
+    }
+
+    #[test]
+    fn called_and_tick_self_choice_coalesce_without_skipping_the_poll() {
+        let seat = Seat::new();
+        seat.flags.store(TICKING, Ordering::Relaxed);
+        seat.call();
+        seat.call();
+        let polls = Cell::new(0);
+        assert!(seat.take_forced(|| {
+            polls.set(polls.get() + 1);
+            true
+        }));
+        assert_eq!(polls.get(), 1);
+        assert_eq!(seat.flags.load(Ordering::Relaxed), TICKING);
+        assert!(!seat.take_forced(|| {
+            polls.set(polls.get() + 1);
+            false
+        }));
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
+    fn a_call_without_a_tick_is_taken_without_polling() {
+        let seat = Seat::new();
+        seat.call();
+        assert!(seat.take_forced(|| panic!("this processor carries no tick")));
+        assert!(!seat.take_forced(|| panic!("there is still no tick")));
+        assert_eq!(seat.flags.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn peer_choices_are_not_mistaken_for_local_forced_work() {
+        let seat = Seat::new();
+        seat.flags.store(TICKING, Ordering::Relaxed);
+        for peer in [Standing::Parked, Standing::Guest { rested: 0 }] {
+            for called in [false, true] {
+                if called {
+                    seat.call();
+                }
+                assert_eq!(
+                    seat.take_forced(|| {
+                        let picked = policy::pick(
+                            2,
+                            |position| {
+                                if position == 0 {
+                                    Standing::Guest { rested: 0 }
+                                } else {
+                                    peer
+                                }
+                            },
+                            0,
+                            None,
+                            10,
+                            10,
+                        );
+                        let expected = if peer == Standing::Parked {
+                            Pick::Wake(1)
+                        } else {
+                            Pick::Force(1)
+                        };
+                        assert_eq!(picked, Some(expected));
+                        picked == Some(Pick::Force(0))
+                    }),
+                    called
+                );
+                assert_eq!(seat.flags.load(Ordering::Relaxed), TICKING);
+            }
+        }
+    }
+
+    #[test]
+    fn a_call_arriving_during_the_tick_is_not_lost() {
+        let seat = Seat::new();
+        seat.flags.store(TICKING, Ordering::Relaxed);
+        assert!(!seat.take_forced(|| {
+            seat.call();
+            false
+        }));
+        assert_eq!(seat.flags.load(Ordering::Relaxed), TICKING | CALLED);
+        assert!(seat.take_forced(|| false));
+        assert!(!seat.take_forced(|| false));
+        assert_eq!(seat.flags.load(Ordering::Relaxed), TICKING);
+    }
+
+    #[test]
+    fn a_lapsed_tick_does_not_drop_an_existing_call() {
+        let seat = Seat::new();
+        seat.flags.store(TICKING, Ordering::Relaxed);
+        seat.call();
+        assert!(seat.take_forced(|| {
+            seat.flags.fetch_and(!TICKING, Ordering::Relaxed);
+            false
+        }));
+        assert_eq!(seat.flags.load(Ordering::Relaxed), 0);
+        assert!(!seat.take_forced(|| panic!("the tick lapsed")));
+    }
+}

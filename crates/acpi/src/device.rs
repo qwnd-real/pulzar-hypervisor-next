@@ -66,15 +66,15 @@ impl Device {
     /// the function's own.
     ///
     /// The interface is named by a UUID laid out as ACPI's `ToUUID` lays it
-    /// out, which is the layout of a UEFI GUID. What the method returns is
-    /// given back unread: what a function returns is defined per interface,
-    /// and the callers of this have nothing to learn from it.
+    /// out, which is the layout of a UEFI GUID. Returns the integer result of
+    /// a function whose interface specifies one; a non-integer return is
+    /// refused rather than mistaken for successful acceptance.
     ///
     /// # Errors
     ///
     /// [`AcpiError::Uacpi`] if an argument could not be made, the device has
-    /// no such method, or running it failed.
-    pub fn dsm(&self, uuid: Guid, revision: u64, function: u64) -> Result<(), AcpiError> {
+    /// no such method, running it failed, or it did not return an integer.
+    pub fn dsm(&self, uuid: Guid, revision: u64, function: u64) -> Result<u64, AcpiError> {
         let uuid = uuid.to_bytes();
         let arguments = [
             Object::buffer(&uuid)?,
@@ -101,8 +101,20 @@ impl Device {
                 &raw mut returned,
             )
         });
-        drop(NonNull::new(returned).map(Object));
-        status.ok().map_err(|status| AcpiError::Uacpi { status })
+        let returned = NonNull::new(returned).map(Object);
+        status.ok().map_err(|status| AcpiError::Uacpi { status })?;
+        let returned = returned.ok_or(AcpiError::Uacpi {
+            status: Status::INVALID_ARGUMENT,
+        })?;
+        let mut integer = 0;
+        // SAFETY: the returned object owns a reference for the whole call,
+        // and the interpreter writes one integer into this function's storage.
+        Status::new(unsafe {
+            raw::uacpi_object_get_integer(returned.0.as_ptr(), &raw mut integer)
+        })
+        .ok()
+        .map_err(|status| AcpiError::Uacpi { status })?;
+        Ok(integer)
     }
 }
 

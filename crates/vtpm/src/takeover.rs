@@ -14,14 +14,12 @@
 //!
 //! # How the presented TPM is started
 //!
-//! The interface is polled, so a command is seen by its start register and by
-//! nothing else. A machine's TPM started through ACPI has the operating system
-//! run firmware's start method for every command too — bytecode written for
-//! the machine's TPM, which drives the machine's TPM and reaches the
-//! interface's registers through the guest's view of them. So once the
-//! interface is presented, firmware's TPM2 table is rewritten to say the TPM
-//! is started by its start register alone, and the operating system never runs
-//! that method. A table that already says so is left as it is.
+//! Firmware's start method and AML are left unchanged. The operating system
+//! writes the shared Start field and invokes the device's ACPI start method
+//! when the table calls for it. The AMD firmware implementation waits on that
+//! same field, which is now the replacement's, while the scheduler runs the
+//! command in bounded slices of available time. Other firmware may also ring
+//! a physical doorbell; keeping its AML does not virtualize that doorbell.
 //!
 //! # Failing open
 //!
@@ -36,7 +34,7 @@ use core::fmt::{self, Write};
 
 use acpi::StartMethod;
 use hypercall::{ERROR_BYTES, Outcome, Stage, UNKNOWN, VtpmTakeover};
-use log::{error, info, warn};
+use log::{error, info};
 use npt::Change;
 use paging::{AddressSpace, CacheType, Protection, as_usize, chunk::FRAME_SIZE};
 use partition::Partition;
@@ -66,11 +64,11 @@ static DEVICE: Once<Device> = Once::new();
 ///
 /// [`VtpmError::NotStarted`] if the TPM of the hypervisor's own was not
 /// started, [`VtpmError::NoTpm`] if firmware describes no TPM,
-/// [`VtpmError::Acpi`] or [`VtpmError::Tpm`] if the machine's TPM could not be
-/// read, [`VtpmError::Geometry`] if it is where it cannot be presented, any
-/// error of [`Enclave::ask`](crate::Enclave::ask) if the TPM's guest did not
-/// take what was read, [`VtpmError::Deadline`] if the interface could not be
-/// polled, or what describing the memory failed with. Each of those leaves
+/// [`VtpmError::Acpi`] or [`VtpmError::Tpm`] if the machine's TPM could
+/// not be read, [`VtpmError::Geometry`] if it is where it cannot be presented,
+/// any error of [`Enclave::ask`](crate::Enclave::ask) if the TPM's guest did
+/// not take what was read, [`VtpmError::Deadline`] if the interface could not
+/// be polled, or what describing the memory failed with. Each of those leaves
 /// the guest the machine's TPM, but for [`VtpmError::Partition`] once a page
 /// is backed, which leaves the interface served in the pages that are.
 pub fn take_over(partition: &'static Partition, on: &Vcpu) -> Result<(), VtpmError> {
@@ -117,7 +115,7 @@ struct Progress {
     stage: Stage,
     /// The start method firmware's TPM2 table gave, once it was read.
     firmware: Option<StartMethod>,
-    /// The start method the table gives now, once it was read.
+    /// The original start method, retained for the presented interface.
     presented: Option<StartMethod>,
     /// Whether any page of the guest's is backed.
     backed: bool,
@@ -216,17 +214,23 @@ fn present(
             .map(|page| Ok((*page, physical(space, *page)?)))
             .collect::<Result<Vec<_>, VtpmError>>()?;
         let window = space.direct_map();
-        let device = Device::new(enclave, geometry, space.frames(), window, |page, into| {
-            let (_, bytes) =
-                contents
-                    .iter()
-                    .find(|(at, _)| *at == page)
-                    .ok_or(VtpmError::Unreachable {
-                        phys: page.as_u64(),
-                    })?;
-            into.copy_from_slice(bytes);
-            Ok(())
-        })?;
+        let device =
+            Device::new(
+                enclave,
+                geometry,
+                tpm2.start_method(),
+                space.frames(),
+                window,
+                |page, into| {
+                    let (_, bytes) = contents.iter().find(|(at, _)| *at == page).ok_or(
+                        VtpmError::Unreachable {
+                            phys: page.as_u64(),
+                        },
+                    )?;
+                    into.copy_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
         enclave.reveal(space.frames(), device.frames())?;
         let device = DEVICE.call_once(|| device);
         progress.stage = Stage::Back;
@@ -270,41 +274,7 @@ fn present(
         geometry.response().size,
         geometry.response().at.as_u64(),
     );
-    progress.presented = Some(restart(tpm2.start_method()));
     Ok(())
-}
-
-/// Rewrites firmware's TPM2 table, which says the machine's TPM is started by
-/// `method`, to say the TPM is started by its start register alone, where it
-/// says it is started through ACPI, and answers what the table says now.
-///
-/// Not fatal: the interface is presented either way, and a table left as it
-/// was is said loudly, since commands its start method alone starts are never
-/// seen.
-fn restart(method: StartMethod) -> StartMethod {
-    if !matches!(method, StartMethod::Acpi | StartMethod::CrbAcpi) {
-        return method;
-    }
-    // SAFETY: the host maps every table it hands uACPI writable — through the
-    // direct map, or through a mapping of its own that permits writes — and
-    // this runs on the one processor running, with the guest stopped where it
-    // made the call, so nothing else reads or writes the table meanwhile.
-    match unsafe { acpi::set_start_method(StartMethod::Crb) } {
-        Ok(_) => {
-            info!(
-                "vtpm: firmware's TPM2 table said {method}, and now says {}",
-                StartMethod::Crb
-            );
-            StartMethod::Crb
-        }
-        Err(error) => {
-            warn!(
-                "vtpm: firmware's TPM2 table still says {method}, so commands started through \
-                 acpi alone are not seen: {error}"
-            );
-            method
-        }
-    }
 }
 
 /// What the machine's page at `page` holds, read a word at a time through a
@@ -345,7 +315,7 @@ mod tests {
         Progress {
             stage,
             firmware: Some(StartMethod::Acpi),
-            presented: Some(StartMethod::Crb),
+            presented: Some(StartMethod::Acpi),
             backed: false,
         }
     }
@@ -355,7 +325,7 @@ mod tests {
         let record = progress(Stage::Table).record(Outcome::Kept, Some(VtpmError::NoTpm));
         assert_eq!(record.outcome, Outcome::Kept.word());
         assert_eq!(record.stage, Stage::Table.word());
-        assert_eq!((record.firmware_method, record.presented_method), (2, 7));
+        assert_eq!((record.firmware_method, record.presented_method), (2, 2));
         let text = b"firmware describes no TPM 2.0";
         assert_eq!(&record.error[..text.len()], text);
         assert!(record.error[text.len()..].iter().all(|byte| *byte == 0));
@@ -366,6 +336,21 @@ mod tests {
         let record = progress(Stage::Back).record(Outcome::Presented, None);
         assert_eq!(record.stage, Stage::None.word());
         assert!(record.error.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn every_presented_start_method_is_the_original_one() {
+        for method in [StartMethod::Acpi, StartMethod::Crb, StartMethod::CrbAcpi] {
+            let progress = Progress {
+                stage: Stage::Back,
+                firmware: Some(method),
+                presented: Some(method),
+                backed: true,
+            };
+            let record = progress.record(Outcome::Presented, None);
+            assert_eq!(record.firmware_method, method.number());
+            assert_eq!(record.presented_method, method.number());
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@
 use alloc::{vec, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use acpi::StartMethod;
 use hypercall::{InterfaceFlags, UNKNOWN, VtpmCommands, VtpmInterface};
 use paging::{DirectMap, Frames, as_usize, chunk::FRAME_SIZE};
 use spin::Mutex;
@@ -172,12 +173,15 @@ struct Shared {
 impl Device {
     /// The interface `geometry` describes, served by `enclave`, in frames
     /// taken from `frames` and reached through `window`.
+    /// `method` selects the guest's control-area protocol independently of
+    /// the geometry.
     ///
     /// Each frame starts as what `read` gives for its page — what the
     /// machine's TPM's page holds — and every register in it is then
     /// rewritten as the model says, the model starting from the machine's
-    /// TPM's locality state. So the guest finds the interface as the
-    /// machine's TPM left it, less what this TPM does differently.
+    /// TPM's locality state for CRB, or always held for legacy ACPI. So the
+    /// guest finds the interface as the machine's TPM left it, less what
+    /// this TPM does differently.
     ///
     /// # Errors
     ///
@@ -187,6 +191,7 @@ impl Device {
     pub fn new(
         enclave: &'static Enclave,
         geometry: Geometry,
+        method: StartMethod,
         frames: &mut Frames,
         window: DirectMap,
         mut read: impl FnMut(PhysAddr, &mut [u8]) -> Result<(), VtpmError>,
@@ -222,7 +227,8 @@ impl Device {
         };
         let state = LocalityState::from(held(Locality::State));
         let interface = [held(Locality::Interface), held(Locality::InterfaceHigh)];
-        let registers = Registers::new(&geometry, interface, word).ok_or_else(unreachable)?;
+        let registers =
+            Registers::new(&geometry, method, interface, word).ok_or_else(unreachable)?;
         let target = Target {
             response: geometry
                 .in_window(geometry.response().at)
@@ -232,11 +238,11 @@ impl Device {
                 .in_window(geometry.control() + Control::Start.offset())
                 .ok_or_else(unreachable)?,
         };
-        let mut model = Model::new(localities.is_some(), state);
+        let mut model = registers.model(state);
         // What the machine's TPM left in its registers is answered for before
         // the guest first looks. A command it left started is one it never
         // answered, and nothing will now.
-        if registers.tick(&mut model, false).start {
+        if registers.tick(&mut model, false, false).start {
             registers.end();
         }
         Ok(Self {
@@ -280,25 +286,30 @@ impl Device {
         self.counts.polls.fetch_add(1, Ordering::Relaxed);
         let mailbox = self.enclave.mailbox();
         let failed = self.enclave.failed();
-        if let Some(sequence) = state.flight {
-            // Answered is not finished until the TPM's guest has halted too:
-            // until then it is still on its way from the answer to the halt,
-            // and the mailbox is not the hypervisor's to write.
-            let answer = schedule::idle().then(|| mailbox.answer(sequence)).flatten();
-            if failed || answer.is_some() {
-                let response = if answer == Some(TPM_RC_SUCCESS) {
-                    self.response_code()
-                } else {
-                    self.refuse()
-                };
-                self.counts.finished(state.since, response);
-                mailbox.cancel(false);
-                state.flight = None;
-                state.model.finished();
-            }
+        let (answer, idle) = completion_snapshot(
+            || state.flight.and_then(|sequence| mailbox.answer(sequence)),
+            schedule::idle,
+        );
+        // Answered is not finished until the TPM's guest has halted too:
+        // until then it is still on its way from the answer to the halt,
+        // and the mailbox is not the hypervisor's to write.
+        if state.flight.is_some() && (failed || (idle && answer.is_some())) {
+            let response = if answer == Some(TPM_RC_SUCCESS) {
+                self.response_code()
+            } else {
+                self.refuse()
+            };
+            self.counts.finished(state.since, response);
+            mailbox.cancel(false);
+            state.flight = None;
+            state.model.finished();
         }
-        let busy = state.flight.is_some() || !schedule::idle();
-        let tick = self.registers.tick(&mut state.model, busy);
+        let busy = state.flight.is_some() || !idle;
+        // The answer is published after the response and START clearing but
+        // before halt. An answered old flight does not make a new START an
+        // executing command while the host is still reclaiming the mailbox.
+        let executing = state.flight.is_some() && answer.is_none() && !idle && !failed;
+        let tick = self.registers.tick(&mut state.model, busy, executing);
         if tick.dropped {
             self.counts.dropped.fetch_add(1, Ordering::Relaxed);
         }
@@ -343,7 +354,7 @@ impl Device {
         let live = self.registers.read();
         let geometry = &self.geometry;
         let mut flags = InterfaceFlags::empty();
-        flags.set(InterfaceFlags::LOCALITIES, geometry.localities().is_some());
+        flags.set(InterfaceFlags::LOCALITIES, live.locality_state.is_some());
         flags.set(InterfaceFlags::RUNNING, flight.is_some());
         let interface = VtpmInterface {
             control: geometry.control().as_u64(),
@@ -446,6 +457,23 @@ impl Device {
     }
 }
 
+/// Observes the answer before scheduler idle, refreshing a missing answer
+/// after acquiring idle. The enclave publishes its answer before halting;
+/// an earlier missing snapshot must not survive that publication barrier.
+fn completion_snapshot(
+    mut answer: impl FnMut() -> Option<u32>,
+    idle: impl FnOnce() -> bool,
+) -> (Option<u32>, bool) {
+    let observed = answer();
+    let idle = idle();
+    let observed = if idle && observed.is_none() {
+        answer()
+    } else {
+        observed
+    };
+    (observed, idle)
+}
+
 impl Word for Shared {
     fn load(self) -> u32 {
         let mut bytes = [0; 4];
@@ -459,12 +487,17 @@ impl Word for Shared {
     }
 
     fn store(self, value: u32) {
+        // The window's assembly write constrains compiler memory ordering,
+        // and x86 publishes stores to this cacheable RAM in order. In
+        // particular, a response is visible before the store ending it.
         // SAFETY: as in `load`; a store that could not reach the word would
         // leave it as it was.
         let _ = unsafe { self.window.write(self.at, &value.to_le_bytes()) };
     }
 
     fn replace(self, old: u32, new: u32) -> bool {
+        // The window's locked replacement orders earlier status stores
+        // before a successful request acknowledgement, including retries.
         // SAFETY: as in `load`. The word is aligned, which is what a
         // replacement needs. One that could not reach the word is answered as
         // done, so a caller retrying until it is gives up rather than spins.
@@ -496,4 +529,53 @@ const PAGE: usize = as_usize(FRAME_SIZE);
 /// A length as an offset in memory.
 const fn as_u64(length: usize) -> u64 {
     length as u64
+}
+
+#[cfg(test)]
+mod tests {
+    //! Completion snapshots across the enclave's answer and idle publication.
+
+    use core::cell::Cell;
+
+    use super::completion_snapshot;
+
+    #[test]
+    fn an_answer_published_before_idle_is_refreshed_after_observing_idle() {
+        let published = Cell::new(None);
+        let reads = Cell::new(0);
+        let (answer, idle) = completion_snapshot(
+            || {
+                reads.set(reads.get() + 1);
+                published.get()
+            },
+            || {
+                published.set(Some(0));
+                true
+            },
+        );
+        assert_eq!((answer, idle), (Some(0), true));
+        assert_eq!(reads.get(), 2);
+        assert!(
+            answer.is_some() && idle,
+            "the old flight is reclaimed before classifying the next request"
+        );
+    }
+
+    #[test]
+    fn an_existing_answer_or_busy_scheduler_needs_no_refresh() {
+        for (first, idle) in [(Some(0), true), (Some(0), false), (None, false)] {
+            let reads = Cell::new(0);
+            assert_eq!(
+                completion_snapshot(
+                    || {
+                        reads.set(reads.get() + 1);
+                        first
+                    },
+                    || idle,
+                ),
+                (first, idle)
+            );
+            assert_eq!(reads.get(), 1);
+        }
+    }
 }

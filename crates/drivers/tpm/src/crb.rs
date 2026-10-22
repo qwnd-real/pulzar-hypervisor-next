@@ -13,8 +13,9 @@
 //! TPM look at its buffer at all.
 //!
 //! Firmware TPMs started through ACPI move between their states as their start
-//! method runs, and do not take the profile's requests to become ready or idle,
-//! so those are made only of a TPM started through its register.
+//! method runs, so ready/idle requests are made only of a TPM started through
+//! its register alone. Legacy method 2 uses a full Error field instead of the
+//! profile's status bits, and exposes no profile locality registers.
 //!
 //! Everything is reached through uncached mappings of its own, made under the
 //! address-space lock and released under it, and never across running a start
@@ -135,8 +136,12 @@ impl Crb {
         let device = acpi
             .then(|| Device::find(DEVICE)?.ok_or(TpmError::NoDevice))
             .transpose()?;
-        let localities = Localities::find(at)?;
-        let control = ControlArea::ready(at, !acpi)?;
+        let localities = if method == StartMethod::Acpi {
+            None
+        } else {
+            Localities::find(at)?
+        };
+        let control = ControlArea::ready(at, method)?;
         let command = Buffer::map(control.command()?)?;
         let response = Buffer::map(control.response()?)?;
         let crb = Self {
@@ -185,9 +190,10 @@ impl Crb {
     /// [`TpmError::TooLarge`] for a command the buffer cannot hold,
     /// [`TpmError::Fatal`] if the TPM failed, [`TpmError::Timeout`] if it did
     /// not finish in time, [`TpmError::Response`] if the size its response
-    /// gives does not fit the buffer, and otherwise whatever running the start
-    /// method reported. A command that was started and did not finish is
-    /// cancelled.
+    /// gives does not fit the buffer, [`TpmError::StartFailed`] if the ACPI
+    /// method rejected the start, and otherwise whatever running the start
+    /// method reported. A rejected start is cleared without cancellation;
+    /// an accepted command that did not finish is cancelled.
     pub fn execute(&mut self, command: &[u8]) -> Result<Vec<u8>, TpmError> {
         self.command.check(command.len())?;
         self.control.write(Control::Cancel, 0);
@@ -196,18 +202,24 @@ impl Crb {
         let finished = self
             .device
             .as_ref()
-            .map_or(Ok(()), |device| {
+            .map_or(Ok(0), |device| {
                 device.dsm(START_INTERFACE, START_REVISION, START_FUNCTION)
             })
             .map_err(TpmError::from)
+            .and_then(start_result)
             .and_then(|()| {
                 wait(COMMAND_TIMEOUT, "finish a command", || {
-                    self.control.check()?;
-                    Ok(!self.control.started())
+                    completion(self.control.method, self.control.started(), || {
+                        self.control.read(Control::Status)
+                    })
                 })
             });
         if let Err(error) = finished {
-            self.control.cancel();
+            if matches!(error, TpmError::StartFailed { .. }) {
+                self.control.write(Control::Start, 0);
+            } else {
+                self.control.cancel();
+            }
             return Err(error);
         }
         let mut header = [0; HEADER_BYTES];
@@ -233,6 +245,39 @@ impl Crb {
         self.command.write(command);
         Ok(())
     }
+}
+
+/// Whether firmware accepted a start: zero means acceptance, not completion.
+fn start_result(value: u64) -> Result<(), TpmError> {
+    if value == 0 {
+        Ok(())
+    } else {
+        Err(TpmError::StartFailed { value })
+    }
+}
+
+/// Whether a command is complete, reading the legacy Error field only after
+/// observing Start clear. Native CRB can report a fatal status while busy.
+fn completion(
+    method: StartMethod,
+    started: bool,
+    status: impl FnOnce() -> u32,
+) -> Result<bool, TpmError> {
+    if started && method == StartMethod::Acpi {
+        return Ok(false);
+    }
+    check_status(method, status())?;
+    Ok(!started)
+}
+
+/// Interprets the full legacy Error field or the native CRB fatal-status bit.
+fn check_status(method: StartMethod, status: u32) -> Result<(), TpmError> {
+    let failed = if method == StartMethod::Acpi {
+        status != 0
+    } else {
+        Status::from_bits_retain(status).contains(Status::FATAL)
+    };
+    if failed { Err(TpmError::Fatal) } else { Ok(()) }
 }
 
 /// The size of a response, out of its header, if it is one the buffer it is
@@ -283,23 +328,23 @@ fn wait(
 /// The control area, ready for commands, made idle again when it is dropped.
 struct ControlArea {
     window: Window,
-    /// Whether the TPM takes the profile's requests to become ready and idle.
-    requests: bool,
+    /// Which status format and state handshake the physical TPM uses.
+    method: StartMethod,
 }
 
 impl ControlArea {
-    /// Maps the control area at `at` and, if the TPM takes `requests`, asks it
-    /// to become ready.
+    /// Maps the control area at `at`, interpreting it according to `method`,
+    /// and asks a native CRB interface to become ready.
     ///
     /// # Errors
     ///
     /// Whatever mapping reported, or what asking the TPM to become ready did.
-    fn ready(at: PhysAddr, requests: bool) -> Result<Self, TpmError> {
+    fn ready(at: PhysAddr, method: StartMethod) -> Result<Self, TpmError> {
         let control = Self {
             window: Window::map(at, CONTROL_BYTES)?,
-            requests,
+            method,
         };
-        if requests {
+        if method == StartMethod::Crb {
             control.request(Request::READY, "become ready")?;
         }
         control.check()?;
@@ -327,11 +372,7 @@ impl ControlArea {
 
     /// Fails if the TPM says it has failed.
     fn check(&self) -> Result<(), TpmError> {
-        if Status::from_bits_retain(self.read(Control::Status)).contains(Status::FATAL) {
-            Err(TpmError::Fatal)
-        } else {
-            Ok(())
-        }
+        check_status(self.method, self.read(Control::Status))
     }
 
     /// Cancels the running command, waits for the TPM to abandon it, and
@@ -378,7 +419,7 @@ impl ControlArea {
 
 impl Drop for ControlArea {
     fn drop(&mut self) {
-        if self.requests
+        if self.method == StartMethod::Crb
             && let Err(error) = self.request(Request::IDLE, "become idle")
         {
             warn!("tpm: the machine's tpm was left ready: {error}");
@@ -601,7 +642,12 @@ mod tests {
     //! What is decided without the TPM: the start method's interface, and
     //! which sizes a response and a buffer may have.
 
-    use super::{HEADER_BYTES, START_INTERFACE, buffer, response_size};
+    use acpi::StartMethod;
+
+    use super::{
+        HEADER_BYTES, START_INTERFACE, buffer, check_status, completion, response_size,
+        start_result,
+    };
     use crate::TpmError;
 
     #[test]
@@ -615,6 +661,59 @@ mod tests {
                 0x68, 0xD4
             ]
         );
+    }
+
+    #[test]
+    fn only_zero_accepts_an_acpi_start() {
+        assert_eq!(start_result(0), Ok(()));
+        for value in [1, 2, u64::MAX] {
+            assert_eq!(start_result(value), Err(TpmError::StartFailed { value }));
+        }
+    }
+
+    #[test]
+    fn the_legacy_error_is_not_a_crb_status_bitfield() {
+        assert_eq!(check_status(StartMethod::Acpi, 0), Ok(()));
+        for bit in 0..u32::BITS {
+            assert_eq!(
+                check_status(StartMethod::Acpi, 1 << bit),
+                Err(TpmError::Fatal)
+            );
+        }
+        for method in [StartMethod::Crb, StartMethod::CrbAcpi] {
+            for status in [0, 2, 0x8000_0000] {
+                assert_eq!(check_status(method, status), Ok(()));
+            }
+            for status in [1, 3, u32::MAX] {
+                assert_eq!(check_status(method, status), Err(TpmError::Fatal));
+            }
+        }
+    }
+
+    #[test]
+    fn a_running_legacy_command_does_not_read_the_error_field() {
+        assert_eq!(
+            completion(StartMethod::Acpi, true, || {
+                panic!("legacy Error is valid only after Start clears")
+            }),
+            Ok(false)
+        );
+        assert_eq!(completion(StartMethod::Acpi, false, || 0), Ok(true));
+        assert_eq!(
+            completion(StartMethod::Acpi, false, || 2),
+            Err(TpmError::Fatal)
+        );
+    }
+
+    #[test]
+    fn crb_fatal_status_is_visible_before_and_after_completion() {
+        for method in [StartMethod::Crb, StartMethod::CrbAcpi] {
+            for started in [false, true] {
+                assert_eq!(completion(method, started, || 0), Ok(!started));
+                assert_eq!(completion(method, started, || 2), Ok(!started));
+                assert_eq!(completion(method, started, || 1), Err(TpmError::Fatal));
+            }
+        }
     }
 
     /// A response header giving `size`.
