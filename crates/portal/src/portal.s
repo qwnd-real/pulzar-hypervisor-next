@@ -59,6 +59,16 @@ pulzar_portal_start:
     jnz pulzar_portal_halt
     mov dword ptr [rbx + {HEADER_CRC}], r9d
 
+    // This is still a jump into the captured firmware stack. Save its exact
+    // position while making an ordinary aligned x64 call with shadow space.
+    push rbp
+    mov rbp, rsp
+    and rsp, -16
+    sub rsp, 32
+    call pulzar_portal_modify_variable
+    mov rsp, rbp
+    pop rbp
+
     // StartImage(ImageHandle, &ExitDataSize, &ExitData). The guest image
     // handle comes from the parameter page rather than a register firmware
     // left it in, since the portal does not rely on any state from before
@@ -161,6 +171,106 @@ pulzar_portal_exit_boot_services:
     pop r11
     ret
 
+// Read exactly once before StartImage, on a page owned only by this operation.
+// RBX holds the accumulated failure flag and is the only nonvolatile register
+// used here; RSI, RDI, and the remaining nonvolatiles stay untouched.
+pulzar_portal_modify_variable:
+    push rbx
+    // 32 bytes of shadow space, the fifth argument, and two eight-byte locals,
+    // rounded to 16 bytes. Pushing RBX aligned this ordinary function entry.
+    sub rsp, 64
+    xor ebx, ebx
+    mov qword ptr [rsp + 40], 0
+
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
+    mov ecx, {ALLOCATE_ANY_PAGES}
+    mov edx, {BOOT_SERVICES_DATA}
+    mov r8d, {VARIABLE_PAGES}
+    lea r9, [rsp + 40]
+    call qword ptr [rax + {BOOT_ALLOCATE_PAGES}]
+    test rax, rax
+    jnz .Lvariable_failed
+
+    // Initialize the destination before the host arms its write fault. No
+    // guest store to it is allowed between this notification and GetVariable.
+    mov rcx, [rsp + 40]
+    mov byte ptr [rcx], 0
+    mov rdx, {VARIABLE_ARM}
+    xor eax, eax
+.globl pulzar_portal_variable_arm
+pulzar_portal_variable_arm:
+    vmmcall
+    test rax, rax
+    jnz .Lvariable_failed_free
+
+    // GetVariable(Name, VendorGuid, NULL, &DataSize, Page). Firmware may
+    // clobber every volatile register, so table pointers are rebuilt each time.
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_RUNTIME_SERVICES}]
+    lea rcx, [r11 + {VARIABLE_NAME}]
+    lea rdx, [r11 + {VARIABLE_VENDOR}]
+    xor r8d, r8d
+    mov qword ptr [rsp + 48], {VARIABLE_DATA_BYTES}
+    lea r9, [rsp + 48]
+    mov r10, [rsp + 40]
+    mov [rsp + 32], r10
+    call qword ptr [rax + {RUNTIME_GET_VARIABLE}]
+
+    // Completion must run even for a failed read: only its reply guarantees
+    // the host has restored the destination's NPT entry before it is freed.
+    mov rcx, rax
+    mov r8, [rsp + 48]
+    test rcx, rcx
+    setne bl
+    cmp r8, {VARIABLE_DATA_BYTES}
+    je .Lvariable_complete
+    mov ebx, 1
+.Lvariable_complete:
+    mov rdx, {VARIABLE_COMPLETE}
+    xor eax, eax
+.globl pulzar_portal_variable_complete
+pulzar_portal_variable_complete:
+    vmmcall
+    test rax, rax
+    jz .Lvariable_free
+.Lvariable_failed_free:
+    mov ebx, 1
+.Lvariable_free:
+    // Arm failure and completion both return only after host restoration.
+    // Freeing the page here therefore cannot invalidate a live transaction.
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
+    mov rcx, [rsp + 40]
+    mov edx, {VARIABLE_PAGES}
+    call qword ptr [rax + {BOOT_FREE_PAGES}]
+    test rax, rax
+    jnz .Lvariable_failed
+    test ebx, ebx
+    jz .Lvariable_return
+.Lvariable_failed:
+    // A missing console must not stop boot or prevent the failure delay.
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rcx, [rax + {SYSTEM_CON_OUT}]
+    test rcx, rcx
+    jz .Lvariable_stall
+    lea rdx, [r11 + {VARIABLE_FAILURE_MESSAGE}]
+    call qword ptr [rcx + {CONSOLE_OUTPUT_STRING}]
+.Lvariable_stall:
+    lea r11, [rip + pulzar_portal_data]
+    mov rax, [r11 + {SYSTEM_TABLE}]
+    mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
+    mov ecx, {VARIABLE_FAILURE_STALL}
+    call qword ptr [rax + {BOOT_STALL}]
+.Lvariable_return:
+    add rsp, 64
+    pop rbx
+    ret
+
 // The parameter page: the only guest-physical addresses this blob knows,
 // filled in by `Portal::fill` after the blob itself is copied. Nothing here
 // is read before `pulzar_portal_start` runs, so the initial zeros below are
@@ -169,11 +279,7 @@ pulzar_portal_exit_boot_services:
 .balign 4096
 .globl pulzar_portal_data
 pulzar_portal_data:
-    .quad 0   // system_table
-    .quad 0   // guest_image_handle
-    .quad 0   // loader_image_handle
-    .quad 0   // original_exit_boot_services
-    .quad 0   // loader_state
+    .zero {PARAMETERS_SIZE}
 
 // Marks the end of the reservation `Portal::place` copies and bounds-checks
 // against; nothing is emitted here, only the symbol `blob()` measures against

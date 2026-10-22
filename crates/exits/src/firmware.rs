@@ -13,7 +13,7 @@ use portal::{Notification, Portal};
 use vcpu::{Flow, Vcpu};
 use x86_64::PhysAddr;
 
-use crate::{instruction::Completion, tpm, usb};
+use crate::{instruction::Completion, tpm, usb, variable::Variable};
 
 /// What the host does once firmware's services are gone.
 ///
@@ -101,6 +101,7 @@ pub(crate) struct Firmware {
     portal: Portal,
     boot: Boot,
     stage: Stage,
+    variable: Variable,
 }
 
 impl Firmware {
@@ -110,6 +111,7 @@ impl Firmware {
             portal,
             boot,
             stage: Stage::Portal,
+            variable: Variable::new(),
         }
     }
 
@@ -134,6 +136,9 @@ impl Firmware {
     ) -> Result<Flow, Stray> {
         let marker = vcpu.registers().rdx;
         match Notification::from_bits(marker) {
+            Some(notification @ (Notification::VariableArm | Notification::VariableComplete)) => {
+                self.variable_notification(vcpu, partition, interrupts, completed, notification)
+            }
             Some(Notification::LoaderUnloaded) => self.loader(vcpu, true, interrupts, completed),
             Some(Notification::LoaderSkipped) => self.loader(vcpu, false, interrupts, completed),
             Some(Notification::ExitSucceeded) => {
@@ -160,6 +165,66 @@ impl Firmware {
         }
     }
 
+    /// Handles the copy protocol only at its immutable portal call sites.
+    fn variable_notification(
+        &mut self,
+        vcpu: &mut Vcpu,
+        partition: &Partition,
+        interrupts: &mut Pending,
+        completed: Completion,
+        notification: Notification,
+    ) -> Result<Flow, Stray> {
+        if self.stage != Stage::Portal
+            || !self
+                .portal
+                .notification_at(notification, vcpu.primary_save().rip)
+        {
+            return Err(Stray::OutOfOrder(
+                "an EFI variable notification outside its bootstrap portal call site",
+            ));
+        }
+        let result = match notification {
+            Notification::VariableArm if self.variable.ready() => {
+                self.variable.arm(vcpu, partition)
+            }
+            Notification::VariableComplete if self.variable.running() => {
+                self.variable
+                    .complete(partition, vcpu.registers().rcx, vcpu.registers().r8)
+            }
+            _ => {
+                return Err(Stray::OutOfOrder(
+                    "a duplicate or out-of-order EFI variable notification",
+                ));
+            }
+        };
+        let succeeded = match result {
+            Ok(succeeded) => succeeded,
+            Err(error) => {
+                error!("exits: EFI variable output page restoration failed: {error}");
+                return Ok(Flow::Leave);
+            }
+        };
+        vcpu.primary_save_mut().rax = u64::from(!succeeded);
+        completed.apply(vcpu, interrupts);
+        Ok(Flow::Resume)
+    }
+
+    /// Recognizes the bootstrap variable's page before ordinary MMIO dispatch.
+    pub(crate) fn variable_fault(&mut self, vcpu: &Vcpu, partition: &Partition) -> Option<Flow> {
+        self.variable.fault(vcpu, partition)
+    }
+
+    /// Gives back a temporary output page before stopping or resetting a guest.
+    pub(crate) fn cancel_variable(&mut self, partition: &Partition) -> bool {
+        match self.variable.cancel(partition) {
+            Ok(()) => true,
+            Err(error) => {
+                error!("exits: EFI variable output page cleanup failed: {error}");
+                false
+            }
+        }
+    }
+
     /// Records the first EBS hook and removes the loader's contents after
     /// firmware has released its image pages.
     fn loader(
@@ -169,7 +234,7 @@ impl Firmware {
         interrupts: &mut Pending,
         completed: Completion,
     ) -> Result<Flow, Stray> {
-        if self.stage != Stage::Portal {
+        if self.stage != Stage::Portal || self.variable.running() {
             return Err(Stray::OutOfOrder(
                 "a duplicate or out-of-order loader notification",
             ));
@@ -275,6 +340,11 @@ impl Firmware {
         interrupts: &mut Pending,
         completed: Completion,
     ) -> Result<Flow, Stray> {
+        if self.variable.running() {
+            return Err(Stray::OutOfOrder(
+                "ExitBootServices succeeding during an EFI variable transaction",
+            ));
+        }
         if self.stage == Stage::Portal {
             return Err(Stray::OutOfOrder(
                 "ExitBootServices succeeding before the loader transition",

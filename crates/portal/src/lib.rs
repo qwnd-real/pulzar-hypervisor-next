@@ -17,6 +17,12 @@
 //! appears anywhere in it, because the guest runs under firmware's page tables
 //! and not the hypervisor's.
 //!
+//! Before starting the boot manager, the portal reads the one-byte `SecureBoot`
+//! variable into a dedicated firmware page. Two exact notification sites let
+//! the host arm the read and restore the page's protections before it is freed.
+//! Failure is reported through firmware's console, followed by a five-second
+//! delay before boot continues. Success continues without a message or delay.
+//!
 //! # It is meant to be taken away
 //!
 //! The portal is hypervisor memory the guest can execute, which is the one
@@ -37,11 +43,37 @@ use core::mem::offset_of;
 use handoff::Handoff;
 use paging::{DirectMap, as_usize, chunk};
 use thiserror::Error;
-use uefi_raw::table::{Header, boot::BootServices, system::SystemTable};
+use uefi_raw::{
+    Guid,
+    protocol::console::SimpleTextOutputProtocol,
+    table::{
+        Header,
+        boot::{AllocateType, BootServices, MemoryType},
+        runtime::{RuntimeServices, VariableVendor},
+        system::SystemTable,
+    },
+};
 use x86_64::PhysAddr;
 
 /// `EFI_BOOT_SERVICES_SIGNATURE`, as stored in the common table header.
 const BOOT_SERVICES_SIGNATURE: u64 = u64::from_le_bytes(*b"BOOTSERV");
+
+/// NUL-terminated name passed to firmware's `GetVariable`.
+const VARIABLE_NAME: [u16; b"SecureBoot\0".len()] = ascii_utf16(b"SecureBoot\0");
+
+/// NUL-terminated console warning for any failed variable transaction.
+const VARIABLE_FAILURE_MESSAGE: [u16;
+    b"pulzar: EFI variable cache modification failed; continuing boot.\r\n\0".len()] =
+    ascii_utf16(b"pulzar: EFI variable cache modification failed; continuing boot.\r\n\0");
+
+/// Only one payload byte is read, though its destination owns a whole page.
+const VARIABLE_DATA_BYTES: usize = 1;
+
+/// Firmware pages reserved exclusively for the variable read.
+const VARIABLE_PAGES: usize = 1;
+
+/// Microseconds the failure warning remains visible before boot continues.
+const VARIABLE_FAILURE_STALL: usize = 5_000_000;
 
 /// The portal placed in the chunk for the initial guest processor.
 #[derive(Debug)]
@@ -159,6 +191,24 @@ impl Portal {
     #[must_use]
     pub fn holds(&self, rip: u64) -> bool {
         (self.base.as_u64()..self.base.as_u64() + chunk::PORTAL_SIZE).contains(&rip)
+    }
+
+    /// Whether `rip` names the exact `VMMCALL` for a variable notification.
+    ///
+    /// The guest executes the copied blob under firmware's identity map, so
+    /// each callsite is relocated from its assembly symbol to this portal's
+    /// physical base. A matching marker elsewhere is not sufficient. Existing
+    /// loader, EBS, and start-return notifications are not checked by this API
+    /// and always return `false`.
+    #[must_use]
+    pub fn notification_at(&self, notification: Notification, rip: u64) -> bool {
+        let callsite = match notification {
+            Notification::VariableArm => &raw const pulzar_portal_variable_arm,
+            Notification::VariableComplete => &raw const pulzar_portal_variable_complete,
+            _ => return false,
+        };
+        let offset = callsite as usize - &raw const pulzar_portal_start as usize;
+        rip.checked_sub(self.base.as_u64()) == Some(as_u64(offset))
     }
 
     /// Wipes the unloaded loader image through the host's direct map.
@@ -323,6 +373,10 @@ impl Portal {
                 original_exit_boot_services: (*boot_services.as_ptr()).exit_boot_services as usize
                     as u64,
                 loader_state: LoaderState::Pending as u64,
+                variable_vendor: VariableVendor::GLOBAL_VARIABLE.0,
+                variable_name: VARIABLE_NAME,
+                variable_failure_message: VARIABLE_FAILURE_MESSAGE,
+                variable_reserved: 0,
             });
         }
         self.boot_services = boot_services_phys;
@@ -358,10 +412,9 @@ impl Portal {
 
 /// What the portal tells the host, in the register its `vmmcall` carries.
 ///
-/// Four moments in the portal protocol: loader deletion, deletion skipped,
-/// successful EBS, and a boot manager that returned instead of taking the
-/// machine. Recognizable byte strings rather than small integers, so that a
-/// `vmmcall` some other part of the guest makes cannot be read as one of these.
+/// Recognizable byte strings rather than small integers distinguish the portal
+/// protocol from ordinary guest hypercalls. Variable notifications additionally
+/// require an exact callsite match through [`Portal::notification_at`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Notification {
@@ -376,6 +429,20 @@ pub enum Notification {
     /// `StartImage` returned rather than transferring the machine to the
     /// operating system, so the status it returned is all there is to report.
     StartReturned = u64::from_le_bytes(*b"STARTRET"),
+    /// Arms one variable read into the dedicated page whose GPA is in `RCX`.
+    ///
+    /// `EAX` is zero on entry. The host returns zero in `RAX` to allow
+    /// `GetVariable`, or nonzero to skip it. On failure the host must restore
+    /// the output page's protections before replying, since the guest next
+    /// frees the page.
+    VariableArm = u64::from_le_bytes(*b"VAR ARM "),
+    /// Completes the variable read with its EFI status in `RCX` and its output
+    /// size in `R8`, even when firmware rejected the read.
+    ///
+    /// `EAX` is zero on entry. The host must restore the output page's
+    /// protections before replying, then return zero in `RAX` for success or
+    /// nonzero for failure. The guest frees the page only after this reply.
+    VariableComplete = u64::from_le_bytes(*b"VAR DONE"),
 }
 
 impl Notification {
@@ -388,6 +455,8 @@ impl Notification {
             value if value == Self::LoaderSkipped as u64 => Some(Self::LoaderSkipped),
             value if value == Self::ExitSucceeded as u64 => Some(Self::ExitSucceeded),
             value if value == Self::StartReturned as u64 => Some(Self::StartReturned),
+            value if value == Self::VariableArm as u64 => Some(Self::VariableArm),
+            value if value == Self::VariableComplete as u64 => Some(Self::VariableComplete),
             _ => None,
         }
     }
@@ -463,6 +532,10 @@ pub enum PortalError {
 }
 
 /// Arguments the assembly reads from the second portal page.
+///
+/// The GUID precedes the UTF-16 arrays and a zeroed reserved word fills their
+/// trailing alignment gap: writing this structure must not publish
+/// uninitialized host stack padding.
 #[repr(C)]
 struct Parameters {
     system_table: u64,
@@ -470,6 +543,10 @@ struct Parameters {
     loader_image_handle: u64,
     original_exit_boot_services: u64,
     loader_state: u64,
+    variable_vendor: Guid,
+    variable_name: [u16; VARIABLE_NAME.len()],
+    variable_failure_message: [u16; VARIABLE_FAILURE_MESSAGE.len()],
+    variable_reserved: u32,
 }
 
 /// Offset in the parameter page where the exact `BootServices` snapshot begins.
@@ -504,6 +581,8 @@ fn boot_services_table_size(header: Header) -> Result<usize, PortalError> {
 
 unsafe extern "C" {
     static pulzar_portal_start: u8;
+    static pulzar_portal_variable_arm: u8;
+    static pulzar_portal_variable_complete: u8;
     static pulzar_portal_data: u8;
     static pulzar_portal_end: u8;
 }
@@ -515,7 +594,18 @@ core::arch::global_asm!(
     LOADER_IMAGE_HANDLE = const offset_of!(Parameters, loader_image_handle),
     ORIGINAL_EXIT_BOOT_SERVICES = const offset_of!(Parameters, original_exit_boot_services),
     LOADER_STATE = const offset_of!(Parameters, loader_state),
+    VARIABLE_NAME = const offset_of!(Parameters, variable_name),
+    VARIABLE_VENDOR = const offset_of!(Parameters, variable_vendor),
+    VARIABLE_FAILURE_MESSAGE = const offset_of!(Parameters, variable_failure_message),
+    PARAMETERS_SIZE = const size_of::<Parameters>(),
     SYSTEM_BOOT_SERVICES = const offset_of!(SystemTable, boot_services),
+    SYSTEM_RUNTIME_SERVICES = const offset_of!(SystemTable, runtime_services),
+    SYSTEM_CON_OUT = const offset_of!(SystemTable, stdout),
+    CONSOLE_OUTPUT_STRING = const offset_of!(SimpleTextOutputProtocol, output_string),
+    RUNTIME_GET_VARIABLE = const offset_of!(RuntimeServices, get_variable),
+    BOOT_ALLOCATE_PAGES = const offset_of!(BootServices, allocate_pages),
+    BOOT_FREE_PAGES = const offset_of!(BootServices, free_pages),
+    BOOT_STALL = const offset_of!(BootServices, stall),
     BOOT_EXIT_BOOT_SERVICES = const offset_of!(BootServices, exit_boot_services),
     BOOT_UNLOAD_IMAGE = const offset_of!(BootServices, unload_image),
     BOOT_START_IMAGE = const offset_of!(BootServices, start_image),
@@ -527,7 +617,25 @@ core::arch::global_asm!(
     LOADER_UNLOADED = const Notification::LoaderUnloaded as u64,
     LOADER_SKIPPED = const Notification::LoaderSkipped as u64,
     LOADER_PENDING = const LoaderState::Pending as u64,
+    ALLOCATE_ANY_PAGES = const AllocateType::ANY_PAGES.0,
+    BOOT_SERVICES_DATA = const MemoryType::BOOT_SERVICES_DATA.0,
+    VARIABLE_ARM = const Notification::VariableArm as u64,
+    VARIABLE_COMPLETE = const Notification::VariableComplete as u64,
+    VARIABLE_DATA_BYTES = const VARIABLE_DATA_BYTES,
+    VARIABLE_PAGES = const VARIABLE_PAGES,
+    VARIABLE_FAILURE_STALL = const VARIABLE_FAILURE_STALL,
 );
+
+/// Widens fixed ASCII text, including its trailing NUL, for firmware.
+const fn ascii_utf16<const N: usize>(bytes: &[u8; N]) -> [u16; N] {
+    let mut units = [0; N];
+    let mut index = 0;
+    while index < N {
+        units[index] = bytes[index] as u16;
+        index += 1;
+    }
+    units
+}
 
 /// Converts a portal offset to the address arithmetic's `u64` representation.
 const fn as_u64(value: usize) -> u64 {
@@ -577,6 +685,8 @@ mod tests {
             Notification::LoaderSkipped,
             Notification::ExitSucceeded,
             Notification::StartReturned,
+            Notification::VariableArm,
+            Notification::VariableComplete,
         ] {
             assert_eq!(
                 Notification::from_bits(notification as u64),
@@ -584,6 +694,90 @@ mod tests {
             );
         }
         assert_eq!(Notification::from_bits(0), None);
+    }
+
+    #[test]
+    fn blob_layout_leaves_room_for_parameters_and_boot_services() {
+        let blob = blob();
+        assert_eq!(data_offset(), as_usize(chunk::FRAME_SIZE));
+        assert_eq!(blob.len(), data_offset() + size_of::<Parameters>());
+        assert!(blob.len() <= as_usize(chunk::PORTAL_SIZE));
+        assert!(blob[data_offset()..].iter().all(|byte| *byte == 0));
+        assert_eq!(
+            size_of::<Parameters>(),
+            offset_of!(Parameters, variable_vendor)
+                + size_of::<Guid>()
+                + size_of_val(&VARIABLE_NAME)
+                + size_of_val(&VARIABLE_FAILURE_MESSAGE)
+                + size_of::<u32>()
+        );
+        assert_eq!(BOOT_SERVICES_COPY_OFFSET, size_of::<Parameters>());
+        assert!(
+            BOOT_SERVICES_COPY_OFFSET + size_of::<BootServices>() <= as_usize(chunk::FRAME_SIZE)
+        );
+    }
+
+    #[test]
+    fn variable_notifications_match_only_their_relocated_instructions() {
+        let (mut portal, _memory) = fixture();
+        portal.base = PhysAddr::new(chunk::FRAME_SIZE * 16);
+        let start = &raw const pulzar_portal_start as usize;
+        for (notification, callsite) in [
+            (
+                Notification::VariableArm,
+                &raw const pulzar_portal_variable_arm,
+            ),
+            (
+                Notification::VariableComplete,
+                &raw const pulzar_portal_variable_complete,
+            ),
+        ] {
+            let offset = callsite as usize - start;
+            assert!(offset < data_offset());
+            // Both instructions must enter with EAX zero, not a generic
+            // hypercall number. The exported symbol is on VMMCALL itself.
+            assert_eq!(&blob()[offset - 2..offset], &[0x31, 0xc0]);
+            assert_eq!(&blob()[offset..offset + 3], &[0x0f, 0x01, 0xd9]);
+            let expected = portal.base.as_u64() + as_u64(offset);
+            for rip in portal.base.as_u64()..portal.base.as_u64() + portal.bytes() {
+                assert_eq!(portal.notification_at(notification, rip), rip == expected);
+            }
+            assert!(!portal.notification_at(notification, as_u64(offset)));
+            assert!(!portal.notification_at(notification, u64::MAX));
+            for existing in [
+                Notification::LoaderUnloaded,
+                Notification::LoaderSkipped,
+                Notification::ExitSucceeded,
+                Notification::StartReturned,
+            ] {
+                assert!(!portal.notification_at(existing, expected));
+            }
+        }
+    }
+
+    #[test]
+    fn variable_parameters_carry_terminated_name_guid_and_warning() {
+        let (portal, _memory) = fixture();
+        let parameters = parameters(&portal);
+        assert_eq!(
+            parameters.variable_name,
+            "SecureBoot\0"
+                .encode_utf16()
+                .collect::<std::vec::Vec<_>>()
+                .as_slice()
+        );
+        assert_eq!(
+            parameters.variable_vendor,
+            uefi_raw::guid!("8be4df61-93ca-11d2-aa0d-00e098032b8c")
+        );
+        assert_eq!(
+            parameters.variable_failure_message,
+            "pulzar: EFI variable cache modification failed; continuing boot.\r\n\0"
+                .encode_utf16()
+                .collect::<std::vec::Vec<_>>()
+                .as_slice()
+        );
+        assert_eq!(parameters.variable_reserved, 0);
     }
 
     #[test]
@@ -732,6 +926,10 @@ mod tests {
                 loader_image_handle: 1,
                 original_exit_boot_services: 0,
                 loader_state: LoaderState::Pending as u64,
+                variable_vendor: VariableVendor::GLOBAL_VARIABLE.0,
+                variable_name: VARIABLE_NAME,
+                variable_failure_message: VARIABLE_FAILURE_MESSAGE,
+                variable_reserved: 0,
             });
         }
     }

@@ -42,8 +42,7 @@
 //!   Where the kernel is the guest's guest, the guest's own interception of
 //!   those writes, and its hypercalls that switch address spaces, are looked at
 //!   on their way to it.
-//! - The two notifications the [`portal`] makes, which are the only two things
-//!   the guest ever deliberately tells the host.
+//! - The [`portal`]'s bootstrap variable-copy and boot-service notifications.
 //! - The guest's sleeps — `HLT`, `MONITOR` and `MWAIT` with their extended
 //!   forms, and reads of the ports the machine's idle states are entered by —
 //!   each answered by the host sleeping in the guest's place as the guest
@@ -102,6 +101,7 @@ mod sleep;
 mod task_priority;
 mod tpm;
 mod usb;
+mod variable;
 
 use core::convert::Infallible;
 
@@ -168,6 +168,9 @@ impl RunHandler for Exits {
     #[inline]
     fn entering(&mut self, vcpu: &mut Vcpu) -> Flow {
         let flow = self.enter(vcpu);
+        if flow == Flow::Leave {
+            self.cancel_variable();
+        }
         // Last, after both event commitment and the final block selection.
         if pmu::ENABLED && flow == Flow::Resume {
             let svme = self
@@ -196,10 +199,14 @@ impl RunHandler for Exits {
             // INS may hold a destination NPT mapping during the port access.
             // Deferred aliases are installed only after those guards are gone.
             if let Err(error) = dimm::service::reconcile(self.partition) {
+                self.cancel_variable();
                 return self.reconfiguration_failed(&error);
             }
             tpm::safe_point(vcpu);
             usb::safe_point();
+        }
+        if flow == Flow::Leave {
+            self.cancel_variable();
         }
         flow
     }
@@ -322,6 +329,9 @@ impl Exits {
                      this hypervisor's mistake rather than the guest's: {invalid}"
                 );
             }
+            if ran.is_err() {
+                self.cancel_variable();
+            }
             ran?;
             if self.left == Left::Stopped {
                 return Err(ExitError::Stopped);
@@ -414,6 +424,9 @@ impl Exits {
     /// [`ExitError::Vcpu`] if the guest's own block could not be selected
     /// again.
     fn reset(&mut self, vcpu: &mut Vcpu) -> Result<(), ExitError> {
+        if !self.cancel_variable() {
+            return Err(ExitError::Stopped);
+        }
         self.interrupts.reset(vcpu);
         self.virtualization.reset();
         self.ntos.reset();
@@ -502,12 +515,20 @@ impl Exits {
             | ExitCode::MWAIT_ARMED
             | address_space::WRITE
             | task_priority::WRITE => self.instruction(vcpu, code),
-            ExitCode::NPF => npf::exit(
-                vcpu,
-                self.partition,
-                self.nested.as_ref(),
-                &mut self.interrupts,
-            ),
+            ExitCode::NPF => {
+                let variable = self
+                    .firmware
+                    .as_mut()
+                    .and_then(|firmware| firmware.variable_fault(vcpu, self.partition));
+                variable.unwrap_or_else(|| {
+                    npf::exit(
+                        vcpu,
+                        self.partition,
+                        self.nested.as_ref(),
+                        &mut self.interrupts,
+                    )
+                })
+            }
             ExitCode::AVIC_INCOMPLETE_IPI => acceleration::incomplete_ipi(vcpu, &mut self.census),
             ExitCode::AVIC_NOACCEL => acceleration::unaccelerated_access(
                 vcpu,
@@ -670,7 +691,7 @@ impl Exits {
         }
     }
 
-    /// Acts on one of the portal's two notifications, if this processor is the
+    /// Acts on one of the portal's notifications, if this processor is the
     /// one that has a portal.
     ///
     /// Reached only for an instruction that is not one of this hypervisor's own
@@ -705,6 +726,22 @@ impl Exits {
                 Flow::Leave
             }
         }
+    }
+
+    /// Restores bootstrap instrumentation before a guest is abandoned.
+    fn cancel_variable(&mut self) -> bool {
+        // A rejected VMRUN never reaches the ordinary exit handler. No guest
+        // is running here, so its entry post must not make cleanup wait for
+        // this same processor to leave.
+        self.partition.after_exit();
+        let restored = self
+            .firmware
+            .as_mut()
+            .is_none_or(|firmware| firmware.cancel_variable(self.partition));
+        if !restored {
+            self.left = Left::Stopped;
+        }
+        restored
     }
 
     /// Decides what the guest takes on its way back in, or that there is no

@@ -42,6 +42,7 @@ use core::ops::Range;
 
 mod asid;
 mod io;
+mod temporary;
 
 use avic::GuestMemory;
 use cpu::CpuIndex;
@@ -72,7 +73,10 @@ use vlapic::VlapicError;
 use x86_64::PhysAddr;
 
 use crate::asid::nested_count;
-pub use crate::asid::{Asid, AsidBlock, Asids};
+pub use crate::{
+    asid::{Asid, AsidBlock, Asids},
+    temporary::TrappedPage,
+};
 
 /// Whose physical memory a call that reaches into the guest addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -992,6 +996,28 @@ pub enum PartitionError {
         /// Where the region was said to begin.
         gpa: u64,
     },
+    /// A temporary page trap was requested after other processors came online,
+    /// or before the bootstrap processor attached.
+    #[error("temporary page trapping requires exactly one online processor")]
+    TemporaryBootstrap,
+    /// A temporary trap was requested for something other than unclaimed,
+    /// identity-backed RAM.
+    #[error("guest physical {gpa:#x} is not unclaimed identity-backed RAM")]
+    TemporaryPage {
+        /// The page that could not be trapped.
+        gpa: u64,
+    },
+    /// A token belongs to another partition or its trap no longer matches
+    /// the region recorded for its page.
+    #[error("the temporary trap at guest physical {gpa:#x} no longer matches its ownership")]
+    TemporaryOwnership {
+        /// The page whose ownership could not be confirmed.
+        gpa: u64,
+    },
+    /// The host mapping needed to validate a temporary RAM page could not
+    /// be walked.
+    #[error(transparent)]
+    Paging(#[from] paging::PagingError),
     /// A device could not be registered for a region.
     #[error(transparent)]
     Mmio(#[from] MmioError),

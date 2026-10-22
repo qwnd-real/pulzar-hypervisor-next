@@ -68,6 +68,7 @@
 extern crate alloc;
 
 mod control;
+mod copy_source;
 #[cfg(test)]
 mod dispatch;
 mod extension;
@@ -96,6 +97,7 @@ use x86_64::PhysAddr;
 
 pub use crate::{
     control::{address_space_operand, task_priority_operand},
+    copy_source::copy_source,
     extension::{AddressSize, Extension, Operation, extension, reported},
     mmio::{
         Capability, Commit, Device, Hardware, Mmio, MmioError, Read, Region, Retired, Trap, Write,
@@ -388,6 +390,15 @@ pub enum EmulateError {
     FetchFault {
         /// The address that faulted.
         gpa: u64,
+    },
+    /// Source recovery requires a missing ordinary data translation, not a
+    /// permission, reserved-bit or shadow-stack fault.
+    #[error("the fault at {rip:#x} is not a missing ordinary data translation: {cause:?}")]
+    CopyFault {
+        /// Where the guest stopped.
+        rip: u64,
+        /// The fault status that cannot authenticate this copy.
+        cause: NestedPageFault,
     },
     /// The instruction that was decoded does not account for the fault the
     /// hardware reported.
