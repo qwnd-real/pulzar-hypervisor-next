@@ -104,7 +104,7 @@ use x86_64::PhysAddr;
 
 pub use crate::{
     device::Device,
-    fadt::{Fadt, PmTimer},
+    fadt::{Fadt, Levels, PmTimer},
     gas::{GenericAddress, Space},
     hpet::Hpet,
     madt::{

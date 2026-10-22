@@ -36,6 +36,15 @@ impl Ports for Native {
         if let Some(value) = dimm::service::input(port, width) {
             return value;
         }
+        // Only a string read of a port entering an idle state gets here, and
+        // no operating system enters one that way. Read here, the port would
+        // put the processor to sleep in an exit, where nothing the guest is
+        // owed reaches it: so the state is not entered, as though left at
+        // once, and the read is what ACPI has every read of such a register
+        // return.
+        if idle::machine().is_some_and(|states| states.port(port).is_some()) {
+            return 0;
+        }
         // SAFETY: only the IOIO path constructs this backend. SVM checked the
         // running guest's I/O permissions; nested routing assigned the access
         // to L0 and the emulator validated its operands. This forwards the

@@ -19,6 +19,7 @@
 //! instead.
 
 use ::hypercall::NtosLevel;
+use ::idle::Monitor;
 use descriptors::Vector;
 use inject::Pending;
 use log::{error, trace};
@@ -46,7 +47,9 @@ use crate::{
     instruction::{self, Completion},
     msr::Virtualization,
     mtrr::Mtrrs,
-    npf, park, task_priority, tpm,
+    npf,
+    sleep::{self, Answered, Asleep},
+    task_priority,
 };
 
 /// What of the guest's own an exit of its guest may need answering.
@@ -65,6 +68,9 @@ pub(crate) struct Guest<'a> {
     /// This processor's share of what is known of the address spaces the
     /// guest's guest loads.
     pub(crate) ntos: &'a mut ntos::Cpu,
+    /// The monitor the guest's processor has, which its guest's `MONITOR`
+    /// arms.
+    pub(crate) monitor: &'a mut Monitor,
 }
 
 /// Answers one exit of the guest's guest running in `slot`.
@@ -115,6 +121,19 @@ fn answer(
         Owed::Here(Answer::Recalled(_)) if !replayed(nested, vcpu) => Owed::Guest,
         owed => owed,
     };
+    // Which of a wait's two exits the guest is given, if either, turns on the
+    // monitor kept here, which the processor never saw armed: the conditional
+    // one for a wait that would wait, checked first as the processor checks
+    // it, and the unconditional one for any wait.
+    let (owed, reported) = match owed {
+        Owed::Here(Answer::Wait(asked))
+            if asked.armed && guest.monitor.pending(nested.transfers()) =>
+        {
+            (Owed::Guest, ExitCode::MWAIT_ARMED)
+        }
+        Owed::Here(Answer::Wait(asked)) if asked.unconditional => (Owed::Guest, ExitCode::MWAIT),
+        owed => (owed, code),
+    };
     // Measured from where the guest is given the exit, where it is one the
     // guest's answer to may be recalled next time.
     let site = (code == ExitCode::CPUID)
@@ -146,7 +165,11 @@ fn answer(
             }
             // The guest is entered next, as after any exit of its own, and
             // takes whatever it is owed on the way in.
-            nested.reflect(vcpu, partition, slot, ExitInfo::reported(vcpu.control()))?;
+            let exit = ExitInfo {
+                code: reported,
+                ..ExitInfo::reported(vcpu.control())
+            };
+            nested.reflect(vcpu, partition, slot, exit)?;
             if let Some(site) = site {
                 pmu::open(vcpu, site);
             }
@@ -161,21 +184,44 @@ fn answer(
     nested.stay(vcpu);
     nested.harvest(vcpu, partition, slot)?;
     let mut raised = Raised(None);
-    let flow = perform(nested, slot, vcpu, guest, code, answer, &mut raised)?;
+    let mut asleep = None;
+    let flow = perform(
+        nested,
+        slot,
+        vcpu,
+        guest,
+        code,
+        answer,
+        &mut raised,
+        &mut asleep,
+    )?;
     if let Some((event, address)) = raised.0 {
         nested.raise_inner(vcpu, partition, guest.pending, slot, event, address)?;
     }
-    if flow == Flow::Resume && answer == Answer::Halt && nested.inner() == Some(slot) {
+    // After whatever the answer raised is in the guest's guest's block, so
+    // that it is one of the reasons the sleep looks for.
+    if flow == Flow::Resume
+        && nested.inner() == Some(slot)
+        && let Some(asleep) = asleep
+    {
         let pending = &*guest.pending;
-        let vcpu = &*vcpu;
-        park(vcpu, || nested.inner_wakeable(vcpu, pending, slot));
+        let nested = &*nested;
+        asleep.sleep(vcpu, |vcpu, breaks| {
+            nested.inner_wakeable(vcpu, pending, slot, breaks)
+        });
     }
     Ok(flow)
 }
 
 /// Performs `answer`, this hypervisor's answer to the exit reporting `code`
 /// of the guest's guest in `slot`, holding an exception it raises in that
-/// guest in `raised`.
+/// guest in `raised` and the sleep it asks for in `asleep`, both of which are
+/// the caller's to act on once the answer is done.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the answer's two results are both held by the caller until it is done, beside \
+              everything the answer itself reads"
+)]
 fn perform(
     nested: &mut Nested,
     slot: AuxiliarySlot,
@@ -184,16 +230,23 @@ fn perform(
     code: ExitCode,
     answer: Answer,
     raised: &mut Raised,
+    asleep: &mut Option<Asleep>,
 ) -> Result<Flow, NestedError> {
     let partition = guest.partition;
     // What the guest's guest's addresses are translated by before the guest's
     // memory, where the guest gives it nested paging.
     let running = nested.tables(slot);
     Ok(match answer {
-        Answer::Io => crate::io::exit(vcpu, partition, running, raised),
+        Answer::Io => match sleep::port(vcpu, raised) {
+            Some(read) => {
+                *asleep = Some(read);
+                Flow::Resume
+            }
+            None => crate::io::exit(vcpu, partition, running, raised),
+        },
         Answer::Nothing => Flow::Resume,
-        // The halt is stepped over first, because the wait below is what it
-        // asked for.
+        // The halt is stepped over first, because the sleep after it is what
+        // it asked for.
         Answer::Halt => completed(
             vcpu,
             partition,
@@ -201,23 +254,14 @@ fn perform(
             raised,
             |vcpu, raised, completed| {
                 completed.apply(vcpu, raised);
+                *asleep = Some(Asleep::Halt);
                 Flow::Resume
             },
         ),
-        // The TPM's quantum, and then the wait completes as a wake nothing
-        // caused, which the architecture allows of every wait and every waiting
-        // loop is written for.
-        Answer::Wait => completed(
-            vcpu,
-            partition,
-            running,
-            raised,
-            |vcpu, raised, completed| {
-                tpm::wait(vcpu);
-                completed.apply(vcpu, raised);
-                Flow::Resume
-            },
-        ),
+        Answer::Monitor => monitor(nested, vcpu, guest, running, raised),
+        // A wait the guest is not given, of either kind: answered here on the
+        // monitor its processor has.
+        Answer::Wait(_) => wait(nested, vcpu, guest, running, raised, asleep),
         Answer::Shutdown => {
             trace!("exits: the guest's guest shut down, and with it the guest's processor");
             guest.pending.shut_down();
@@ -289,6 +333,73 @@ fn perform(
         }
         Answer::PageFault => npf::exit(vcpu, partition, None, raised),
     })
+}
+
+/// Arms the monitor of the guest's processor for a `MONITOR` of its guest's
+/// the guest did not ask to be told of, on the line the address lands in
+/// through the guest's tables `running`.
+fn monitor(
+    nested: &Nested,
+    vcpu: &mut Vcpu,
+    guest: &mut Guest<'_>,
+    running: Option<NestedTables>,
+    raised: &mut Raised,
+) -> Flow {
+    let partition = guest.partition;
+    let transfers = nested.transfers();
+    completed(
+        vcpu,
+        partition,
+        running,
+        raised,
+        |vcpu, raised, completed| {
+            sleep::monitor(
+                vcpu,
+                partition,
+                running,
+                guest.monitor,
+                transfers,
+                raised,
+                completed,
+            )
+        },
+    )
+}
+
+/// Answers an `MWAIT` of the guest's guest the guest is not given, on the
+/// monitor of the guest's processor, leaving the sleep it asks for in
+/// `asleep`.
+fn wait(
+    nested: &Nested,
+    vcpu: &mut Vcpu,
+    guest: &mut Guest<'_>,
+    running: Option<NestedTables>,
+    raised: &mut Raised,
+    asleep: &mut Option<Asleep>,
+) -> Flow {
+    let partition = guest.partition;
+    let transfers = nested.transfers();
+    completed(
+        vcpu,
+        partition,
+        running,
+        raised,
+        |vcpu, raised, completed| match sleep::wait(
+            vcpu,
+            partition,
+            running,
+            guest.monitor,
+            transfers,
+            raised,
+            completed,
+        ) {
+            Answered::Flow(flow) => flow,
+            Answered::Sleep(sleeps) => {
+                *asleep = Some(sleeps);
+                Flow::Resume
+            }
+        },
+    )
 }
 
 /// Performs the guest's guest's write of `CR3`, which the guest did not ask to

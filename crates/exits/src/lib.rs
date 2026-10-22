@@ -44,9 +44,10 @@
 //!   on their way to it.
 //! - The two notifications the [`portal`] makes, which are the only two things
 //!   the guest ever deliberately tells the host.
-//! - `MWAIT` and `MWAITX`, intercepted only in the image with a TPM of the
-//!   hypervisor's own and only while it has work, which spend a short quantum
-//!   running the TPM and complete as a wake nothing caused.
+//! - The guest's sleeps — `HLT`, `MONITOR` and `MWAIT` with their extended
+//!   forms, and reads of the ports the machine's idle states are entered by —
+//!   each answered by the host sleeping in the guest's place as the guest
+//!   asked, until something the guest is owed would wake it.
 //!
 //! Anything else stops the guest. A hypervisor that resumed an exit it did not
 //! understand would be resuming a guest whose state it did not fix, and the
@@ -97,6 +98,7 @@ mod mice;
 mod msr;
 pub mod mtrr;
 mod npf;
+mod sleep;
 mod task_priority;
 mod tpm;
 mod usb;
@@ -104,6 +106,7 @@ mod usb;
 use core::convert::Infallible;
 
 use ::hypercall::NtosLevel;
+use ::idle::{Breaks, Monitor};
 use avic::Driver;
 use descriptors::Vector;
 use inject::{Injected, Pending};
@@ -127,6 +130,7 @@ use crate::{
     firmware::{Firmware, Stray},
     msr::Virtualization,
     mtrr::Mtrrs,
+    sleep::{Answered, Asleep},
 };
 
 /// The guest's exits, and everything the host needs to answer one.
@@ -150,6 +154,8 @@ pub struct Exits {
     nested: Option<Nested>,
     /// This processor's share of what is known of the guest's address spaces.
     ntos: ntos::Cpu,
+    /// The monitor the guest's `MONITOR` armed, at whichever level ran it.
+    monitor: Monitor,
     /// Whether the last entry left an interrupt from the legacy pin for a
     /// deadline of the host's to retry, which the next one has to renew or
     /// take off.
@@ -179,6 +185,7 @@ impl Exits {
             mtrrs: Mtrrs::seed(),
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
+            monitor: Monitor::new(),
             retrying: false,
             left: Left::Stopped,
             census: Census::new(),
@@ -209,6 +216,7 @@ impl Exits {
             mtrrs: Mtrrs::seed(),
             nested,
             ntos: ntos::Cpu::new(processor::physical_address_bits()),
+            monitor: Monitor::new(),
             retrying: false,
             left: Left::Stopped,
             census: Census::new(),
@@ -241,6 +249,7 @@ impl Exits {
         // rather than at the first exit: one arriving during the first
         // instruction the guest runs must already be the host's.
         inject::arm(vcpu);
+        sleep::arm(vcpu);
         interrupts::enable();
 
         loop {
@@ -292,6 +301,7 @@ impl Exits {
                                 mtrrs: &mut self.mtrrs,
                                 census: &self.census,
                                 ntos: &mut self.ntos,
+                                monitor: &mut self.monitor,
                             };
                             let flow = inner::exit(nested, slot, vcpu, guest);
                             if flow == Flow::Leave {
@@ -314,7 +324,7 @@ impl Exits {
                                 self.left = Left::Stopped;
                                 return Flow::Leave;
                             }
-                            tpm::safe_point(vcpu, self.nested.as_mut());
+                            tpm::safe_point(vcpu);
                             usb::safe_point();
                         }
                         flow
@@ -395,6 +405,7 @@ impl Exits {
         self.interrupts.reset(vcpu);
         self.virtualization.reset();
         self.ntos.reset();
+        self.monitor.disarm();
         if let Some(nested) = &mut self.nested {
             nested.reset(vcpu, self.partition)?;
         }
@@ -466,11 +477,15 @@ impl Exits {
             address_space::retry(vcpu, self.partition, None, NtosLevel::Guest, &mut self.ntos);
         }
         let flow = match code {
-            ExitCode::IOIO => io::exit(vcpu, self.partition, None, &mut self.interrupts),
+            ExitCode::IOIO => match sleep::port(vcpu, &mut self.interrupts) {
+                Some(asleep) => self.sleep(vcpu, asleep),
+                None => io::exit(vcpu, self.partition, None, &mut self.interrupts),
+            },
             ExitCode::CPUID
             | ExitCode::MSR
             | ExitCode::VMMCALL
             | ExitCode::HLT
+            | ExitCode::MONITOR
             | ExitCode::MWAIT
             | ExitCode::MWAIT_ARMED
             | address_space::WRITE
@@ -589,14 +604,38 @@ impl Exits {
                     None => self.notified(vcpu, completed),
                 }
             }
-            ExitCode::HLT => self.halted(vcpu, completed),
-            // Intercepted only while the TPM has work: its quantum, and then
-            // the wait completes as a wake nothing caused, which the
-            // architecture allows of every wait.
-            ExitCode::MWAIT | ExitCode::MWAIT_ARMED => {
-                tpm::wait(vcpu);
+            // The halt is stepped over first, because the sleep is what it
+            // asked for: coming back to it would halt twice for one request.
+            ExitCode::HLT => {
                 completed.apply(vcpu, &mut self.interrupts);
-                Flow::Resume
+                self.sleep(vcpu, Asleep::Halt)
+            }
+            ExitCode::MONITOR => {
+                let transfers = self.transfers();
+                sleep::monitor(
+                    vcpu,
+                    self.partition,
+                    None,
+                    &mut self.monitor,
+                    transfers,
+                    &mut self.interrupts,
+                    completed,
+                )
+            }
+            ExitCode::MWAIT | ExitCode::MWAIT_ARMED => {
+                let transfers = self.transfers();
+                match sleep::wait(
+                    vcpu,
+                    self.partition,
+                    None,
+                    &mut self.monitor,
+                    transfers,
+                    &mut self.interrupts,
+                    completed,
+                ) {
+                    Answered::Flow(flow) => flow,
+                    Answered::Sleep(asleep) => self.sleep(vcpu, asleep),
+                }
             }
             task_priority::WRITE => task_priority::exit(
                 vcpu,
@@ -703,8 +742,15 @@ impl Exits {
             ) {
                 // The guest's guest runs, and the guest's own controller is not
                 // the one running: a peer delivering to it exits and wakes this
-                // processor rather than ringing a guest that is not there.
-                Ok(Entered::Inner) => return Flow::Resume,
+                // processor rather than ringing a guest that is not there. An
+                // event delivered on the way in is a far control transfer of
+                // the guest's guest's, which ends the monitor it armed.
+                Ok(Entered::Inner) => {
+                    if vcpu.control().event_injection.valid() {
+                        self.monitor.disarm();
+                    }
+                    return Flow::Resume;
+                }
                 Ok(Entered::Guest) => {}
                 Ok(Entered::Reset) => {
                     self.left = Left::Held;
@@ -835,6 +881,12 @@ impl Exits {
         if let Injected::Interrupt(vector) = injected {
             let _ = vlapic::committed(vector);
         }
+        // Whatever goes in now is delivered as the guest is entered, which is
+        // a far control transfer of the guest's, and one between its
+        // `MONITOR` and its `MWAIT` ends the monitor it armed.
+        if vcpu.primary_control().event_injection.valid() {
+            self.monitor.disarm();
+        }
         // Looked at again only where one was nominated, which is rare: the one
         // just injected may not have been the last.
         let external = driver == Driver::Hardware
@@ -911,60 +963,59 @@ impl Exits {
         Ok(entered)
     }
 
-    /// Parks this processor while its guest has nothing to take.
-    ///
-    /// The guest halted, which is a request to be woken by an interrupt, and
-    /// what it is owed is in software: an interrupt window is a field read at
-    /// an entry, so leaving the guest halted with one armed makes the
-    /// wake-up depend on something re-entering it. Here the wait is the
-    /// *host's* instead — the processor halts with its own interrupts
-    /// enabled, where a physical arrival, a doorbell from another processor
-    /// and a startup message all reach it — and the guest is re-entered
-    /// with whatever that produced.
-    ///
-    /// The halt is stepped over first, because the wait below is what it asked
-    /// for: coming back to it would halt twice for one request, and every wake
-    /// would find the same instruction and do it again.
-    ///
-    /// The running bit is withdrawn first, before the last look at the
-    /// controller: a peer that sets a request bit and then finds this
-    /// processor not running is one that exits and wakes it, and one that
-    /// found it running set the bit before the look that finds it.
-    fn halted(&mut self, vcpu: &mut Vcpu, completed: Completion) -> Flow {
-        completed.apply(vcpu, &mut self.interrupts);
-        let _ = vlapic::avic_absent();
-        let vcpu = &*vcpu;
-        park(vcpu, || self.wakeable(vcpu));
+    /// Sleeps in the guest's place as `asleep` asks, until there is something
+    /// for the guest to be re-entered for — see [`Asleep::sleep`] for the
+    /// order that keeps a wake from being lost — and resumes it with whatever
+    /// that was.
+    fn sleep(&self, vcpu: &mut Vcpu, asleep: Asleep) -> Flow {
+        asleep.sleep(vcpu, |vcpu, breaks| self.wakeable(vcpu, breaks));
         Flow::Resume
     }
 
+    /// How many far control transfers of the processor the guest believes it
+    /// has have been seen: a change of level, or a reset, as the guest's
+    /// share of its guests counts them. Nothing changes level where the image
+    /// runs no guest's guests.
+    fn transfers(&self) -> u64 {
+        self.nested.as_ref().map_or(0, Nested::transfers)
+    }
+
     /// Whether there is anything for this processor's guest to be re-entered
-    /// for.
+    /// for, where it sleeps woken by the interrupts `breaks` names.
     ///
-    /// The exact question a halted processor asks, and it is the architecture's
-    /// rather than a convenience: an interrupt the guest's own priority is
-    /// holding back does not wake a halted processor on real hardware either,
-    /// and a guest cannot lower that priority while it is halted. So a vector
-    /// that is merely pending is not a reason, and the two things that reach a
-    /// guest whatever it has masked are — a non-maskable interrupt, whether it
-    /// is already this loop's or still held by the controller for another
-    /// processor that sent it, and a startup message from another processor.
+    /// The exact question a sleeping processor asks, and it is the
+    /// architecture's rather than a convenience: an interrupt the guest's own
+    /// priority is holding back does not wake a halted processor on real
+    /// hardware either, and a guest cannot lower that priority while it is
+    /// halted. So a vector that is merely pending is not a reason, and the two
+    /// things that reach a guest whatever it has masked are — a non-maskable
+    /// interrupt, whether it is already this loop's or still held by the
+    /// controller for another processor that sent it, and a startup message
+    /// from another processor. A sleep woken by masked interrupts as well —
+    /// an `MWAIT` that asked for them, a read entering an idle state — counts
+    /// an interrupt the priority admits whatever the guest's interrupt flag
+    /// says.
     ///
-    /// Every request counts whoever delivers it — a halted processor is woken
-    /// by what its register page holds, and the hardware delivers out of the
-    /// same banks the model scans.
+    /// Every request counts whoever delivers it — a sleeping processor is
+    /// woken by what its register page holds, and the hardware delivers out
+    /// of the same banks the model scans.
     ///
     /// A guest whose global interrupt flag is clear takes no maskable
     /// interrupt at all, and holds an `INIT` off, so neither is a reason
-    /// either: on real hardware such a processor halts until something it can
+    /// either: on real hardware such a processor sleeps until something it can
     /// take arrives.
-    fn wakeable(&self, vcpu: &Vcpu) -> bool {
+    fn wakeable(&self, vcpu: &Vcpu, breaks: Breaks) -> bool {
+        let software_gif = self.software_gif();
+        let interruptible = match breaks {
+            Breaks::Admitted => inject::interrupts_unmasked(vcpu, software_gif),
+            Breaks::Any => inject::gif(vcpu, software_gif),
+        };
         // A directly queued exception lives in EVENTINJ rather than Pending.
         vcpu.primary_control().event_injection.valid()
             || self.interrupts.owed()
             || vlapic::nmi_owed().unwrap_or(false)
-            || (!vlapic::running().unwrap_or(true) && inject::gif(vcpu, self.software_gif()))
-            || (inject::interrupts_unmasked(vcpu, self.software_gif())
+            || (!vlapic::running().unwrap_or(true) && inject::gif(vcpu, software_gif))
+            || (interruptible
                 && vlapic::nominate(Driver::Software)
                     .unwrap_or_default()
                     .deliverable
@@ -1016,25 +1067,6 @@ impl Exits {
         control.interrupt_control = control.interrupt_control.with_virtual_tpr(class);
         vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
     }
-}
-
-/// Waits, halted, until `wakeable` says there is something to re-enter the
-/// guest `vcpu` runs for — giving the TPM of the hypervisor's own the time in
-/// between, in the image that has one.
-///
-/// Said to be away for the whole of the wait, and that is not decoration: a
-/// processor delivering into this processor's controller only rings the
-/// doorbell for one that has stopped watching, and without the flag it would
-/// leave a request bit in a controller whose processor is asleep, or running
-/// the TPM, and set nothing to wake it.
-fn park(vcpu: &Vcpu, wakeable: impl Fn() -> bool) {
-    if wakeable() {
-        return;
-    }
-    let _ = vlapic::set_away(true);
-    trace!("exits: the guest halted with nothing to take; waiting for something to give it");
-    usb::halt(vcpu, &wakeable);
-    let _ = vlapic::set_away(false);
 }
 
 /// The exit of a debug exception the guest raised.

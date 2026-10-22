@@ -48,6 +48,8 @@ pub mod registers;
 pub mod svm;
 pub mod xsave;
 
+use core::num::NonZeroU16;
+
 use bitflags::bitflags;
 use log::info;
 use raw_cpuid::{
@@ -127,6 +129,10 @@ bitflags! {
         /// the host's, and a control block can ask for it to be emptied on the
         /// way into its guest.
         const ERAPS = 1 << 13;
+        /// `MONITORX` and `MWAITX` are implemented: a monitored wait at any
+        /// privilege, which can also be bounded by a count of timestamp
+        /// ticks.
+        const MONITORX = 1 << 14;
     }
 }
 
@@ -229,6 +235,12 @@ impl Features {
             cpuid.get_extended_feature_identification_2().is_some()
                 && cpuid_count(EXTENDED_FEATURES_2_LEAF, 0).eax & ERAPS_BIT != 0,
         );
+        features.set(
+            Self::MONITORX,
+            extended
+                .as_ref()
+                .is_some_and(ExtendedProcessorFeatureIdentifiers::has_monitorx_mwaitx),
+        );
         features
     }
 }
@@ -259,6 +271,28 @@ pub fn physical_address_bits() -> u8 {
                 LEGACY_PHYSICAL_ADDRESS_BITS,
                 ProcessorCapacityAndFeatureInfo::physical_address_bits,
             )
+    })
+}
+
+/// How many bytes the monitor `MONITOR` and `MONITORX` arm watches: the
+/// largest monitor line the processor reports, or `None` on one that
+/// implements neither instruction or reports no line.
+///
+/// The largest rather than the smallest, because what the answer is for is
+/// knowing which stores could end a wait: a store anywhere in the largest line
+/// a processor may watch is one it may count.
+#[must_use]
+pub fn monitor_line() -> Option<NonZeroU16> {
+    *MONITOR_LINE.call_once(|| {
+        let cpuid = CpuId::new();
+        let supported = cpuid
+            .get_feature_info()
+            .as_ref()
+            .is_some_and(FeatureInfo::has_monitor_mwait);
+        cpuid
+            .get_monitor_mwait_info()
+            .filter(|_| supported)
+            .and_then(|info| NonZeroU16::new(info.largest_monitor_line()))
     })
 }
 
@@ -385,3 +419,6 @@ static PHYSICAL_ADDRESS_BITS: Once<u8> = Once::new();
 
 /// Which processor this image runs on, read on first use.
 static IDENTITY: Once<Identity> = Once::new();
+
+/// How many bytes this processor's monitor watches, read on first use.
+static MONITOR_LINE: Once<Option<NonZeroU16>> = Once::new();

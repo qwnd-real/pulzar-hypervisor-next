@@ -118,6 +118,7 @@ impl Nested {
         self.resume_guest(vcpu, paged);
         vcpu.select(BlockId::Primary)?;
         self.level = Level::Guest;
+        self.transfers = self.transfers.wrapping_add(1);
         Ok(())
     }
 

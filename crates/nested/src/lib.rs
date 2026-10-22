@@ -88,7 +88,7 @@ use crate::{
     advertise::Advertised,
     asid::AsidMap,
     census::{Counts, NestedCensus},
-    merge::{AddressSpaces, Waits},
+    merge::AddressSpaces,
     permissions::MsrMap,
     route::Routed,
     slot::{Maps, Slot, Slots},
@@ -129,9 +129,10 @@ pub struct Nested {
     /// Whether an `INIT` is held for the guest's global interrupt flag, which
     /// keeps its `STGI` intercepted to say when the flag is set.
     init_held: bool,
-    /// Whose the guest's guests' waits on this processor are, which every
-    /// block they run with is built for.
-    waits: Waits,
+    /// How many times this processor has gone from one level to the other, or
+    /// been reset: what ends a monitor the running guest armed, as any far
+    /// control transfer between its `MONITOR` and its `MWAIT` ends one.
+    transfers: u64,
     /// Whether the writes of `CR3` of the guest's guests on this processor are
     /// intercepted so that the address spaces they load are seen.
     address_spaces: AddressSpaces,
@@ -250,7 +251,7 @@ impl Nested {
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
             init_held: false,
-            waits: Waits::Native,
+            transfers: 0,
             address_spaces: AddressSpaces::Native,
             census: NestedCensus::new(),
             remembered: Remembered::new(),
@@ -317,34 +318,17 @@ impl Nested {
         }
     }
 
-    /// Says whose the waits of the guest's guests on this processor are —
-    /// `MWAIT` and `MWAITX` — for every block built from here on, and for the
-    /// block of the guest's guest running now, if one is, from its next entry.
+    /// How many times this processor has gone from one level to the other —
+    /// into a guest's guest at the guest's `VMRUN`, or back to the guest with
+    /// one of its guest's exits — or been reset. Wraps.
     ///
-    /// Intercepted, a wait the guest asked to be told of still goes to the
-    /// guest; one it did not is this hypervisor's to answer, as
-    /// [`Answer::Wait`](handle::Answer::Wait).
-    pub fn intercept_waits(&mut self, vcpu: &mut Vcpu, waits: Waits) {
-        self.waits = waits;
-        let Level::Inner(slot) = self.level else {
-            return;
-        };
-        let held = self.slots.slot(slot);
-        if vcpu.selected() != held.block() {
-            return;
-        }
-        let before = vcpu.control().intercept_bitmap();
-        let after = if waits == Waits::Intercepted {
-            before.union(route::WAITS)
-        } else {
-            before
-                .difference(route::WAITS)
-                .union(route::WAITS.intersection(held.route().reflected()))
-        };
-        if after != before {
-            vcpu.control_mut().set_intercept_bitmap(after);
-            vcpu.soil(CleanBits::INTERCEPTS);
-        }
+    /// A monitor the running guest armed under one count is disarmed under
+    /// any other, because each of those is a far control transfer of the
+    /// processor the guest believes it has, and one between a `MONITOR` and
+    /// its `MWAIT` ends the monitor event pending state.
+    #[must_use]
+    pub const fn transfers(&self) -> u64 {
+        self.transfers
     }
 
     /// Says whether the writes of `CR3` of the guest's guests on this
@@ -479,6 +463,7 @@ impl Nested {
     pub fn reset(&mut self, vcpu: &mut Vcpu, partition: &Partition) -> Result<(), VcpuError> {
         vcpu.select(BlockId::Primary)?;
         self.level = Level::Guest;
+        self.transfers = self.transfers.wrapping_add(1);
         self.slots.forget(vcpu, partition);
         self.svm.reset();
         self.init_held = false;

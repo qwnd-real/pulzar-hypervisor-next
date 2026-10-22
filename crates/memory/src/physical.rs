@@ -17,7 +17,11 @@ use paging::{DirectMap, PagingError};
 use svm::exit::NestedPageFault;
 use x86_64::PhysAddr;
 
-use crate::{MemoryError, as_u64, reachable};
+use crate::{
+    MemoryError, as_u64,
+    line::{Line, WORD},
+    reachable,
+};
 
 /// A guest's physical memory.
 #[derive(Clone, Copy, Debug)]
@@ -279,6 +283,57 @@ impl<'a> Physical<'a> {
             Err(MemoryError::NonRam { .. }) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The line of the machine's memory a store to `gpa` lands in, `bytes`
+    /// wide and aligned to its width, for a monitor to watch — or `None` where
+    /// that is not RAM a store from anywhere would reach: something other than
+    /// the hardware answers for the address, the direct map reaches no RAM
+    /// there, or `bytes` is not a power of two between a word and a page.
+    ///
+    /// A page nothing describes yet is described first, the way the guest
+    /// reading it would describe it. The hypervisor's own memory, which the
+    /// guest sees as one shared page of zeroes, is a line like any other: the
+    /// guest watching it waits for a store nothing makes, as it would wait on
+    /// a page of zeroes nothing writes.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::Npt`] if the nested tables could not be walked or
+    /// described, or [`MemoryError::Paging`] if the hypervisor's own could
+    /// not be asked.
+    pub fn line(&self, gpa: PhysAddr, bytes: u64) -> Result<Option<Line>, MemoryError> {
+        if !bytes.is_power_of_two() || !(WORD..=u64::from(PAGE_MASK) + 1).contains(&bytes) {
+            return Ok(None);
+        }
+        let start = gpa.align_down(bytes);
+        if self.region(start).is_some() {
+            return Ok(None);
+        }
+        let there = match self.translate(start) {
+            Err(MemoryError::Undescribed { .. }) => match self.npt.fault(start, read())? {
+                Outcome::Filled => self.translate(start),
+                _ => return Ok(None),
+            },
+            translated => translated,
+        };
+        let there = match there {
+            Ok(there) => there,
+            Err(MemoryError::Undescribed { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        // A line never crosses a page, being aligned to its own width and no
+        // wider than one, so the span the proof gives covers all of it or
+        // none of it.
+        match self.ram_span(start, there) {
+            Ok(span) if span >= bytes => {}
+            Ok(_) | Err(MemoryError::NonRam { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+        Ok(Some(Line::proven(
+            self.window.reach(there.spa, bytes)?,
+            bytes,
+        )))
     }
 
     /// The window the guest's memory is reached through.

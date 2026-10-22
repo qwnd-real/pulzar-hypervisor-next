@@ -18,9 +18,12 @@
 //!   own, where a `VMRUN` swaps the register per guest;
 //! - `HLT` halts the guest's processor until something could wake the guest's
 //!   guest or would end its run;
-//! - `MWAIT` and `MWAITX`, which this hypervisor intercepts only while it has a
-//!   use for the time, are spent on that use and then completed as a wake
-//!   nothing caused — which the architecture allows of every wait;
+//! - `MONITOR` and `MONITORX` arm the monitor this hypervisor keeps for the
+//!   guest's processor, on the line the guest's guest's address lands in;
+//! - `MWAIT` and `MWAITX` wait on that monitor as the guest's processor would,
+//!   or go to the guest as the exit it asked for — the conditional one where
+//!   the monitor would have let its guest wait, the unconditional one
+//!   otherwise;
 //! - the extension's instructions the guest left to its guest are carried out
 //!   against the guest's guest, never against the machine;
 //! - `CR8`, where the guest does not virtualize interrupt masking for its
@@ -38,6 +41,7 @@
 //! this hypervisor's own selector is this hypervisor's whatever the guest
 //! intercepts.
 
+use idle::Breaks;
 use inject::Pending;
 use partition::Partition;
 use processor::CpuidResult;
@@ -85,9 +89,12 @@ pub enum Answer {
     Hypercall,
     /// `HLT`.
     Halt,
-    /// `MWAIT` or `MWAITX`, intercepted for a use this hypervisor has for the
-    /// time and not one the guest asked to be told of.
-    Wait,
+    /// `MONITOR` or `MONITORX`, which the guest did not ask to be told of.
+    Monitor,
+    /// `MWAIT` or `MWAITX`, with what the guest asked to be told of: which of
+    /// the two exits goes to it is decided by the monitor this hypervisor
+    /// keeps, which only the caller holds.
+    Wait(AskedWaits),
     /// One of the extension's instructions, carried out against the guest's
     /// guest.
     Instruction,
@@ -108,6 +115,20 @@ pub enum Answer {
     AddressSpace,
     /// This hypervisor's window opened: the guest's guest can be interrupted.
     Window,
+}
+
+/// Which of the two exits of a wait the guest asked to be told of.
+///
+/// The processor checks the conditional one first, and gives it for a wait
+/// that would have waited — a monitor armed and nothing stored to its line —
+/// and the unconditional one for any other. Neither is the processor's to give
+/// here, because the guest's guest's `MONITOR` arms nothing in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AskedWaits {
+    /// Whether the guest asked for the exit of a wait that would wait.
+    pub armed: bool,
+    /// Whether it asked for the exit of every wait.
+    pub unconditional: bool,
 }
 
 impl Nested {
@@ -136,7 +157,7 @@ impl Nested {
             Routed::Handle(ExitCode::INTR | ExitCode::NMI) => Answer::Nothing,
             Routed::Handle(ExitCode::CPUID) => Answer::Cpuid,
             Routed::Handle(ExitCode::SHUTDOWN) => Answer::Shutdown,
-            Routed::Handle(ExitCode::MWAIT | ExitCode::MWAIT_ARMED) => Answer::Wait,
+            Routed::Handle(ExitCode::MONITOR) => Answer::Monitor,
             Routed::Decide(ExitCode::NPF) => Answer::PageFault,
             Routed::Decide(ExitCode::MSR) if self.msr_reflects(vcpu, partition, slot)? => {
                 return Ok(Owed::Guest);
@@ -159,6 +180,12 @@ impl Nested {
             // own request would be taken, and if it would, the processor exits
             // for it again once the request is back in the block.
             Routed::Decide(ExitCode::VINTR) if held.window() => Answer::Window,
+            // Before the guest's own intercept: which of its two exits it is
+            // given, if either, turns on a monitor the processor never saw.
+            Routed::Decide(ExitCode::MWAIT) => Answer::Wait(AskedWaits {
+                armed: reflects(ExitCode::MWAIT_ARMED),
+                unconditional: reflects(ExitCode::MWAIT),
+            }),
             Routed::Decide(code) if reflects(code) => return Ok(Owed::Guest),
             // The return this hypervisor intercepted, which it has let
             // through once and goes on to execute.
@@ -253,18 +280,26 @@ impl Nested {
     ///   too, or a shutdown of the guest's processor;
     /// - an event of the guest's guest's own to be delivered;
     /// - the interrupt the guest requested for its guest, where its guest would
-    ///   take it now;
+    ///   take it now — or, where `breaks` says a masked one ends its sleep too,
+    ///   where only its guest's interrupt flag holds it off;
     /// - the non-maskable interrupt the guest posted for its guest, where the
     ///   processor keeps that guest's masking and it is not masked.
     #[must_use]
-    pub fn inner_wakeable(&self, vcpu: &Vcpu, pending: &Pending, slot: AuxiliarySlot) -> bool {
+    pub fn inner_wakeable(
+        &self,
+        vcpu: &Vcpu,
+        pending: &Pending,
+        slot: AuxiliarySlot,
+        breaks: Breaks,
+    ) -> bool {
         let held = self.slots.slot(slot);
         let control = vcpu.control();
         let interrupts = control.interrupt_control;
         let gif = self.inner_gif(vcpu, slot);
         let request = held.request().unwrap_or_else(|| Request::of(interrupts));
         let requested = gif
-            && RFlags::from_bits_retain(vcpu.save().rflags).contains(RFlags::INTERRUPT_FLAG)
+            && (breaks == Breaks::Any
+                || RFlags::from_bits_retain(vcpu.save().rflags).contains(RFlags::INTERRUPT_FLAG))
             && request.admitted(interrupts.virtual_tpr());
         let posted = gif
             && held.virtualized().contains(Virtualized::NMI)

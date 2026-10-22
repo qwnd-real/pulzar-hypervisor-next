@@ -15,11 +15,14 @@ pub enum HostSource {
     /// The exit loop, retrying an interrupt the legacy pin brought in that the
     /// guest's interrupt flag is holding shut.
     External,
+    /// The exit loop, ending a monitored wait of its guest's on a processor
+    /// whose own wait instruction keeps no time.
+    Wait,
 }
 
 impl HostSource {
     /// How many sources there are.
-    const COUNT: usize = 3;
+    const COUNT: usize = 4;
 
     /// Its place among the deadlines.
     const fn index(self) -> usize {
@@ -68,8 +71,12 @@ impl Appointments {
 mod tests {
     use super::*;
 
-    const SOURCES: [HostSource; HostSource::COUNT] =
-        [HostSource::Vtpm, HostSource::Xhci, HostSource::External];
+    const SOURCES: [HostSource; HostSource::COUNT] = [
+        HostSource::Vtpm,
+        HostSource::Xhci,
+        HostSource::External,
+        HostSource::Wait,
+    ];
 
     #[test]
     fn nothing_is_set_at_first() {

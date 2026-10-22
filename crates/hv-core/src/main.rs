@@ -289,12 +289,11 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // vCPU; final bus ownership follows the host's ACPI initialization below.
     let pci = Pci::install(&mut space, &acpi)?;
     pci.describe("core");
-    let partition = PARTITION.try_call_once(|| {
-        let mut partition = Partition::establish(&mut space, avic_tables, config::NESTED)?;
-        memory_identity::intercept(&mut partition, pci);
-        Ok::<_, partition::PartitionError>(partition)
-    })?;
-    partition.describe("core");
+    // Kept here rather than published until the machine's namespace has said
+    // which ports enter its idle states, because those are intercepted in the
+    // same permission map and the map is fixed once a processor can reach it.
+    let mut partition = Partition::establish(&mut space, avic_tables, config::NESTED)?;
+    memory_identity::intercept(&mut partition, pci);
     let portal = Portal::place(space.direct_map(), handoff)?;
     // Every description of the guest's memory made here answers with what it
     // made stricter and one barrier discharges all of them, because a barrier is
@@ -339,7 +338,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // does not. Not fatal — the machine's words are still the machine's, and
     // what made the spoof impossible is worth a record rather than a refusal
     // to boot.
-    let smbios_owed = match smbios::spoof(&mut space, partition, handoff) {
+    let smbios_owed = match smbios::spoof(&mut space, &partition, handoff) {
         Ok(owed) => owed,
         Err(refused) => {
             warn!("smbios: skipping the identity spoof: {refused}");
@@ -348,13 +347,6 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     };
     owed = owed.and(smbios_owed);
     partition.barrier(owed)?;
-    let (mut vcpu, nested) = virtualize(&mut space)?;
-    seed(&mut vcpu, inherited(handoff)?, portal.entry());
-    vcpu.describe("core");
-    // On the processor the guest is entered on, before it first runs: the TPM
-    // runs in the guest's place, which is free for as long as it likes now.
-    #[cfg(feature = "vtpm")]
-    start_tpm(&mut space, &vcpu);
 
     // The last use of the address space as a value. From here it belongs to the
     // machine rather than to this function, and every processor reaches the same
@@ -373,10 +365,28 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // counters were all read from the tables during the survey. So a machine whose
     // definition blocks do not load is one pulzar knows the shape of but not the
     // behaviour of, and that is worth a record rather than a refusal to boot.
-    if let Err(status) = uacpi::initialize() {
+    let described = uacpi::initialize();
+    if let Err(status) = described {
         error!("core: uacpi could not build the machine's namespace: {status}");
     }
     uacpi::describe("core");
+
+    // The one thing read out of the namespace, and why the guest is published
+    // only now: a read of a port that enters one of the machine's idle states
+    // must exit, so that the processor sleeps where what its guest is owed can
+    // wake it — and the namespace is what names those ports. A machine whose
+    // namespace did not load still has its instruction-entered states, which
+    // are intercepted whatever firmware says.
+    publish_idle_states(&mut partition, &acpi, described.is_ok());
+    let partition = PARTITION.call_once(|| partition);
+    partition.describe("core");
+    let (mut vcpu, nested) = paging::with(virtualize)??;
+    seed(&mut vcpu, inherited(handoff)?, portal.entry());
+    vcpu.describe("core");
+    // On the processor the guest is entered on, before it first runs: the TPM
+    // runs in the guest's place, which is free for as long as it likes now.
+    #[cfg(feature = "vtpm")]
+    paging::with(|space| start_tpm(space, &vcpu))?;
 
     // No host firmware method may change the bus after its final snapshot.
     // Both DIMM identity surfaces are published before firmware first resumes.
@@ -403,6 +413,21 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     }
     info!("core: host bring-up complete, entering the firmware guest");
     run_guest(&mut vcpu, nested, partition, portal, handoff)
+}
+
+/// Publishes the machine's idle states as its namespace describes them — none
+/// where `described` says the namespace did not load — and intercepts the
+/// ports among them in `partition`'s permission map.
+fn publish_idle_states(partition: &mut Partition, acpi: &Acpi, described: bool) {
+    let cstates = idle::publish(if described {
+        uacpi::cstates(acpi.fadt().map(acpi::Fadt::levels))
+    } else {
+        idle::Cstates::new()
+    });
+    cstates.describe("core");
+    for ports in cstates.ports() {
+        partition.intercept_ports(ports);
+    }
 }
 
 /// Starts the TPM of the hypervisor's own, its guest loaded and its TPM

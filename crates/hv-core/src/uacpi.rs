@@ -12,7 +12,8 @@
 //!
 //! Nothing outside this module calls into it. What the rest of the hypervisor
 //! wants is the `acpi` crate's parsed tables, and what this module does is make
-//! those readable.
+//! those readable — and, once the namespace is built, the one thing read out of
+//! it: the machine's idle states, which [`cstates`] answers with.
 //!
 //! # The two stages, and why there are two
 //!
@@ -71,6 +72,7 @@
 //! it is why work items are drained on an ordinary call path rather than from
 //! an interrupt handler.
 
+mod cstates;
 mod firmware;
 mod handle;
 mod interrupts;
@@ -236,6 +238,17 @@ pub fn initialize() -> Result<(), Status> {
     Status::new(unsafe { raw::uacpi_namespace_initialize() }).ok()?;
     info!("core: uacpi initialized the namespace");
     Ok(())
+}
+
+/// The machine's idle states, as its namespace describes them — the
+/// processor blocks' levels judged by `levels`, the fixed description's
+/// latencies for them, where the machine has one.
+///
+/// Only after [`initialize`] has built the namespace, and before any other
+/// processor is started: the bytecode `_CST` is evaluated by runs here, on
+/// the boot processor, where every other evaluation does.
+pub fn cstates(levels: Option<acpi::Levels>) -> idle::Cstates {
+    cstates::read(levels)
 }
 
 /// Logs what the host side of uACPI is holding.

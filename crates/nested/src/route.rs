@@ -40,7 +40,9 @@ pub const L0_OWNED: InterceptBitmap =
 /// The virtual-interrupt window and `IRET`, which this hypervisor arms for
 /// itself while it is delivering to the guest's guest on the guest's behalf;
 /// `HLT`, which this hypervisor intercepts in any case and may have to turn
-/// into a different exit; the register accesses, which turn on the guest's own
+/// into a different exit; `MWAIT` and `MWAITX`, whose exit the guest may have
+/// asked for only where its guest's monitor would have let it wait, which only
+/// this hypervisor knows; the register accesses, which turn on the guest's own
 /// permission map; the writes of `CR3`, which this hypervisor may intercept to
 /// see the address spaces the guest's guest loads and so has to perform where
 /// the guest did not ask for them; and the virtualization instructions, which
@@ -50,6 +52,7 @@ pub const CONDITIONAL: InterceptBitmap = codes([
     ExitCode::VINTR,
     ExitCode::IRET,
     ExitCode::HLT,
+    ExitCode::MWAIT,
     ExitCode::INVLPGA,
     ExitCode::MSR,
     ExitCode::IOIO,
@@ -116,14 +119,19 @@ pub const STRIPPED: InterceptBitmap = codes([ExitCode::SMI, ExitCode::INIT]);
 /// the guest is shown — or an instruction whose unintercepted effect would
 /// reach past the guest: the virtualization instructions name physical
 /// addresses and identifiers that are this hypervisor's, `HLT` would halt the
-/// physical processor, and the register permission map is what keeps the
-/// guest's guest away from the registers this hypervisor answers for the guest.
-/// `VMRUN` the architecture requires of every block it runs.
+/// physical processor, `MONITOR` and `MWAIT` would sleep it where nothing the
+/// guest is owed could wake it, and the register permission map is what keeps
+/// the guest's guest away from the registers this hypervisor answers for the
+/// guest. `VMRUN` the architecture requires of every block it runs.
+///
+/// `MONITORX` and `MWAITX` exit through the same two intercepts.
 pub const L0_REQUIRED: InterceptBitmap = codes([
     ExitCode::INTR,
     ExitCode::NMI,
     ExitCode::CPUID,
     ExitCode::HLT,
+    ExitCode::MONITOR,
+    ExitCode::MWAIT,
     ExitCode::INVLPGA,
     ExitCode::MSR,
     ExitCode::SHUTDOWN,
@@ -136,14 +144,13 @@ pub const L0_REQUIRED: InterceptBitmap = codes([
     ExitCode::SKINIT,
 ]);
 
-/// The waits, `MWAIT` and `MWAITX` — whose exits share the two codes, the
-/// second taken only where a monitor is armed — which the processor runs the
-/// guest's guest with while this hypervisor has a use for the time its guests
-/// spend waiting.
-///
-/// Routed as any other code is: to the guest where it asked for them, and to
-/// this hypervisor otherwise.
-pub const WAITS: InterceptBitmap = codes([ExitCode::MWAIT, ExitCode::MWAIT_ARMED]);
+/// The wait taken only where a monitor is armed, which the processor never
+/// runs the guest's guest with: a guest's guest's `MONITOR` is always
+/// intercepted, so the processor's own monitor is never armed for it, and the
+/// guest's asking for this exit is answered out of the monitor this hypervisor
+/// keeps for its guest — as [`Answer::Wait`](crate::handle::Answer::Wait)
+/// says.
+pub const ARMED_WAIT: InterceptBitmap = codes([ExitCode::MWAIT_ARMED]);
 
 /// The two required intercepts the processor's own `VMLOAD` and `VMSAVE`
 /// virtualization makes unnecessary, by confining both instructions to the
@@ -220,9 +227,6 @@ bitflags! {
         /// The processor's virtual global interrupt flag is on for the
         /// guest's guest.
         const VGIF_VIRTUALIZED = 1 << 3;
-        /// This hypervisor has a use for the time the guest's guest spends
-        /// waiting, so the [`WAITS`] are intercepted.
-        const WAITS = 1 << 4;
         /// The partition protects physical ports, so IOIO interception stays
         /// enabled with the union of both hypervisors' permission maps.
         const IO_PORTS = 1 << 5;
@@ -262,9 +266,6 @@ pub const fn compose(requested: InterceptBitmap, inputs: Inputs) -> Composed {
     if inputs.contains(Inputs::VGIF_VIRTUALIZED) {
         required = required.difference(VGIF_VIRTUALIZED);
     }
-    if inputs.contains(Inputs::WAITS) {
-        required = required.union(WAITS);
-    }
     if inputs.contains(Inputs::IO_PORTS) {
         required = required.with(ExitCode::IOIO);
     }
@@ -277,7 +278,11 @@ pub const fn compose(requested: InterceptBitmap, inputs: Inputs) -> Composed {
             reflect: wanted.difference(L0_OWNED).words(),
             decide: CONDITIONAL.union(dependent).words(),
         },
-        intercepts: wanted.difference(STRIPPED).union(required).union(dependent),
+        intercepts: wanted
+            .difference(STRIPPED)
+            .difference(ARMED_WAIT)
+            .union(required)
+            .union(dependent),
     }
 }
 
@@ -361,9 +366,12 @@ const _: () = assert!(
     "an intercept the processor never runs with is one this hypervisor keeps",
 );
 const _: () = assert!(
-    WAITS.difference(ACCEPTED.union(CONDITIONAL)).is_empty()
-        && WAITS.intersection(CONDITIONAL.union(L0_OWNED)).is_empty(),
-    "a wait goes to the guest where it asked for it and is this hypervisor's otherwise",
+    ARMED_WAIT.difference(ACCEPTED).is_empty()
+        && ARMED_WAIT
+            .intersection(CONDITIONAL.union(L0_OWNED).union(L0_REQUIRED))
+            .is_empty(),
+    "the armed wait is one the guest may ask for, and that this hypervisor neither keeps nor \
+     runs with",
 );
 const _: () = assert!(
     ADDRESS_SPACE_LOADS
@@ -382,10 +390,16 @@ const _: () = assert!(
 );
 const _: () = {
     let handled = L0_REQUIRED.difference(CONDITIONAL.union(L0_OWNED));
-    let expected = codes([ExitCode::CPUID, ExitCode::SHUTDOWN, ExitCode::VMRUN]);
+    let expected = codes([
+        ExitCode::CPUID,
+        ExitCode::SHUTDOWN,
+        ExitCode::VMRUN,
+        ExitCode::MONITOR,
+    ]);
     assert!(
         handled.difference(expected).is_empty() && expected.difference(handled).is_empty(),
-        "the required intercepts handled without a closer look are CPUID, shutdown and VMRUN",
+        "the required intercepts handled without a closer look are CPUID, shutdown, VMRUN and \
+         MONITOR",
     );
 };
 const _: () = assert!(
@@ -402,8 +416,9 @@ mod tests {
     use svm::{ExitCode, intercept::InterceptBitmap};
 
     use super::{
-        ACCEPTED, ADDRESS_SPACE_LOADS, CONDITIONAL, CR8_ACCESS, Inputs, L0_OWNED, L0_REQUIRED,
-        Routed, STRIPPED, TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, WAITS, compose, route,
+        ACCEPTED, ADDRESS_SPACE_LOADS, ARMED_WAIT, CONDITIONAL, CR8_ACCESS, Inputs, L0_OWNED,
+        L0_REQUIRED, Routed, STRIPPED, TLBSYNC, VGIF_VIRTUALIZED, VMSAVE_VIRTUALIZED, compose,
+        route,
     };
 
     /// Every combination of the inputs.
@@ -420,7 +435,7 @@ mod tests {
     fn the_masks_are_the_derived_values() {
         let table = [
             (L0_OWNED, [0, 0x0000_000F_0000_0000, 0]),
-            (CONDITIONAL, [0x8_0000, 0x1D10_0010_0000_0000, 0x7E]),
+            (CONDITIONAL, [0x8_0000, 0x1D10_0010_0000_0000, 0x87E]),
             (CR8_ACCESS, [0x0100_0100, 0, 0]),
             (
                 ACCEPTED,
@@ -428,10 +443,10 @@ mod tests {
             ),
             (TLBSYNC, [0, 0, 0x0000_0010_0000_0000]),
             (STRIPPED, [0, 0x0000_000C_0000_0000, 0]),
-            (L0_REQUIRED, [0, 0x9504_0003_0000_0000, 0x7F]),
+            (L0_REQUIRED, [0, 0x9504_0003_0000_0000, 0xC7F]),
             (VMSAVE_VIRTUALIZED, [0, 0, 0xC]),
             (VGIF_VIRTUALIZED, [0, 0, 0x30]),
-            (WAITS, [0, 0, 0x1800]),
+            (ARMED_WAIT, [0, 0, 0x1000]),
         ];
         for (mask, words) in table {
             assert_eq!(mask.words(), words);
@@ -511,15 +526,16 @@ mod tests {
                             && VMSAVE_VIRTUALIZED.intercepts(code))
                         && !(inputs.contains(Inputs::VGIF_VIRTUALIZED)
                             && VGIF_VIRTUALIZED.intercepts(code))
-                        || (inputs.contains(Inputs::WAITS) && WAITS.intercepts(code))
                         || (inputs.contains(Inputs::IO_PORTS) && code == ExitCode::IOIO)
                         || (inputs.contains(Inputs::ADDRESS_SPACES)
                             && ADDRESS_SPACE_LOADS.intercepts(code));
-                    let expected =
-                        (requested.intercepts(code) && accepted && !STRIPPED.intercepts(code))
-                            || required
-                            || (!inputs.contains(Inputs::INTERRUPT_MASKING)
-                                && CR8_ACCESS.intercepts(code));
+                    let expected = (requested.intercepts(code)
+                        && accepted
+                        && !STRIPPED.intercepts(code)
+                        && !ARMED_WAIT.intercepts(code))
+                        || required
+                        || (!inputs.contains(Inputs::INTERRUPT_MASKING)
+                            && CR8_ACCESS.intercepts(code));
                     assert_eq!(
                         intercepts.intercepts(code),
                         expected,
@@ -531,15 +547,35 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_is_the_guests_where_it_asked_and_this_hypervisors_otherwise() {
-        for code in [ExitCode::MWAIT, ExitCode::MWAIT_ARMED] {
-            let unasked = compose(InterceptBitmap::EMPTY, Inputs::WAITS);
-            assert!(unasked.intercepts.intercepts(code), "{code:?}");
-            assert_eq!(route(&unasked.route, code), Routed::Handle(code));
-            let asked = compose(InterceptBitmap::EMPTY.with(code), Inputs::WAITS);
-            assert_eq!(route(&asked.route, code), Routed::Reflect);
-            let unwanted = compose(InterceptBitmap::EMPTY, Inputs::empty());
-            assert!(!unwanted.intercepts.intercepts(code), "{code:?}");
+    fn a_monitor_is_the_guests_where_it_asked_and_this_hypervisors_otherwise() {
+        let code = ExitCode::MONITOR;
+        let unasked = compose(InterceptBitmap::EMPTY, Inputs::empty());
+        assert!(unasked.intercepts.intercepts(code));
+        assert_eq!(route(&unasked.route, code), Routed::Handle(code));
+        let asked = compose(InterceptBitmap::EMPTY.with(code), Inputs::empty());
+        assert_eq!(route(&asked.route, code), Routed::Reflect);
+    }
+
+    #[test]
+    fn every_wait_exits_unconditionally_and_is_decided_by_what_the_guest_asked() {
+        for asked in [
+            InterceptBitmap::EMPTY,
+            InterceptBitmap::EMPTY.with(ExitCode::MWAIT),
+            InterceptBitmap::EMPTY.with(ExitCode::MWAIT_ARMED),
+            InterceptBitmap::EMPTY
+                .with(ExitCode::MWAIT)
+                .with(ExitCode::MWAIT_ARMED),
+        ] {
+            let composed = compose(asked, Inputs::empty());
+            assert!(composed.intercepts.intercepts(ExitCode::MWAIT));
+            assert!(!composed.intercepts.intercepts(ExitCode::MWAIT_ARMED));
+            assert_eq!(
+                route(&composed.route, ExitCode::MWAIT),
+                Routed::Decide(ExitCode::MWAIT)
+            );
+            for code in [ExitCode::MWAIT, ExitCode::MWAIT_ARMED] {
+                assert_eq!(composed.route.reflects(code), asked.intercepts(code));
+            }
         }
     }
 

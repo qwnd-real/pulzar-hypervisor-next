@@ -82,6 +82,7 @@ mod retire;
 mod segment;
 mod string;
 mod value;
+mod wait;
 mod watched;
 mod xmm;
 
@@ -103,6 +104,7 @@ pub use crate::{
     port::Ports,
     retire::Retirement,
     value::{Data, Width},
+    wait::{Monitored, Waited, monitor, waited},
     watched::{Watched, watched},
 };
 

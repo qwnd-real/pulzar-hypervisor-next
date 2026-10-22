@@ -51,7 +51,9 @@ use log::{error, info};
 /// [`Partition::with_memory`] needs and what a caller reads out of a virtual
 /// processor before borrowing one.
 pub use memory::Addressing;
-use memory::{Composed, Host as Machine, Linear, NestedTables, Physical, Viewed};
+use memory::{
+    Access, Composed, Host as Machine, Line, Linear, MemoryError, NestedTables, Physical, Viewed,
+};
 use npt::{
     Answered, Change, Exposure, Leaf, Npt, NptError, Outcome, RegionTag,
     nested::{
@@ -668,6 +670,41 @@ impl Partition {
     pub fn with_physical<T>(&self, use_memory: impl for<'a> FnOnce(Physical<'a>) -> T) -> T {
         let physical = Physical::new(&self.npt, self.npt.window());
         use_memory(physical)
+    }
+
+    /// The line of the machine's memory a monitor armed on `gpa` watches,
+    /// `bytes` wide, `gpa` being what the running guest calls physical — the
+    /// guest's own memory, or where `nested` names the guest's tables for a
+    /// guest of its own that is running, that guest's through them.
+    ///
+    /// `None` where it is no line a monitor can watch: something other than
+    /// the hardware answers for the address, it is not RAM, or the guest's
+    /// tables do not translate it for its guest. Asking the guest's tables
+    /// sets nothing in them, as a monitor's check of an address is a check and
+    /// not an access.
+    ///
+    /// # Errors
+    ///
+    /// As [`Physical::line`], or whatever stops the guest's tables being
+    /// walked.
+    pub fn line(
+        &self,
+        nested: Option<NestedTables>,
+        gpa: PhysAddr,
+        bytes: u64,
+    ) -> Result<Option<Line>, MemoryError> {
+        let physical = Physical::new(&self.npt, self.npt.window());
+        let gpa = match nested {
+            Some(tables) => {
+                match Composed::new(physical, tables).translate(gpa, Access::Read, false) {
+                    Ok((there, _)) => there,
+                    Err(MemoryError::NestedRefused { .. }) => return Ok(None),
+                    Err(error) => return Err(error),
+                }
+            }
+            None => gpa,
+        };
+        physical.line(gpa, bytes)
     }
 
     /// The value a control block names this guest's memory by.

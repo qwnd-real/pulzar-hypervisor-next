@@ -106,6 +106,7 @@ Nothing in them is part of the project; never cite them from the repository.
 | `portal` | The guest-callable pages that carry firmware into the OS |
 | `exits` | The exit loop: what each guest exit means and how it is answered |
 | `inject` | Event and interrupt delivery into a guest |
+| `idle` | How a processor sleeps in its guest's place: the machine's idle states as ACPI describes them, and the halts, monitored waits and port reads that enter them |
 | `emulate` | Decoding and performing a guest instruction on its behalf |
 | `vlapic` | The emulated local APIC a guest sees, its banks kept in the register page the hardware delivers from |
 | `avic` | Hardware delivery of the guest's interrupts (AVIC): the register pages, the tables, and when a processor drives them |

@@ -1,0 +1,22 @@
+[package]
+name = "idle"
+description = "How a processor sleeps in its guest's place: the machine's idle states, and the waits that enter them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The rate of the timestamp counter, which bounds a monitored wait.
+clock = { workspace = true }
+log = { workspace = true }
+# The line of the machine's memory a monitored wait watches.
+memory = { workspace = true }
+processor = { workspace = true }
+spin = { workspace = true }
+# How wide a port read is, and the permission bits a port takes up.
+svm = { workspace = true }
+thiserror = { workspace = true }
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

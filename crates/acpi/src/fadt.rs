@@ -1,11 +1,13 @@
-//! The Fixed ACPI Description Table, read for its timer and nothing else.
+//! The Fixed ACPI Description Table, read for its timer and its idle levels.
 //!
 //! The FADT is the largest table ACPI defines and describes most of a machine's
 //! fixed hardware: the power management registers, the sleep states, the
-//! embedded controller, the boot architecture flags. One field of it is parsed
-//! here — where the power management timer is — because one field of it is what
-//! pulzar uses. The table's own address stays in the directory, so whatever
-//! needs the rest later can read the rest later.
+//! embedded controller, the boot architecture flags. Two things of it are
+//! parsed here because they are what pulzar uses — where the power management
+//! timer is, and what entering the processor block's two idle levels costs,
+//! which is what says whether a processor offers them at all. The table's own
+//! address stays in the directory, so whatever needs the rest later can read
+//! the rest later.
 //!
 //! # Why the timer
 //!
@@ -33,6 +35,13 @@ const TIMER_BLOCK: usize = 76;
 /// Offset of the number of bytes the timer's block decodes.
 const TIMER_LENGTH: usize = 91;
 
+/// Offset of the worst-case latency of entering and leaving the second idle
+/// level, in microseconds.
+const LEVEL_2_LATENCY: usize = 96;
+
+/// Offset of the same for the third.
+const LEVEL_3_LATENCY: usize = 98;
+
 /// Offset of the fixed feature flags.
 const FLAGS: usize = 112;
 
@@ -54,6 +63,7 @@ const REGISTER_BITS: u8 = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fadt {
     pm_timer: Option<PmTimer>,
+    levels: Levels,
 }
 
 impl Fadt {
@@ -61,6 +71,12 @@ impl Fadt {
     #[must_use]
     pub const fn pm_timer(&self) -> Option<PmTimer> {
         self.pm_timer
+    }
+
+    /// What entering and leaving the processor block's idle levels costs.
+    #[must_use]
+    pub const fn levels(&self) -> Levels {
+        self.levels
     }
 
     /// Logs what was kept.
@@ -74,6 +90,10 @@ impl Fadt {
             ),
             None => info!("{who}: fadt describes no power management timer"),
         }
+        info!(
+            "{who}: fadt gives the processor block's idle levels {} us and {} us",
+            self.levels.level_2, self.levels.level_3
+        );
     }
 
     /// Parses the table.
@@ -88,6 +108,10 @@ impl Fadt {
     /// [`AcpiError::Truncated`] if the table is shorter than the fixed fields
     /// every revision of it has.
     pub(crate) fn parse(table: &Fields<'_>) -> Result<Self, AcpiError> {
+        let levels = Levels {
+            level_2: table.u16(LEVEL_2_LATENCY)?,
+            level_3: table.u16(LEVEL_3_LATENCY)?,
+        };
         let decoded = table.u8(TIMER_LENGTH)?;
         if decoded != TIMER_BYTES {
             if decoded != 0 {
@@ -97,7 +121,10 @@ impl Fadt {
                     table.at()
                 );
             }
-            return Ok(Self { pm_timer: None });
+            return Ok(Self {
+                pm_timer: None,
+                levels,
+            });
         }
 
         let register = match extended_register(table)? {
@@ -111,8 +138,23 @@ impl Fadt {
         };
         Ok(Self {
             pm_timer: (register.address() != 0).then_some(PmTimer { register, bits }),
+            levels,
         })
     }
+}
+
+/// What entering and leaving each of the processor block's two idle levels
+/// costs, in microseconds, as firmware states it.
+///
+/// A level whose latency is above what ACPI allows it is one the machine does
+/// not offer — more than a hundred for the second, more than a thousand for
+/// the third — which is how firmware says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Levels {
+    /// The second level's.
+    pub level_2: u16,
+    /// The third level's.
+    pub level_3: u16,
 }
 
 /// The power management timer's counter register.

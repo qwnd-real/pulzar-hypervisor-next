@@ -1,11 +1,12 @@
 //! What the exit loop does for the USB host controllers, in the image that
 //! takes them over: the moment they are taken, the tick that serves them at
-//! the loop's safe points and in the guest's halts, and the processors that
+//! the loop's safe points and in the guest's sleeps, and the processors that
 //! can carry it.
 //!
-//! In an image without the layer, nothing here does anything and a halt
-//! waits as it always has.
+//! In an image without the layer, nothing here does anything and a sleep is
+//! only the sleep the guest asked for.
 
+use idle::Wait;
 use partition::Partition;
 use vcpu::Vcpu;
 
@@ -45,17 +46,17 @@ pub(crate) fn present(running: bool) {
 #[cfg(not(feature = "xhci"))]
 pub(crate) const fn present(_: bool) {}
 
-/// Waits, halted, until `wakeable` says the guest that halted on this
+/// Sleeps as `wait` asks until `wakeable` says the guest that asked on this
 /// processor has something to be woken for — serving the controllers' tick as
-/// it falls due, so that a halted guest does not stop it, and giving the TPM
+/// it falls due, so that a sleeping guest does not stop it, and giving the TPM
 /// of the hypervisor's own the time in between.
 #[cfg(feature = "xhci")]
-pub(crate) fn halt(vcpu: &Vcpu, wakeable: &impl Fn() -> bool) {
+pub(crate) fn halt(vcpu: &Vcpu, wait: &Wait<'_>, wakeable: &impl Fn() -> bool) {
     // Whether the tick fell due, as the last look found: a look takes it, so
     // what it found is kept until it is served.
     let due = core::cell::Cell::new(false);
     loop {
-        tpm::halt(vcpu, &|| {
+        tpm::halt(vcpu, wait, &|| {
             due.set(due.get() || xhci::machine::due());
             due.get() || wakeable()
         });
@@ -68,9 +69,9 @@ pub(crate) fn halt(vcpu: &Vcpu, wakeable: &impl Fn() -> bool) {
     }
 }
 
-/// Waits, halted, until `wakeable` says the guest that halted on this
+/// Sleeps as `wait` asks until `wakeable` says the guest that asked on this
 /// processor has something to be woken for.
 #[cfg(not(feature = "xhci"))]
-pub(crate) fn halt(vcpu: &Vcpu, wakeable: &impl Fn() -> bool) {
-    tpm::halt(vcpu, wakeable);
+pub(crate) fn halt(vcpu: &Vcpu, wait: &Wait<'_>, wakeable: &impl Fn() -> bool) {
+    tpm::halt(vcpu, wait, wakeable);
 }

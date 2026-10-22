@@ -57,6 +57,7 @@ mod access;
 mod addressing;
 mod composed;
 mod host;
+mod line;
 mod linear;
 mod physical;
 mod walk;
@@ -70,6 +71,7 @@ pub use crate::{
     addressing::{Addressing, Mode, Segment},
     composed::{Composed, GuestPhysical, Viewed},
     host::Host,
+    line::Line,
     linear::Linear,
     physical::{Physical, Written},
     walk::nested::{NestedAccess, NestedLeaf, NestedTables, Remembered, Walked, walk_nested},

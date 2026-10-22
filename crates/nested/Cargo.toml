@@ -19,6 +19,8 @@ emulate = { workspace = true }
 # Whose a `VMMCALL` of the guest's guest is: one carrying this hypervisor's
 # selector is answered here whatever the guest intercepts.
 hypercall = { workspace = true }
+# Which interrupts end the sleep a guest's guest asked for.
+idle = { workspace = true }
 # The events a guest is owed, and how one raised by an instruction is
 # delivered — the same for a guest's guest.
 inject = { workspace = true }

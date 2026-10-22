@@ -599,6 +599,7 @@ dependencies = [
  "emulate",
  "ethernet",
  "hypercall",
+ "idle",
  "inject",
  "log",
  "memory",
@@ -796,6 +797,7 @@ dependencies = [
  "emulate",
  "exits",
  "handoff",
+ "idle",
  "ipi",
  "log",
  "nested",
@@ -862,6 +864,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c447cff8c7f384a7d4f741cfcff32f75f3ad02b406432e8d6c878d56b1edf6b"
 dependencies = [
  "lazy_static",
+]
+
+[[package]]
+name = "idle"
+version = "0.1.0"
+dependencies = [
+ "clock",
+ "log",
+ "memory",
+ "processor",
+ "spin 0.12.2",
+ "svm",
+ "thiserror",
+ "x86_64",
 ]
 
 [[package]]
@@ -1063,6 +1079,7 @@ dependencies = [
  "descriptors",
  "emulate",
  "hypercall",
+ "idle",
  "inject",
  "log",
  "memory",
@@ -2075,8 +2092,8 @@ dependencies = [
  "acpi",
  "clock",
  "cpu",
- "descriptors",
  "hypercall",
+ "idle",
  "ipi",
  "log",
  "npt",

@@ -32,6 +32,9 @@ dimm = { workspace = true }
 emulate = { workspace = true }
 exits = { workspace = true }
 handoff = { workspace = true }
+# The machine's idle states, read out of its namespace once and published for
+# every processor to answer its guest's reads of their ports by.
+idle = { workspace = true }
 ipi = { workspace = true }
 log = { workspace = true }
 # Each processor's share of the guest's own guests, built where the processor

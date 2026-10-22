@@ -16,6 +16,7 @@ members = [
     "crates/hv-core",
     "crates/hv-loader",
     "crates/hypercall",
+    "crates/idle",
     "crates/inject",
     "crates/ipi",
     "crates/memory",
@@ -114,6 +115,9 @@ handoff = { path = "crates/handoff" }
 # rather than firmware-side: the hypervisor's exit path serves it and a tool
 # running inside the guest issues it, so the crate depends on nothing else here.
 hypercall = { path = "crates/hypercall" }
+# How a processor sleeps in its guest's place: the machine's idle states as
+# its firmware describes them, and the waits that enter them.
+idle = { path = "crates/idle" }
 inject = { path = "crates/inject" }
 ipi = { path = "crates/ipi" }
 memory = { path = "crates/memory" }

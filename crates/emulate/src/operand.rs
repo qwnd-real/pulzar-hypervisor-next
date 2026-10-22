@@ -331,6 +331,19 @@ pub(crate) fn checked_address(
         rip: cpu.save().rip,
         operand,
     })?;
+    checked_linear(cpu, guest, segment, offset, width, direction)
+}
+
+/// The linear address `offset` through `segment` is, with an access of `width`
+/// there checked against the segment and against the address being canonical.
+pub(crate) fn checked_linear(
+    cpu: &impl Cpu,
+    guest: &impl Guest,
+    segment: Segment,
+    offset: u64,
+    width: Width,
+    direction: plan::Direction,
+) -> Result<u64, EmulateError> {
     let linear = linear(guest.addressing(), segment, offset);
     crate::segment::check(cpu, segment, offset, linear, width, direction.access())
         .map_err(EmulateError::Fault)?;
@@ -384,7 +397,7 @@ pub(crate) fn base(addressing: &Addressing, segment: Segment) -> u64 {
 }
 
 /// Which segment a register names, or `None` if it is not one.
-const fn segment(register: Register) -> Option<Segment> {
+pub(crate) const fn segment(register: Register) -> Option<Segment> {
     Some(match register {
         Register::ES => Segment::Es,
         Register::CS => Segment::Cs,

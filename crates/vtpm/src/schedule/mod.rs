@@ -14,9 +14,9 @@
 //!
 //! Work is pending from the moment [`pend`] says a request is in the mailbox
 //! until the TPM's guest halts having answered it, and running while a
-//! processor runs a slice of it. Every processor is told when work appears and
-//! when it is gone, and intercepts its guest's waits for exactly as long as
-//! there is work ([`safe_point`]): a wait the TPM is not using costs nothing.
+//! processor runs a slice of it. A guest's waits are intercepted whether there
+//! is work or not, for the sleep they ask for; one made while there is work is
+//! given to the TPM for a quantum first ([`wait`]).
 //!
 //! # Where a processor acts
 //!
@@ -71,6 +71,7 @@ use core::{
 
 use cpu::Roster;
 use hypercall::{SLICE_ENDINGS, SLICE_KINDS, VtpmSchedule};
+use idle::Wait;
 use ipi::{Ipi, Request};
 use log::{trace, warn};
 use spin::Once;
@@ -83,10 +84,9 @@ use crate::{Enclave, Ended, VtpmError, crb::Device};
 /// Says that a request has been put in the TPM's guest's mailbox, which is
 /// work for the scheduler until the guest halts having answered it.
 ///
-/// Every processor is told, and intercepts its guest's waits from its next
-/// exit on; a processor whose guest is halted is woken to run the TPM in its
-/// guest's idle time; and the calling processor carries the tick that finds
-/// the work a processor of its own if it waits too long.
+/// A processor whose guest is halted is woken to run the TPM in its guest's
+/// idle time, and the calling processor carries the tick that finds the work
+/// a processor of its own if it waits too long.
 ///
 /// For a request made while there is no work: the mailbox holds one request at
 /// a time, and the guest is not running while it is written. A call while
@@ -103,7 +103,6 @@ pub fn pend() {
     {
         return;
     }
-    scheduler.reconsider();
     let here = here();
     scheduler.duty.store(here + 1, Ordering::Release);
     scheduler.arm_tick(here, now);
@@ -123,37 +122,41 @@ pub(crate) fn idle() -> bool {
 
 /// Acts on whatever there is for the TPM on the calling processor, at the end
 /// of answering an exit of its guest that resumes it: the tick it carries, and
-/// a forced slice it was asked for.
-///
-/// Answers whether the guest's waits are to be intercepted, where that has
-/// changed since this processor was last told: they are while there is work.
-/// `None` otherwise, which is the answer of every exit with nothing to do,
-/// after one load and one branch.
+/// a forced slice it was asked for. One load and one branch when there is
+/// nothing, which is nearly always.
 ///
 /// `on` is the virtual processor of the guest that exited, which runs the
 /// TPM's guest in its place.
 #[inline]
-pub fn safe_point(on: &Vcpu) -> Option<bool> {
-    let scheduler = SCHEDULER.get()?;
+pub fn safe_point(on: &Vcpu) {
+    let Some(scheduler) = SCHEDULER.get() else {
+        return;
+    };
     let here = here();
     if scheduler.seats[here].flags.load(Ordering::Relaxed) == 0 {
-        return None;
+        return;
     }
-    scheduler.serve(on, here)
+    scheduler.serve(on, here);
 }
 
-/// Waits, halted, until `wakeable` says the guest that halted on the calling
-/// processor has something to be woken for, running the TPM in the meantime
-/// whenever there is work for it.
+/// Sleeps as `wait` asks, until `wakeable` says the guest that asked on the
+/// calling processor has something to be woken for — running the TPM in the
+/// meantime whenever there is work for it and the guest's request lent its
+/// time.
 ///
 /// The TPM runs until the guest is wakeable, however long that is: the guest
-/// asked to sleep. The caller has said it is away from its controller, which
-/// is what makes anything that would wake the guest interrupt the TPM too.
+/// asked to sleep. A monitored wait is the exception, lending nothing, because
+/// a store to memory ends it and nothing would notice one during a slice —
+/// such a wait has had its quantum already. The caller has said it is away
+/// from its controller, which is what makes anything that would wake the
+/// guest interrupt the TPM too.
 ///
 /// A processor carrying the tick serves it here as well, as it falls due, so
-/// a halted guest does not stop the tick.
-pub fn halt(on: &Vcpu, wakeable: &impl Fn() -> bool) {
-    let scheduler = SCHEDULER.get();
+/// a sleeping guest does not stop the tick. Only one whose guest lent its time
+/// stands parked, and is offered work as one: a monitored wait is still its
+/// guest's time, given up only for the quantum it already had.
+pub fn halt(on: &Vcpu, wait: &Wait<'_>, wakeable: &impl Fn() -> bool) {
+    let scheduler = SCHEDULER.get().filter(|_| wait.lends());
     let here = here();
     if let Some(scheduler) = scheduler {
         scheduler.stand(here, PARKED);
@@ -198,9 +201,7 @@ pub fn halt(on: &Vcpu, wakeable: &impl Fn() -> bool) {
             }
             continue;
         }
-        descriptors::wait_until(|| {
-            ticked() || wakeable() || scheduler.is_some_and(Scheduler::available)
-        });
+        wait.until(|| ticked() || wakeable() || scheduler.is_some_and(Scheduler::available));
     }
     if let Some(scheduler) = scheduler {
         scheduler.stand(here, GUEST);
@@ -209,23 +210,23 @@ pub fn halt(on: &Vcpu, wakeable: &impl Fn() -> bool) {
 
 /// Spends a wait of the guest's on the calling processor running the TPM, if
 /// there is work for it: for a hundred microseconds at most, and no longer
-/// than until anything arrives for the guest.
+/// than until anything arrives for the guest. Answers whether it did.
 ///
-/// The caller completes the wait afterwards either way, as a wake no store to
-/// the monitored line caused, which the architecture allows and every waiting
-/// loop is written for. The quantum is what bounds how late a store that would
-/// have ended the wait is noticed.
-pub fn wait(on: &Vcpu) {
+/// A wait the TPM was given ends with the quantum, as a wake no store to the
+/// monitored line caused, which the architecture allows and every waiting loop
+/// is written for; the quantum is what bounds how late a store that would have
+/// ended the wait is noticed. One it was not given is the caller's to wait.
+pub fn wait(on: &Vcpu) -> bool {
     let Some(scheduler) = SCHEDULER.get() else {
-        return;
+        return false;
     };
     if !scheduler.available() {
-        return;
+        return false;
     }
     let here = here();
     let end = processor::timestamp().saturating_add(scheduler.times.wait);
     if !scheduler.deadline(Some(end)) {
-        return;
+        return false;
     }
     let news = vlapic::news().ok();
     let summons = vlapic::summons().ok();
@@ -246,6 +247,7 @@ pub fn wait(on: &Vcpu) {
     if ended == Some(Ended::Stopped) {
         scheduler.offer(here, Some(here), false);
     }
+    true
 }
 
 /// Says whether the calling processor is running its guest, which is what
@@ -444,8 +446,8 @@ const fn as_u64(value: usize) -> u64 {
 #[derive(Debug)]
 #[repr(align(64))]
 struct Seat {
-    /// What there is for the processor to act on: [`CALLED`], [`RECONSIDER`]
-    /// and [`TICKING`].
+    /// What there is for the processor to act on: [`CALLED`] and
+    /// [`TICKING`].
     flags: AtomicU8,
     /// Where it stands: [`ABSENT`], [`GUEST`] or [`PARKED`].
     standing: AtomicU8,
@@ -479,7 +481,7 @@ impl Scheduler {
     /// Everything [`safe_point`] found the calling processor's flags asking
     /// for, at position `here`.
     #[cold]
-    fn serve(&self, on: &Vcpu, here: usize) -> Option<bool> {
+    fn serve(&self, on: &Vcpu, here: usize) {
         let flags = self.seats[here].flags.fetch_and(TICKING, Ordering::AcqRel);
         if flags & TICKING != 0 && vlapic::host_deadline_due(HostSource::Vtpm) {
             self.tick(on, here);
@@ -487,7 +489,6 @@ impl Scheduler {
         if flags & CALLED != 0 {
             self.forced(on, here);
         }
-        (flags & RECONSIDER != 0).then(|| self.work.load(Ordering::Acquire) != IDLE)
     }
 
     /// The tick, on the processor at `here`: the interface polled where this
@@ -613,10 +614,7 @@ impl Scheduler {
             Ordering::Relaxed,
         );
         match ended {
-            Ended::Idle | Ended::Failed => {
-                self.work.store(IDLE, Ordering::Release);
-                self.reconsider();
-            }
+            Ended::Idle | Ended::Failed => self.work.store(IDLE, Ordering::Release),
             Ended::Stopped => self
                 .work
                 .store(waiting(processor::timestamp()), Ordering::Release),
@@ -723,13 +721,6 @@ impl Scheduler {
             .store(standing, Ordering::Relaxed);
     }
 
-    /// Tells every processor that whether there is work has changed.
-    fn reconsider(&self) {
-        for seat in &self.seats {
-            seat.flags.fetch_or(RECONSIDER, Ordering::Release);
-        }
-    }
-
     /// The work, as the tick sees it.
     fn work(&self) -> Work {
         if self.slice.load(Ordering::Acquire) != 0 {
@@ -797,9 +788,6 @@ const IDLE: u64 = 0;
 
 /// A flag: the processor is asked for its time.
 const CALLED: u8 = 1 << 0;
-
-/// A flag: whether there is work has changed since the processor last looked.
-const RECONSIDER: u8 = 1 << 1;
 
 /// A flag, kept while it holds: the processor carries the tick, and its
 /// deadline is the tick's to look at.

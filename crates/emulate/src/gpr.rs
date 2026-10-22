@@ -226,6 +226,8 @@ pub(crate) fn name(register: Register) -> &'static str {
     "a register no move names"
 }
 
+/// The number the architecture encodes the accumulator as.
+pub(crate) const RAX: u8 = 0;
 /// The number the architecture encodes the count register as, which the
 /// repeated string instructions decrement.
 pub(crate) const RCX: u8 = 1;

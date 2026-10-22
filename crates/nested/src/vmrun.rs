@@ -280,7 +280,6 @@ impl Nested {
                 .features()
                 .intersection(SvmFeatures::PAUSE_FILTER | SvmFeatures::PAUSE_FILTER_THRESHOLD),
             clear_rap: self.clear_rap,
-            waits: self.waits,
             address_spaces: self.address_spaces,
             virtualized,
         };
@@ -329,6 +328,7 @@ impl Nested {
         // controller holds back without anything counting it.
         self.quiet.set(None);
         self.level = Level::Inner(slot);
+        self.transfers = self.transfers.wrapping_add(1);
         Ok(())
     }
 

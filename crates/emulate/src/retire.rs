@@ -68,6 +68,16 @@ impl Retirement {
         matches!(self.finish(vcpu, true), Outcome::DebugTrap { .. })
     }
 
+    /// Retires a port instruction whose access software performed, `bytes`
+    /// wide at `port`, as [`Retirement::complete`] retires any other — and
+    /// with the access compared against the guest's port breakpoints, which
+    /// trap after it as they would after the processor's own.
+    #[must_use]
+    pub fn complete_port(mut self, vcpu: &mut Vcpu, next_rip: u64, port: u16, bytes: u8) -> bool {
+        self.record_io(port, bytes);
+        self.complete(vcpu, next_rip)
+    }
+
     /// Captures controls before the first register or memory effect.
     pub(crate) fn capture(cpu: &impl Cpu) -> Self {
         let debug = cpu.debug_state();

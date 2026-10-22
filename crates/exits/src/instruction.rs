@@ -52,6 +52,27 @@ impl Completion {
             debug_trap(vcpu, deliver);
         }
     }
+
+    /// As [`Completion::apply`], for a port instruction whose access was
+    /// performed here, `bytes` wide at `port`: the guest's port breakpoints
+    /// trap after it as they would after the processor's own.
+    pub(crate) fn apply_port(
+        self,
+        vcpu: &mut Vcpu,
+        deliver: &mut impl Deliver,
+        port: u16,
+        bytes: u8,
+    ) {
+        if self.counted {
+            pmu::retired(vcpu);
+        }
+        if self
+            .retirement
+            .complete_port(vcpu, self.next_rip, port, bytes)
+        {
+            debug_trap(vcpu, deliver);
+        }
+    }
 }
 
 /// Counts an instruction the emulator performed for the guest that exited as
