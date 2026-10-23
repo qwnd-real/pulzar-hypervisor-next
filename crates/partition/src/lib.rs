@@ -57,7 +57,6 @@ use memory::{
 };
 use npt::{
     Answered, Change, Exposure, Leaf, Npt, NptError, Outcome, RegionTag,
-    coherence::Tables,
     nested::{
         Chain, ComposedLeaf, Composer, Fill, Held, Installed, RootKey, RootRef, Shadowed, Written,
     },
@@ -566,22 +565,6 @@ impl Partition {
         self.npt.after_exit(here());
     }
 
-    /// Makes every processor inside the guest that `wanted` names by its
-    /// position in the roster leave it — those on `tables` alone where that
-    /// names some — and waits for each: for something it owes that it settles
-    /// on its own way back in, which the caller published before asking.
-    ///
-    /// # Errors
-    ///
-    /// [`PartitionError::Npt`] if a processor that had to leave did not.
-    pub fn kick(
-        &self,
-        tables: Option<Tables>,
-        wanted: impl Fn(usize) -> bool,
-    ) -> Result<(), PartitionError> {
-        Ok(self.npt.kick(tables, |who| wanted(who.get()))?)
-    }
-
     /// How many times the description of this guest's memory has been made
     /// stricter.
     ///
@@ -927,13 +910,6 @@ impl Composing<'_> {
     /// of the composer itself.
     pub fn sync(&self, judge: impl FnMut(Shadowed) -> bool) {
         self.composer.sync(self.npt, judge);
-    }
-
-    /// Answers a point at which the guest is entitled to see its edits to
-    /// its tables on the page of `l1_ncr3`, for every tree composed from them:
-    /// each is emptied where something of them could not be watched.
-    pub fn flush_space(&self, l1_ncr3: PhysAddr) {
-        self.composer.flush_space(self.npt, l1_ncr3);
     }
 
     /// Answers a point at which the guest is entitled to see its edits to

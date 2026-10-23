@@ -42,14 +42,6 @@
 //! every processor writing them faulted are settled, and a tree in which
 //! something could not be watched is emptied: so no edit of the guest's
 //! survives one in a composed table that does not follow it.
-//!
-//! A block whose guest is shown the hypervisor interface and opts into its
-//! enlightened nested translation buffer says that flushing its identifier
-//! flushes only its guest's linear translations. Neither of the first two is
-//! a flush point for it then, and nor is an `INVLPGA` of its identifier: the
-//! guest flushes its nested translations by call, which is the flush point
-//! for every tree composed from the tables it names
-//! ([`Nested::flush_guest_physical`](crate::Nested::flush_guest_physical)).
 
 use memory::NestedTables;
 use npt::nested::{NptFormat, RootKey, RootRef};
@@ -216,8 +208,7 @@ impl Nested {
     /// Answers the flush point the guest's `VMRUN` of a block with `control`
     /// in `slot` is, where it is one and the slot's guest's guest runs with
     /// nested paging of the guest's: the block asks for a flush, or names
-    /// another address-space identifier than the slot's last entry did — and
-    /// does not keep its nested translations out of what that flushes.
+    /// another address-space identifier than the slot's last entry did.
     ///
     /// # Errors
     ///
@@ -232,9 +223,8 @@ impl Nested {
         let Some(paging) = held.paging() else {
             return Ok(());
         };
-        let flushes = (control.tlb_control != TlbControl::DoNothing
-            || held.asid12() != Some(control.asid))
-            && !held.enlightenments().controls.enlightened_npt_tlb();
+        let flushes =
+            control.tlb_control != TlbControl::DoNothing || held.asid12() != Some(control.asid);
         self.slots.slot_mut(slot).set_asid12(control.asid);
         if flushes {
             self.census.flush_point();
@@ -245,8 +235,7 @@ impl Nested {
 
     /// Answers the guest's `INVLPGA` in `asid` as a flush point for every
     /// slot of this processor whose guest's guest last entered with it under
-    /// nested paging of the guest's, and does not keep its nested
-    /// translations out of what flushing the identifier flushes.
+    /// nested paging of the guest's.
     ///
     /// # Errors
     ///
@@ -259,7 +248,6 @@ impl Nested {
         for slot in &self.slots.all()[..SLOTS] {
             if let Some(paging) = slot.paging()
                 && slot.asid12() == Some(asid)
-                && !slot.enlightenments().controls.enlightened_npt_tlb()
             {
                 self.census.flush_point();
                 flush_point(partition, paging.root)?;
@@ -269,14 +257,12 @@ impl Nested {
     }
 
     /// Readies the tree the guest's guest in `slot` runs on for its entry,
-    /// where it runs on one, and settles what the processor owes of the
-    /// guests' guests' translations for the guest's flush calls.
+    /// where it runs on one.
     ///
     /// Asked after this processor has said it is entering, which is what
     /// lets a tightening of the guest's own tables that it was not made to
-    /// leave for be read here, and a flush that marked it.
-    pub fn entering(&self, vcpu: &mut Vcpu, partition: &Partition, slot: AuxiliarySlot) {
-        self.enter_enlightened(vcpu, slot);
+    /// leave for be read here.
+    pub fn entering(&self, partition: &Partition, slot: AuxiliarySlot) {
         if let (Some(paging), Some(composing)) =
             (self.slots.slot(slot).paging(), partition.composing())
         {
@@ -297,7 +283,7 @@ impl Nested {
 /// [`NestedError::Partition`] if a processor did not leave the guest for
 /// the barrier settling takes — which leaves edits of the guest's that a
 /// processor still holding a writable translation made unseen.
-pub(crate) fn flush_point(partition: &Partition, root: RootRef) -> Result<(), NestedError> {
+fn flush_point(partition: &Partition, root: RootRef) -> Result<(), NestedError> {
     let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
     composing.sync(compose::keeps);
     composing.settle_pending(compose::keeps)?;

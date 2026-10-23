@@ -821,35 +821,6 @@ impl Composer {
         true
     }
 
-    /// Answers a point at which the guest is entitled to see its edits to the
-    /// tables on the page of `l1_ncr3` for every one of its guests' trees
-    /// composed from them, whichever processor holds each: one in which
-    /// something could not be watched is emptied, as [`Composer::flush`]
-    /// empties it.
-    ///
-    /// Each such tree is held while it is flushed, so that nothing takes it
-    /// apart in between, and let go of again.
-    pub fn flush_space(&self, npt: &Npt, l1_ncr3: PhysAddr) {
-        let mut from = 0;
-        loop {
-            let root = {
-                let mut clock = self.roots.lock();
-                *clock += 1;
-                let now = *clock;
-                let Some(root) = self.roots.flushed_for(&clock, l1_ncr3, from) else {
-                    break;
-                };
-                if let Some(record) = self.roots.get(root) {
-                    record.hold(now);
-                }
-                root
-            };
-            self.flush(npt, root);
-            self.release(npt, root);
-            from = usize::from(root.0) + 1;
-        }
-    }
-
     /// Empties tree `root` if these tables have been made stricter since it
     /// was last emptied for that, so that nothing derived from what they used
     /// to say is entered.

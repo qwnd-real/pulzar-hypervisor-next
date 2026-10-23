@@ -65,9 +65,6 @@ uacpi-sys = { workspace = true }
 uefi-raw = { workspace = true }
 vcpu = { workspace = true }
 vlapic = { workspace = true }
-# The hypervisor interface Hyper-V defines, where the image shows it: the
-# state every processor shares, set up once at bring-up.
-tlfs = { workspace = true }
 # The TPM of the hypervisor's own, compiled only into the image that has one:
 # building it compiles the TPM and its cryptography.
 vtpm = { workspace = true, optional = true }
@@ -119,11 +116,6 @@ pmu-passthrough = ["config/pmu-passthrough"]
 # Leaves the guest's interrupts to software: the hardware is never given the
 # guest's controllers, and every interrupt is delivered by this image.
 no-avic = ["config/no-avic"]
-
-# Shows the guest the hypervisor interface Hyper-V defines, so that a Hyper-V
-# running as the guest uses the enlightenments that interface gives a nested
-# hypervisor. Requires `nested`, on this image and on the loader.
-tlfs = ["config/tlfs"]
 
 [lints]
 workspace = true

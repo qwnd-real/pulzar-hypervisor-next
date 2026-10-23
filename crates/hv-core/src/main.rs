@@ -54,7 +54,7 @@ use descriptors::{Descriptors, Interrupt, Tables, Vector, halt};
 use exits::{Boot, Exits};
 use handoff::{Handoff, HandoffError};
 use log::{error, info, trace, warn};
-use nested::{Nested, enlightened::Enlightened};
+use nested::Nested;
 use npt::{Change, Exposure};
 use paging::{AddressSpace, Existing, PagingError, chunk};
 use partition::Partition;
@@ -108,12 +108,6 @@ static PARTITION: Once<Partition> = Once::new();
 /// registers while the hardware drives its interrupt controller. It is what
 /// the guest's own guests may never reach unless the guest asked for that.
 static L0_MSRS: Once<[u8; MSRPM_BYTES]> = Once::new();
-
-/// What every processor shares of the hypervisor interface the guest is
-/// shown, where the image shows it one: the registers that are the guest's as
-/// a whole, and each processor's record of the guest's guests' translations it
-/// may hold.
-static INTERFACE: Once<tlfs::Shared> = Once::new();
 
 /// Entry point, reached either by the loader's jump or by firmware starting
 /// this image as an application.
@@ -720,10 +714,7 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
     // Before this processor first enters a guest. The TPM's own guest runs on
     // a processor in the guest's place, and the guest's vector state is set
     // aside around it with instructions that fault until this is done.
-    // The hypervisor interface reads the guest's vector registers, where a
-    // call of its guest's carries its input there, with instructions that
-    // fault until then too.
-    if config::VTPM || config::TLFS {
+    if config::VTPM {
         vcpu::xstate::enable();
     }
     // SAFETY: this processor has installed its descriptor tables and attached,
@@ -767,24 +758,7 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
                 vcpu::guest_permissions(&mut map, answered_msrs());
                 map
             });
-            let enlightened = config::TLFS
-                .then(|| {
-                    let processors = cpu::roster()?.count();
-                    let shared = INTERFACE.call_once(|| tlfs::Shared::new(processors));
-                    // SAFETY: this processor attached on its way up, before it
-                    // was given a virtual processor, so its `GS` base is its own.
-                    let index = unsafe { cpu::current() }.index().get();
-                    Ok::<_, CoreError>(Enlightened::new(shared, index))
-                })
-                .transpose()?;
-            Ok::<_, CoreError>(Nested::new(
-                partition,
-                &mut vcpu,
-                space.frames(),
-                window,
-                l0_msrs,
-                enlightened,
-            )?)
+            Nested::new(partition, &mut vcpu, space.frames(), window, l0_msrs)
         })
         .transpose()?;
     Ok((vcpu, nested))

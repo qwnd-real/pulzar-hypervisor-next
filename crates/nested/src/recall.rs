@@ -19,11 +19,6 @@
 //! anything in it on the way in, answered something other than the question,
 //! and nothing is learned.
 //!
-//! With the hypervisor interface enabled, its nesting indicator, depth and
-//! relaxed-timing recommendation are removed from that completed answer before
-//! the guest's guest resumes. The same answer is remembered, so a cached reply
-//! reports the same view.
-//!
 //! # What an answer depends on
 //!
 //! Beside its leaf and subleaf, an answer may follow the state of the guest's
@@ -147,30 +142,19 @@ impl Answers {
     /// Takes in the guest's entry of the guest's guest whose block names
     /// `owner`, resuming at `rip` with `answer` in its registers, and having
     /// an event injected where `injected` says so: the answer to the question
-    /// asked last, where the entry completes it. Returns the answer to give
-    /// that guest's guest, with nesting and relaxed timing removed where the
-    /// interface is enabled.
-    fn entered(
-        &mut self,
-        owner: Owner,
-        rip: u64,
-        injected: bool,
-        answer: CpuidResult,
-    ) -> Option<CpuidResult> {
+    /// asked last, where the entry completes it — answering whether it did.
+    fn entered(&mut self, owner: Owner, rip: u64, injected: bool, answer: CpuidResult) -> bool {
         let asked = self.asked.take();
         if self.owner != Some(owner) {
             self.forget();
             self.owner = Some(owner);
-            return None;
+            return false;
         }
-        let asked = asked.filter(|asked| asked.next_rip == rip && !injected)?;
-        let answer = if tlfs::ENABLED {
-            tlfs::cpuid::without_nesting(asked.question.leaf(), answer)
-        } else {
-            answer
+        let Some(asked) = asked.filter(|asked| asked.next_rip == rip && !injected) else {
+            return false;
         };
         self.learn(asked.question, answer);
-        Some(answer)
+        true
     }
 
     /// Remembers `answer` to `question`, in place of an earlier answer to the
@@ -298,11 +282,10 @@ impl Nested {
     /// Takes in the guest's entry of its guest in `slot` with `control`, the
     /// selected block loaded with that guest's registers: learns the answer to
     /// the question that went to the guest, where the entry completes it,
-    /// and gives both the live and cached answer the same nesting and timing
-    /// view. Answers whether the entry completed the instruction.
+    /// answering whether it did.
     pub(crate) fn learn(
         &mut self,
-        vcpu: &mut Vcpu,
+        vcpu: &Vcpu,
         slot: AuxiliarySlot,
         control: &ControlArea,
     ) -> bool {
@@ -322,18 +305,12 @@ impl Nested {
             ecx: low(registers.rcx),
             edx: low(registers.rdx),
         };
-        let Some(reported) = self.slots.slot_mut(slot).answers_mut().entered(
+        self.slots.slot_mut(slot).answers_mut().entered(
             owner,
             save.rip,
             control.event_injection.valid(),
             answer,
-        ) else {
-            return false;
-        };
-        if reported.eax != answer.eax {
-            vcpu.save_mut().rax = u64::from(reported.eax);
-        }
-        true
+        )
     }
 
     /// Forgets every answer the guest gave its guest in `slot`, where that
@@ -435,12 +412,9 @@ mod tests {
     /// Answers of `OWNER`, with `question` asked and answered.
     fn answered(question: Question) -> Answers {
         let mut answers = Answers::EMPTY;
-        assert_eq!(answers.entered(OWNER, 0, false, ANSWER), None);
+        answers.entered(OWNER, 0, false, ANSWER);
         answers.ask(question, NEXT_RIP);
-        assert_eq!(
-            answers.entered(OWNER, NEXT_RIP, false, ANSWER),
-            Some(ANSWER)
-        );
+        answers.entered(OWNER, NEXT_RIP, false, ANSWER);
         answers
     }
 
@@ -454,15 +428,15 @@ mod tests {
     #[test]
     fn an_entry_elsewhere_or_injecting_answers_nothing() {
         let mut answers = Answers::EMPTY;
-        assert_eq!(answers.entered(OWNER, 0, false, ANSWER), None);
+        answers.entered(OWNER, 0, false, ANSWER);
         answers.ask(question(0), NEXT_RIP);
-        assert_eq!(answers.entered(OWNER, NEXT_RIP - 2, false, ANSWER), None);
+        answers.entered(OWNER, NEXT_RIP - 2, false, ANSWER);
         assert_eq!(answers.recall(&question(0)), None);
         answers.ask(question(0), NEXT_RIP);
-        assert_eq!(answers.entered(OWNER, NEXT_RIP, true, ANSWER), None);
+        answers.entered(OWNER, NEXT_RIP, true, ANSWER);
         assert_eq!(answers.recall(&question(0)), None);
         // Asked once, entered twice: the second entry answers nothing.
-        assert_eq!(answers.entered(OWNER, NEXT_RIP, false, ANSWER), None);
+        answers.entered(OWNER, NEXT_RIP, false, ANSWER);
         assert_eq!(answers.recall(&question(0)), None);
     }
 
@@ -470,10 +444,7 @@ mod tests {
     fn another_guests_guest_forgets_every_answer() {
         let mut answers = answered(question(0));
         answers.ask(question(1), NEXT_RIP);
-        assert_eq!(
-            answers.entered(Owner { asid: 2, ..OWNER }, NEXT_RIP, false, ANSWER),
-            None
-        );
+        answers.entered(Owner { asid: 2, ..OWNER }, NEXT_RIP, false, ANSWER);
         assert_eq!(answers.recall(&question(0)), None);
         assert_eq!(answers.recall(&question(1)), None);
     }
@@ -499,14 +470,11 @@ mod tests {
     #[test]
     fn a_new_answer_replaces_the_oldest() {
         let mut answers = Answers::EMPTY;
-        assert_eq!(answers.entered(OWNER, 0, false, ANSWER), None);
+        answers.entered(OWNER, 0, false, ANSWER);
         let entries = u32::try_from(ENTRIES).unwrap();
         for leaf in 0..=entries {
             answers.ask(question(leaf), NEXT_RIP);
-            assert_eq!(
-                answers.entered(OWNER, NEXT_RIP, false, ANSWER),
-                Some(ANSWER)
-            );
+            answers.entered(OWNER, NEXT_RIP, false, ANSWER);
         }
         assert_eq!(answers.recall(&question(0)), None);
         for leaf in 1..=entries {
@@ -515,7 +483,7 @@ mod tests {
         // Answered again, a question keeps its one entry.
         let other = CpuidResult { eax: 9, ..ANSWER };
         answers.ask(question(1), NEXT_RIP);
-        assert_eq!(answers.entered(OWNER, NEXT_RIP, false, other), Some(other));
+        answers.entered(OWNER, NEXT_RIP, false, other);
         assert_eq!(answers.recall(&question(1)), Some(other));
         assert_eq!(answers.recall(&question(2)), Some(ANSWER));
     }
@@ -525,39 +493,8 @@ mod tests {
         let mut answers = answered(question(0));
         answers.ask(question(1), NEXT_RIP);
         answers.forget();
-        assert_eq!(answers.entered(OWNER, NEXT_RIP, false, ANSWER), None);
+        answers.entered(OWNER, NEXT_RIP, false, ANSWER);
         assert_eq!(answers.recall(&question(0)), None);
         assert_eq!(answers.recall(&question(1)), None);
-    }
-
-    #[test]
-    fn completed_and_cached_answers_have_the_same_nesting_and_timing_view() {
-        for (leaf, original, unnested) in [
-            (tlfs::cpuid::RECOMMENDATIONS, 0x0094_1D3C, 0x0094_0D1C),
-            (tlfs::cpuid::RECOMMENDATIONS, 0x0094_0D3C, 0x0094_0D1C),
-            (tlfs::cpuid::HARDWARE, 0x081E_3C0E, 0x081E_000E),
-            (tlfs::cpuid::FEATURES, u32::MAX, u32::MAX),
-        ] {
-            let original = CpuidResult {
-                eax: original,
-                ..ANSWER
-            };
-            let expected = CpuidResult {
-                eax: if tlfs::ENABLED {
-                    unnested
-                } else {
-                    original.eax
-                },
-                ..original
-            };
-            let mut answers = Answers::EMPTY;
-            assert_eq!(answers.entered(OWNER, 0, false, original), None);
-            answers.ask(question(leaf), NEXT_RIP);
-            assert_eq!(
-                answers.entered(OWNER, NEXT_RIP, false, original),
-                Some(expected)
-            );
-            assert_eq!(answers.recall(&question(leaf)), Some(expected));
-        }
     }
 }

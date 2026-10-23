@@ -344,37 +344,6 @@ impl Coherence {
         self.make_leave(&self.epochs.own, Station::on_own, PhysAddr::zero(), 0)
     }
 
-    /// Makes every processor inside the guest that `wanted` names leave it —
-    /// those on `tables` alone where that names some — for something the
-    /// caller published before asking.
-    ///
-    /// # Errors
-    ///
-    /// As [`Coherence::barrier`].
-    pub(crate) fn kick(
-        &self,
-        tables: Option<Tables>,
-        wanted: impl Fn(CpuIndex) -> bool,
-    ) -> Result<(), NptError> {
-        // The caller's store, then the fence, then the other side's words.
-        fence(Ordering::SeqCst);
-        let mut kicked = self.kicked.lock();
-        kicked.clear();
-        kicked.extend(
-            self.posts
-                .iter()
-                .filter(|post| post.station.on(tables) && wanted(post.who))
-                .map(Post::who),
-        );
-        if kicked.is_empty() || evicted(&kicked) {
-            return Ok(());
-        }
-        let unanswered = kicked.len();
-        self.barriers.incomplete.fetch_add(1, Ordering::Relaxed);
-        error!("npt: {unanswered} processors did not leave the guest when they were kicked");
-        Err(NptError::BarrierIncomplete { unanswered })
-    }
-
     /// Advances `epoch` and makes every processor whose station `inside`
     /// picks out leave the guest, as the two barriers do.
     fn make_leave(
@@ -604,17 +573,6 @@ impl Station {
     /// this processor leave it.
     fn inside(&self) -> bool {
         self.inside.load(Ordering::Relaxed) != OUTSIDE
-    }
-
-    /// Whether this processor is inside the guest on `tables`, or on any
-    /// where that names none.
-    fn on(&self, tables: Option<Tables>) -> bool {
-        match (self.inside.load(Ordering::Relaxed), tables) {
-            (OUTSIDE, _) => false,
-            (_, None) => true,
-            (word, Some(Tables::Own)) => word == OWN,
-            (word, Some(Tables::Composed)) => word == COMPOSED,
-        }
     }
 
     /// Whether a barrier for these tables alone has to make this processor

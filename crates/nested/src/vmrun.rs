@@ -248,23 +248,12 @@ impl Nested {
         next_rip: u64,
     ) -> Result<(), NestedError> {
         let slot = accepted.slot;
-        let (enlightenments, source) = self.enlightenments(control);
-        let vmcb12 = PhysAddr::new_truncate(address);
-        let maps = self.maps(partition, slot, control, (vmcb12, source))?;
+        let maps = self.maps(partition, slot, control)?;
         // With nested paging of the guest's, its guest runs on the tree
         // composed from the guest's tables, with a page-attribute table of its
         // own, loaded with its registers; without, on the guest's memory, with
         // the guest's.
         let paging = self.paging(vcpu, partition, slot, control)?;
-        // Only for a guest's guest on composed tables, which a flush has ways
-        // to reach on every processor; one the guest translates for itself is
-        // flushed by the guest.
-        let direct_flush = enlightenments.controls.nested_flush_virtual_hypercall()
-            && paging.is_some()
-            && self.direct_hypercalls(partition)?;
-        self.slots
-            .slot_mut(slot)
-            .set_enlightenments(enlightenments, direct_flush);
         let (nested_cr3, pat) = match paging {
             Some(paging) => (
                 partition

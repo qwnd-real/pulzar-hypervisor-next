@@ -56,9 +56,6 @@ probe = { workspace = true }
 processor = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
-# The hypervisor interface Hyper-V defines, where the image shows the guest
-# one: its discovery leaves, its registers and its calls.
-tlfs = { workspace = true }
 vcpu = { workspace = true }
 vlapic = { workspace = true }
 # The TPM of the hypervisor's own, which runs in the guest's place where the

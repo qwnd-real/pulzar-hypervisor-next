@@ -74,7 +74,6 @@ use nested::{
     Nested,
     virtual_svm::{self, Register},
 };
-use partition::Partition;
 use svm::{
     CleanBits, Event,
     avic::AVIC_DOORBELL,
@@ -90,7 +89,6 @@ use x86_64::registers::{control::Cr0Flags, model_specific::EferFlags};
 use crate::{
     deliver::Deliver,
     instruction::Completion,
-    interface,
     mtrr::{self, Mtrrs},
 };
 
@@ -144,12 +142,10 @@ impl Virtualization {
     /// register have nothing in common but arriving through the same exit.
     /// `nested` is this processor's share of the guest's own guests, which
     /// answers for the extension's registers where the image lets the guest
-    /// run any, and with `partition` for the registers of the hypervisor
-    /// interface where the image shows the guest one.
+    /// run any.
     pub(crate) fn exit(
         &mut self,
         vcpu: &mut Vcpu,
-        partition: &Partition,
         mtrrs: &mut Mtrrs,
         nested: Option<&mut Nested>,
         deliver: &mut impl Deliver,
@@ -174,16 +170,6 @@ impl Virtualization {
         }
         if pmu::ENABLED && pmu::claims(msr) {
             return performance(vcpu, msr, deliver, completed);
-        }
-        if tlfs::ENABLED
-            && let Some(register) = tlfs::registers::Register::of(msr)
-        {
-            return match nested {
-                Some(nested) => {
-                    interface::register(vcpu, partition, nested, register, deliver, completed)
-                }
-                None => refuse(vcpu, deliver),
-            };
         }
         if msr == AVIC_DOORBELL {
             // A write would poke whichever physical processor the guest named,
