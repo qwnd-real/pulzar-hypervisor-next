@@ -272,6 +272,14 @@ volatile_stores! {
     set_rax: save.rax: u64,
     set_cr2: save.cr2: u64,
     set_g_pat: save.g_pat: u64,
+    set_dbgctl: save.dbgctl: u64,
+    set_br_from: save.br_from: u64,
+    set_br_to: save.br_to: u64,
+    set_last_excp_from: save.last_excp_from: u64,
+    set_last_excp_to: save.last_excp_to: u64,
+    set_dbgextnctl: save.dbgextnctl: u64,
+    set_lbr_stack: save.lbr_stack: [LbrEntry; LBR_STACK_ENTRIES],
+    set_lbr_select: save.lbr_select: u64,
 }
 
 /// An accessor on [`VmcbView`] for each named field of one half of the block,
@@ -427,7 +435,7 @@ mod tests {
 
     use core::ptr::NonNull;
 
-    use super::{Vmcb, VmcbPlace, VmcbView};
+    use super::{LBR_STACK_ENTRIES, LbrEntry, Vmcb, VmcbPlace, VmcbView};
     use crate::{ExitCode, Segment, SegmentAttributes, intercept::Intercepts1};
 
     #[test]
@@ -443,6 +451,10 @@ mod tests {
         place.set_exit_code(ExitCode::CPUID);
         place.set_instruction_bytes([0xCC; 15]);
         place.set_rax(0x1000);
+        place.set_dbgctl(0x1);
+        place.set_last_excp_to(0x2000);
+        place.set_lbr_stack([LbrEntry { from: 1, to: 2 }; LBR_STACK_ENTRIES]);
+        place.set_lbr_select(0x3);
         assert_eq!(place.view().exit_code(), ExitCode::CPUID);
         assert_eq!(vmcb.save.gdtr.limit, 0xFFFF);
         assert_eq!(vmcb.save.gdtr.base, 0x8000);
@@ -454,6 +466,12 @@ mod tests {
         assert_eq!(vmcb.control.fetched_bytes, 0, "and its neighbours");
         assert_eq!(vmcb.save.rax, 0x1000);
         assert_eq!(vmcb.save.rsp, 0);
+        assert_eq!(vmcb.save.dbgctl, 0x1);
+        assert_eq!(vmcb.save.last_excp_to, 0x2000);
+        assert_eq!(vmcb.save.last_excp_from, 0, "and its neighbours");
+        assert_eq!(vmcb.save.lbr_stack[LBR_STACK_ENTRIES - 1].to, 2);
+        assert_eq!(vmcb.save.lbr_select, 0x3);
+        assert_eq!(vmcb.save.dbgextnctl, 0);
     }
 
     #[test]
