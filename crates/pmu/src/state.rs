@@ -577,8 +577,7 @@ impl Pmu {
             }
         }
         if overflowed != 0 && machine.global() {
-            let freeze = interrupt
-                && hardware::read(machine, Register::DebugControl) & FREEZE_ON_INTERRUPT != 0;
+            let freeze = interrupt && debug_control(machine, vcpu) & FREEZE_ON_INTERRUPT != 0;
             self.set_status(machine, vcpu, overflowed | if freeze { FROZEN } else { 0 });
         }
         interrupt
@@ -897,6 +896,19 @@ fn owes(vcpu: &Vcpu) -> bool {
     control.event_injection.valid()
         || control.interrupt_control.virtual_irq_pending()
         || control.interrupt_control.virtual_nmi_pending()
+}
+
+/// The guest's `DebugCtl`.
+///
+/// The register itself only until the processor virtualizes branch records,
+/// which swaps it around the guest's run: from then on the register is the
+/// host's, and the guest's is the field of the block it runs with.
+fn debug_control(machine: &Machine, vcpu: &Vcpu) -> u64 {
+    if vcpu.control().virtualization_control.last_branch_record() {
+        vcpu.save().dbgctl
+    } else {
+        hardware::read(machine, Register::DebugControl)
+    }
 }
 
 /// How many selects the legacy set has.
