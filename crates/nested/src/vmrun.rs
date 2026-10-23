@@ -286,6 +286,7 @@ impl Nested {
             asid: accepted.asid,
             maps,
             invlpgb: self.invlpgb,
+            shadow_stack: paging.is_some_and(|paging| paging.tables.shadow_stack),
             tlbsync: self.view.features().contains(SvmFeatures::INVLPGB_TLBSYNC),
             pause_filter: self
                 .view

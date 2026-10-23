@@ -30,9 +30,10 @@ use processor::{CpuidResult, Svm, SvmFeatures};
 /// same way. The spin filter and its cycle threshold, which the processor runs
 /// for the guest's guests out of their blocks' own count and threshold. And
 /// nested paging, which the guest's guests run with on tables composed for
-/// them, and the guest-mode execute trap, which the processor enforces on
-/// those tables out of what the guest's own say — both where anything composes
-/// them, which [`Advertised::new`] is told.
+/// them, the guest-mode execute trap, which the processor enforces on those
+/// tables out of what the guest's own say, and the supervisor shadow-stack
+/// check, which it enforces on them the same way — all three where anything
+/// composes them, which [`Advertised::new`] is told.
 pub const ADVERTISABLE: SvmFeatures = SvmFeatures::NEXT_RIP
     .union(SvmFeatures::VMCB_CLEAN)
     .union(SvmFeatures::FLUSH_BY_ASID)
@@ -42,12 +43,14 @@ pub const ADVERTISABLE: SvmFeatures = SvmFeatures::NEXT_RIP
     .union(SvmFeatures::VGIF)
     .union(SvmFeatures::VNMI)
     .union(SvmFeatures::NESTED_PAGING)
-    .union(SvmFeatures::GUEST_MODE_EXECUTE_TRAP);
+    .union(SvmFeatures::GUEST_MODE_EXECUTE_TRAP)
+    .union(SvmFeatures::SUPERVISOR_SHADOW_STACK);
 
 /// The features the guest is told of only where tables are composed for its
 /// guests.
-const COMPOSED: SvmFeatures =
-    SvmFeatures::NESTED_PAGING.union(SvmFeatures::GUEST_MODE_EXECUTE_TRAP);
+const COMPOSED: SvmFeatures = SvmFeatures::NESTED_PAGING
+    .union(SvmFeatures::GUEST_MODE_EXECUTE_TRAP)
+    .union(SvmFeatures::SUPERVISOR_SHADOW_STACK);
 
 /// The `CPUID` leaf describing the extension.
 pub const SVM_LEAF: u32 = 0x8000_000A;
@@ -211,17 +214,20 @@ mod tests {
         let some = SvmFeatures::NEXT_RIP
             | SvmFeatures::AVIC
             | SvmFeatures::NESTED_PAGING
-            | SvmFeatures::GUEST_MODE_EXECUTE_TRAP;
+            | SvmFeatures::GUEST_MODE_EXECUTE_TRAP
+            | SvmFeatures::SUPERVISOR_SHADOW_STACK;
         assert_eq!(
             Advertised::new(&machine(some), 16, true).features(),
             SvmFeatures::NEXT_RIP
                 | SvmFeatures::NESTED_PAGING
                 | SvmFeatures::GUEST_MODE_EXECUTE_TRAP
+                | SvmFeatures::SUPERVISOR_SHADOW_STACK
         );
         assert_eq!(
             Advertised::new(&machine(some), 16, false).features(),
             SvmFeatures::NEXT_RIP,
-            "nested paging and its execute trap only where tables are composed for the guest's              guests"
+            "nested paging, its execute trap and its shadow-stack check only where tables are \
+             composed for the guest's guests"
         );
     }
 
@@ -245,6 +251,7 @@ mod tests {
                     | (1 << 12)
                     | (1 << 16)
                     | (1 << 17)
+                    | (1 << 19)
                     | (1 << 25),
             }
         );

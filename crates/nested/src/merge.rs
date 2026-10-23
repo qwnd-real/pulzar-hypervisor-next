@@ -85,6 +85,10 @@ pub struct Context {
     pub maps: Maps,
     /// Whether the guest's guest may execute the broadcast invalidations.
     pub invlpgb: bool,
+    /// Whether the guest's guest runs with the supervisor shadow-stack check:
+    /// on the tree composed for it, the guest having asked for the check, been
+    /// told of it, and the check being one its own paging can mark a page for.
+    pub shadow_stack: bool,
     /// Whether the guest is told it may control them.
     pub tlbsync: bool,
     /// What of the spin filter the guest is told of: the filter, its cycle
@@ -354,6 +358,10 @@ fn interrupts(
 /// of the trap: the composed tree's leaves carry what the guest's tables say
 /// of supervisor execution. Without, the trap stays off, which on the guest's
 /// memory's tables would deny the guest's guest's supervisor code every page.
+/// The supervisor shadow-stack check is the same: the composed tree's leaves
+/// carry what the guest's tables mark for a shadow stack, so the check is
+/// carried as the context says and never as the block asked, which on the
+/// guest's memory's tables would restrict a page of the guest's own.
 fn nested_paging(
     vmcb02: &mut Vmcb,
     control: &ControlArea,
@@ -364,6 +372,7 @@ fn nested_paging(
     let paging = NestedPagingControl::new()
         .with_enabled(true)
         .with_guest_mode_execute_trap(asked.enabled() && asked.guest_mode_execute_trap())
+        .with_supervisor_shadow_stack_check(context.shadow_stack)
         .with_invlpgb_enable(context.invlpgb);
     let group = CleanBits::NESTED_PAGING;
     changed.put(group, &mut vmcb02.control.nested_paging, paging);
@@ -485,6 +494,7 @@ mod tests {
             l0_io: false,
         },
         invlpgb: true,
+        shadow_stack: false,
         tlbsync: false,
         pause_filter: SvmFeatures::PAUSE_FILTER.union(SvmFeatures::PAUSE_FILTER_THRESHOLD),
         clear_rap: true,
@@ -689,6 +699,36 @@ mod tests {
         assert!(
             merged.soiled.contains(CleanBits::NESTED_PAGING),
             "and turning it on is read again"
+        );
+    }
+
+    #[test]
+    fn the_shadow_stack_check_is_carried_only_as_the_context_says() {
+        let mut from = guest();
+        let mut vmcb02 = Vmcb::zeroed();
+        from.control.nested_paging = NestedPagingControl::new()
+            .with_enabled(true)
+            .with_supervisor_shadow_stack_check(true);
+        build(&mut vmcb02, &mut from, &CONTEXT);
+        assert!(
+            !vmcb02.control.nested_paging.supervisor_shadow_stack_check(),
+            "not for a guest that was not told, or whose tables cannot mark a page"
+        );
+        let checked = Context {
+            shadow_stack: true,
+            ..CONTEXT
+        };
+        let merged = build(&mut vmcb02, &mut from, &checked);
+        assert!(vmcb02.control.nested_paging.supervisor_shadow_stack_check());
+        assert!(
+            merged.soiled.contains(CleanBits::NESTED_PAGING),
+            "and turning it on is read again"
+        );
+        from.control.nested_paging = NestedPagingControl::new();
+        build(&mut vmcb02, &mut from, &checked);
+        assert!(
+            vmcb02.control.nested_paging.supervisor_shadow_stack_check(),
+            "the context decides, which only says so with nested paging of the guest's"
         );
     }
 
