@@ -132,9 +132,11 @@ pub use crate::{
     face::{
         mmio::region,
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
+        synthetic::{Synthetic, read_synthetic, write_synthetic},
     },
     hardware::timer::{
         HostSource, adjust_deadline, host_deadline_due, retry_external, set_host_deadline,
+        timer_frequency,
     },
     lifecycle::{
         arrival::{arrived, suppressed},

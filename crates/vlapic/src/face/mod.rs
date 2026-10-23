@@ -16,3 +16,4 @@ pub(crate) mod table;
 
 pub(crate) mod mmio;
 pub(crate) mod msr;
+pub(crate) mod synthetic;

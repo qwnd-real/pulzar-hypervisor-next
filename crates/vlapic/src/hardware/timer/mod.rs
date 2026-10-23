@@ -107,6 +107,7 @@ pub(crate) use crate::hardware::timer::{
     inherit::{calibrate, inherit},
 };
 use crate::{
+    VlapicError,
     hardware::{
         sources::{self, Refusal},
         timer::{
@@ -114,12 +115,24 @@ use crate::{
             host::keeping,
         },
     },
-    machine::diagnostics::Report,
+    machine::{current, diagnostics::Report},
     registers::{
         Vlapic,
         lvt::{Entry, TimerMode},
     },
 };
+
+/// The rate this processor's controller's timer counts at before division,
+/// in hertz: what was measured of the machine's own before the guest was
+/// given it, or zero where nothing has been.
+///
+/// # Errors
+///
+/// [`VlapicError::NotInstalled`] before [`crate::install`], or
+/// [`VlapicError::NoLapic`] on a processor with no emulated controller.
+pub fn timer_frequency() -> Result<u64, VlapicError> {
+    Ok(current()?.timer_frequency())
+}
 
 /// What the guest's timer has left to count.
 ///
