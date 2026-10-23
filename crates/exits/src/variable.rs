@@ -1,13 +1,23 @@
-//! A one-shot firmware variable copy into a temporarily absent guest page.
+//! One firmware variable copied through a page the host holds back.
 //!
-//! Only the bootstrap portal can arm this operation, before any other
-//! processor or operating-system code runs. The faulting byte copy identifies
-//! its immediate source; that source is assumed to be firmware's runtime cache.
-//! Unsupported instructions leave the cache untouched. The output page is
-//! restored before either the copy resumes or the portal receives a result.
-//! The source page is copied to persistent private backing, not changed in
+//! Only the bootstrap portal may arm this, before any other processor or
+//! operating-system code runs, and the attempt is made exactly once. The
+//! portal offers its dedicated output page; the host traps it; firmware's
+//! `GetVariable` copy then faults writing into it, and that one-byte copy
+//! identifies its immediate source, which is taken to be firmware's runtime
+//! cache. An unsupported instruction leaves that cache untouched.
+//!
+//! The source page is moved to persistent private backing, not changed in
 //! place: writes to its original machine frame no longer reach the guest's
-//! snapshot. This neither changes NVRAM nor synchronizes later cache updates.
+//! snapshot. This neither changes NVRAM nor synchronizes later cache
+//! updates, and the copy itself is never executed by the host — the guest
+//! retries it once the memory behind its source belongs to the backing.
+//!
+//! The output page is given back before the copy resumes and before the
+//! portal receives a result, because the portal frees it on the very next
+//! step after either. An arm, a remap or a readback that fails is answered as
+//! an attempt that did not happen; only a page whose protections cannot be
+//! given back stops the guest.
 
 use log::warn;
 use memory::{Access, MemoryError};
@@ -22,23 +32,32 @@ mod page;
 
 use page::Shadow;
 
-/// The binary value installed in the one-byte cache entry.
+/// What the cache page's one shadowed byte reads back as.
 const REPLACEMENT: u8 = 1;
 
 /// The bootstrap portal's single variable-copy attempt.
 #[derive(Debug)]
 pub(crate) struct Variable {
+    /// What the attempt may be asked to do next.
     phase: Phase,
+    /// The output page the portal named, from its arm notification on.
     buffer: Option<PhysAddr>,
+    /// The trap holding that page back out of the guest's memory while the
+    /// copy runs.
     trap: Option<TrappedPage>,
+    /// The private backing the faulting copy's source was carried to.
     shadow: Option<Shadow>,
 }
 
-/// Whether the portal may start or finish its one attempt.
+/// How far the single attempt has got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// No arm notification has arrived, so one may still.
     Ready,
+    /// The output page is trapped and firmware is copying into it, which
+    /// leaves a completion notification owed.
     Running,
+    /// The attempt is over: it succeeded, it failed, or it never began.
     Finished,
 }
 
@@ -53,20 +72,24 @@ impl Variable {
         }
     }
 
-    /// Whether this is the first arm notification.
+    /// Whether an arm notification may still be answered.
     pub(crate) const fn ready(&self) -> bool {
         matches!(self.phase, Phase::Ready)
     }
 
-    /// Whether the portal still owes the result of `GetVariable`.
+    /// Whether the portal still owes its copy a reply.
     pub(crate) const fn running(&self) -> bool {
         matches!(self.phase, Phase::Running)
     }
 
-    /// Protects the dedicated, identity-mapped output page.
+    /// Traps the dedicated output page the arm notification offers.
     ///
-    /// A rejected arm is still an attempt: the portal frees the allocation and
-    /// continues without calling `GetVariable`, rather than retrying.
+    /// Answers `true` when the trap is armed and its barrier paid, which
+    /// leaves firmware free to call `GetVariable`, and `false` to send the
+    /// portal down its failure path, where it frees the page nothing could
+    /// be done with. A rejected arm is still the one attempt, so the phase
+    /// is spent whatever this reports and a repeated notification is out of
+    /// order rather than a retry.
     pub(crate) fn arm(
         &mut self,
         vcpu: &Vcpu,
@@ -80,27 +103,40 @@ impl Variable {
             }
             Err(error) => {
                 warn!("exits: EFI variable cache modification could not be armed: {error}");
+                // Whatever part of the trap came to be is undone here, so the
+                // reply never reaches a portal whose page the tables still
+                // speak for.
                 self.restore(partition)?;
                 Ok(false)
             }
         }
     }
 
-    /// Answers only faults belonging to the protected output page.
+    /// Answers only a write fault into the armed output page.
     ///
-    /// RIP and string registers are deliberately unchanged: once the source
-    /// page has been remapped and its translation barrier paid, hardware
-    /// retries the original copy with its original architectural state.
+    /// Any other fault falls through to the ordinary nested-page-fault path.
+    /// The instruction pointer and every string register are deliberately
+    /// unchanged: once the source page has been carried and the barrier its
+    /// rebinding owes has passed, the processor retries the original copy
+    /// with the register state it stopped in.
     pub(crate) fn fault(&mut self, vcpu: &Vcpu, partition: &Partition) -> Option<Flow> {
         let page = self.trap.as_ref()?.page();
         let reported = vcpu.primary_control().exit_info_2;
         if reported < page.as_u64() || reported - page.as_u64() >= chunk::FRAME_SIZE {
             return None;
         }
+        // The copy's source is recovered while the page is still trapped,
+        // because the copy is authenticated against the interposed region
+        // the trap is: once it is gone, a fault on this byte is one no
+        // instruction could be found for.
         let source = Self::source(vcpu, partition, page);
+        // The trap goes back before anything else, so the resumed copy lands
+        // in ordinary memory and the portal is only ever answered about a
+        // page it already owns.
         if let Err(error) = self.restore(partition) {
-            // Continuing with a trap whose restoration failed could discard the
-            // firmware store through the ordinary MMIO fallback.
+            // Stopping is the one response that keeps trying to restore at a
+            // safe point and never lets the copy run on while the output page
+            // is still owed to this.
             warn!("exits: EFI variable output page could not be restored: {error}");
             return Some(Flow::Leave);
         }
@@ -109,8 +145,10 @@ impl Variable {
             Err(error) => {
                 warn!("exits: EFI variable cache source could not be modified: {error}");
                 if matches!(error, VariableError::Published(_)) {
-                    // A recorded backing or an unpaid translation barrier
-                    // cannot be rolled back by freeing the destination page.
+                    // A backing the tables already take, or the barrier it
+                    // owes, is not taken back with the trap: copying on would
+                    // read memory whose description is only half published,
+                    // so the guest stops rather than run against it.
                     return Some(Flow::Leave);
                 }
             }
@@ -118,11 +156,14 @@ impl Variable {
         Some(Flow::Resume)
     }
 
-    /// Restores the page and validates firmware's completed one-byte read.
+    /// Restores the page and answers whether the completed read was good.
     ///
-    /// The portal reports failure through its console and stall path. A failed
-    /// restoration instead stops execution: firmware must not free a page
-    /// whose nested translation still belongs to this operation.
+    /// True names an attempt whose source was shadowed, that firmware
+    /// reported a successful one-byte copy of, and that both sides of can be
+    /// read back. False sends the portal down its failure path. A
+    /// restoration that cannot be finished is the error here: the reply that
+    /// follows lets the portal free its page, and that must not happen while
+    /// the tables still hold it.
     pub(crate) fn complete(
         &mut self,
         partition: &Partition,
@@ -131,22 +172,18 @@ impl Variable {
     ) -> Result<bool, PartitionError> {
         self.restore(partition)?;
         self.phase = Phase::Finished;
-        let valid = completed(self.shadow.is_some(), status, size);
-        let value = if valid {
-            self.buffer
-                .zip(self.shadow.as_ref())
-                .map(|(buffer, shadow)| shadow.verify(partition, buffer))
-                .transpose()
+        let modified = self.shadow.is_some();
+        let readback = if completed(modified, status, size) {
+            self.readback(partition)
         } else {
             Ok(None)
         };
-        match value {
+        match readback {
             Ok(Some(true)) => Ok(true),
-            Ok(value) => {
+            Ok(readback) => {
                 warn!(
                     "exits: EFI variable cache modification failed (status {status:#x}, size \
-                     {size}, source remapped {}, readback {value:?})",
-                    self.shadow.is_some()
+                     {size}, source remapped {modified}, readback {readback:?})"
                 );
                 Ok(false)
             }
@@ -159,14 +196,20 @@ impl Variable {
 
     /// Releases the temporary output trap when the guest is stopped or reset.
     ///
-    /// Source backing belongs to the partition for the guest's whole lifetime.
+    /// Source backing is not undone: the carried page belongs to the
+    /// partition for as long as the guest runs.
     pub(crate) fn cancel(&mut self, partition: &Partition) -> Result<(), PartitionError> {
         self.restore(partition)?;
         self.phase = Phase::Finished;
         Ok(())
     }
 
-    /// Installs the trap only after validating the portal's page argument.
+    /// Traps the page only once it has been shown to be the one offered.
+    ///
+    /// The buffer the copy reaches has to be a whole, aligned, kernel-provided
+    /// page whose own translation lands on the page being offered; anything
+    /// else is a portal the guest is not, and the arm is refused without
+    /// trapping anything.
     fn protect(&mut self, vcpu: &Vcpu, partition: &Partition) -> Result<(), VariableError> {
         let address = vcpu.registers().rcx;
         let page = PhysAddr::try_new(address).map_err(|_| VariableError::Buffer { address })?;
@@ -200,6 +243,8 @@ impl Variable {
         partition: &Partition,
         page: PhysAddr,
     ) -> Result<PhysAddr, VariableError> {
+        // The fault has to name this exact byte, not merely a byte of this
+        // page: only the resumed copy is one byte long.
         if vcpu.primary_control().exit_info_2 != page.as_u64() {
             return Err(VariableError::Buffer {
                 address: vcpu.primary_control().exit_info_2,
@@ -210,13 +255,31 @@ impl Variable {
         let source = partition.with_memory(addressing, |guest| {
             emulate::copy_source(vcpu, guest, page, cause)
         })?;
+        // A source on the trapped page would leave the copy reading back what
+        // it has just written, which the readback could not have read as new.
         if source.align_down(chunk::FRAME_SIZE) == page {
             return Err(VariableError::Source { address: source });
         }
         Ok(source)
     }
 
-    /// Keeps the ownership token until release and its barrier both succeed.
+    /// Whether both sides of the copy read back once firmware has returned.
+    ///
+    /// The carried page has to still be carried by this operation's frame,
+    /// its shadowed byte read as set, and the byte the copy wrote out read
+    /// the same — the guest's own answer for the memory it wrote through.
+    fn readback(&self, partition: &Partition) -> Result<Option<bool>, MemoryError> {
+        match self.buffer.zip(self.shadow.as_ref()) {
+            Some((buffer, shadow)) => shadow.verify(partition, buffer).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Gives the trapped page back, and stays owed nothing only at the end.
+    ///
+    /// The release answers with the barrier it owes, which is paid before the
+    /// token is let go: a page given back without it leaves a processor free
+    /// to keep acting on the trap's description.
     fn restore(&mut self, partition: &Partition) -> Result<(), PartitionError> {
         let Some(trap) = &self.trap else {
             return Ok(());

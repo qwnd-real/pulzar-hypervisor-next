@@ -330,6 +330,9 @@ impl Exits {
                 );
             }
             if ran.is_err() {
+                // A refused run never entered the guest, so no exit will come
+                // to restore the bootstrap trap through; it is given back
+                // here instead.
                 self.cancel_variable();
             }
             ran?;
@@ -424,6 +427,9 @@ impl Exits {
     /// [`ExitError::Vcpu`] if the guest's own block could not be selected
     /// again.
     fn reset(&mut self, vcpu: &mut Vcpu) -> Result<(), ExitError> {
+        // A reset ends anything the guest was doing, a copy the trap was
+        // serving included: the page is given back ahead of the state being
+        // dropped, since no later exit of this processor would reach it.
         if !self.cancel_variable() {
             return Err(ExitError::Stopped);
         }
@@ -516,6 +522,10 @@ impl Exits {
             | address_space::WRITE
             | task_priority::WRITE => self.instruction(vcpu, code),
             ExitCode::NPF => {
+                // The bootstrap variable's trap is answered ahead of the
+                // ordinary fault path, because a page held out of the guest's
+                // memory is nothing a device region resolves; every other
+                // fault falls through.
                 let variable = self
                     .firmware
                     .as_mut()
@@ -728,7 +738,14 @@ impl Exits {
         }
     }
 
-    /// Restores bootstrap instrumentation before a guest is abandoned.
+    /// Gives the bootstrap variable's temporary page back before a guest is
+    /// left.
+    ///
+    /// Run on every path out of the exit loop, at a point this processor is
+    /// out of the guest — which is also one more chance to finish a
+    /// restoration the ordinary exit handler could not pay for. What cannot
+    /// be given back keeps the guest stopped rather than re-entered, so the
+    /// page is never freed with the tables still speaking for it.
     fn cancel_variable(&mut self) -> bool {
         // A rejected VMRUN never reaches the ordinary exit handler. No guest
         // is running here, so its entry post must not make cleanup wait for

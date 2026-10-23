@@ -193,13 +193,16 @@ impl Portal {
         (self.base.as_u64()..self.base.as_u64() + chunk::PORTAL_SIZE).contains(&rip)
     }
 
-    /// Whether `rip` names the exact `VMMCALL` for a variable notification.
+    /// Whether `rip` is exactly where the portal sends this notification.
     ///
-    /// The guest executes the copied blob under firmware's identity map, so
-    /// each callsite is relocated from its assembly symbol to this portal's
-    /// physical base. A matching marker elsewhere is not sufficient. Existing
-    /// loader, EBS, and start-return notifications are not checked by this API
-    /// and always return `false`.
+    /// The guest runs the copied blob under firmware's identity map, so each
+    /// `VMMCALL` of the blob sits at this portal's physical base, where its
+    /// assembly symbol puts it. The variable notifications are recognized by
+    /// both what the call carries and where it was made from, because a
+    /// marker alone is something any guest can make a call carry, while the
+    /// one executable page of the hypervisor's it may run is not. The
+    /// loader, EBS and start-return notifications are answered on their
+    /// markers alone and answer `false` here.
     #[must_use]
     pub fn notification_at(&self, notification: Notification, rip: u64) -> bool {
         let callsite = match notification {

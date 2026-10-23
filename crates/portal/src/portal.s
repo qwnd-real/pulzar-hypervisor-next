@@ -60,11 +60,11 @@ pulzar_portal_start:
     mov dword ptr [rbx + {HEADER_CRC}], r9d
 
     // This is still a jump into the captured firmware stack. Save its exact
-    // position while making an ordinary aligned x64 call with shadow space.
+    // position while making one ordinary call aligned as the ABI asks; the
+    // callee builds its own frame and shadow space.
     push rbp
     mov rbp, rsp
     and rsp, -16
-    sub rsp, 32
     call pulzar_portal_modify_variable
     mov rsp, rbp
     pop rbp
@@ -171,17 +171,30 @@ pulzar_portal_exit_boot_services:
     pop r11
     ret
 
-// Read exactly once before StartImage, on a page owned only by this operation.
-// RBX holds the accumulated failure flag and is the only nonvolatile register
-// used here; RSI, RDI, and the remaining nonvolatiles stay untouched.
+// The one read the portal makes of firmware's SecureBoot variable, before
+// StartImage, into a page only this read is using. Both vmmcalls gate on the
+// host: the reply to the first says the page's write trap is armed, and the
+// reply to the second that the page has been given back, so firmware frees a
+// page it knows it offered and never one the tables still speak for. Any
+// failure along the way sets the flag carried in RBX, and the flag is what
+// sends the boot through the console message and the stall below — a success
+// prints nothing and pauses nothing. RBX is the only nonvolatile register
+// used here; RSI, RDI and the rest stay exactly as the caller left them.
 pulzar_portal_modify_variable:
     push rbx
-    // 32 bytes of shadow space, the fifth argument, and two eight-byte locals,
-    // rounded to 16 bytes. Pushing RBX aligned this ordinary function entry.
+    // Stack frame, in bytes: [rsp + 0..31] shadow space, [rsp + 32] the fifth
+    // argument GetVariable takes (Buffer), [rsp + 40] the allocated page,
+    // [rsp + 48] the DataSize GetVariable takes its input length from and
+    // answers in. 64 bytes keeps every call below on an aligned stack, which
+    // pushing RBX above finished for the entry the caller's call did not.
     sub rsp, 64
     xor ebx, ebx
     mov qword ptr [rsp + 40], 0
 
+    // AllocatePages(AnyPages, BootServicesData, VARIABLE_PAGES, &page). The
+    // destination is offered out of firmware's own data memory, and its whole
+    // lifetime — allocated and freed here — ends before StartImage runs, so
+    // the type it is taken under never outlives the offer.
     lea r11, [rip + pulzar_portal_data]
     mov rax, [r11 + {SYSTEM_TABLE}]
     mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
@@ -193,20 +206,27 @@ pulzar_portal_modify_variable:
     test rax, rax
     jnz .Lvariable_failed
 
-    // Initialize the destination before the host arms its write fault. No
-    // guest store to it is allowed between this notification and GetVariable.
+    // The destination is initialized before the host takes its translation
+    // away, so the first store into the trapped page is the copy itself.
     mov rcx, [rsp + 40]
     mov byte ptr [rcx], 0
+    // Each notification is entered with EAX zero rather than a hypercall
+    // number, the contract the host checks the two relocated sites against.
     mov rdx, {VARIABLE_ARM}
     xor eax, eax
+// The host's relocation symbols: the variable notifications are answered only
+// at exactly these instructions, which `Portal::notification_at` locates.
 .globl pulzar_portal_variable_arm
 pulzar_portal_variable_arm:
     vmmcall
     test rax, rax
     jnz .Lvariable_failed_free
 
-    // GetVariable(Name, VendorGuid, NULL, &DataSize, Page). Firmware may
-    // clobber every volatile register, so table pointers are rebuilt each time.
+    // GetVariable(Name, VendorGuid, NULL, &DataSize, Page), with DataSize
+    // handed in as the one byte asked for and firmware answering through it;
+    // both halves travel to the host with the completion. Firmware may
+    // clobber every volatile register, so table pointers are rebuilt each
+    // time.
     lea r11, [rip + pulzar_portal_data]
     mov rax, [r11 + {SYSTEM_TABLE}]
     mov rax, [rax + {SYSTEM_RUNTIME_SERVICES}]
@@ -219,8 +239,11 @@ pulzar_portal_variable_arm:
     mov [rsp + 32], r10
     call qword ptr [rax + {RUNTIME_GET_VARIABLE}]
 
-    // Completion must run even for a failed read: only its reply guarantees
-    // the host has restored the destination's NPT entry before it is freed.
+    // The completion runs whatever the read answered: only its host reply
+    // promises that the page's translation has been given back, and the page
+    // must not be freed before that. Its arguments are the EFI status in RCX
+    // and the size firmware left in R8; anything but success with exactly one
+    // byte sets the flag.
     mov rcx, rax
     mov r8, [rsp + 48]
     test rcx, rcx
@@ -239,14 +262,17 @@ pulzar_portal_variable_complete:
 .Lvariable_failed_free:
     mov ebx, 1
 .Lvariable_free:
-    // Arm failure and completion both return only after host restoration.
-    // Freeing the page here therefore cannot invalidate a live transaction.
+    // Both notifications are replied to only after the host has given the
+    // page back, so freeing it here owes the tables nothing.
     lea r11, [rip + pulzar_portal_data]
     mov rax, [r11 + {SYSTEM_TABLE}]
     mov rax, [rax + {SYSTEM_BOOT_SERVICES}]
     mov rcx, [rsp + 40]
     mov edx, {VARIABLE_PAGES}
     call qword ptr [rax + {BOOT_FREE_PAGES}]
+    // A free that failed is a failure like the rest, and lands in the same
+    // reporting; only when the whole transaction sat clean does the boot go
+    // on without a word.
     test rax, rax
     jnz .Lvariable_failed
     test ebx, ebx

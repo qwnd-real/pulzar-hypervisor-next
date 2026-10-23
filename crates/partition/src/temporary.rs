@@ -149,12 +149,6 @@ impl TrappedPage {
     pub const fn page(&self) -> PhysAddr {
         self.page
     }
-
-    /// The region tag its faults carry.
-    #[must_use]
-    pub const fn tag(&self) -> RegionTag {
-        self.tag
-    }
 }
 
 /// Whether release has begun, and the barrier owed once it completes.
@@ -169,6 +163,10 @@ enum Release {
 }
 
 /// Whether the page is outside the owned chunk and has no other owner.
+///
+/// Both the record of a region answering for it and the record of a carried
+/// backing include what is outside the page itself: a region or backing only
+/// somewhere near is not ownership this one can share.
 fn eligible(
     page: PhysAddr,
     chunk_base: PhysAddr,
@@ -183,7 +181,8 @@ fn eligible(
         && ordinary_leaf(leaf)
 }
 
-/// An absent ordinary page or a present identity leaf with full permissions.
+/// An absent ordinary page, or a present identity leaf with every permission
+/// and nothing watching its writes.
 fn ordinary_leaf(leaf: Option<Leaf>) -> bool {
     leaf.is_none_or(|leaf| {
         leaf.base == leaf.frame && leaf.access == npt::Access::all() && !leaf.tracked

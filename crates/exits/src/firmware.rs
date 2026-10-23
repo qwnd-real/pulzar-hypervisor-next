@@ -165,7 +165,15 @@ impl Firmware {
         }
     }
 
-    /// Handles the copy protocol only at its immutable portal call sites.
+    /// Answers the portal's two variable-copy notifications.
+    ///
+    /// Both are recognized by their exact relocated call sites rather than
+    /// by marker alone, and both run the one attempt this guest is allowed.
+    /// The reply is a single bit: zero in `RAX` sends the portal on, and one
+    /// sends it down the failure path with its console message and stall. A
+    /// restoration that failed is answered by stopping the guest rather than
+    /// by a reply, because the operation the portal does next — freeing its
+    /// page — must not run against a page the tables still hold.
     fn variable_notification(
         &mut self,
         vcpu: &mut Vcpu,
@@ -209,12 +217,21 @@ impl Firmware {
         Ok(Flow::Resume)
     }
 
-    /// Recognizes the bootstrap variable's page before ordinary MMIO dispatch.
+    /// Recognizes the bootstrap variable's trapped page before ordinary MMIO
+    /// dispatch.
+    ///
+    /// This runs ahead of [`crate::npf`], because a page held out of the
+    /// guest's memory is nothing a device description can be found for — the
+    /// answer has to come from what armed the trap.
     pub(crate) fn variable_fault(&mut self, vcpu: &Vcpu, partition: &Partition) -> Option<Flow> {
         self.variable.fault(vcpu, partition)
     }
 
-    /// Gives back a temporary output page before stopping or resetting a guest.
+    /// Gives back a temporary output page before stopping or resetting a
+    /// guest.
+    ///
+    /// A trap that cannot be given back is not a state the guest can be
+    /// entered again for, so `false` here ends the guest.
     pub(crate) fn cancel_variable(&mut self, partition: &Partition) -> bool {
         match self.variable.cancel(partition) {
             Ok(()) => true,
@@ -234,6 +251,9 @@ impl Firmware {
         interrupts: &mut Pending,
         completed: Completion,
     ) -> Result<Flow, Stray> {
+        // The copy protocol lives entirely inside StartImage, which no EBS
+        // hook can be called through, so a loader notification while it runs
+        // is not the portal talking.
         if self.stage != Stage::Portal || self.variable.running() {
             return Err(Stray::OutOfOrder(
                 "a duplicate or out-of-order loader notification",
@@ -340,6 +360,9 @@ impl Firmware {
         interrupts: &mut Pending,
         completed: Completion,
     ) -> Result<Flow, Stray> {
+        // The copy lives and dies inside StartImage, before any attempt to
+        // leave the boot services reaches the wrapper at all; `Running` here
+        // can therefore only describe a call that was not the portal's.
         if self.variable.running() {
             return Err(Stray::OutOfOrder(
                 "ExitBootServices succeeding during an EFI variable transaction",

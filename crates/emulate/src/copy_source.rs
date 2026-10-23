@@ -29,9 +29,10 @@ use crate::{
 /// of an interposed region. The source must translate outside every interposed
 /// region and differ physically from the destination.
 ///
-/// Call after [`crate::install`] prepared the decoder. Instruction bytes and
-/// guest page tables must remain stable while the address is recovered and
-/// used; the returned GPA is not a pinned mapping or proof of cache ownership.
+/// Call once [`crate::install`] has run, and from then on whenever a fault is
+/// to be authenticated. Instruction bytes and guest page tables must remain
+/// stable while the address is recovered and used; the returned GPA is not a
+/// pinned mapping or proof of cache ownership.
 /// The guest CPU state is unchanged and neither operand's payload is read or
 /// written. Instruction decoding may fetch code and read guest page tables.
 ///

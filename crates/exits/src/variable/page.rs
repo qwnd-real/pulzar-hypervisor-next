@@ -19,13 +19,22 @@ type Page = [u8; as_usize(chunk::FRAME_SIZE)];
 /// The guest byte and private machine frame whose publication succeeded.
 #[derive(Debug)]
 pub(super) struct Shadow {
+    /// The guest physical byte the faulting copy writes to, on the page being
+    /// detached.
     source: PhysAddr,
+    /// The frame that page is carried by, the copied contents with the one
+    /// byte set.
     frame: PhysAddr,
 }
 
 impl Shadow {
-    /// Checks the backing, source byte and returned byte after firmware
-    /// returns.
+    /// Whether the completed copy provably wrote what was wanted.
+    ///
+    /// Three facts settle it: the source page is still carried by this
+    /// operation's frame, the translation the guest's copy reads its byte
+    /// through still leads into it, and both the shadowed byte and the byte
+    /// the copy wrote out read back as what was installed. Anything less is
+    /// logged here and answered as a failed attempt.
     pub(super) fn verify(
         &self,
         partition: &Partition,
@@ -42,6 +51,8 @@ impl Shadow {
             if translation.spa != self.frame + (self.source.as_u64() % chunk::FRAME_SIZE) {
                 return Ok(false);
             }
+            // Both reads run against the guest's translations, so each byte
+            // is the one the guest's own copy would have reached.
             physical.read(self.source, &mut source)?;
             physical.read(buffer, &mut output)?;
             let verified = source[0] == REPLACEMENT && output[0] == REPLACEMENT;
@@ -57,24 +68,42 @@ impl Shadow {
 }
 
 /// Copies one page, changes only its source byte and publishes private backing.
+///
+/// The page is detached whole rather than edited in place, so the readback can
+/// never confuse a copy that already ran with one that is about to. The
+/// failure modes are deliberately lopsided: a frame that failed before the
+/// tables named it is given back, and one the tables already name is kept,
+/// with [`super::VariableError::Published`] telling the caller that stopping
+/// the guest is the only safe answer.
 pub(super) fn replace(partition: &Partition, source: PhysAddr) -> Result<Shadow, VariableError> {
     let page = source.align_down(chunk::FRAME_SIZE);
     if cpu::online_count() != 1 {
         return Err(VariableError::Source { address: source });
     }
-    // `own` can demand-fill the source, so it must run before the allocator's
-    // address-space lock is held. All subsequent reads use that mapping.
+    // The source has to be plain, writable memory of the guest's own before a
+    // byte of it can be carried. `own` fills an absent page in as a guest's
+    // read would, which needs the frame allocator, so every check here runs
+    // before the address space below takes its lock — and every later read of
+    // the page works from the leaf that fill leaves behind.
     partition.with_physical(|physical| {
-        if physical.region(source).is_some()
-            || partition.backing(source).is_some()
-            || physical.own(page)? != Some(true)
-            || partition
-                .composing()
-                .map(|composing| composing.leaf(source))
-                .transpose()?
-                .flatten()
-                .is_some_and(|leaf| leaf.tracked)
-        {
+        // Something other than the hardware answering for the byte, or a page
+        // already carried by someone else's frame, is not this attempt's to
+        // detach.
+        if physical.region(source).is_some() || partition.backing(source).is_some() {
+            return Err(VariableError::Source { address: source });
+        }
+        if physical.own(page)? != Some(true) {
+            return Err(VariableError::Source { address: source });
+        }
+        // A page the guest's guests read through a watched composed entry is
+        // not free to be re-backed out from under either of them.
+        let watched = partition
+            .composing()
+            .map(|composing| composing.leaf(source))
+            .transpose()?
+            .flatten()
+            .is_some_and(|leaf| leaf.tracked);
+        if watched {
             return Err(VariableError::Source { address: source });
         }
         Ok(())
@@ -90,8 +119,8 @@ pub(super) fn replace(partition: &Partition, source: PhysAddr) -> Result<Shadow,
             Ok(change) => Ok((address, change)),
             Err(error) => {
                 // Recording precedes the table fill. Reusing an already
-                // recorded frame would give a later guest access someone
-                // else's allocation; retain it and stop instead.
+                // recorded frame would give a later guest someone else's
+                // allocation; retain it and stop instead.
                 if partition.backing(page) == Some(address) {
                     return Err(VariableError::Published(error));
                 }
