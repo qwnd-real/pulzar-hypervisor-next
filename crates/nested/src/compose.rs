@@ -184,6 +184,7 @@ mod tests {
             format,
             nxe: true,
             gmet: false,
+            shadow_stack: false,
             l1_pat: PAT_AT_RESET,
         }
     }

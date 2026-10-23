@@ -151,6 +151,7 @@ pub const fn key(tables: &NestedTables, pat: u64) -> RootKey {
         format: tables.format,
         nxe: tables.nxe,
         gmet: tables.gmet,
+        shadow_stack: tables.shadow_stack,
         l1_pat: pat,
     }
 }
@@ -385,6 +386,20 @@ mod tests {
             key(&trapped, 7),
             key(&named, 7),
             "the guest-mode execute trap is part of the key"
+        );
+        let marking = paged(
+            Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
+            EferFlags::LONG_MODE_ENABLE
+                | EferFlags::LONG_MODE_ACTIVE
+                | EferFlags::NO_EXECUTE_ENABLE,
+        );
+        let unchecked =
+            tables(0xFFF0_1234_5678_9018, false, false, &marking, 40).expect("paging on");
+        let checked = tables(0xFFF0_1234_5678_9018, false, true, &marking, 40).expect("paging on");
+        assert_ne!(
+            key(&checked, 7),
+            key(&unchecked, 7),
+            "the supervisor shadow-stack check is part of the key"
         );
         assert_eq!(
             key(&named, 7).l1_pat,

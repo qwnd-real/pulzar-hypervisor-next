@@ -458,7 +458,7 @@ impl Composer {
                 return false;
             }
             if entry::leaf(value, at) {
-                return permits(value, cause);
+                return permits(value, cause, record.key().gmet);
             }
             let Some(child) = self.child(value, at) else {
                 return false;
@@ -1634,12 +1634,21 @@ impl Made {
     }
 }
 
-/// Whether a composed leaf `value` lets the access `cause` describes through.
+/// Whether a composed leaf `value` of a tree with the guest-mode execute trap
+/// where `gmet` says so lets the access `cause` describes through.
 ///
 /// A fetch `cause` reports as a supervisor's is one under the guest-mode
-/// execute trap, which only a leaf marked supervisor lets through.
-fn permits(value: u64, cause: NestedPageFault) -> bool {
-    (!cause.write() || entry::writable(value))
+/// execute trap, which only a leaf marked supervisor lets through. Without the
+/// trap every access is a user's, which a leaf marked supervisor permits none
+/// of. And a shadow-stack access, which only a tree with the supervisor
+/// shadow-stack check is reported one of, reaches only a leaf marked for one
+/// — no-execute and supervisor — and a write through it needs no permission.
+fn permits(value: u64, cause: NestedPageFault, gmet: bool) -> bool {
+    if cause.shadow_stack() {
+        return !entry::executable(value) && !entry::user(value);
+    }
+    (gmet || entry::user(value))
+        && (!cause.write() || entry::writable(value))
         && (!cause.instruction_fetch()
             || (entry::executable(value) && (cause.user() || !entry::user(value))))
 }
@@ -1851,6 +1860,7 @@ mod tests {
                 format: NptFormat::Long4,
                 nxe: true,
                 gmet: false,
+                shadow_stack: false,
                 l1_pat: paging::cpu::PAT_AT_RESET,
             }
         }
@@ -1987,6 +1997,29 @@ mod tests {
             "the guest-mode execute trap among it, which changes what the guest's entries mean"
         );
         composer.release(npt, trapped);
+        let checked = composer
+            .root(
+                npt,
+                RootKey {
+                    shadow_stack: true,
+                    ..machine.key()
+                },
+            )
+            .expect("a root");
+        assert_ne!(
+            checked, root,
+            "and so is the supervisor shadow-stack check, which makes a supervisor no-execute leaf mean a shadow stack"
+        );
+        assert_eq!(
+            machine
+                .composer
+                .roots
+                .get(checked)
+                .map(|record| record.key().shadow_stack),
+            Some(true),
+            "and the tree remembers it"
+        );
+        composer.release(npt, checked);
 
         composer.release(npt, root);
         composer.release(npt, root);
@@ -2062,7 +2095,17 @@ mod tests {
 
     #[test]
     fn a_leaf_marked_supervisor_lets_through_only_what_the_trap_permits() {
-        let (_frames, machine, root) = Machine::held();
+        let (_frames, machine) = Machine::new();
+        let root = machine
+            .composer
+            .root(
+                &machine.npt,
+                RootKey {
+                    gmet: true,
+                    ..machine.key()
+                },
+            )
+            .expect("a root");
         let fill = machine.composer.begin(&machine.npt, root).expect("frames");
         let chain = machine.chain();
         let user = Machine::leaf(&chain);
@@ -2105,6 +2148,80 @@ mod tests {
             supervisor,
             "and the mark is read back as it was written"
         );
+    }
+
+    #[test]
+    fn a_shadow_stack_access_reaches_only_a_leaf_marked_for_one() {
+        let (_frames, machine) = Machine::new();
+        let l2 = PhysAddr::new(L2);
+        let shadow = |write| read().with_shadow_stack(true).with_write(write);
+        let installed = |gmet: bool, pat: u64, leaf: fn(ComposedLeaf) -> ComposedLeaf| {
+            let root = machine
+                .composer
+                .root(
+                    &machine.npt,
+                    RootKey {
+                        gmet,
+                        shadow_stack: true,
+                        l1_pat: pat + u64::from(gmet) * 10,
+                        ..machine.key()
+                    },
+                )
+                .expect("a root");
+            let fill = machine.composer.begin(&machine.npt, root).expect("frames");
+            let chain = machine.chain();
+            let installed = machine.composer.install(
+                &machine.npt,
+                root,
+                leaf(Machine::leaf(&chain)),
+                &chain,
+                fill,
+            );
+            assert_eq!(installed, Ok(Installed::Placed { settle: false }));
+            root
+        };
+        for gmet in [false, true] {
+            // No-execute and supervisor, and read-only as recommended.
+            let marked = installed(gmet, 1, |user| ComposedLeaf {
+                supervisor: true,
+                access: Access::empty(),
+                ..user
+            });
+            for write in [false, true] {
+                assert!(
+                    machine.composer.satisfies(marked, l2, shadow(write)),
+                    "execute trap {gmet}: a shadow-stack access, write {write}, reaches it"
+                );
+            }
+            assert!(
+                !machine
+                    .composer
+                    .satisfies(marked, l2, read().with_write(true)),
+                "while an ordinary write to the read-only leaf faults"
+            );
+            assert_eq!(
+                machine.composer.satisfies(marked, l2, read()),
+                gmet,
+                "and an ordinary read is permitted only where the trap lets a supervisor leaf through"
+            );
+            let user = installed(gmet, 2, |user| ComposedLeaf {
+                access: Access::WRITE,
+                ..user
+            });
+            assert!(
+                !machine.composer.satisfies(user, l2, shadow(false)),
+                "execute trap {gmet}: a user leaf is no shadow stack"
+            );
+            let executable = installed(gmet, 3, |user| ComposedLeaf {
+                supervisor: true,
+                access: Access::EXECUTE,
+                ..user
+            });
+            assert!(
+                !machine.composer.satisfies(executable, l2, shadow(false)),
+                "execute trap {gmet}: nor is an executable supervisor leaf"
+            );
+        }
     }
 
     #[test]

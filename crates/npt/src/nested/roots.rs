@@ -39,6 +39,10 @@ pub struct RootKey {
     /// which an entry of the guest's marking a region supervisor permits
     /// every access rather than none, and a composed leaf carries the mark.
     pub gmet: bool,
+    /// Whether the guest's guest runs with the supervisor shadow-stack check,
+    /// under which a leaf that is no-execute and marked supervisor is a page
+    /// for a shadow stack, and the only kind one reaches.
+    pub shadow_stack: bool,
     /// The guest's page-attribute table, which the memory type each of its
     /// leaves selects is an entry of.
     pub l1_pat: u64,
@@ -206,8 +210,10 @@ impl Root {
     /// stricter `epoch` times, at `now` by the clock.
     pub(crate) fn build(&self, key: RootKey, table: u32, epoch: u64, now: u64) {
         self.ncr3.store(key.l1_ncr3.as_u64(), Ordering::Relaxed);
-        self.shape
-            .store(shape(key.format, key.nxe, key.gmet), Ordering::Relaxed);
+        self.shape.store(
+            shape(key.format, key.nxe, key.gmet, key.shadow_stack),
+            Ordering::Relaxed,
+        );
         self.pat.store(key.l1_pat, Ordering::Relaxed);
         self.refs.store(1, Ordering::Relaxed);
         self.epoch.store(epoch, Ordering::Relaxed);
@@ -235,12 +241,13 @@ impl Root {
 
     /// What the root was built for.
     pub(crate) fn key(&self) -> RootKey {
-        let (format, nxe, gmet) = unshape(self.shape.load(Ordering::Relaxed));
+        let (format, nxe, gmet, shadow_stack) = unshape(self.shape.load(Ordering::Relaxed));
         RootKey {
             l1_ncr3: PhysAddr::new_truncate(self.ncr3.load(Ordering::Relaxed)),
             format,
             nxe,
             gmet,
+            shadow_stack,
             l1_pat: self.pat.load(Ordering::Relaxed),
         }
     }
@@ -305,9 +312,9 @@ impl Root {
     }
 }
 
-/// A format, whether execution can be denied and whether the guest-mode
-/// execute trap is on, as one word.
-const fn shape(format: NptFormat, nxe: bool, gmet: bool) -> u64 {
+/// A format, whether execution can be denied, whether the guest-mode execute
+/// trap is on and whether the supervisor shadow-stack check is, as one word.
+const fn shape(format: NptFormat, nxe: bool, gmet: bool, shadow_stack: bool) -> u64 {
     let format = match format {
         NptFormat::Legacy2 { pse: false } => 1,
         NptFormat::Legacy2 { pse: true } => 2,
@@ -315,12 +322,12 @@ const fn shape(format: NptFormat, nxe: bool, gmet: bool) -> u64 {
         NptFormat::Long4 => 4,
         NptFormat::Long5 => 5,
     };
-    format | ((nxe as u64) << 8) | ((gmet as u64) << 9)
+    format | ((nxe as u64) << 8) | ((gmet as u64) << 9) | ((shadow_stack as u64) << 10)
 }
 
-/// The format, whether execution can be denied and whether the trap is on,
-/// out of the word [`shape`] made of them.
-const fn unshape(word: u64) -> (NptFormat, bool, bool) {
+/// The format, whether execution can be denied and whether the trap and the
+/// check are on, out of the word [`shape`] made of them.
+const fn unshape(word: u64) -> (NptFormat, bool, bool, bool) {
     let format = match word & 0xFF {
         1 => NptFormat::Legacy2 { pse: false },
         2 => NptFormat::Legacy2 { pse: true },
@@ -328,7 +335,12 @@ const fn unshape(word: u64) -> (NptFormat, bool, bool) {
         5 => NptFormat::Long5,
         _ => NptFormat::Long4,
     };
-    (format, word & (1 << 8) != 0, word & (1 << 9) != 0)
+    (
+        format,
+        word & (1 << 8) != 0,
+        word & (1 << 9) != 0,
+        word & (1 << 10) != 0,
+    )
 }
 
 /// Bytes in a page, which is what two roots naming the guest's tables on one
