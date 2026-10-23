@@ -94,6 +94,23 @@ pub const IA32_TSC_ADJUST: u32 = 0x3B;
 /// read the machine's register would be told its own write had not happened.
 pub const IA32_PAT: u32 = 0x277;
 
+/// `DebugCtl`, which switches branch recording and the freezing of counters on
+/// their interrupt, and decides what a single-step trap follows.
+///
+/// Named here because with branch-record virtualization on, the processor
+/// swaps it around a guest's run: the guest's copy is the save area's `dbgctl`
+/// field and the register itself is the host's, so a hypervisor that reads it
+/// while handling an exit reads its own. The host's copy is also what decides
+/// whether the hypervisor's own branches are recorded.
+pub const DEBUG_CTL: u32 = 0x1D9;
+
+/// `DebugExtnCtl`, which enables recording into the branch-record stack.
+///
+/// Present only on a processor with the stack. Swapped with [`DEBUG_CTL`], and
+/// for the same reason matters twice: the guest's copy is a field of the save
+/// area, and the host's is what keeps the hypervisor out of the stack.
+pub const DEBUG_EXTN_CTL: u32 = 0xC000_010F;
+
 /// `VM_CR`, the register deciding whether this extension may be used on this
 /// machine, with three unrelated switches sharing the space.
 pub const VM_CR: u32 = 0xC001_0114;
