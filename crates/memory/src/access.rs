@@ -24,6 +24,10 @@ const NO_EXECUTE: u64 = 1 << 63;
 
 /// The page permissions accumulated over all traversed entries.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate right an entry can withhold"
+)]
 pub(crate) struct Permissions {
     writable: bool,
     /// What `writable` was before the entry last included.
@@ -61,7 +65,7 @@ impl Permissions {
 
     /// Whether `leaf`, the entry included last, marks its page for a
     /// supervisor shadow stack.
-    pub(crate) const fn shadow_stack_page(&self, leaf: u64) -> bool {
+    pub(crate) const fn shadow_stack_page(self, leaf: u64) -> bool {
         designates_shadow_stack(leaf, self.parents_writable)
     }
 

@@ -67,6 +67,10 @@ use crate::{
 /// A guest's nested page tables, and what of the machine the guest is shown
 /// decides how they are walked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate feature of the machine the guest is shown"
+)]
 pub struct NestedTables {
     /// The format the guest's paging mode gives them.
     pub format: NptFormat,
