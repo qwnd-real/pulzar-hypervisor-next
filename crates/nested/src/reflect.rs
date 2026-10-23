@@ -26,13 +26,24 @@
 //! With nested paging for its guest the page-attribute table is its guest's
 //! own, which goes back into the guest's block as the processor writes it
 //! there, and the guest's own is left as it was.
+//!
+//! Its guest's branch records go back the way [`crate::branch`] holds them: into
+//! the guest's block where the guest gave its guest records of its own, with the
+//! stack — which the processor does not put back — left to the guest as its
+//! guest ended it; and into the guest's own registers where it did not, which
+//! its guest recorded into.
 
 use partition::Partition;
 use svm::{CleanBits, ControlArea, Event, ExitCode, intercept::ErapControl};
 use vcpu::{AuxiliarySlot, BlockId, Vcpu};
 use x86_64::registers::{debug::Dr6Flags, model_specific::EferFlags, rflags::RFlags};
 
-use crate::{Level, Nested, NestedError, events::Virtualized, slot::Vmcb12};
+use crate::{
+    Level, Nested, NestedError,
+    branch::Records,
+    events::Virtualized,
+    slot::Vmcb12,
+};
 
 /// Why the guest's guest stopped, as the guest is to be told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,9 +124,14 @@ impl Nested {
             self.write_back(vcpu, slot, vmcb12, &exit)?;
         }
         let paged = self.slots.slot(slot).paging().is_some();
+        let own_records = self
+            .slots
+            .slot(slot)
+            .virtualized()
+            .contains(Virtualized::BRANCH_RECORDS);
         self.slots.slot_mut(slot).left();
         // Shared registers still belong to the guest that just exited.
-        self.resume_guest(vcpu, paged);
+        self.resume_guest(vcpu, paged, own_records);
         vcpu.select(BlockId::Primary)?;
         self.level = Level::Guest;
         self.transfers = self.transfers.wrapping_add(1);
@@ -169,6 +185,9 @@ impl Nested {
         to.set_cr2(save.cr2);
         if held.paging().is_some() {
             to.set_g_pat(save.g_pat);
+        }
+        if held.virtualized().contains(Virtualized::BRANCH_RECORDS) {
+            Records::of(save, self.lbr_stack).store(&to);
         }
 
         let control = vcpu.control();
@@ -224,10 +243,17 @@ impl Nested {
     /// Gives the guest back the processor as its `VMRUN` completing leaves
     /// it, out of the block its guest ran with — which, where `paged` says
     /// the guest gave its guest nested paging, had a page-attribute table of
-    /// its guest's own rather than the guest's. That block must remain selected
-    /// while its shared registers are copied into the primary block.
-    fn resume_guest(&mut self, vcpu: &mut Vcpu, paged: bool) {
+    /// its guest's own rather than the guest's — and where `own_records` says
+    /// the guest gave its guest branch records of its own, which of them the
+    /// guest keeps. That block must remain selected while its shared registers
+    /// are copied into the primary block.
+    fn resume_guest(&mut self, vcpu: &mut Vcpu, paged: bool, own_records: bool) {
         let ran = *vcpu.save();
+        let records = vcpu
+            .primary_control()
+            .virtualization_control
+            .last_branch_record()
+            .then(|| Records::of(&ran, self.lbr_stack));
         let to = vcpu.primary_save_mut();
         to.rip = self.host.next_rip;
         to.rax = self.host.vmcb12;
@@ -244,6 +270,14 @@ impl Nested {
         if pat {
             to.g_pat = ran.g_pat;
         }
+        let mut recorded = false;
+        if let Some(records) = records {
+            if own_records {
+                records.leave(to);
+            } else {
+                recorded = records.load(to);
+            }
+        }
         let control = vcpu.primary_control_mut();
         control.interrupt_state = control.interrupt_state.with_interrupt_shadow(false);
         if self.clear_rap {
@@ -252,6 +286,9 @@ impl Nested {
         let mut soiled = CleanBits::DEBUG_REGISTERS | CleanBits::FAULT_ADDRESS;
         if pat {
             soiled |= CleanBits::NESTED_PAGING;
+        }
+        if recorded {
+            soiled |= CleanBits::LAST_BRANCH;
         }
         vcpu.soil_block(BlockId::Primary, soiled);
         self.set_gif(vcpu, false);

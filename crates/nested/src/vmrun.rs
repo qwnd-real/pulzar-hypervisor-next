@@ -46,6 +46,7 @@ use x86_64::{
 
 use crate::{
     Host, Level, Nested, NestedError,
+    branch::Records,
     events::{Gate, Intercepted, Virtualized},
     merge::{self, Context},
     reflect::BREAKPOINTS_DISABLED,
@@ -160,6 +161,7 @@ impl Nested {
             control.nested_paging.enabled(),
         );
         vcpu.soil(loaded);
+        self.load_records(vcpu, vmcb12, control)?;
         let judged = self.judge(vcpu, partition, control, reread)?;
         if judged.is_err() {
             // What was loaded is nothing a guest's guest ran with, and is not
@@ -168,6 +170,39 @@ impl Nested {
             vcpu.select(BlockId::Primary)?;
         }
         Ok(judged)
+    }
+
+    /// Loads the guest's guest's branch records into the selected block, which
+    /// is the slot's: the guest's block `vmcb12`'s where `control` enables
+    /// their virtualization, and the guest's own — which its guest records
+    /// into, as a machine of the guest's would have it — where it does not.
+    ///
+    /// Nothing where the processor keeps no records apart for either: the
+    /// registers themselves are the guest's guest's then.
+    fn load_records(
+        &self,
+        vcpu: &mut Vcpu,
+        vmcb12: Vmcb12,
+        control: &ControlArea,
+    ) -> Result<(), NestedError> {
+        if !vcpu
+            .primary_control()
+            .virtualization_control
+            .last_branch_record()
+        {
+            return Ok(());
+        }
+        let records = if Virtualized::of(control, self.view.features())
+            .contains(Virtualized::BRANCH_RECORDS)
+        {
+            Records::read(&vmcb12.view(self.window)?, self.lbr_stack)
+        } else {
+            Records::of(vcpu.primary_save(), self.lbr_stack)
+        };
+        if records.load(&mut vcpu.block_mut().save) {
+            vcpu.soil(CleanBits::LAST_BRANCH);
+        }
+        Ok(())
     }
 
     /// The identifier the processor tags the guest's guest's translations
