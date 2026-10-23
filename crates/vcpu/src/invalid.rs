@@ -175,6 +175,10 @@ pub enum Invalid {
     /// not intercepted, which would let the guest's take one the host is owed.
     #[error("virtual NMIs are enabled without the NMI intercept")]
     VirtualNmiUnintercepted,
+    /// The supervisor shadow-stack check restricts pages of the second set of
+    /// page tables, which a block without nested paging has none of.
+    #[error("the supervisor shadow-stack check is enabled without nested paging")]
+    ShadowStackCheckUnpaged,
     /// A reserved bit of the supervisor shadow-stack controls is set.
     #[error("the guest's S_CET has a reserved bit set")]
     ShadowStackReserved,
@@ -439,6 +443,9 @@ pub fn controls(control: &ControlArea, save: &SaveArea, limits: Limits) -> Optio
         && !control.intercept_1.contains(Intercepts1::NMI)
     {
         return Some(Invalid::VirtualNmiUnintercepted);
+    }
+    if control.nested_paging.supervisor_shadow_stack_check() && !control.nested_paging.enabled() {
+        return Some(Invalid::ShadowStackCheckUnpaged);
     }
     if control.nested_paging.enabled() {
         if above(control.nested_cr3, bits) {
@@ -1058,6 +1065,18 @@ mod tests {
         assert_eq!(verdict(&vmcb), Some(Invalid::VirtualNmiUnintercepted));
         vmcb.control.intercept_1 |= Intercepts1::NMI;
         assert_eq!(verdict(&vmcb), None);
+    }
+
+    #[test]
+    fn the_shadow_stack_check_needs_nested_paging() {
+        let mut vmcb = long_mode();
+        vmcb.control.nested_paging =
+            NestedPagingControl::new().with_supervisor_shadow_stack_check(true);
+        assert_eq!(verdict(&vmcb), Some(Invalid::ShadowStackCheckUnpaged));
+        vmcb.control.nested_paging = vmcb.control.nested_paging.with_enabled(true);
+        assert_eq!(verdict(&vmcb), None);
+        vmcb.control.nested_paging = NestedPagingControl::new();
+        assert_eq!(verdict(&vmcb), None, "a check left clear needs nothing");
     }
 
     #[test]
