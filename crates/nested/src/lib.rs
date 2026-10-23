@@ -40,6 +40,8 @@
 //! - [`handle`] decides what the exits of a guest's guest this hypervisor
 //!   answers are owed.
 //! - [`census`] counts those exits, and where each went.
+//! - [`enlightened`] is the hypervisor interface the guest may be shown, where
+//!   it changes how the guest's guests are run.
 //!
 //! Which of the two levels the processor is running — the guest, or one of its
 //! guests in one of the slots — is [`Nested::inner`], and it is the first
@@ -58,6 +60,7 @@ pub mod advertise;
 pub mod asid;
 pub mod census;
 pub mod compose;
+pub mod enlightened;
 pub mod events;
 pub mod handle;
 pub mod merge;
@@ -83,15 +86,17 @@ use svm::{CleanBits, ControlArea, ExitCode, intercept::Intercepts2Flags};
 use thiserror::Error;
 use vcpu::{AuxiliarySlot, AvicLimits, BlockId, Invalid, Limits, Vcpu, VcpuError};
 use vlapic::VlapicError;
+use x86_64::PhysAddr;
 
 use crate::{
     advertise::Advertised,
     asid::AsidMap,
     census::{Counts, NestedCensus},
+    enlightened::{Claimed, Enlightened},
     merge::AddressSpaces,
     permissions::MsrMap,
     route::Routed,
-    slot::{Maps, Slot, Slots},
+    slot::{Maps, MsrSource, Slot, Slots},
     virtual_svm::{Fault, VirtualSvm},
 };
 
@@ -149,6 +154,13 @@ pub struct Nested {
     /// A cell, because the question is asked by the decisions about the
     /// guest's guest's entries, which only read everything else.
     quiet: Cell<Option<u32>>,
+    /// What this processor keeps of the hypervisor interface the guest is
+    /// shown, where the image shows it one.
+    enlightened: Option<Enlightened>,
+    /// The flush call of the guest's guest taken to be answered here, from
+    /// the decision about its exit to the answer. A cell, because that
+    /// decision only reads everything else.
+    claimed: Cell<Option<Claimed>>,
 }
 
 /// What a guest's `VMRUN` leaves to be restored when it ends that its own
@@ -192,6 +204,8 @@ impl Nested {
     ///
     /// `l0_msrs` is the permission map intercepting every register this
     /// hypervisor answers for the guest, which every processor shares.
+    /// `enlightened` is this processor's share of the hypervisor interface the
+    /// guest is shown, where the image shows it one.
     ///
     /// # Errors
     ///
@@ -206,6 +220,7 @@ impl Nested {
         frames: &mut Frames,
         window: DirectMap,
         l0_msrs: &'static MsrMap,
+        enlightened: Option<Enlightened>,
     ) -> Result<Self, NestedError> {
         let machine = processor::svm().ok_or(NestedError::NoSvm)?;
         let block = partition.l2_asids().ok_or(NestedError::NoAsids)?;
@@ -256,6 +271,8 @@ impl Nested {
             census: NestedCensus::new(),
             remembered: Remembered::new(),
             quiet: Cell::new(None),
+            enlightened,
+            claimed: Cell::new(None),
         })
     }
 
@@ -387,6 +404,9 @@ impl Nested {
     /// with in `slot`: those the slot last built where nothing they were built
     /// from has changed, and built afresh otherwise.
     ///
+    /// `known` is the guest's block the maps are for, and how its register
+    /// map is known to be the one they were built from.
+    ///
     /// # Errors
     ///
     /// [`NestedError`] if the guest's memory or the slot's pages could not be
@@ -396,10 +416,11 @@ impl Nested {
         partition: &Partition,
         slot: AuxiliarySlot,
         control: &ControlArea,
+        known: (PhysAddr, MsrSource),
     ) -> Result<Maps, NestedError> {
         self.slots
             .slot_mut(slot)
-            .maps(self.window, partition, control, self.l0_msrs)
+            .maps(self.window, partition, control, self.l0_msrs, known)
     }
 
     /// The guest's copies of the extension's registers on this processor.
@@ -466,6 +487,9 @@ impl Nested {
         self.transfers = self.transfers.wrapping_add(1);
         self.slots.forget(vcpu, partition);
         self.svm.reset();
+        if let Some(enlightened) = &mut self.enlightened {
+            enlightened.reset();
+        }
         self.init_held = false;
         self.host.stepped = false;
         self.quiet.set(None);

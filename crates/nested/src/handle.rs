@@ -87,6 +87,11 @@ pub enum Answer {
     Io,
     /// `VMMCALL`, which may be one of this hypervisor's own hypercalls.
     Hypercall,
+    /// `VMMCALL` making one of the calls the guest's guest flushes its
+    /// translations with, which the guest asked for this hypervisor to answer
+    /// in its place, and which was taken to be: one this hypervisor cannot
+    /// answer is the guest's after all.
+    DirectFlush,
     /// `HLT`.
     Halt,
     /// `MONITOR` or `MONITORX`, which the guest did not ask to be told of.
@@ -174,6 +179,15 @@ impl Nested {
             // word. Every other `VMMCALL` is decided below exactly as before.
             Routed::Decide(ExitCode::VMMCALL) if hypercall::claims(vcpu.save().rax) => {
                 Answer::Hypercall
+            }
+            // The guest's own intercept is what makes the call one it would
+            // answer, and it asked for it to be answered here instead.
+            Routed::Decide(ExitCode::VMMCALL)
+                if held.direct_flush()
+                    && reflects(ExitCode::VMMCALL)
+                    && self.claim_flush(vcpu, partition, slot) =>
+            {
+                Answer::DirectFlush
             }
             // Before the guest's own intercept, which may be armed beside the
             // window: the window opening says nothing about whether the guest's

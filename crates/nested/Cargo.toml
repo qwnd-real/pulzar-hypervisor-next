@@ -45,6 +45,9 @@ processor = { workspace = true }
 probe = { workspace = true }
 svm = { workspace = true }
 thiserror = { workspace = true }
+# The hypervisor interface the guest may be shown: the enlightenments it writes
+# into its guests' blocks, and what every processor shares of the interface.
+tlfs = { workspace = true }
 # The guest's own control block, which its instructions of the extension read
 # and write.
 vcpu = { workspace = true }

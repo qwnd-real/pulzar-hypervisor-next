@@ -44,6 +44,13 @@
 //! kept against the partition's port-permission generation. What a slot holds
 //! outlasts the block of the guest's it was built for, because what it
 //! depends on is the guest's maps alone.
+//!
+//! A guest shown the hypervisor interface may say instead that a block's
+//! register map is to be trusted rather than watched
+//! ([`tlfs::enlightenments`]): its pages are then not held at all, and the maps
+//! a slot built are kept for as long as the guest's block says, at each entry,
+//! that its map is the one it had at the last — which, its block having been
+//! entered somewhere else since or its map changed, the guest does not say.
 
 use memory::MemoryError;
 use npt::nested::Held;
@@ -54,6 +61,7 @@ use svm::{
     intercept::{InterceptBitmap, Intercepts1},
     permissions::{IOPM_BYTES, IoMap, MAP_ALIGN},
 };
+use tlfs::enlightenments::Enlightenments;
 use vcpu::{AUXILIARY_BLOCKS, AuxiliarySlot, BlockId, Vcpu};
 use x86_64::PhysAddr;
 
@@ -149,6 +157,26 @@ pub struct Slot {
     held: [Option<PhysAddr>; MSRPM_PAGES],
     /// The guest's answers to its guest's `CPUID`.
     answers: Answers,
+    /// The enlightenments the guest's block had at its last entry, where the
+    /// guest is shown the hypervisor interface.
+    enlightenments: Enlightenments,
+    /// Whether the flush calls of the guest's guest are answered here rather
+    /// than by the guest.
+    direct_flush: bool,
+}
+
+/// How the guest's register permission map is known to be the one the maps
+/// were built from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MsrSource {
+    /// By watching its pages for writes.
+    Watched,
+    /// By the guest's word, given at each entry: where `unchanged`, its map is
+    /// the one it had at its block's last entry.
+    Trusted {
+        /// Whether the guest says so at this entry.
+        unchanged: bool,
+    },
 }
 
 /// The permission maps a slot built, and what decides whether building them
@@ -171,6 +199,11 @@ struct Built {
     ///
     /// [`Composing::rewritten`]: partition::Composing::rewritten
     rewritten: u64,
+    /// Whether the guest's register map's pages were held for what they say,
+    /// so that [`Built::rewritten`] counts every write to them.
+    watched: bool,
+    /// The guest's block the maps were last built or found current for.
+    vmcb12: PhysAddr,
 }
 
 /// The global interrupt flag of a guest's guest kept by this hypervisor.
@@ -262,6 +295,8 @@ impl Slots {
             built: None,
             held: [None; MSRPM_PAGES],
             answers: Answers::EMPTY,
+            enlightenments: Enlightenments::NONE,
+            direct_flush: false,
         }; SLOTS];
         for slot in &mut slots {
             slot.block = vcpu.create_auxiliary(frames, window)?;
@@ -347,6 +382,8 @@ impl Slot {
         self.registers = CleanBits::empty();
         self.asid12 = None;
         self.answers.forget();
+        self.enlightenments = Enlightenments::NONE;
+        self.direct_flush = false;
         self.unblock_nmi();
         if let (Some(paging), Some(composing)) = (self.paging.take(), partition.composing()) {
             composing.release(paging.root);
@@ -380,6 +417,25 @@ impl Slot {
     /// Records the identifier the guest enters its guest with.
     pub const fn set_asid12(&mut self, asid: u32) {
         self.asid12 = Some(asid);
+    }
+
+    /// The enlightenments the guest's block had at its last entry.
+    #[must_use]
+    pub const fn enlightenments(&self) -> Enlightenments {
+        self.enlightenments
+    }
+
+    /// Whether the flush calls of the guest's guest are answered here.
+    #[must_use]
+    pub const fn direct_flush(&self) -> bool {
+        self.direct_flush
+    }
+
+    /// Records the enlightenments the guest's block has at this entry, and
+    /// whether its guest's flush calls are answered here.
+    pub const fn set_enlightenments(&mut self, enlightenments: Enlightenments, direct_flush: bool) {
+        self.enlightenments = enlightenments;
+        self.direct_flush = direct_flush;
     }
 
     /// The guest's answers to its guest's `CPUID`.
@@ -642,12 +698,16 @@ impl Slot {
     ///
     /// [`NestedError`] if the guest's memory or the slot's pages could not be
     /// reached.
+    ///
+    /// The guest's register map is known to be the one the kept maps were
+    /// built from as `source` says, for the guest's block at `vmcb12`.
     pub fn maps(
         &mut self,
         window: DirectMap,
         partition: &Partition,
         control: &ControlArea,
         l0: &MsrMap,
+        (vmcb12, source): (PhysAddr, MsrSource),
     ) -> Result<Maps, NestedError> {
         self.msrpm12 = page(control.msr_permissions);
         self.iopm12 = page(control.io_permissions);
@@ -659,21 +719,27 @@ impl Slot {
             .intercept_1
             .contains(Intercepts1::IOIO_PROT)
             .then_some(self.iopm12);
-        if let Some(built) = self.built
+        let vouched = matches!(source, MsrSource::Trusted { unchanged: true }).then_some(vmcb12);
+        if let Some(built) = &mut self.built
             && built.current(
-                msr12,
-                io12,
-                partition.io_generation(),
-                partition.tightened(),
+                Key {
+                    msr12,
+                    io12,
+                    io_generation: partition.io_generation(),
+                    tightened: partition.tightened(),
+                },
+                vouched,
                 || rewritten(partition),
             )
         {
+            built.vmcb12 = vmcb12;
+            let built = *built;
             if !built.io_current() {
                 self.port_map(window, partition, io12)?;
             }
             return Ok(built.maps);
         }
-        self.build(window, partition, msr12, io12, l0)
+        self.build(window, partition, (msr12, io12), l0, (vmcb12, source))
     }
 
     /// Builds the permission maps out of the guest's register map at `msr12`
@@ -683,17 +749,21 @@ impl Slot {
     /// The guest's maps are read the way the guest's own access would read
     /// them, so a page that is not ordinary memory of the guest's reads as
     /// zeroes — which nothing reports a change to, so a map read from one is
-    /// not kept.
+    /// not kept. A map the guest's word is trusted for is kept whatever its
+    /// pages are, and its pages are not held.
     fn build(
         &mut self,
         window: DirectMap,
         partition: &Partition,
-        msr12: Option<PhysAddr>,
-        io12: Option<PhysAddr>,
+        (msr12, io12): (Option<PhysAddr>, Option<PhysAddr>),
         l0: &MsrMap,
+        (vmcb12, source): (PhysAddr, MsrSource),
     ) -> Result<Maps, NestedError> {
         self.built = None;
-        let watched = self.watch(partition, msr12);
+        let (watched, trusted) = match source {
+            MsrSource::Watched => (self.watch(partition, msr12), false),
+            MsrSource::Trusted { .. } => (self.watch(partition, None), true),
+        };
         // Both before anything is read: a change made while it is being read
         // leaves what is kept looking stale rather than current.
         let tightened = partition.tightened();
@@ -718,7 +788,7 @@ impl Slot {
         };
         if let Some(rewritten) = rewritten
             && (direct || partition.io_intercepted())
-            && (msr12.is_none() || watched)
+            && (msr12.is_none() || watched || trusted)
         {
             self.built = Some(Built {
                 msr12,
@@ -727,6 +797,8 @@ impl Slot {
                 maps,
                 tightened,
                 rewritten,
+                watched,
+                vmcb12,
             });
         }
         Ok(maps)
@@ -817,23 +889,42 @@ impl Slot {
     }
 }
 
+/// What an entry's maps are built from, which kept maps are current for only
+/// where they were built from the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    /// The guest's register permission map, where it intercepts registers.
+    msr12: Option<PhysAddr>,
+    /// The guest's port permission map, where it intercepts ports.
+    io12: Option<PhysAddr>,
+    /// The partition's port permissions.
+    io_generation: u64,
+    /// [`Partition::tightened`].
+    tightened: u64,
+}
+
 impl Built {
     /// Whether the existing cache key still describes this entry's maps.
+    ///
+    /// The guest's register map is the one they were built from where every
+    /// write to its pages is counted and none has been since, or where the
+    /// guest's block at `vouched` says its map is unchanged since its last
+    /// entry and that entry was these maps'.
     ///
     /// A mutable owned port map is refreshed separately even on a key hit.
     fn current(
         self,
-        msr12: Option<PhysAddr>,
-        io12: Option<PhysAddr>,
-        io_generation: u64,
-        tightened: u64,
+        key: Key,
+        vouched: Option<PhysAddr>,
         rewritten: impl FnOnce() -> Option<u64>,
     ) -> bool {
-        self.msr12 == msr12
-            && self.io12 == io12
-            && self.io_generation == io_generation
-            && self.tightened == tightened
-            && (msr12.is_none() || rewritten() == Some(self.rewritten))
+        self.msr12 == key.msr12
+            && self.io12 == key.io12
+            && self.io_generation == key.io_generation
+            && self.tightened == key.tightened
+            && (key.msr12.is_none()
+                || vouched == Some(self.vmcb12)
+                || (self.watched && rewritten() == Some(self.rewritten)))
     }
 
     /// Whether a key hit can reuse the port map without reading a source.
@@ -1025,7 +1116,7 @@ mod tests {
     use vcpu::AuxiliarySlot;
     use x86_64::PhysAddr;
 
-    use super::{Built, Maps, SLOTS, page, promote};
+    use super::{Built, Key, Maps, SLOTS, page, promote};
 
     #[test]
     fn the_slot_used_longest_ago_goes_first() {
@@ -1066,6 +1157,25 @@ mod tests {
             },
             tightened: 3,
             rewritten: 5,
+            watched: true,
+            vmcb12: BLOCK,
+        }
+    }
+
+    /// The block the maps were built for.
+    const BLOCK: PhysAddr = PhysAddr::new_truncate(0x7000);
+
+    fn key(
+        msr12: Option<PhysAddr>,
+        io12: Option<PhysAddr>,
+        io_generation: u64,
+        tightened: u64,
+    ) -> Key {
+        Key {
+            msr12,
+            io12,
+            io_generation,
+            tightened,
         }
     }
 
@@ -1082,7 +1192,7 @@ mod tests {
                 for next_msr in sources {
                     for next_io in sources {
                         assert_eq!(
-                            cached.current(next_msr, next_io, 1, 3, || Some(5)),
+                            cached.current(key(next_msr, next_io, 1, 3), None, || Some(5)),
                             msr12 == next_msr && io12 == next_io,
                             "{msr12:?}/{io12:?} -> {next_msr:?}/{next_io:?}"
                         );
@@ -1100,7 +1210,8 @@ mod tests {
                 for generation in [0, 1, 2, u64::MAX] {
                     for tightened in [0, 2, 3, 4, u64::MAX] {
                         assert_eq!(
-                            cached.current(msr12, io12, generation, tightened, || Some(5)),
+                            cached
+                                .current(key(msr12, io12, generation, tightened), None, || Some(5)),
                             generation == 1 && tightened == 3
                         );
                     }
@@ -1116,7 +1227,7 @@ mod tests {
             let cached = built(msr12, io12, true);
             for rewritten in [None, Some(0), Some(4), Some(5), Some(6), Some(u64::MAX)] {
                 assert_eq!(
-                    cached.current(msr12, io12, 1, 3, || rewritten),
+                    cached.current(key(msr12, io12, 1, 3), None, || rewritten),
                     rewritten == Some(5)
                 );
             }
@@ -1129,7 +1240,9 @@ mod tests {
             for msr12 in [None, Some(PhysAddr::new(0x8000))] {
                 for io12 in [None, Some(PhysAddr::new(0xc000))] {
                     let cached = built(msr12, io12, l0_io);
-                    assert!(cached.current(msr12, io12, u64::from(l0_io), 3, || Some(5)));
+                    assert!(
+                        cached.current(key(msr12, io12, u64::from(l0_io), 3), None, || Some(5))
+                    );
                     assert_eq!(cached.io_current(), !l0_io || io12.is_none());
                 }
             }
@@ -1141,7 +1254,7 @@ mod tests {
         let io12 = Some(PhysAddr::new(0xc000));
         let cached = built(None, io12, true);
         for rewritten in [None, Some(0), Some(5), Some(6), Some(u64::MAX)] {
-            assert!(cached.current(None, io12, 1, 3, || rewritten));
+            assert!(cached.current(key(None, io12, 1, 3), None, || rewritten));
             assert!(
                 !cached.io_current(),
                 "mutable contents must be read even when no source write was reported"
@@ -1175,10 +1288,39 @@ mod tests {
         let io12 = Some(PhysAddr::new(0xc000));
         let cached = built(msr12, io12, true);
         let needless = || panic!("the source write generation is not needed");
-        assert!(!cached.current(None, io12, 1, 3, needless));
-        assert!(!cached.current(msr12, None, 1, 3, needless));
-        assert!(!cached.current(msr12, io12, 2, 3, needless));
-        assert!(!cached.current(msr12, io12, 1, 4, needless));
-        assert!(built(None, io12, true).current(None, io12, 1, 3, needless));
+        assert!(!cached.current(key(None, io12, 1, 3), None, needless));
+        assert!(!cached.current(key(msr12, None, 1, 3), None, needless));
+        assert!(!cached.current(key(msr12, io12, 2, 3), None, needless));
+        assert!(!cached.current(key(msr12, io12, 1, 4), None, needless));
+        assert!(built(None, io12, true).current(key(None, io12, 1, 3), None, needless));
+    }
+
+    #[test]
+    fn the_guests_word_keeps_maps_only_for_the_block_they_were_found_current_for() {
+        let msr12 = Some(PhysAddr::new(0x8000));
+        let mut trusted = built(msr12, None, true);
+        trusted.watched = false;
+        let needless = || panic!("writes are not counted for a trusted map");
+        assert!(trusted.current(key(msr12, None, 1, 3), Some(BLOCK), needless));
+        assert!(
+            !trusted.current(key(msr12, None, 1, 3), None, || Some(5)),
+            "unwatched, and no word for it"
+        );
+        assert!(
+            !trusted.current(
+                key(msr12, None, 1, 3),
+                Some(PhysAddr::new(0x9000)),
+                || Some(5)
+            ),
+            "another block's word"
+        );
+        assert!(
+            !trusted.current(key(msr12, None, 1, 4), Some(BLOCK), needless),
+            "memory made stricter"
+        );
+        assert!(
+            built(msr12, None, true).current(key(msr12, None, 1, 3), Some(BLOCK), needless),
+            "a watched map is kept on the guest's word too"
+        );
     }
 }

@@ -6,7 +6,7 @@ use processor::CpuidResult;
 use vcpu::{Flow, Vcpu};
 use x86_64::registers::control::Cr4Flags;
 
-use crate::{deliver::Deliver, instruction::Completion};
+use crate::{deliver::Deliver, instruction::Completion, interface};
 
 /// The standard feature leaf, whose ECX word advertises hypervisor presence
 /// to software that checks before it goes looking for the hypervisor leaves.
@@ -58,7 +58,9 @@ const HYPERVISOR_LEAF_LIMIT: u32 = 0x4000_00FF;
 /// Answers the guest with the machine's own answer, less the extended APIC
 /// register space, the hypervisor-present bit, and anything in the hypervisor
 /// leaf range — and with the virtualization extension as `nested` describes
-/// it.
+/// it. Where the image shows the guest the hypervisor interface Hyper-V
+/// defines, the bit is set and the range is that interface's discovery
+/// leaves instead ([`tlfs::cpuid`]).
 ///
 /// The extension itself is reported either way, because the machine has it.
 /// Where the image lets the guest run guests of its own, `nested` is the view
@@ -131,12 +133,21 @@ pub(crate) fn exit(
     }
     if leaf == STANDARD_FEATURES {
         result.ecx &= !HYPERVISOR_PRESENT;
+        if tlfs::ENABLED {
+            result.ecx |= HYPERVISOR_PRESENT;
+        }
     }
     if (HYPERVISOR_LEAF_BASE..=HYPERVISOR_LEAF_LIMIT).contains(&leaf) {
-        result.eax = 0;
-        result.ebx = 0;
-        result.ecx = 0;
-        result.edx = 0;
+        result = if tlfs::ENABLED {
+            tlfs::cpuid::answer(leaf, &interface::machine())
+        } else {
+            CpuidResult {
+                eax: 0,
+                ebx: 0,
+                ecx: 0,
+                edx: 0,
+            }
+        };
     }
     if let Some(view) = nested {
         view.answer(leaf, &mut result);

@@ -92,6 +92,7 @@ mod hidden_svm;
 mod hypercall;
 mod inner;
 mod instruction;
+mod interface;
 mod io;
 mod mice;
 mod msr;
@@ -625,6 +626,7 @@ impl Exits {
             ),
             ExitCode::MSR => self.virtualization.exit(
                 vcpu,
+                self.partition,
                 &mut self.mtrrs,
                 self.nested.as_mut(),
                 &mut self.interrupts,
@@ -635,7 +637,7 @@ impl Exits {
                     nested: self.nested.as_ref(),
                     census: &self.census,
                 };
-                match hypercall::exit(
+                if let Some(flow) = hypercall::exit(
                     vcpu,
                     self.partition,
                     None,
@@ -643,9 +645,20 @@ impl Exits {
                     &mut self.interrupts,
                     completed,
                 ) {
-                    Some(flow) => flow,
-                    None => self.notified(vcpu, completed),
+                    return flow;
                 }
+                // The interface's calls once the guest has enabled its page,
+                // which the firmware's notifications come before.
+                let called = self.nested.as_mut().and_then(|nested| {
+                    interface::hypercall(
+                        vcpu,
+                        self.partition,
+                        nested,
+                        &mut self.interrupts,
+                        completed,
+                    )
+                });
+                called.unwrap_or_else(|| self.notified(vcpu, completed))
             }
             // The halt is stepped over first, because the sleep is what it
             // asked for: coming back to it would halt twice for one request.
@@ -1024,7 +1037,7 @@ impl Exits {
             // something made stricter since, which only a processor that has
             // said it is going in can read without missing a barrier.
             partition.before_entry(vcpu);
-            nested.entering(partition, slot);
+            nested.entering(vcpu, partition, slot);
             address_space::entered(vcpu, partition, nested.tables(slot), tracker);
         }
         Ok(entered)

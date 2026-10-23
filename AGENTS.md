@@ -22,6 +22,9 @@ them as its guest:
 
 With the `nested` feature, the guest may itself run SVM guests: pulzar
 virtualizes SVM for it and composes nested page tables for the guest's guests.
+With `tlfs` as well, it shows the guest the hypervisor interface Hyper-V
+defines — and `CPUID` then says a hypervisor is there — so that a Hyper-V
+running as the guest uses the enlightenments of a hypervisor nested in another.
 
 ## 2. Prime directives
 
@@ -112,6 +115,7 @@ Nothing in them is part of the project; never cite them from the repository.
 | `avic` | Hardware delivery of the guest's interrupts (AVIC): the register pages, the tables, and when a processor drives them |
 | `hypercall` | The `VMMCALL` interface a guest uses to query pulzar |
 | `nested` | A guest running guests of its own (nested SVM) |
+| `tlfs` | The hypervisor interface Hyper-V defines (its TLFS), as much of it as a nested Hyper-V is shown: discovery, registers, hypercalls and the nested enlightenments |
 | `pmu` | The guest's performance counters, counted as on a machine of its own |
 | `ntos` | Which process owns each address space a Windows kernel loads, found by watching its writes of `CR3` |
 
@@ -183,6 +187,8 @@ cargo build -p hv-loader -p hv-core \
     --features hv-core/xhci                             # the image with the xHCI takeover
 cargo build -p hv-loader -p hv-core \
     --features hv-core/trusted-guest                    # the image that trusts its guest with the machine
+cargo build -p hv-loader -p hv-core \
+    --features hv-core/nested,hv-loader/nested,hv-core/tlfs  # the nested images showing the Hyper-V interface
 cargo clippy --all-targets                              # whole workspace, zero warnings
 cargo clippy -p hv-loader -p hv-core \
     --features hv-core/nested,hv-loader/nested          # the nested images, zero warnings
@@ -192,6 +198,8 @@ cargo clippy -p hv-loader -p hv-core \
     --features hv-core/xhci                             # the xHCI image, zero warnings
 cargo clippy -p hv-loader -p hv-core \
     --features hv-core/trusted-guest                    # the trusted-guest image, zero warnings
+cargo clippy -p hv-loader -p hv-core \
+    --features hv-core/nested,hv-loader/nested,hv-core/tlfs  # the Hyper-V interface image, zero warnings
 cargo fmt --all -- --check                              # must report no diff
 cargo test --release -p <crate>                         # host unit tests
 cargo xtask --help                                      # build | disk | run
@@ -207,13 +215,14 @@ cargo xtask --help                                      # build | disk | run
 | `quiet` | Compiles every log record out (for real hardware; `xtask --silent`). |
 | `efifb` | Adds the UEFI frame-buffer log backend. |
 
-`hv-core` alone takes three more:
+`hv-core` alone takes four more:
 
 | Feature | Effect |
 |---|---|
 | `vtpm` | Gives the guest a TPM 2.0 of pulzar's own in place of the machine's. Building it compiles C and assembly (see the NASM quirk below). |
 | `xhci` | Takes over the machine's xHCI host controllers so input can be injected into what the guest sees of its USB devices. |
 | `trusted-guest` | Lets the guest's debugging hypercalls address the physical memory of the guest it runs under, and the machine's own with no tables in between — the hypervisor's included. Off, they reach the caller's own memory only. |
+| `tlfs` | Shows the guest the hypervisor interface Hyper-V defines — `CPUID` reports a hypervisor from the first instruction — so that a Hyper-V running as the guest uses the nested enlightenments: trusted register permission maps, nested translations flushed by call, and its guests' flush calls answered underneath it. Requires `nested` (on both images); without it the build fails. |
 
 ### Host quirks (Windows)
 
@@ -376,10 +385,10 @@ it within these rules, report the failure with its output.
 A change is finished only when all of these hold:
 
 1. Both images build — with and without `nested`, with and without `vtpm`,
-   with and without `xhci`, and with and without `trusted-guest` — with **zero**
-   warnings.
-2. `cargo clippy --all-targets`, and clippy on the `nested`, `vtpm`, `xhci` and
-   `trusted-guest` images, report **zero** warnings.
+   with and without `xhci`, with and without `trusted-guest`, and `nested`
+   with and without `tlfs` — with **zero** warnings.
+2. `cargo clippy --all-targets`, and clippy on the `nested`, `vtpm`, `xhci`,
+   `trusted-guest` and `tlfs` images, report **zero** warnings.
 3. `cargo fmt --all -- --check` reports no diff.
 4. Host tests of every touched crate pass (`cargo test --release -p <crate>`).
 5. No `unsafe` block lacks a `SAFETY:` comment and no public item or module

@@ -45,6 +45,7 @@ use crate::{
     deliver::Deliver,
     extension, hypercall,
     instruction::{self, Completion},
+    interface,
     msr::Virtualization,
     mtrr::Mtrrs,
     npf,
@@ -287,9 +288,14 @@ fn perform(
             running,
             raised,
             |vcpu, raised, completed| {
-                guest
-                    .virtualization
-                    .exit(vcpu, guest.mtrrs, Some(nested), raised, completed)
+                guest.virtualization.exit(
+                    vcpu,
+                    partition,
+                    guest.mtrrs,
+                    Some(nested),
+                    raised,
+                    completed,
+                )
             },
         ),
         Answer::Hypercall => completed(
@@ -313,6 +319,7 @@ fn perform(
                     })
             },
         ),
+        Answer::DirectFlush => direct_flush(nested, slot, vcpu, partition, running, raised),
         Answer::Instruction => extension::exit(vcpu, partition, nested, code, true, raised),
         Answer::TaskPriority { write } => completed(
             vcpu,
@@ -398,6 +405,28 @@ fn wait(
                 *asleep = Some(sleeps);
                 Flow::Resume
             }
+        },
+    )
+}
+
+/// Answers the flush call of the guest's guest in `slot` that was taken to be
+/// answered here, once where its instruction completes is known — decoded,
+/// where it has to be, through the guest's tables `running`.
+fn direct_flush(
+    nested: &mut Nested,
+    slot: AuxiliarySlot,
+    vcpu: &mut Vcpu,
+    partition: &Partition,
+    running: Option<NestedTables>,
+    raised: &mut Raised,
+) -> Flow {
+    completed(
+        vcpu,
+        partition,
+        running,
+        raised,
+        |vcpu, raised, completed| {
+            interface::flushed(vcpu, partition, nested, slot, raised, completed)
         },
     )
 }
