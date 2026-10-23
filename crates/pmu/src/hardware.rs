@@ -32,9 +32,6 @@ pub(crate) enum Register {
     /// The hardware configuration register, whose bit enables the
     /// retired-instructions counter.
     Configuration,
-    /// The debug control register, whose bit freezes the counters when one of
-    /// them interrupts.
-    DebugControl,
 }
 
 impl Register {
@@ -55,7 +52,6 @@ impl Register {
             Self::StatusSet => GLOBAL_STATUS_SET,
             Self::Instructions => INSTRUCTIONS,
             Self::Configuration => HARDWARE_CONFIGURATION,
-            Self::DebugControl => DEBUG_CONTROL,
         }
     }
 }
@@ -125,6 +121,3 @@ const INSTRUCTIONS: u32 = 0xC000_00E9;
 
 /// The hardware configuration register.
 pub(crate) const HARDWARE_CONFIGURATION: u32 = 0xC001_0015;
-
-/// The debug control register.
-const DEBUG_CONTROL: u32 = 0x1D9;

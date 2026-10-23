@@ -133,8 +133,8 @@
 use core::fmt::{self, Display, Formatter};
 
 use apic::{
-    ApicError, Command, Delivery as Message, Entry as HardwareEntry, LocalApic, LvtDelivery,
-    Polarity, Source, Target, Trigger as HardwareTrigger,
+    ApicError, Entry as HardwareEntry, LocalApic, LvtDelivery, Polarity, Source,
+    Trigger as HardwareTrigger,
 };
 use descriptors::Vector;
 use log::{trace, warn};
@@ -229,66 +229,6 @@ pub(crate) fn quiesce(vlapic: &Vlapic) -> bool {
 /// Answers whether it really was stopped.
 pub(crate) fn mask(vlapic: &Vlapic, source: Source) -> bool {
     controller(vlapic).is_some_and(|local| stop(vlapic, local, source))
-}
-
-/// Raises the performance-counter source's interrupt as an overflow of the
-/// counters raises it, for an overflow the hypervisor counted rather than the
-/// hardware.
-///
-/// Through the real controller, so that it arrives exactly as the hardware's
-/// own would: a fixed interrupt is sent to this processor on the guest's
-/// vector and taken like any arrival, and a non-maskable one is owed to the
-/// guest as one the host took is. The entry is left as it is, as AMD's
-/// controller leaves it on an overflow (volume 2, section 16.4.3): what stops
-/// a second interrupt is the counters, not the entry.
-///
-/// Nothing at all for an entry the guest masked, or one this hypervisor
-/// refused to put on hardware and so programmed masked: either way the
-/// hardware's overflow would have delivered nothing.
-///
-/// # Errors
-///
-/// [`ApicError`] if the real controller could not be reached or sent to.
-pub(crate) fn overflowed(vlapic: &Vlapic) -> Result<(), ApicError> {
-    match overflow(vlapic.lvt(Entry::Performance)) {
-        Some(Overflow::Fixed(vector)) => {
-            apic::local()?.send(Command::new(Message::Fixed(vector), Target::Myself))
-        }
-        Some(Overflow::NonMaskable) => {
-            vlapic.raise_nmi();
-            Ok(())
-        }
-        None => Ok(()),
-    }
-}
-
-/// What an overflow of the counters delivers through a performance-counter
-/// entry holding `entry`, or nothing where the real entry was programmed
-/// masked.
-///
-/// Exactly the deliveries [`describe`] puts on hardware for that entry, so an
-/// overflow counted in software delivers what one counted by the hardware
-/// would have.
-fn overflow(entry: Lvt) -> Option<Overflow> {
-    if entry.masked() {
-        return None;
-    }
-    match Delivery::from_bits(entry.delivery()) {
-        Some(Delivery::Fixed) if arms(entry.vector()) => Some(Overflow::Fixed(entry.vector())),
-        Some(Delivery::NonMaskable) => Some(Overflow::NonMaskable),
-        // A vector or a mode this hypervisor will not put on hardware, which
-        // the entry was programmed masked for.
-        _ => None,
-    }
-}
-
-/// What one overflow of the counters raises.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Overflow {
-    /// A fixed interrupt on this vector.
-    Fixed(Vector),
-    /// A non-maskable interrupt.
-    NonMaskable,
 }
 
 /// Brings one source into agreement with the guest's entry for it.
@@ -581,44 +521,8 @@ mod tests {
     use apic::{Entry as HardwareEntry, LvtDelivery, Trigger as HardwareTrigger};
     use descriptors::{Disposition, Interrupt, Vector};
 
-    use super::{Overflow, Refusal, arms, describe, overflow, polarity};
+    use super::{Refusal, arms, describe, polarity};
     use crate::registers::lvt::{Delivery, Entry, Lvt};
-
-    #[test]
-    fn a_counted_overflow_delivers_exactly_what_the_entry_puts_on_hardware() {
-        // Every vector, every delivery encoding, masked and not — except the
-        // vectors other tests in this binary claim, whose answer can change
-        // between the two questions asked here.
-        let claimed = [CLAIMED, apic::ERROR, apic::SPURIOUS, ipi::FIRST, ipi::LAST];
-        for number in (0..=u8::MAX).filter(|number| !claimed.contains(&Vector::new(*number))) {
-            for delivery in 0..8 {
-                for masked in [false, true] {
-                    let guest = Lvt::new()
-                        .with_vector(Vector::new(number))
-                        .with_delivery(delivery)
-                        .with_masked(masked);
-                    let programmed = describe(Entry::Performance, guest);
-                    let expected = match programmed {
-                        Ok(entry)
-                            if entry
-                                == HardwareEntry::new(LvtDelivery::Fixed(Vector::new(number))) =>
-                        {
-                            Some(Overflow::Fixed(Vector::new(number)))
-                        }
-                        Ok(entry) if entry == HardwareEntry::new(LvtDelivery::NonMaskable) => {
-                            Some(Overflow::NonMaskable)
-                        }
-                        _ => None,
-                    };
-                    assert_eq!(
-                        overflow(guest),
-                        expected,
-                        "vector {number:#x}, delivery {delivery:#05b}, masked {masked}"
-                    );
-                }
-            }
-        }
-    }
 
     /// A vector nothing else in this crate's tests uses, standing in for one
     /// the host has taken.

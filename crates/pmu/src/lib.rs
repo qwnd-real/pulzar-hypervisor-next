@@ -1,13 +1,19 @@
-//! The guest's performance counters, counting as a machine of its own would.
+//! The guest's performance counters, shadowed for it.
 //!
 //! The guest is given the machine's core counters, its global control and
 //! status registers and its retired-instructions counter, and counts on them
-//! exactly what it would count if it ran on the machine itself and its own
-//! guests ran under it: nothing of this hypervisor, everything of the guest,
-//! and the guest's host-only and guest-only qualifiers dividing the two levels
-//! of guest as the guest means them rather than as the processor would read
-//! them — to the processor every level of guest is guest mode. How, and where
-//! the counters are kept while it happens, is the `state` module's.
+//! what it would count on a machine of its own: nothing of this hypervisor,
+//! everything of the guest and of the guests it runs. The selects and the
+//! global control the guest writes are kept as written and read back as
+//! written; the machine is given them qualified to its guest mode, which is
+//! where every level of guest runs, and which level counts is chosen by
+//! enabling the counters at each entry — so the guest's host-only and
+//! guest-only qualifiers divide the guest from its guests as the guest means
+//! them, rather than as the processor would read them. How, and where the
+//! counters are kept while it happens, is the `state` module's.
+//!
+//! Nothing is counted here on the guest's behalf: what the hardware counts is
+//! what the guest reads.
 //!
 //! # What the rest of the hypervisor calls
 //!
@@ -16,14 +22,10 @@
 //! - [`entering`] as the last thing before every entry, and [`exited`] as the
 //!   first thing after every exit.
 //! - [`read_msr`] and [`write_msr`] for the registers [`claims`] says are
-//!   answered here.
-//! - [`retired`] for every instruction performed for a guest, [`cpuid`] for a
-//!   `CPUID` besides, and [`replay`], [`open`] and [`close`] for a fast path
-//!   that answers the guest's guest without the guest.
+//!   answered here, whichever level of guest accessed them: a guest that
+//!   intercepts them for its guest answers its guest's accesses itself.
+//! - [`reset`] for a guest being reset.
 //! - [`quiet`] around anything this hypervisor runs as a guest of its own.
-//!
-//! An overflow counted here raises the counters' interrupt in the guest's
-//! controller, as the overflow would have on the machine.
 
 #![no_std]
 
@@ -31,17 +33,14 @@ extern crate alloc;
 
 mod block;
 mod hardware;
-mod ledger;
 mod machine;
-mod measure;
 mod selector;
 mod state;
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use cpu::CpuError;
-use log::error;
 use spin::{Mutex, Once};
 use vcpu::Vcpu;
 
@@ -49,9 +48,9 @@ use crate::{
     hardware::Register,
     machine::{Machine, machine},
     selector::Selector,
-    state::{Pmu, Work},
+    state::Pmu,
 };
-pub use crate::{ledger::Site, selector::Level, state::Fault};
+pub use crate::{selector::Level, state::Fault};
 
 /// Whether this image virtualizes the guest's performance counters.
 ///
@@ -62,50 +61,46 @@ pub const ENABLED: bool = config::PMU;
 /// Every processor's counters, by roster position.
 static PMUS: Once<Box<[Slot]>> = Once::new();
 
-/// One processor's protected counters and the work they can require.
+/// One processor's protected counters and whether an exit has work in them.
 ///
 /// Only that processor configures them, before its guest next runs. Publishing
-/// under the mutex lets an inactive exit or retirement avoid the lock without
-/// bypassing any operation that could enable accounting. Host interrupt
-/// handlers raise controller events but do not reconfigure this PMU.
+/// under the mutex lets an exit with nothing to take in avoid the lock without
+/// bypassing any operation that could change that.
 struct Slot {
     state: Mutex<Option<Pmu>>,
-    work: AtomicU8,
+    holding: AtomicBool,
 }
 
 impl Slot {
-    /// An unclaimed processor with no accounting to perform.
+    /// An unclaimed processor with nothing to take in at an exit.
     const fn new() -> Self {
         Self {
             state: Mutex::new(None),
-            work: AtomicU8::new(0),
+            holding: AtomicBool::new(false),
         }
     }
 
-    /// Whether this operation can change the protected state.
-    fn has_work(&self, work: Work) -> bool {
-        self.work.load(Ordering::Acquire) & work.bits() != 0
-    }
-
-    /// Publishes a conservative work summary before releasing protected state.
+    /// Publishes whether an exit has anything to take in, before releasing
+    /// protected state.
     fn publish(&self, pmu: &Pmu) {
-        let work = pmu.work().bits();
-        if self.work.load(Ordering::Relaxed) != work {
-            self.work.store(work, Ordering::Release);
+        let holding = pmu.holding();
+        if self.holding.load(Ordering::Relaxed) != holding {
+            self.holding.store(holding, Ordering::Release);
         }
     }
 
-    /// Runs protected work, or returns without touching the mutex where a
-    /// published inactive configuration cannot require this accounting.
+    /// Runs protected work, or returns without touching the mutex where the
+    /// published state says an exit has nothing to take in.
     #[inline]
-    fn with<R>(&self, work: Option<Work>, act: impl FnOnce(&mut Pmu, &Machine) -> R) -> Option<R> {
-        if work.is_some_and(|work| !self.has_work(work)) {
-            return None;
+    fn if_holding<R>(&self, act: impl FnOnce(&mut Pmu, &Machine) -> R) -> Option<R> {
+        if self.holding.load(Ordering::Acquire) {
+            self.locked(act)
+        } else {
+            None
         }
-        self.locked(act)
     }
 
-    /// Keeps the active accounting frame off the inactive exit/retirement path.
+    /// Keeps the locked frame off the exit path that has nothing to take in.
     #[inline(never)]
     fn locked<R>(&self, act: impl FnOnce(&mut Pmu, &Machine) -> R) -> Option<R> {
         let mut held = self.state.lock();
@@ -169,79 +164,31 @@ pub fn read_msr(msr: u32) -> Result<u64, Fault> {
     with(|pmu, machine| pmu.read(machine, msr)).unwrap_or(Err(Fault))
 }
 
-/// What the guest `vcpu` exited from writing `value` to `msr` does, the write
-/// counted as the instruction it is.
+/// What the guest `vcpu` exited from writing `value` to `msr` does.
 ///
 /// # Errors
 ///
 /// [`Fault`] where the machine refuses the value.
 pub fn write_msr(vcpu: &mut Vcpu, msr: u32, value: u64) -> Result<(), Fault> {
-    let interrupt =
-        with(|pmu, machine| pmu.write(machine, vcpu, msr, value)).unwrap_or(Err(Fault))?;
-    raise(interrupt);
-    Ok(())
+    with(|pmu, machine| pmu.write(machine, vcpu, msr, value)).unwrap_or(Err(Fault))
 }
 
 /// Prepares the entry `vcpu` is about to make, for a guest whose own
 /// virtualization extension is enabled where `svme` says and whose block the
 /// interrupt acceleration drives where `accelerated` says.
 pub fn entering(vcpu: &mut Vcpu, svme: bool, accelerated: bool) {
-    let interrupt = with(|pmu, machine| pmu.entering(machine, vcpu, svme, accelerated));
-    raise(interrupt.unwrap_or(false));
+    with(|pmu, machine| pmu.entering(machine, vcpu, svme, accelerated));
 }
 
-/// Takes in the exit `vcpu` has just made.
+/// Takes in an exit of the guest.
 #[inline]
-pub fn exited(vcpu: &Vcpu) {
-    with_work(Some(Work::EXIT), |pmu, machine| pmu.exited(machine, vcpu));
-}
-
-/// Counts an instruction performed for the guest `vcpu` exited from as having
-/// retired there.
-#[inline]
-pub fn retired(vcpu: &mut Vcpu) {
-    let interrupt = with_work(Some(Work::RETIREMENT), |pmu, machine| {
-        pmu.retired(machine, vcpu)
-    });
-    raise(interrupt.unwrap_or(false));
-}
-
-/// Counts what a `CPUID` of `leaf` and `subleaf` performed for the guest
-/// `vcpu` exited from costs beyond retiring.
-pub fn cpuid(vcpu: &mut Vcpu, leaf: u32, subleaf: u32) {
-    let interrupt = with(|pmu, machine| pmu.cpuid(machine, vcpu, leaf, subleaf));
-    raise(interrupt.unwrap_or(false));
-}
-
-/// Counts what the guest's handler cost at `site`, for an exit of its guest
-/// answered without it — answering `false`, and counting nothing, where the
-/// handler has to run instead.
-#[must_use]
-pub fn replay(vcpu: &mut Vcpu, site: Site) -> bool {
-    match with(|pmu, machine| pmu.replay(machine, vcpu, site)) {
-        Some(Some(interrupt)) => {
-            raise(interrupt);
-            true
-        }
-        Some(None) => false,
-        // Nothing here counts for the guest, so nothing is owed for sparing it.
-        None => true,
+pub fn exited() {
+    if let Some(slot) = slot() {
+        slot.if_holding(Pmu::exited);
     }
 }
 
-/// Starts measuring the guest's handler for the exit of its guest at `site`,
-/// which has just been given to it.
-pub fn open(vcpu: &mut Vcpu, site: Site) {
-    with(|pmu, machine| pmu.open(machine, vcpu, site));
-}
-
-/// Ends the measurement under way at the guest's `VMRUN`, learning from it
-/// where `completed` says the `VMRUN` completed the exit it was opened for.
-pub fn close(vcpu: &mut Vcpu, completed: bool) {
-    with(|pmu, machine| pmu.close(machine, vcpu, completed));
-}
-
-/// Forgets what is under way for the guest `vcpu` runs, which is being reset.
+/// Takes in the reset of the guest `vcpu` runs.
 pub fn reset(vcpu: &mut Vcpu) {
     with(|pmu, machine| pmu.reset(machine, vcpu));
 }
@@ -297,17 +244,7 @@ pub fn quiet<R>(run: impl FnOnce() -> R) -> R {
 /// Runs `act` on this processor's counters, or answers `None` where they have
 /// not been claimed.
 fn with<R>(act: impl FnOnce(&mut Pmu, &Machine) -> R) -> Option<R> {
-    with_work(None, act)
-}
-
-/// Skips only accounting whose protected configuration cannot require it.
-/// Configuration, entry/level transitions and measurement operations never
-/// use this skip and publish the summary before their mutex is released.
-fn with_work<R>(work: Option<Work>, act: impl FnOnce(&mut Pmu, &Machine) -> R) -> Option<R> {
-    if !ENABLED {
-        return None;
-    }
-    slot()?.with(work, act)
+    slot()?.locked(act)
 }
 
 /// This processor's counters.
@@ -323,33 +260,22 @@ fn slot() -> Option<&'static Slot> {
     slots.get(index.get())
 }
 
-/// Raises the counters' interrupt in the guest's controller, where an overflow
-/// counted here owes it.
-fn raise(interrupt: bool) {
-    if interrupt && let Err(error) = vlapic::performance_overflowed() {
-        error!("pmu: the counters' interrupt could not be raised: {error}");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     //! Policy and uninstalled entry points must not reach CPU or counter state.
 
     use super::{
-        ENABLED, Fault, PMUS, Slot, Work, claim, claims, install, intercepted, quiet, read_msr,
-        with,
+        ENABLED, Fault, PMUS, Slot, claim, claims, install, intercepted, quiet, read_msr, with,
     };
 
     #[test]
-    fn inactive_accounting_returns_without_acquiring_even_a_held_mutex() {
+    fn an_exit_with_nothing_to_take_in_returns_without_acquiring_even_a_held_mutex() {
         let slot = Slot::new();
         let _held = slot.state.lock();
-        for work in [Work::EXIT, Work::RETIREMENT] {
-            assert_eq!(
-                slot.with(Some(work), |_, _| panic!("inactive work was called")),
-                None::<()>
-            );
-        }
+        assert_eq!(
+            slot.if_holding(|_, _| panic!("an exit with nothing to take in was called")),
+            None::<()>
+        );
     }
 
     #[test]

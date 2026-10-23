@@ -700,9 +700,6 @@ fn controller(
 }
 
 /// Answers an access to the guest's performance counters' registers.
-///
-/// A write is counted as retired by [`pmu`] itself, against the counters as
-/// they were before it, because what it changes is what counts it.
 fn performance(
     vcpu: &mut Vcpu,
     msr: u32,
@@ -710,17 +707,13 @@ fn performance(
     completed: Completion,
 ) -> Flow {
     let outcome = match MsrAccess::from_exit_info(vcpu.control().exit_info_1) {
-        MsrAccess::Read => pmu::read_msr(msr)
-            .map(|value| answer(vcpu, value))
-            .map(|()| completed),
-        MsrAccess::Write => {
-            pmu::write_msr(vcpu, msr, written(vcpu)).map(|()| completed.uncounted())
-        }
+        MsrAccess::Read => pmu::read_msr(msr).map(|value| answer(vcpu, value)),
+        MsrAccess::Write => pmu::write_msr(vcpu, msr, written(vcpu)),
     };
-    let Ok(completed) = outcome else {
+    if outcome.is_err() {
         trace!("exits: refusing the guest's access to performance register {msr:#x}");
         return refuse(vcpu, deliver);
-    };
+    }
     completed.apply(vcpu, deliver);
     Flow::Resume
 }

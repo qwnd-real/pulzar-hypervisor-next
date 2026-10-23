@@ -77,9 +77,7 @@ pub const XHCI: bool = cfg!(feature = "xhci");
 pub const TRUSTED_GUEST: bool = cfg!(feature = "trusted-guest");
 
 /// Whether the guest's performance counters are kept for it: their selects
-/// and controls answered here, so that they count only what the guest runs,
-/// and the work done here in its place counted as the instructions it stands
-/// for.
+/// and controls answered here, so that they count only what the guest runs.
 ///
 /// On unless the image is built with the `pmu-passthrough` feature. Off, the
 /// guest reaches the machine's counters with no exit, and they count whatever

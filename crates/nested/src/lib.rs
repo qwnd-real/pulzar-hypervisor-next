@@ -167,9 +167,6 @@ struct Host {
     /// debug exception is owed once the instruction completes — until the
     /// guest's first entry after its guest exits to it takes it.
     stepped: bool,
-    /// Whether the `VMRUN` completed a `CPUID` of its guest's that went to the
-    /// guest, and so taught [`crate::recall`] the guest's answer.
-    answered: bool,
 }
 
 /// Which of the two levels of guest the processor runs.
@@ -482,13 +479,6 @@ impl Nested {
     /// was owed — for the guest's own events to raise, after the instruction.
     pub const fn take_step(&mut self) -> bool {
         core::mem::replace(&mut self.host.stepped, false)
-    }
-
-    /// Takes whether the guest's last `VMRUN` completed a `CPUID` of its
-    /// guest's that went to the guest — which is where the guest's handler for
-    /// it ends.
-    pub const fn take_answered(&mut self) -> bool {
-        core::mem::replace(&mut self.host.answered, false)
     }
 
     /// Records whether an `INIT` is held for the guest's global interrupt

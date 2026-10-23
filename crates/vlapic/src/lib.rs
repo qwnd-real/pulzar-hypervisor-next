@@ -144,9 +144,8 @@ pub use crate::{
     machine::{
         diagnostics::{Wakes, describe, wakes},
         exits::{
-            committed, news, nmi_owed, nominate, observe_task_priority_class,
-            performance_overflowed, raise_nmi, set_away, set_task_priority_class, summons,
-            take_nmi, task_priority, task_priority_intercepted,
+            committed, news, nmi_owed, nominate, observe_task_priority_class, raise_nmi, set_away,
+            set_task_priority_class, summons, take_nmi, task_priority, task_priority_intercepted,
         },
         install::{install, x2apic_offered},
         ownership::{Joining, bring_up_finished, claim_processor},

@@ -16,11 +16,7 @@ pub(crate) fn exit(
     nested: Option<NestedTables>,
     deliver: &mut impl Deliver,
 ) -> Flow {
-    let performed = partition.port(vcpu, &mut Native, nested);
-    if let Ok(outcome) = &performed {
-        crate::instruction::performed(vcpu, outcome);
-    }
-    match performed {
+    match partition.port(vcpu, &mut Native, nested) {
         Ok(Outcome::Stepped | Outcome::Repeating) => Flow::Resume,
         Ok(Outcome::DebugTrap { .. }) => crate::instruction::debug_trap(vcpu, deliver),
         Ok(Outcome::Faulted(fault)) => crate::npf::raise(vcpu, fault, deliver),

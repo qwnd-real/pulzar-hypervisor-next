@@ -1294,14 +1294,13 @@ version = "0.1.0"
 dependencies = [
  "bitfield-struct",
  "bitflags",
+ "config",
  "cpu",
- "log",
  "probe",
  "processor",
  "spin 0.12.2",
  "svm",
  "vcpu",
- "vlapic",
  "x86_64",
 ]
 

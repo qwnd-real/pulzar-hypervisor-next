@@ -142,19 +142,20 @@ impl Answers {
     /// Takes in the guest's entry of the guest's guest whose block names
     /// `owner`, resuming at `rip` with `answer` in its registers, and having
     /// an event injected where `injected` says so: the answer to the question
-    /// asked last, where the entry completes it — answering whether it did.
-    fn entered(&mut self, owner: Owner, rip: u64, injected: bool, answer: CpuidResult) -> bool {
+    /// asked last, where the entry completes it.
+    fn entered(&mut self, owner: Owner, rip: u64, injected: bool, answer: CpuidResult) {
         let asked = self.asked.take();
         if self.owner != Some(owner) {
             self.forget();
             self.owner = Some(owner);
-            return false;
+            return;
         }
-        let Some(asked) = asked.filter(|asked| asked.next_rip == rip && !injected) else {
-            return false;
-        };
-        self.learn(asked.question, answer);
-        true
+        if let Some(asked) = asked
+            && asked.next_rip == rip
+            && !injected
+        {
+            self.learn(asked.question, answer);
+        }
     }
 
     /// Remembers `answer` to `question`, in place of an earlier answer to the
@@ -181,31 +182,6 @@ impl Answers {
 }
 
 impl Question {
-    /// The leaf asked.
-    #[must_use]
-    pub const fn leaf(&self) -> u32 {
-        self.leaf
-    }
-
-    /// The subleaf asked.
-    #[must_use]
-    pub const fn subleaf(&self) -> u32 {
-        self.subleaf
-    }
-
-    /// The state of the asking guest the answer depends on, or zero for a
-    /// leaf that reports none.
-    #[must_use]
-    pub const fn state(&self) -> u64 {
-        self.state
-    }
-
-    /// Whether it was asked at privilege level zero.
-    #[must_use]
-    pub const fn privileged(&self) -> bool {
-        self.privileged
-    }
-
     /// The question of a `CPUID` of `leaf` and `subleaf`, asked at privilege
     /// level `cpl` with `cr4`, the extended state leaf's state read by
     /// `extended` for the subleaf — or `None` where that state cannot be read,
@@ -248,13 +224,6 @@ impl Question {
 }
 
 impl Nested {
-    /// The question of the `CPUID` the guest's guest `vcpu` runs exited on, or
-    /// `None` where it is not one whose answer is remembered.
-    #[must_use]
-    pub fn question(&self, vcpu: &Vcpu) -> Option<Question> {
-        Question::asked(vcpu)
-    }
-
     /// What the guest answered before to the `CPUID` its guest in `slot` exited
     /// on, where it has and nothing since could have changed the answer.
     pub(crate) fn recalled(&self, vcpu: &Vcpu, slot: AuxiliarySlot) -> Option<CpuidResult> {
@@ -281,14 +250,8 @@ impl Nested {
 
     /// Takes in the guest's entry of its guest in `slot` with `control`, the
     /// selected block loaded with that guest's registers: learns the answer to
-    /// the question that went to the guest, where the entry completes it,
-    /// answering whether it did.
-    pub(crate) fn learn(
-        &mut self,
-        vcpu: &Vcpu,
-        slot: AuxiliarySlot,
-        control: &ControlArea,
-    ) -> bool {
+    /// the question that went to the guest, where the entry completes it.
+    pub(crate) fn learn(&mut self, vcpu: &Vcpu, slot: AuxiliarySlot, control: &ControlArea) {
         let owner = Owner {
             asid: control.asid,
             nested_cr3: if control.nested_paging.enabled() {
@@ -310,7 +273,7 @@ impl Nested {
             save.rip,
             control.event_injection.valid(),
             answer,
-        )
+        );
     }
 
     /// Forgets every answer the guest gave its guest in `slot`, where that

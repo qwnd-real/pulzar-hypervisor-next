@@ -92,10 +92,6 @@ pub(crate) fn exit(
 ) -> Flow {
     let leaf = low(vcpu.save().rax);
     let subleaf = low(vcpu.registers().rcx);
-    // Before the answer, whose completion counts the instruction retired: what
-    // it costs besides is what the instruction costs run natively, which is
-    // where a machine of the guest's own would have run it.
-    pmu::cpuid(vcpu, leaf, subleaf);
     // Leaf 0DH needs this live query, not a cached answer: its enabled-state
     // sizes depend on the current XCR0/IA32_XSS configuration. SVM leaves the
     // guest's XCR0 in place; none of the masking below changes xstate or queries

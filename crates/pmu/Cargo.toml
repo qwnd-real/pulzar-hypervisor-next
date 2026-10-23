@@ -12,7 +12,6 @@ bitflags = { workspace = true }
 config = { workspace = true }
 # Which processor is asking, which is which counters it means.
 cpu = { workspace = true }
-log = { workspace = true }
 # A write the machine's own counter registers may refuse, which is the
 # guest's to be refused too.
 probe = { workspace = true }
@@ -20,9 +19,6 @@ processor = { workspace = true }
 spin = { workspace = true }
 svm = { workspace = true }
 vcpu = { workspace = true }
-# The guest's interrupt controller, which an overflow this hypervisor counted
-# raises the counters' interrupt in.
-vlapic = { workspace = true }
 x86_64 = { workspace = true }
 
 [lints]

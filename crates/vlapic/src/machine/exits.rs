@@ -165,18 +165,6 @@ pub fn raise_nmi() -> Result<(), VlapicError> {
     doorbell::rouse()
 }
 
-/// Raises the performance counters' interrupt in this processor's guest, for
-/// an overflow this hypervisor counted on its behalf rather than one the
-/// counters made themselves.
-///
-/// # Errors
-///
-/// As [`crate::read_msr`], or [`VlapicError::Apic`] if the real controller
-/// could not be programmed or sent to.
-pub fn performance_overflowed() -> Result<(), VlapicError> {
-    Ok(crate::hardware::sources::overflowed(current()?)?)
-}
-
 /// The task priority this processor's guest is running at.
 ///
 /// Out of the register page, which the guest writes without an exit while the

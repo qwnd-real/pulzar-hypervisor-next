@@ -1,48 +1,26 @@
-//! A core counter's event select, and what it asks to be counted where.
+//! A core counter's event select, and where it asks to count.
 
 use bitfield_struct::bitfield;
 use vcpu::BlockId;
 
-/// A core performance event-select register (APM Figure 13-11).
+/// A core performance event-select register (APM Figure 13-11), down to the
+/// bits this crate acts on.
+///
+/// Everything else in it is the guest's to choose and the machine's to judge,
+/// and travels with the value untouched.
 #[bitfield(u64)]
-#[derive(PartialEq, Eq)]
 pub(crate) struct Selector {
-    /// The event, low eight bits.
-    event_low: u8,
-    /// Which part of the event.
-    unit_mask: u8,
-    /// Count at privilege levels above zero.
-    pub(crate) user: bool,
-    /// Count at privilege level zero.
-    pub(crate) system: bool,
-    /// Count transitions into the event rather than its occurrences.
-    edge: bool,
-    #[bits(1)]
-    __: u8,
-    /// Interrupt when the counter overflows.
-    pub(crate) interrupt: bool,
-    #[bits(1)]
-    __: u8,
+    #[bits(22)]
+    __: u32,
     /// Count at all.
     pub(crate) enabled: bool,
-    /// Compare the per-cycle count below the mask rather than at or above it.
-    inverted: bool,
-    /// The per-cycle count compared against, or zero to count every event.
-    count_mask: u8,
-    /// The event, high four bits.
-    #[bits(4)]
-    event_high: u8,
-    #[bits(4)]
-    __: u8,
+    #[bits(17)]
+    __: u32,
     /// Count only in guest mode.
     pub(crate) guest_only: bool,
     /// Count only in host mode.
     pub(crate) host_only: bool,
-    #[bits(1)]
-    __: u8,
-    /// Count retire events precisely, where the processor offers it.
-    precise: bool,
-    #[bits(20)]
+    #[bits(22)]
     __: u32,
 }
 
@@ -72,14 +50,6 @@ impl Level {
     }
 }
 
-/// What a select counts, without where or whether.
-///
-/// The bits that choose the event and shape its count: two selects with the
-/// same configuration count the same thing at the same place, and a cost
-/// learned for one is a cost for the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Config(u64);
-
 impl Selector {
     /// Whether the counter counts at `level`, for a guest whose own
     /// virtualization extension is enabled where `svme` says.
@@ -96,11 +66,6 @@ impl Selector {
         }
     }
 
-    /// Whether the counter counts at privilege level `cpl` (APM Table 13-6).
-    pub(crate) const fn counts_at(self, cpl: u8) -> bool {
-        if cpl == 0 { self.system() } else { self.user() }
-    }
-
     /// The select the machine is given for the guest's, counting where
     /// `enabled` says.
     ///
@@ -112,49 +77,7 @@ impl Selector {
             .with_guest_only(true)
             .with_enabled(enabled)
     }
-
-    /// What the select counts.
-    pub(crate) const fn config(self) -> Config {
-        Config(self.into_bits() & CONFIG)
-    }
 }
-
-impl Config {
-    /// Whether this counts retired instructions, one per instruction and
-    /// nothing else: the event, with no unit mask and no per-cycle shaping.
-    pub(crate) const fn retired_instructions(self) -> bool {
-        let select = Selector::from_bits(self.0);
-        select.event_low() == RETIRED_INSTRUCTIONS
-            && select.event_high() == 0
-            && select.unit_mask() == 0
-            && !select.edge()
-            && !select.inverted()
-            && select.count_mask() == 0
-    }
-
-    /// A select that counts this in host mode at privilege level zero, which
-    /// is where this hypervisor runs an instruction to learn its cost.
-    pub(crate) const fn measuring(self) -> Selector {
-        Selector::from_bits(self.0)
-            .with_system(true)
-            .with_host_only(true)
-            .with_enabled(true)
-    }
-}
-
-/// The bits of a select that say what it counts.
-const CONFIG: u64 = Selector::new()
-    .with_event_low(u8::MAX)
-    .with_unit_mask(u8::MAX)
-    .with_edge(true)
-    .with_inverted(true)
-    .with_count_mask(u8::MAX)
-    .with_event_high(0xF)
-    .with_precise(true)
-    .into_bits();
-
-/// The retired-instructions event.
-const RETIRED_INSTRUCTIONS: u8 = 0xC0;
 
 #[cfg(test)]
 mod tests {
@@ -185,60 +108,21 @@ mod tests {
     #[test]
     fn the_machine_counts_only_in_guest_mode() {
         for (host, guest) in [(false, false), (true, false), (false, true), (true, true)] {
-            let select = qualified(host, guest)
-                .with_enabled(true)
-                .with_interrupt(true);
+            let select = qualified(host, guest).with_enabled(true);
             let hardware = select.hardware(false);
             assert!(hardware.guest_only() && !hardware.host_only() && !hardware.enabled());
-            assert!(hardware.interrupt());
-            assert_eq!(hardware.config(), select.config());
             assert!(select.hardware(true).enabled());
         }
     }
 
     #[test]
-    fn privilege_follows_the_two_mode_bits() {
-        let select = Selector::new();
-        assert!(!select.counts_at(0) && !select.counts_at(3));
-        assert!(select.with_system(true).counts_at(0));
-        assert!(!select.with_system(true).counts_at(3));
-        assert!(select.with_user(true).counts_at(3));
-        assert!(!select.with_user(true).counts_at(0));
-    }
-
-    #[test]
-    fn only_plain_retired_instructions_count_one_per_instruction() {
-        let retired = Selector::new().with_event_low(0xC0);
-        assert!(retired.config().retired_instructions());
-        assert!(
-            retired
-                .with_system(true)
-                .with_enabled(true)
-                .config()
-                .retired_instructions()
+    fn a_select_travels_whole_but_for_the_qualifiers_and_enable() {
+        let select = Selector::from_bits(0x0003_0076 | 3 << 40);
+        let hardware = select.hardware(true);
+        assert_eq!(hardware.into_bits(), 0x0003_0076 | 1 << 22 | 1 << 40);
+        assert_eq!(
+            select.with_enabled(true).hardware(true).into_bits(),
+            hardware.into_bits()
         );
-        assert!(!retired.with_unit_mask(1).config().retired_instructions());
-        assert!(!retired.with_count_mask(1).config().retired_instructions());
-        assert!(!retired.with_edge(true).config().retired_instructions());
-        assert!(!retired.with_event_high(1).config().retired_instructions());
-        assert!(
-            !Selector::new()
-                .with_event_low(0xC2)
-                .config()
-                .retired_instructions()
-        );
-    }
-
-    #[test]
-    fn the_configuration_ignores_where_and_whether() {
-        let select = Selector::new().with_event_low(0x76).with_unit_mask(3);
-        let elsewhere = select
-            .with_user(true)
-            .with_system(true)
-            .with_enabled(true)
-            .with_interrupt(true)
-            .with_host_only(true);
-        assert_eq!(select.config(), elsewhere.config());
-        assert_ne!(select.config(), select.with_count_mask(2).config());
     }
 }

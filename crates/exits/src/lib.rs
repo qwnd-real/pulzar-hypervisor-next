@@ -186,7 +186,7 @@ impl RunHandler for Exits {
     fn exited(&mut self, vcpu: &mut Vcpu) -> Flow {
         // First, before level dispatch or any exit-specific service work.
         if pmu::ENABLED {
-            pmu::exited(vcpu);
+            pmu::exited();
         }
         let flow = if let Some(nested) = self.nested.as_ref()
             && let Some(slot) = nested.inner()
@@ -1014,9 +1014,6 @@ impl Exits {
                 Left::Stopped
             })?;
         if entered == Entered::Inner {
-            // Where the guest's handler for an exit of its guest ends, if the
-            // counters were measuring one.
-            pmu::close(vcpu, nested.take_answered());
             // The one thing an entry owes the guest's memory, at either level:
             // this processor says it is going in, and discards what it cached
             // if anything was made stricter meanwhile — and the tree the
