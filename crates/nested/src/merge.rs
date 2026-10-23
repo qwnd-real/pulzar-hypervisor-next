@@ -47,7 +47,7 @@
 use processor::SvmFeatures;
 use svm::{
     CleanBits, ControlArea, InterruptState, SaveArea, Segment, Vmcb, VmcbView,
-    control::{InterruptControl, NestedPagingControl},
+    control::{InterruptControl, NestedPagingControl, VirtualizationControl},
     intercept::{ErapControl, Intercepts1, TlbControl},
 };
 use x86_64::{
@@ -106,6 +106,10 @@ pub struct Context {
     pub address_spaces: AddressSpaces,
     /// What the processor keeps for the guest's guest out of its block.
     pub virtualized: Virtualized,
+    /// Whether the processor keeps the block's branch records apart from this
+    /// hypervisor's, which every block is run with wherever the machine can:
+    /// the guest's guest's recording then covers nothing but its own run.
+    pub branch_records: bool,
 }
 
 /// Whether this hypervisor follows the address spaces a guest's guest loads.
@@ -392,7 +396,10 @@ fn nested_paging(
 /// it reads afresh at every entry, and the speculation controls.
 ///
 /// The event the guest is injecting into its guest goes with the address after
-/// the instruction that raised it, where that is how it is delivered.
+/// the instruction that raised it, where that is how it is delivered. Of the
+/// word of what the processor keeps for the guest's guest, only its branch
+/// records are this hypervisor's to turn on — the rest is the guest's to ask
+/// for, and carried nowhere.
 fn uncached(vmcb02: &mut Vmcb, control: &ControlArea, context: &Context) {
     let into = &mut vmcb02.control;
     into.interrupt_state =
@@ -406,6 +413,8 @@ fn uncached(vmcb02: &mut Vmcb, control: &ControlArea, context: &Context) {
     } else {
         ErapControl::empty()
     };
+    into.virtualization_control =
+        VirtualizationControl::new().with_last_branch_record(context.branch_records);
     vmcb02.save.spec_ctrl = context.spec_ctrl;
 }
 
@@ -504,6 +513,7 @@ mod tests {
         clear_rap: true,
         address_spaces: AddressSpaces::Native,
         virtualized: Virtualized::empty(),
+        branch_records: false,
     };
 
     #[test]
@@ -1057,6 +1067,26 @@ mod tests {
         // three.
         expected.cpl = 3;
         expected
+    }
+
+    #[test]
+    fn the_processor_keeps_the_records_apart_where_this_hypervisor_asks() {
+        let from = Vmcb::zeroed();
+        let mut vmcb02 = Vmcb::zeroed();
+        let context = Context {
+            branch_records: true,
+            ..CONTEXT
+        };
+        merge(&mut vmcb02, &from.control, &context);
+        assert_eq!(
+            vmcb02.control.virtualization_control,
+            VirtualizationControl::new().with_last_branch_record(true)
+        );
+        merge(&mut vmcb02, &from.control, &CONTEXT);
+        assert_eq!(
+            vmcb02.control.virtualization_control,
+            VirtualizationControl::new()
+        );
     }
 
     #[test]

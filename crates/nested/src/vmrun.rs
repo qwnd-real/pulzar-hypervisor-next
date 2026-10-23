@@ -284,6 +284,10 @@ impl Nested {
             clear_rap: self.clear_rap,
             address_spaces: self.address_spaces,
             virtualized,
+            branch_records: vcpu
+                .primary_control()
+                .virtualization_control
+                .last_branch_record(),
         };
         let guest_rflags = guest.rflags;
         let interruptible = RFlags::from_bits_retain(guest_rflags).contains(RFlags::INTERRUPT_FLAG);
