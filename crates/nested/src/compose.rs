@@ -17,7 +17,9 @@
 //!
 //! Under the guest-mode execute trap the leaf also carries the guest's user
 //! bit, which this hypervisor's own tables never clear: marked supervisor
-//! only where the guest's tables mark the region so.
+//! only where the guest's tables mark the region so. Under the supervisor
+//! shadow-stack check it carries the bit for a region the guest's tables mark
+//! for a shadow stack as well, which is no-execute and supervisor.
 
 use npt::{
     Level,
@@ -46,16 +48,21 @@ pub fn memory(pat: u64, index: u8) -> PatIndex {
 /// use, describing the very memory the composed leaf does with at least its
 /// permissions and the same memory type — and, for a leaf marked supervisor,
 /// still marking the region so itself: a mark that came of an entry above it
-/// is not one this comparison can see. Anything else is taken away, which
-/// is never wrong: the next access describes it again. That includes every
-/// composed leaf whose memory is not the guest's own at the address the
-/// guest's entry names — the hypervisor's memory the guest sees as zeroes, a
-/// page given to the guest over a frame of its own — whose answer this
-/// comparison cannot repeat without asking this hypervisor's tables again.
+/// is not one this comparison can see. Under the supervisor shadow-stack check
+/// a leaf marked supervisor that permits no execution is a shadow stack's,
+/// which the guest's entry must still deny execution through. Anything else is
+/// taken away, which is never wrong: the next access describes it again. That
+/// includes every composed leaf whose memory is not the guest's own at the
+/// address the guest's entry names — the hypervisor's memory the guest sees as
+/// zeroes, a page given to the guest over a frame of its own — whose answer
+/// this comparison cannot repeat without asking this hypervisor's tables again.
 #[must_use]
 pub fn keeps(shadowed: Shadowed) -> bool {
     let Shadowed { key, leaf, entry } = shadowed;
-    let Some((frame, span)) = guests_leaf(key.format, key.gmet, leaf.level, entry) else {
+    // A tree without the execute trap holds a leaf marked supervisor only for
+    // a shadow stack, which the guest's entry marks supervisor too.
+    let supervisor = key.gmet || (key.shadow_stack && leaf.supervisor);
+    let Some((frame, span)) = guests_leaf(key.format, supervisor, leaf.level, entry) else {
         return false;
     };
     let offset = leaf.l2.as_u64() & (span - 1);
@@ -77,6 +84,13 @@ pub fn keeps(shadowed: Shadowed) -> bool {
     if leaf.supervisor && entry & USER != 0 {
         return false;
     }
+    if key.shadow_stack
+        && leaf.supervisor
+        && !leaf.access.contains(npt::Access::EXECUTE)
+        && executable
+    {
+        return false;
+    }
     let index = selected(entry, span != PAGE);
     memory(key.l1_pat, index) == leaf.memory
 }
@@ -84,11 +98,16 @@ pub fn keeps(shadowed: Shadowed) -> bool {
 /// Where the region the guest's entry `entry` describes begins, in what the
 /// guest calls physical, and how large it is — where the entry is a present
 /// leaf the guest's guest may use, of a table of the guest's whose entries a
-/// composed table's entries at `level` are slices of in `format`, `gmet`
-/// saying whether the guest-mode execute trap lets it use one marked
+/// composed table's entries at `level` are slices of in `format`,
+/// `supervisor` saying whether the guest's guest may use one marked
 /// supervisor.
-fn guests_leaf(format: NptFormat, gmet: bool, level: Level, entry: u64) -> Option<(u64, u64)> {
-    let needed = if gmet { PRESENT } else { PRESENT | USER };
+fn guests_leaf(
+    format: NptFormat,
+    supervisor: bool,
+    level: Level,
+    entry: u64,
+) -> Option<(u64, u64)> {
+    let needed = if supervisor { PRESENT } else { PRESENT | USER };
     if entry & needed != needed {
         return None;
     }
@@ -250,6 +269,54 @@ mod tests {
             entry: FRAME | LEAF | 1 << 63,
         };
         assert!(!keeps(reserved), "nor where the bit is reserved");
+    }
+
+    #[test]
+    fn under_the_check_a_shadow_stack_leaf_is_kept_while_the_guests_entry_still_marks_one() {
+        let page = composed(Level::Page, 0x5000, FRAME);
+        let shadow = ComposedLeaf {
+            supervisor: true,
+            access: Access::empty(),
+            ..page
+        };
+        let checked = |gmet, leaf, entry| {
+            keeps(Shadowed {
+                key: RootKey {
+                    gmet,
+                    shadow_stack: true,
+                    ..key(NptFormat::Long4)
+                },
+                leaf,
+                entry,
+            })
+        };
+        let marked = FRAME | (LEAF & !0b110) | 1 << 63;
+        for gmet in [false, true] {
+            assert!(
+                checked(gmet, shadow, marked),
+                "execute trap {gmet}: no-execute, supervisor and read-only is a shadow stack"
+            );
+            assert!(
+                !checked(gmet, shadow, marked & !(1 << 63)),
+                "execute trap {gmet}: not once the guest's entry permits execution"
+            );
+            assert!(
+                !checked(gmet, shadow, marked | 0b100),
+                "execute trap {gmet}: nor once it is marked user"
+            );
+        }
+        assert!(
+            !kept(NptFormat::Long4, shadow, marked),
+            "and without the check a tree without the trap holds no leaf marked supervisor"
+        );
+        let executable = ComposedLeaf {
+            access: Access::EXECUTE,
+            ..shadow
+        };
+        assert!(
+            checked(true, executable, FRAME | (LEAF & !0b100)),
+            "while a supervisor leaf that executes owes nothing to the mark"
+        );
     }
 
     #[test]

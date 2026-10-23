@@ -93,8 +93,12 @@ impl Nested {
         let reported = NestedPageFault::from_bits(control.exit_info_1);
         let supervisor =
             paging.tables.gmet && (!reported.user() || vcpu.save().cpl < USER_PRIVILEGE);
-        // Every access is a user's at the nested level but under the trap.
-        let cause = reported.with_user(!supervisor);
+        // Every access is a user's at the nested level but under the trap,
+        // and a shadow-stack access is one the tables judge only under the
+        // supervisor shadow-stack check.
+        let cause = reported
+            .with_user(!supervisor)
+            .with_shadow_stack(reported.shadow_stack() && paging.tables.shadow_stack);
         // Never one the processor reports, whose physical addresses all fit.
         let Ok(l2) = PhysAddr::try_new(control.exit_info_2) else {
             return Ok(Faulted::Served(Outcome::Unaddressable));
@@ -109,7 +113,7 @@ impl Nested {
             if paging.tables.format == NptFormat::Long5 {
                 self.beyond_reach(l2);
             }
-            self.reflect_fault(vcpu, partition, slot, cause, l2, false, false)?;
+            self.reflect_fault(vcpu, partition, slot, cause, l2, (false, false, false))?;
             return Ok(Faulted::Reflected);
         }
         if composing.satisfies(paging.root, l2, cause) {
@@ -129,6 +133,7 @@ impl Nested {
             supervisor,
             shadow_stack: cause.shadow_stack(),
         };
+        let checked = paging.tables.shadow_stack;
         for _ in 0..ATTEMPTS {
             let fill = composing.begin(paging.root)?;
             let mut chain = Chain::new();
@@ -147,13 +152,16 @@ impl Nested {
             let leaf = match walked {
                 Walked::Leaf(leaf) => leaf,
                 Walked::Refused {
-                    present, reserved, ..
+                    present,
+                    reserved,
+                    supervisor_shadow_stack,
                 } => {
-                    self.reflect_fault(vcpu, partition, slot, cause, l2, present, reserved)?;
+                    let entry = (present, reserved, supervisor_shadow_stack);
+                    self.reflect_fault(vcpu, partition, slot, cause, l2, entry)?;
                     return Ok(Faulted::Reflected);
                 }
                 Walked::Beyond => {
-                    self.reflect_fault(vcpu, partition, slot, cause, l2, false, false)?;
+                    self.reflect_fault(vcpu, partition, slot, cause, l2, (false, false, false))?;
                     return Ok(Faulted::Reflected);
                 }
             };
@@ -172,7 +180,23 @@ impl Nested {
                     outcome => return Ok(Faulted::Served(outcome)),
                 },
             };
-            let composed = composed(paging.key.l1_pat, &leaf, &answer, l2, l1);
+            // A shadow-stack write goes through a leaf marked for one whatever
+            // it says of writes, so a page this hypervisor must see every
+            // write to cannot be described as one.
+            if checked
+                && leaf.shadow_stack
+                && cause.shadow_stack()
+                && !answer.access.contains(npt::Access::WRITE)
+            {
+                if answer.tracked {
+                    composing.forsake(l1.align_down(PAGE));
+                    return Ok(Faulted::Resolved);
+                }
+                let entry = (true, false, true);
+                self.reflect_fault(vcpu, partition, slot, cause, l2, entry)?;
+                return Ok(Faulted::Reflected);
+            }
+            let composed = composed(paging.key.l1_pat, checked, &leaf, &answer, l2, l1);
             match composing.install(paging.root, composed, &chain, fill)? {
                 Installed::Placed { settle } => {
                     if settle {
@@ -207,12 +231,9 @@ impl Nested {
 
     /// Hands the guest the nested page fault its tables owe its guest in
     /// `slot`, at `l2`, for the access `cause` describes — a user's but under
-    /// the guest-mode execute trap: `present` and `reserved` say what the
-    /// entry the walk stopped at was.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "each is one fact the exit reports, from three different places"
-    )]
+    /// the guest-mode execute trap: `entry` says what the entry the walk
+    /// stopped at was, whether it was present, whether a reserved bit of it
+    /// was set, and whether it marked its page for a supervisor shadow stack.
     fn reflect_fault(
         &mut self,
         vcpu: &mut Vcpu,
@@ -220,17 +241,19 @@ impl Nested {
         slot: AuxiliarySlot,
         cause: NestedPageFault,
         l2: PhysAddr,
-        present: bool,
-        reserved: bool,
+        entry: (bool, bool, bool),
     ) -> Result<(), NestedError> {
+        let (present, reserved, supervisor_shadow_stack) = entry;
         let info1 = NestedPageFault::new()
             .with_present(present)
             .with_write(cause.write())
             .with_user(cause.user())
             .with_reserved_bit(reserved)
             .with_instruction_fetch(cause.instruction_fetch())
+            .with_shadow_stack(cause.shadow_stack())
             .with_final_address(cause.final_address())
-            .with_page_table_walk(cause.page_table_walk());
+            .with_page_table_walk(cause.page_table_walk())
+            .with_supervisor_shadow_stack(supervisor_shadow_stack);
         let control = vcpu.control();
         let fetched = (control.fetched_bytes, control.instruction_bytes);
         let interrupted = self.undelivered(vcpu, slot);
@@ -264,9 +287,17 @@ fn permits(answer: &Leaf, access: Access) -> bool {
 /// because both leaves are aligned to their own sizes — and permitting what
 /// both permit, a write only where the guest's leaf records one — and marked
 /// supervisor where the guest's leaf is, which only the guest-mode execute
-/// trap lets a walk end at.
+/// trap or a page marked for a shadow stack lets a walk end at.
+///
+/// Under the supervisor shadow-stack check, `checked`, a leaf that is
+/// no-execute and marked supervisor is a shadow stack's, to the processor. So
+/// such a leaf is marked supervisor only where the guest's is a shadow
+/// stack's and this hypervisor's tables let the page be written; any other
+/// leaf that would be no-execute is marked user, which the trap treats the
+/// same.
 fn composed(
     pat: u64,
+    checked: bool,
     leaf: &NestedLeaf,
     answer: &Leaf,
     l2: PhysAddr,
@@ -282,13 +313,19 @@ fn composed(
     if !leaf.dirty {
         access.remove(npt::Access::WRITE);
     }
+    let supervisor = if checked {
+        let shadow_stack = leaf.shadow_stack && answer.access.contains(npt::Access::WRITE);
+        shadow_stack || (!leaf.user && access.contains(npt::Access::EXECUTE))
+    } else {
+        !leaf.user
+    };
     ComposedLeaf {
         l2,
         level,
         frame: answer.frame + (block - answer.base),
         access,
         memory: compose::memory(pat, leaf.memory),
-        supervisor: !leaf.user,
+        supervisor,
     }
 }
 
@@ -308,6 +345,9 @@ const ATTEMPTS: usize = 8;
 
 /// The privilege of user code.
 const USER_PRIVILEGE: u8 = 3;
+
+/// Bytes in a page.
+const PAGE: u64 = 1 << 12;
 
 #[cfg(test)]
 mod tests {
@@ -358,7 +398,7 @@ mod tests {
             (1 << 30) + (2 << 20),
             Access::all(),
         );
-        let made = composed(PAT_AT_RESET, &leaf, &here, l2, l1);
+        let made = composed(PAT_AT_RESET, false, &leaf, &here, l2, l1);
         assert_eq!(made.level, Level::Directory);
         assert_eq!(made.frame, PhysAddr::new((1 << 30) + (2 << 20)));
         assert_eq!(made.access, Access::all());
@@ -372,7 +412,7 @@ mod tests {
             0x7000,
             Access::EXECUTE,
         );
-        let made = composed(PAT_AT_RESET, &leaf, &page, l2, l1);
+        let made = composed(PAT_AT_RESET, false, &leaf, &page, l2, l1);
         assert_eq!(
             (made.level, made.frame),
             (Level::Page, PhysAddr::new(0x7000))
@@ -384,9 +424,23 @@ mod tests {
     fn a_write_is_permitted_only_where_the_guests_leaf_records_one() {
         let l1 = PhysAddr::new(0x5000);
         let here = answer(0x5000, Level::Page, 0x5000, Access::all());
-        let clean = composed(PAT_AT_RESET, &guests(0x5000, 4096, false), &here, l1, l1);
+        let clean = composed(
+            PAT_AT_RESET,
+            false,
+            &guests(0x5000, 4096, false),
+            &here,
+            l1,
+            l1,
+        );
         assert!(!clean.access.contains(Access::WRITE));
-        let dirty = composed(PAT_AT_RESET, &guests(0x5000, 4096, true), &here, l1, l1);
+        let dirty = composed(
+            PAT_AT_RESET,
+            false,
+            &guests(0x5000, 4096, true),
+            &here,
+            l1,
+            l1,
+        );
         assert!(dirty.access.contains(Access::WRITE));
     }
 
@@ -395,13 +449,13 @@ mod tests {
         let l1 = PhysAddr::new(0x5000);
         let leaf = guests(0x5000, 4096, true);
         let before = answer(0x5000, Level::Page, 0x5000, Access::all());
-        let installed = composed(PAT_AT_RESET, &leaf, &before, l1, l1);
+        let installed = composed(PAT_AT_RESET, false, &leaf, &before, l1, l1);
         let tracked = Leaf {
             access: before.access.difference(Access::WRITE),
             tracked: true,
             ..before
         };
-        let rebuilt = composed(PAT_AT_RESET, &leaf, &tracked, l1, l1);
+        let rebuilt = composed(PAT_AT_RESET, false, &leaf, &tracked, l1, l1);
         assert!(installed.access.contains(Access::WRITE));
         assert!(!rebuilt.access.contains(Access::WRITE));
         assert_eq!(installed.frame, rebuilt.frame);
@@ -411,15 +465,63 @@ mod tests {
     fn the_leaf_is_marked_supervisor_where_the_guests_is() {
         let l1 = PhysAddr::new(0x5000);
         let here = answer(0x5000, Level::Page, 0x5000, Access::all());
-        let user = composed(PAT_AT_RESET, &guests(0x5000, 4096, true), &here, l1, l1);
+        let user = composed(
+            PAT_AT_RESET,
+            false,
+            &guests(0x5000, 4096, true),
+            &here,
+            l1,
+            l1,
+        );
         assert!(!user.supervisor);
         let leaf = NestedLeaf {
             user: false,
             ..guests(0x5000, 4096, true)
         };
-        let supervisor = composed(PAT_AT_RESET, &leaf, &here, l1, l1);
+        let supervisor = composed(PAT_AT_RESET, false, &leaf, &here, l1, l1);
         assert!(supervisor.supervisor);
         assert_eq!(supervisor.access, Access::all(), "and permits all the rest");
+    }
+
+    #[test]
+    fn under_the_check_a_leaf_is_marked_supervisor_only_for_a_shadow_stack_or_to_execute_from() {
+        let l1 = PhysAddr::new(0x5000);
+        let open = answer(0x5000, Level::Page, 0x5000, Access::all());
+        let read_only = answer(0x5000, Level::Page, 0x5000, Access::EXECUTE);
+        // The guest's leaf for a shadow stack: no-execute, supervisor, and
+        // writable beneath entries that all permit a write.
+        let stack = NestedLeaf {
+            user: false,
+            access: Access::WRITE,
+            shadow_stack: true,
+            ..guests(0x5000, 4096, true)
+        };
+        let made = composed(PAT_AT_RESET, true, &stack, &open, l1, l1);
+        assert!(made.supervisor);
+        assert_eq!(made.access, Access::WRITE, "and permits no execution");
+        let made = composed(PAT_AT_RESET, true, &stack, &read_only, l1, l1);
+        assert!(
+            !made.supervisor,
+            "not where this hypervisor must see the writes a shadow stack's would skip"
+        );
+        assert!(!made.access.contains(Access::EXECUTE));
+        let made = composed(PAT_AT_RESET, false, &stack, &open, l1, l1);
+        assert!(made.supervisor, "and without the check it is the guest's");
+
+        // A supervisor leaf of the guest's that is no shadow stack executes,
+        // or it would look like one.
+        let code = NestedLeaf {
+            user: false,
+            ..guests(0x5000, 4096, true)
+        };
+        assert!(composed(PAT_AT_RESET, true, &code, &open, l1, l1).supervisor);
+        let data = answer(0x5000, Level::Page, 0x5000, Access::WRITE);
+        let made = composed(PAT_AT_RESET, true, &code, &data, l1, l1);
+        assert!(!made.access.contains(Access::EXECUTE));
+        assert!(
+            !made.supervisor,
+            "it is user, whose data the trap leaves alone"
+        );
     }
 
     #[test]
@@ -430,7 +532,7 @@ mod tests {
             memory: 1,
             ..guests(0x5000, 4096, true)
         };
-        let made = composed(PAT_AT_RESET, &leaf, &here, l1, l1);
+        let made = composed(PAT_AT_RESET, false, &leaf, &here, l1, l1);
         assert_eq!(made.memory, PatIndex::of(MemoryType::WriteThrough));
     }
 }
