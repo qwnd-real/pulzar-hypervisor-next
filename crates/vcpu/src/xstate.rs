@@ -45,7 +45,10 @@
 //! 2. Put the guest's `XCR0` back, if it was widened.
 
 use alloc::{boxed::Box, vec};
-use core::arch::x86_64::{_xrstor64, _xsavec64};
+use core::arch::{
+    asm,
+    x86_64::{_xrstor64, _xsavec64},
+};
 
 use x86_64::registers::{
     control::{Cr4, Cr4Flags},
@@ -79,6 +82,39 @@ pub fn enable() {
     // instruction. `CR4` is host state that `VMRUN` swaps for the guest's, and
     // the guest is told `CR4.OSXSAVE` from its own `CR4`, never this one.
     unsafe { Cr4::update(|flags| flags.insert(EXTENDED)) };
+}
+
+/// How many of the guest's vector registers a call can carry its input in.
+pub const INPUT_REGISTERS: usize = 6;
+
+/// The guest's vector registers `XMM0` to `XMM5`, as it left them at its exit,
+/// or `None` on a processor [`enable`] could not let read them.
+///
+/// They are the guest's still: nothing this image compiles touches them, and
+/// code that does, run in the guest's place, puts them back.
+#[must_use]
+pub fn input_registers() -> Option<[u128; INPUT_REGISTERS]> {
+    if !Cr4::read().contains(Cr4Flags::OSFXSR) {
+        return None;
+    }
+    let mut registers = [0_u128; INPUT_REGISTERS];
+    // SAFETY: `CR4.OSFXSR` is set, so the moves do not fault. Each is an
+    // unaligned store of one register into its slot of the local array, which
+    // is six registers long, and nothing else is written — the guest's values
+    // stay where they are.
+    unsafe {
+        asm!(
+            "movdqu [{0}], xmm0",
+            "movdqu [{0} + 16], xmm1",
+            "movdqu [{0} + 32], xmm2",
+            "movdqu [{0} + 48], xmm3",
+            "movdqu [{0} + 64], xmm4",
+            "movdqu [{0} + 80], xmm5",
+            in(reg) registers.as_mut_ptr(),
+            options(nostack, preserves_flags),
+        );
+    }
+    Some(registers)
 }
 
 /// Which components of the extended state are set aside.
