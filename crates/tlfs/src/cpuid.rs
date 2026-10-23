@@ -88,6 +88,9 @@ bitflags::bitflags! {
         const VP_INDEX = 1 << 6;
         /// The timestamp counter's and the local timer's frequencies.
         const FREQUENCY_MSRS = 1 << 11;
+        /// The migration notification and timestamp counter emulation
+        /// registers.
+        const REENLIGHTENMENT = 1 << 13;
         /// The register that says whether the timestamp counter is reported
         /// invariant.
         const TSC_INVARIANT = 1 << 15;
@@ -212,12 +215,10 @@ pub fn answer(leaf: u32, machine: &Machine) -> CpuidResult {
             0,
             0,
         ],
+        // Diagnostic: no direct flush, which needs the processor assist
+        // page the controller privilege is withheld with.
         NESTED => [
-            (Nested::DIRECT_FLUSH
-                | Nested::GUEST_MAPPING_FLUSH
-                | Nested::MSR_BITMAP
-                | Nested::ENLIGHTENED_TLB)
-                .bits(),
+            (Nested::GUEST_MAPPING_FLUSH | Nested::MSR_BITMAP | Nested::ENLIGHTENED_TLB).bits(),
             0,
             0,
             0,
@@ -230,9 +231,10 @@ pub fn answer(leaf: u32, machine: &Machine) -> CpuidResult {
 /// The guest's privileges on `machine`.
 #[must_use]
 pub fn privileges(machine: &Machine) -> Privileges {
-    let mut privileges = Privileges::APIC_MSRS
-        | Privileges::HYPERCALL_MSRS
+    // Diagnostic: the controller registers and the assist page withheld.
+    let mut privileges = Privileges::HYPERCALL_MSRS
         | Privileges::VP_INDEX
+        | Privileges::REENLIGHTENMENT
         | Privileges::TSC_INVARIANT;
     if machine.frequencies {
         privileges |= Privileges::FREQUENCY_MSRS;
@@ -293,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn the_registers_hv1_implies_are_always_offered() {
+    fn the_interface_registers_are_offered_without_controller_privileges() {
         for frequencies in [false, true] {
             let machine = Machine {
                 frequencies,
@@ -304,8 +306,12 @@ mod tests {
                 u64::from(features.eax) | (u64::from(features.ebx) << 32),
             );
             assert!(privileges.contains(
-                Privileges::HYPERCALL_MSRS | Privileges::VP_INDEX | Privileges::APIC_MSRS
+                Privileges::HYPERCALL_MSRS
+                    | Privileges::VP_INDEX
+                    | Privileges::REENLIGHTENMENT
+                    | Privileges::TSC_INVARIANT
             ));
+            assert!(!privileges.contains(Privileges::APIC_MSRS));
             assert_eq!(privileges.contains(Privileges::FREQUENCY_MSRS), frequencies);
             assert_eq!(features.edx & (1 << 8) != 0, frequencies);
             assert_eq!(features.ebx, 0, "no partition privilege of any kind");
@@ -332,7 +338,8 @@ mod tests {
         assert_eq!((limits.eax, limits.ebx), (16, 16));
         assert_eq!(answer(HARDWARE, &MACHINE).eax, (1 << 1) | (1 << 3));
         let nested = answer(NESTED, &MACHINE);
-        assert_eq!(nested.eax, (1 << 17) | (1 << 18) | (1 << 19) | (1 << 22));
+        assert_eq!(nested.eax, (1 << 18) | (1 << 19) | (1 << 22));
+        assert_eq!(nested.eax & (1 << 17), 0, "no direct flush");
         assert_eq!(nested.eax & 0xFFFF, 0, "no enlightened VMCS version");
     }
 

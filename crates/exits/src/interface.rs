@@ -8,8 +8,9 @@
 //!
 //! # The guest's calls
 //!
-//! A `VMMCALL` of the guest that is not one of this hypervisor's own is one of
-//! the interface's once the guest has enabled its hypercall page. Of those,
+//! A `VMMCALL` of the guest that is neither one of this hypervisor's own nor
+//! one of the portal's notifications is one of the interface's once the guest
+//! has enabled its hypercall page. Of those,
 //! the two that flush the nested translations of the guest's guests are
 //! answered; any other is answered as a call that does not exist, which is
 //! what the interface says of a call it does not offer.
@@ -33,7 +34,7 @@ use tlfs::{
     enlightenments::{EXIT_CODE, TRAP_AFTER_FLUSH},
     flush::guest_physical_flush,
     hypercall::{self, Code, Input, Status},
-    registers::{HYPERCALL_CODE, Register},
+    registers::{HYPERCALL_CODE, PageRegister, Register, TSC_EMULATION_IDLE},
 };
 use vcpu::{AuxiliarySlot, Flow, Vcpu};
 use vlapic::{Synthetic, VlapicError};
@@ -78,6 +79,9 @@ pub(crate) fn register(
             Register::TaskPriority => vlapic::read_synthetic(Synthetic::TaskPriority).map(Some),
             Register::VpAssistPage => Ok(Some(enlightened.assist_page().into_bits())),
             Register::TscInvariantControl => Ok(Some(interface.tsc_invariant())),
+            Register::ReenlightenmentControl => Ok(Some(interface.reenlightenment())),
+            Register::TscEmulationControl => Ok(Some(interface.tsc_emulation())),
+            Register::TscEmulationStatus => Ok(Some(TSC_EMULATION_IDLE)),
         }
         .map(|value| {
             value.map(|value| {
@@ -97,12 +101,29 @@ pub(crate) fn register(
                     .write_hypercall_page(value, |page| fill(partition, page))
                     .then_some(())),
                 Register::VpAssistPage => {
-                    enlightened.set_assist_page(value);
-                    Ok(Some(()))
+                    // The page's first doubleword is the end-of-interrupt
+                    // assist, whose bit says an interrupt needs no
+                    // acknowledgement; nothing here ever sets it, so a page
+                    // reused with it set would have the guest skip one.
+                    let page = PageRegister::from_bits(value);
+                    if !page.enabled() || clear_assist(partition, page.address()) {
+                        enlightened.set_assist_page(value);
+                        Ok(Some(()))
+                    } else {
+                        Ok(None)
+                    }
                 }
                 Register::TscInvariantControl => {
                     Ok(interface.set_tsc_invariant(value).then_some(()))
                 }
+                Register::ReenlightenmentControl => {
+                    Ok(interface.set_reenlightenment(value).then_some(()))
+                }
+                Register::TscEmulationControl => {
+                    Ok(interface.set_tsc_emulation(value).then_some(()))
+                }
+                // Clearing what never was set is all a write may do.
+                Register::TscEmulationStatus => Ok((value == TSC_EMULATION_IDLE).then_some(())),
                 Register::EndOfInterrupt => {
                     vlapic::write_synthetic(Synthetic::EndOfInterrupt, value).map(Some)
                 }
@@ -274,6 +295,17 @@ fn flush_guest_physical(
 fn fill(partition: &Partition, page: u64) -> bool {
     Nested::write_guest(partition, page, &HYPERCALL_CODE).unwrap_or_else(|error| {
         error!("exits: the guest's hypercall page at {page:#x} could not be written: {error}");
+        false
+    })
+}
+
+/// Clears the end-of-interrupt assist of the guest's processor assist page
+/// at `page`, answering whether the page is one the guest may write.
+fn clear_assist(partition: &Partition, page: u64) -> bool {
+    Nested::write_guest(partition, page, &[0; 4]).unwrap_or_else(|error| {
+        error!(
+            "exits: the guest's processor assist page at {page:#x} could not be written: {error}"
+        );
         false
     })
 }

@@ -12,6 +12,15 @@
 //! of something else: the processor's index, the frequencies of its counter
 //! and its timer, and three registers of its interrupt controller.
 //!
+//! # Migration
+//!
+//! Three registers are how a hypervisor running as the guest learns that its
+//! partition was moved to another machine, and has its timestamp counter
+//! emulated until it has caught up with the new one's rate. A Hyper-V reads
+//! and writes them as it starts whether or not it was given the privilege for
+//! them. This guest is never moved, so they hold what was written: no
+//! notification is ever sent, and the counter is never being emulated.
+//!
 //! # The hypercall page
 //!
 //! The guest names a page for the code that makes a call, and this hypervisor
@@ -56,6 +65,15 @@ pub const VP_ASSIST_PAGE: u32 = 0x4000_0073;
 /// Whether the timestamp counter is reported invariant.
 pub const TSC_INVARIANT_CONTROL: u32 = 0x4000_0118;
 
+/// Which vector, sent to which processor, says the partition was moved.
+pub const REENLIGHTENMENT_CONTROL: u32 = 0x4000_0106;
+
+/// Whether the timestamp counter is to be emulated after a move.
+pub const TSC_EMULATION_CONTROL: u32 = 0x4000_0107;
+
+/// Whether the timestamp counter is being emulated now.
+pub const TSC_EMULATION_STATUS: u32 = 0x4000_0108;
+
 /// The code the hypercall page holds: `VMMCALL`, then a near return.
 pub const HYPERCALL_CODE: [u8; 4] = [0x0F, 0x01, 0xD9, 0xC3];
 
@@ -82,6 +100,12 @@ pub enum Register {
     VpAssistPage,
     /// [`TSC_INVARIANT_CONTROL`].
     TscInvariantControl,
+    /// [`REENLIGHTENMENT_CONTROL`].
+    ReenlightenmentControl,
+    /// [`TSC_EMULATION_CONTROL`].
+    TscEmulationControl,
+    /// [`TSC_EMULATION_STATUS`].
+    TscEmulationStatus,
 }
 
 impl Register {
@@ -99,6 +123,9 @@ impl Register {
             TPR => Self::TaskPriority,
             VP_ASSIST_PAGE => Self::VpAssistPage,
             TSC_INVARIANT_CONTROL => Self::TscInvariantControl,
+            REENLIGHTENMENT_CONTROL => Self::ReenlightenmentControl,
+            TSC_EMULATION_CONTROL => Self::TscEmulationControl,
+            TSC_EMULATION_STATUS => Self::TscEmulationStatus,
             _ => return None,
         })
     }
@@ -133,6 +160,8 @@ pub struct Interface {
     guest_os_id: AtomicU64,
     hypercall: AtomicU64,
     tsc_invariant: AtomicU64,
+    reenlightenment: AtomicU64,
+    tsc_emulation: AtomicU64,
     /// Held while the two registers that depend on each other are written, so
     /// that a page is never enabled for a guest that had just said it is no
     /// one.
@@ -147,6 +176,8 @@ impl Interface {
             guest_os_id: AtomicU64::new(0),
             hypercall: AtomicU64::new(0),
             tsc_invariant: AtomicU64::new(0),
+            reenlightenment: AtomicU64::new(0),
+            tsc_emulation: AtomicU64::new(0),
             writing: Mutex::new(()),
         }
     }
@@ -223,6 +254,54 @@ impl Default for Interface {
     }
 }
 
+impl Interface {
+    /// The migration notification control register.
+    #[must_use]
+    pub fn reenlightenment(&self) -> u64 {
+        self.reenlightenment.load(Ordering::Acquire)
+    }
+
+    /// Writes the migration notification control register, answering
+    /// whether the value is one it may hold: its reserved fields are zero.
+    #[must_use]
+    pub fn set_reenlightenment(&self, value: u64) -> bool {
+        if value & REENLIGHTENMENT_RESERVED != 0 {
+            return false;
+        }
+        self.reenlightenment.store(value, Ordering::Release);
+        true
+    }
+
+    /// The timestamp counter emulation control register.
+    #[must_use]
+    pub fn tsc_emulation(&self) -> u64 {
+        self.tsc_emulation.load(Ordering::Acquire)
+    }
+
+    /// Writes the timestamp counter emulation control register, answering
+    /// whether the value is one it may hold: only its enable bit is defined.
+    #[must_use]
+    pub fn set_tsc_emulation(&self, value: u64) -> bool {
+        if value & !TSC_EMULATION_ENABLE != 0 {
+            return false;
+        }
+        self.tsc_emulation.store(value, Ordering::Release);
+        true
+    }
+}
+
+/// The timestamp counter emulation status register: never emulating, since
+/// the guest is never moved.
+pub const TSC_EMULATION_IDLE: u64 = 0;
+
+/// The bits of the migration notification control register that are
+/// reserved: those between the vector and the enable bit, and those between
+/// the enable bit and the target processor.
+const REENLIGHTENMENT_RESERVED: u64 = 0xFF00 | 0xFFFE_0000;
+
+/// The only bit of the timestamp counter emulation control register.
+const TSC_EMULATION_ENABLE: u64 = 1;
+
 /// The only bit of the invariant timestamp counter control register.
 const TSC_INVARIANT_ENABLE: u64 = 1;
 
@@ -234,7 +313,8 @@ mod tests {
     //! The registers' rules, without a guest.
 
     use super::{
-        APIC_FREQUENCY, EOI, GUEST_OS_ID, HYPERCALL, ICR, Interface, PageRegister, Register, TPR,
+        APIC_FREQUENCY, EOI, GUEST_OS_ID, HYPERCALL, ICR, Interface, PageRegister,
+        REENLIGHTENMENT_CONTROL, Register, TPR, TSC_EMULATION_CONTROL, TSC_EMULATION_STATUS,
         TSC_FREQUENCY, TSC_INVARIANT_CONTROL, VP_ASSIST_PAGE, VP_INDEX,
     };
 
@@ -251,6 +331,9 @@ mod tests {
             TPR,
             VP_ASSIST_PAGE,
             TSC_INVARIANT_CONTROL,
+            REENLIGHTENMENT_CONTROL,
+            TSC_EMULATION_CONTROL,
+            TSC_EMULATION_STATUS,
         ] {
             assert!(Register::of(msr).is_some(), "{msr:#x}");
         }
@@ -314,5 +397,19 @@ mod tests {
         assert!(!interface.set_tsc_invariant(2));
         assert_eq!(interface.tsc_invariant(), 1);
         assert!(interface.set_tsc_invariant(0));
+    }
+
+    #[test]
+    fn migration_registers_hold_what_is_written_and_refuse_reserved_bits() {
+        let interface = Interface::new();
+        let control = 0x0000_0003_0001_00EF;
+        assert!(interface.set_reenlightenment(control));
+        assert_eq!(interface.reenlightenment(), control);
+        assert!(!interface.set_reenlightenment(1 << 8));
+        assert!(!interface.set_reenlightenment(1 << 17));
+        assert_eq!(interface.reenlightenment(), control);
+        assert!(interface.set_tsc_emulation(1));
+        assert!(!interface.set_tsc_emulation(2));
+        assert_eq!(interface.tsc_emulation(), 1);
     }
 }

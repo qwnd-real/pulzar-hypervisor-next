@@ -647,8 +647,16 @@ impl Exits {
                 ) {
                     return flow;
                 }
-                // The interface's calls once the guest has enabled its page,
-                // which the firmware's notifications come before.
+                // The portal's notifications before the interface's calls: a
+                // boot application may enable its hypercall page while the
+                // portal still has `ExitBootServices` and the variable copy to
+                // report, and every report the interface answered instead is
+                // a hand-over that never happens.
+                if let Some(firmware) = &self.firmware
+                    && firmware.notifies(vcpu)
+                {
+                    return self.notified(vcpu, completed);
+                }
                 let called = self.nested.as_mut().and_then(|nested| {
                     interface::hypercall(
                         vcpu,

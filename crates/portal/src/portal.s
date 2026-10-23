@@ -60,11 +60,11 @@ pulzar_portal_start:
     mov dword ptr [rbx + {HEADER_CRC}], r9d
 
     // This is still a jump into the captured firmware stack. Save its exact
-    // position while making one ordinary call aligned as the ABI asks; the
-    // callee builds its own frame and shadow space.
+    // position while making an ordinary aligned x64 call with shadow space.
     push rbp
     mov rbp, rsp
     and rsp, -16
+    sub rsp, 32
     call pulzar_portal_modify_variable
     mov rsp, rbp
     pop rbp

@@ -121,6 +121,19 @@ impl Firmware {
         matches!(self.stage, Stage::Handed | Stage::Gone)
     }
 
+    /// Whether the `VMMCALL` the guest `vcpu` runs is at is one of the
+    /// portal's notifications: it carries a marker the portal writes, and the
+    /// portal is still the guest's to call from.
+    ///
+    /// Asked before anything else that answers the instruction may take the
+    /// call for its own. A marker is a word of text no guest physical address
+    /// or hypercall input value can be, so nothing else's call is taken for
+    /// one.
+    pub(crate) fn notifies(&self, vcpu: &Vcpu) -> bool {
+        !matches!(self.stage, Stage::Gone)
+            && Notification::from_bits(vcpu.registers().rdx).is_some()
+    }
+
     /// Acts on one of the portal's notifications.
     ///
     /// # Errors
