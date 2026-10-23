@@ -64,6 +64,10 @@ use crate::{
 /// What a guest's guest's block is built from besides the guest's block for
 /// it: the guest's own state and this hypervisor's decisions.
 #[derive(Clone, Copy, Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is a separate decision about the guest's guest's block"
+)]
 pub struct Context {
     /// The guest's own timestamp offset, which its guest's is counted from.
     pub tsc_offset: u64,

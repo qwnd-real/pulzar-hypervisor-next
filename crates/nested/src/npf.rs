@@ -119,21 +119,7 @@ impl Nested {
         if composing.satisfies(paging.root, l2, cause) {
             return Ok(Faulted::Resolved);
         }
-        // A walk of the guest's guest's own page tables writes them at the
-        // nested level, to record what it did.
-        let access = if cause.write() || cause.page_table_walk() {
-            Access::Write
-        } else if cause.instruction_fetch() {
-            Access::Execute
-        } else {
-            Access::Read
-        };
-        let access = NestedAccess {
-            access,
-            supervisor,
-            shadow_stack: cause.shadow_stack(),
-        };
-        let checked = paging.tables.shadow_stack;
+        let access = nested_access(cause, supervisor);
         for _ in 0..ATTEMPTS {
             let fill = composing.begin(paging.root)?;
             let mut chain = Chain::new();
@@ -180,14 +166,7 @@ impl Nested {
                     outcome => return Ok(Faulted::Served(outcome)),
                 },
             };
-            // A shadow-stack write goes through a leaf marked for one whatever
-            // it says of writes, so a page this hypervisor must see every
-            // write to cannot be described as one.
-            if checked
-                && leaf.shadow_stack
-                && cause.shadow_stack()
-                && !answer.access.contains(npt::Access::WRITE)
-            {
+            if withholds(paging.tables.shadow_stack, cause, &leaf, &answer) {
                 if answer.tracked {
                     composing.forsake(l1.align_down(PAGE));
                     return Ok(Faulted::Resolved);
@@ -196,7 +175,14 @@ impl Nested {
                 self.reflect_fault(vcpu, partition, slot, cause, l2, entry)?;
                 return Ok(Faulted::Reflected);
             }
-            let composed = composed(paging.key.l1_pat, checked, &leaf, &answer, l2, l1);
+            let composed = composed(
+                paging.key.l1_pat,
+                paging.tables.shadow_stack,
+                &leaf,
+                &answer,
+                l2,
+                l1,
+            );
             match composing.install(paging.root, composed, &chain, fill)? {
                 Installed::Placed { settle } => {
                     if settle {
@@ -267,6 +253,39 @@ impl Nested {
         };
         self.synthesize(vcpu, partition, slot, exit)
     }
+}
+
+/// The access the guest's tables are asked about for the nested page fault
+/// `cause`, made at a supervisor privilege where `supervisor` says so.
+///
+/// A walk of the guest's guest's own page tables writes them at the nested
+/// level, to record what it did.
+fn nested_access(cause: NestedPageFault, supervisor: bool) -> NestedAccess {
+    let access = if cause.write() || cause.page_table_walk() {
+        Access::Write
+    } else if cause.instruction_fetch() {
+        Access::Execute
+    } else {
+        Access::Read
+    };
+    NestedAccess {
+        access,
+        supervisor,
+        shadow_stack: cause.shadow_stack(),
+    }
+}
+
+/// Whether the shadow-stack access `cause` describes, to a page the guest's
+/// `leaf` marks for a shadow stack under the check where `checked` says so,
+/// is one this hypervisor cannot let through: a shadow-stack write goes
+/// through such a leaf whatever it says of writes, so a page this
+/// hypervisor's `answer` does not let be written, and must see every write
+/// to, cannot be described as one.
+fn withholds(checked: bool, cause: NestedPageFault, leaf: &NestedLeaf, answer: &Leaf) -> bool {
+    checked
+        && leaf.shadow_stack
+        && cause.shadow_stack()
+        && !answer.access.contains(npt::Access::WRITE)
 }
 
 /// Whether this hypervisor's leaf `answer` permits the access.
