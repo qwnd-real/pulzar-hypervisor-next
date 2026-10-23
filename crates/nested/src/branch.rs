@@ -38,6 +38,13 @@ use svm::{
     save::{LBR_STACK_ENTRIES, LbrEntry},
 };
 
+/// Whether the machine has the branch-record stack, whose registers are part of
+/// what a block holds of the branch records.
+#[must_use]
+pub fn has_stack() -> bool {
+    processor::features().contains(processor::Features::LBR_STACK)
+}
+
 /// What the branch-record registers hold.
 #[derive(Clone, Copy, Debug)]
 pub struct Records {

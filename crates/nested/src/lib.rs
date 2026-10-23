@@ -129,9 +129,6 @@ pub struct Nested {
     /// Whether the machine lets a guest execute the broadcast invalidations
     /// only where its block says so, rather than always.
     invlpgb: bool,
-    /// Whether the machine has the branch-record stack, whose registers are
-    /// part of what a block holds of the branch records.
-    lbr_stack: bool,
     /// Whether an `INIT` is held for the guest's global interrupt flag, which
     /// keeps its `STGI` intercepted to say when the flag is set.
     init_held: bool,
@@ -256,7 +253,6 @@ impl Nested {
             invlpgb: machine
                 .features
                 .contains(processor::SvmFeatures::INVLPGB_TLBSYNC),
-            lbr_stack: processor::features().contains(processor::Features::LBR_STACK),
             init_held: false,
             transfers: 0,
             address_spaces: AddressSpaces::Native,

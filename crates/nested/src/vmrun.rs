@@ -46,7 +46,7 @@ use x86_64::{
 
 use crate::{
     Host, Level, Nested, NestedError,
-    branch::Records,
+    branch::{self, Records},
     events::{Gate, Intercepted, Virtualized},
     merge::{self, Context},
     reflect::BREAKPOINTS_DISABLED,
@@ -195,9 +195,9 @@ impl Nested {
         let records = if Virtualized::of(control, self.view.features())
             .contains(Virtualized::BRANCH_RECORDS)
         {
-            Records::read(&vmcb12.view(self.window)?, self.lbr_stack)
+            Records::read(&vmcb12.view(self.window)?, branch::has_stack())
         } else {
-            Records::of(vcpu.primary_save(), self.lbr_stack)
+            Records::of(vcpu.primary_save(), branch::has_stack())
         };
         records.load(&mut vcpu.block_mut().save);
         vcpu.soil(CleanBits::LAST_BRANCH);

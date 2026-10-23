@@ -38,7 +38,12 @@ use svm::{CleanBits, ControlArea, Event, ExitCode, intercept::ErapControl};
 use vcpu::{AuxiliarySlot, BlockId, Vcpu};
 use x86_64::registers::{debug::Dr6Flags, model_specific::EferFlags, rflags::RFlags};
 
-use crate::{Level, Nested, NestedError, branch::Records, events::Virtualized, slot::Vmcb12};
+use crate::{
+    Level, Nested, NestedError,
+    branch::{self, Records},
+    events::Virtualized,
+    slot::Vmcb12,
+};
 
 /// Why the guest's guest stopped, as the guest is to be told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,7 +187,7 @@ impl Nested {
             to.set_g_pat(save.g_pat);
         }
         if held.virtualized().contains(Virtualized::BRANCH_RECORDS) {
-            Records::of(save, self.lbr_stack).store(&to);
+            Records::of(save, branch::has_stack()).store(&to);
         }
 
         let control = vcpu.control();
@@ -248,7 +253,7 @@ impl Nested {
             .primary_control()
             .virtualization_control
             .last_branch_record()
-            .then(|| Records::of(&ran, self.lbr_stack));
+            .then(|| Records::of(&ran, branch::has_stack()));
         let to = vcpu.primary_save_mut();
         to.rip = self.host.next_rip;
         to.rax = self.host.vmcb12;
