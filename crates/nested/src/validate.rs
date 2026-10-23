@@ -187,6 +187,11 @@ pub fn mask(control: &mut ControlArea, features: SvmFeatures) {
     if !features.contains(SvmFeatures::GUEST_MODE_EXECUTE_TRAP) {
         control.nested_paging = control.nested_paging.with_guest_mode_execute_trap(false);
     }
+    if !features.contains(SvmFeatures::SUPERVISOR_SHADOW_STACK) {
+        control.nested_paging = control
+            .nested_paging
+            .with_supervisor_shadow_stack_check(false);
+    }
 }
 
 /// `CR4`'s flexible return and event delivery bit.
@@ -402,6 +407,28 @@ mod tests {
         vmcb.control.guest_sev_features = u64::MAX;
         assert_eq!(verdict(&vmcb), Ok(()));
         assert_eq!(supported(&vmcb.control, SvmFeatures::empty()), Ok(()));
+    }
+
+    #[test]
+    fn the_shadow_stack_check_is_judged_only_where_the_guest_was_told_of_it() {
+        let mut vmcb = valid();
+        vmcb.control.nested_paging =
+            NestedPagingControl::new().with_supervisor_shadow_stack_check(true);
+        assert_eq!(
+            judged(&vmcb, true, SvmFeatures::empty(), true),
+            Ok(()),
+            "ignored, as a processor without it ignores it"
+        );
+        assert_eq!(
+            judged(&vmcb, true, SvmFeatures::SUPERVISOR_SHADOW_STACK, true),
+            Err(Refusal::Invalid(Invalid::ShadowStackCheckUnpaged)),
+            "and judged where the guest was told of it"
+        );
+        vmcb.control.nested_paging = vmcb.control.nested_paging.with_enabled(true);
+        assert_eq!(
+            judged(&vmcb, true, SvmFeatures::SUPERVISOR_SHADOW_STACK, true),
+            Ok(())
+        );
     }
 
     #[test]
