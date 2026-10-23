@@ -383,6 +383,17 @@ impl Vcpu {
             .with_invlpgb_enable(host.svm().features.contains(SvmFeatures::INVLPGB_TLBSYNC));
         control.nested_cr3 = guest.nested_cr3.as_u64();
         control.asid = guest.asid;
+        // The guest's branch records are its own wherever the processor can
+        // keep them apart: it is entered with its recording controls and its
+        // records, and an exit puts the hypervisor's back — which record
+        // nothing. Left to the registers themselves, the guest's recording
+        // would carry on through the hypervisor's own exit handling, and what
+        // it read back would be the hypervisor's control flow.
+        control.virtualization_control = control.virtualization_control.with_last_branch_record(
+            host.svm()
+                .features
+                .contains(SvmFeatures::LBR_VIRTUALIZATION),
+        );
         // The architecture wants these structures initialized even while the
         // acceleration is off: the enable bits stay clear, but the tables are
         // already where they must be when they are turned on.

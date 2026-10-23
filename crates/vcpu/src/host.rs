@@ -42,10 +42,12 @@
 
 use log::info;
 use paging::{DirectMap, Frames};
-use processor::{Svm, SvmFeatures};
+use processor::{Features, Svm, SvmFeatures};
 use svm::{
     Vmcb,
-    msr::{HostSaveAddress, TSC_RATIO, TscRatio, VM_CR, VM_HSAVE_PA, VmCr},
+    msr::{
+        DEBUG_CTL, DEBUG_EXTN_CTL, HostSaveAddress, TSC_RATIO, TscRatio, VM_CR, VM_HSAVE_PA, VmCr,
+    },
 };
 use x86_64::{
     PhysAddr,
@@ -75,7 +77,9 @@ pub struct Host {
 }
 
 impl Host {
-    /// Turns the extension on for the calling processor and sets up both pages.
+    /// Turns the extension on for the calling processor and sets up both pages,
+    /// and — where the processor virtualizes branch records — stops it
+    /// recording its own branches.
     ///
     /// In this order, and none of it is interchangeable: the extension has to
     /// be enabled before `VMSAVE` will execute at all rather than raise an
@@ -140,6 +144,10 @@ impl Host {
         // address this processor implements.
         unsafe { Msr::new(VM_HSAVE_PA).write(address.into_bits()) };
 
+        if svm.features.contains(SvmFeatures::LBR_VIRTUALIZATION) {
+            stop_recording();
+        }
+
         let snapshot = page(frames, window)?;
         // SAFETY: the extension is enabled and this runs at ring 0, so `VMSAVE`
         // executes rather than faulting; `snapshot` is a page-aligned,
@@ -197,6 +205,31 @@ fn permitted(svm: &Svm) -> Result<(), VcpuError> {
         Err(VcpuError::SvmLocked)
     } else {
         Err(VcpuError::SvmDisabled)
+    }
+}
+
+/// Stops this processor recording its own branches.
+///
+/// Where the processor virtualizes branch records, a guest is entered with the
+/// debug controls of its save area and an exit puts the host's back — and the
+/// host's are whatever they were when this processor was handed over, which is
+/// whatever firmware left. A host that kept firmware's recording on would have
+/// every branch of the hypervisor's own exit handling in the records, where
+/// the guest could read them as soon as it turned recording on for itself.
+///
+/// Only called where the processor virtualizes them: elsewhere the register is
+/// the guest's, and clearing it would take firmware's setting away from it.
+fn stop_recording() {
+    // SAFETY: `DebugCtl` exists on every processor that runs this image, and
+    // zero is a value it takes: it switches off branch recording, branch
+    // single-stepping and the freezing of counters, none of which anything the
+    // hypervisor runs on this processor depends on.
+    unsafe { Msr::new(DEBUG_CTL).write(0) };
+    if processor::features().contains(Features::LBR_STACK) {
+        // SAFETY: the processor reports the stack, which is what the register
+        // enables, and zero is a value it takes: it switches recording into the
+        // stack off.
+        unsafe { Msr::new(DEBUG_EXTN_CTL).write(0) };
     }
 }
 
