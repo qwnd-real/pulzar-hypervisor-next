@@ -29,9 +29,10 @@ use processor::{CpuidResult, Svm, SvmFeatures};
 /// guest's guests out of the same fields of their blocks, carried across the
 /// same way. The branch records, which the processor keeps apart for the
 /// guest's guests out of their blocks where the guest asks, and which the
-/// guest shares with them where it does not ([`crate::branch`]). The spin filter and its cycle threshold, which the processor runs
-/// for the guest's guests out of their blocks' own count and threshold. And
-/// nested paging, which the guest's guests run with on tables composed for
+/// guest shares with them where it does not ([`crate::branch`]). The spin
+/// filter and its cycle threshold, which the processor runs for the guest's
+/// guests out of their blocks' own count and threshold. And nested paging,
+/// which the guest's guests run with on tables composed for
 /// them, the guest-mode execute trap, which the processor enforces on those
 /// tables out of what the guest's own say, and the supervisor shadow-stack
 /// check, which it enforces on them the same way — all three where anything

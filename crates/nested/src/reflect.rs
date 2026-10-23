@@ -27,23 +27,18 @@
 //! own, which goes back into the guest's block as the processor writes it
 //! there, and the guest's own is left as it was.
 //!
-//! Its guest's branch records go back the way [`crate::branch`] holds them: into
-//! the guest's block where the guest gave its guest records of its own, with the
-//! stack — which the processor does not put back — left to the guest as its
-//! guest ended it; and into the guest's own registers where it did not, which
-//! its guest recorded into.
+//! Its guest's branch records go back the way [`crate::branch`] holds them:
+//! into the guest's block where the guest gave its guest records of its own,
+//! with the stack — which the processor does not put back — left to the guest
+//! as its guest ended it; and into the guest's own registers where it did not,
+//! which its guest recorded into.
 
 use partition::Partition;
 use svm::{CleanBits, ControlArea, Event, ExitCode, intercept::ErapControl};
 use vcpu::{AuxiliarySlot, BlockId, Vcpu};
 use x86_64::registers::{debug::Dr6Flags, model_specific::EferFlags, rflags::RFlags};
 
-use crate::{
-    Level, Nested, NestedError,
-    branch::Records,
-    events::Virtualized,
-    slot::Vmcb12,
-};
+use crate::{Level, Nested, NestedError, branch::Records, events::Virtualized, slot::Vmcb12};
 
 /// Why the guest's guest stopped, as the guest is to be told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -27,8 +27,8 @@
 //! - [`slot`] is the blocks this processor runs the guest's guests with, each
 //!   remembering which block of the guest's it was built from.
 //! - [`merge`] builds one of those blocks out of the guest's.
-//! - [`branch`] is how the guest's guest's branch records are held: its own,
-//!   or shared with the guest's.
+//! - [`branch`] is how the guest's guest's branch records are held: its own, or
+//!   shared with the guest's.
 //! - [`tree`] is the tree of nested tables composed for a guest's guest the
 //!   guest runs with nested paging of its own.
 //! - [`permissions`] is the register permission map those blocks run with.
