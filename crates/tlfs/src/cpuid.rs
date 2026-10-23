@@ -17,8 +17,6 @@
 //! Every processor of the guest is a processor of the machine, running nothing
 //! else, so the guest is never descheduled behind its own back:
 //!
-//! - Relaxed timing: what this hypervisor does in the guest's place still takes
-//!   time the guest's watchdogs would see as a processor gone missing.
 //! - No core sharing beyond what the topology says: the guest's processors are
 //!   the machine's, with the machine's topology.
 //! - Never to notify a long spin: there is no other guest to give the time to.
@@ -113,6 +111,8 @@ bitflags::bitflags! {
     pub struct Recommendations: u32 {
         /// Watchdogs that rely on timely interrupts are to be relaxed.
         const RELAXED_TIMING = 1 << 5;
+        /// The reporting hypervisor runs within another hypervisor's partition.
+        const NESTED = 1 << 12;
         /// No two processors share a core unless the topology says they are
         /// threads of one.
         const NO_NONARCHITECTURAL_CORE_SHARING = 1 << 18;
@@ -202,8 +202,7 @@ pub fn answer(leaf: u32, machine: &Machine) -> CpuidResult {
             ]
         }
         RECOMMENDATIONS => [
-            (Recommendations::RELAXED_TIMING | Recommendations::NO_NONARCHITECTURAL_CORE_SHARING)
-                .bits(),
+            Recommendations::NO_NONARCHITECTURAL_CORE_SHARING.bits(),
             NEVER_NOTIFY,
             u32::from(machine.physical_bits) & PHYSICAL_BITS,
             0,
@@ -228,6 +227,23 @@ pub fn answer(leaf: u32, machine: &Machine) -> CpuidResult {
     CpuidResult { eax, ebx, ecx, edx }
 }
 
+/// Removes the nesting indicator, depth and relaxed-timing recommendation from
+/// a guest hypervisor's answer to its own guest, preserving every capability
+/// and other recommendation.
+#[must_use]
+pub const fn without_nesting(leaf: u32, mut answer: CpuidResult) -> CpuidResult {
+    match leaf {
+        RECOMMENDATIONS => {
+            answer.eax &= !Recommendations::NESTED
+                .union(Recommendations::RELAXED_TIMING)
+                .bits();
+        }
+        HARDWARE => answer.eax &= !HYPERVISOR_LEVEL,
+        _ => {}
+    }
+    answer
+}
+
 /// The guest's privileges on `machine`.
 #[must_use]
 pub fn privileges(machine: &Machine) -> Privileges {
@@ -245,6 +261,9 @@ pub fn privileges(machine: &Machine) -> Privileges {
 /// The bits of the recommendation leaf's count register the physical address
 /// width takes.
 const PHYSICAL_BITS: u32 = 0x7F;
+
+/// The hardware leaf's accumulator bits that encode the hypervisor's depth.
+const HYPERVISOR_LEVEL: u32 = 0xF << 10;
 
 /// This hypervisor's major version, as the version leaf reports it.
 const MAJOR: &str = env!("CARGO_PKG_VERSION_MAJOR");
@@ -265,8 +284,8 @@ mod tests {
 
     use super::{
         FEATURES, FIRST, HARDWARE, INTERFACE, LAST, LIMITS, Machine, NESTED, NEVER_NOTIFY,
-        Privileges, RECOMMENDATIONS, SIGNATURE, VENDOR, VENDOR_AND_MAXIMUM, answer, claims,
-        version,
+        Privileges, RECOMMENDATIONS, Recommendations, SIGNATURE, VENDOR, VENDOR_AND_MAXIMUM,
+        answer, claims, version, without_nesting,
     };
 
     const MACHINE: Machine = Machine {
@@ -326,7 +345,8 @@ mod tests {
     #[test]
     fn recommendations_replace_no_instruction_with_a_call() {
         let recommended = answer(RECOMMENDATIONS, &MACHINE);
-        assert_eq!(recommended.eax, (1 << 5) | (1 << 18));
+        assert_eq!(recommended.eax, 1 << 18);
+        assert_eq!(recommended.eax & Recommendations::RELAXED_TIMING.bits(), 0);
         assert_eq!(recommended.ebx, NEVER_NOTIFY);
         assert_eq!(recommended.ecx, 48);
         assert_eq!(recommended.eax & (1 << 14), 0, "no enlightened VMCS on AMD");
@@ -356,5 +376,54 @@ mod tests {
         assert_eq!(version("0"), 0);
         assert_eq!(version("17"), 17);
         assert_eq!(version("70000"), 0, "wider than the field");
+    }
+
+    #[test]
+    fn nesting_and_relaxed_timing_are_removed_without_changing_capabilities() {
+        for (leaf, original, expected) in [
+            (RECOMMENDATIONS, 0x0094_1D3C, 0x0094_0D1C),
+            (RECOMMENDATIONS, 0x0094_0D3C, 0x0094_0D1C),
+            (HARDWARE, 0x081E_040E, 0x081E_000E),
+            (FEATURES, u32::MAX, u32::MAX),
+        ] {
+            let original = processor::CpuidResult {
+                eax: original,
+                ebx: 0x1234_5678,
+                ecx: 0x8765_4321,
+                edx: u32::MAX,
+            };
+            let expected = processor::CpuidResult {
+                eax: expected,
+                ..original
+            };
+            assert_eq!(without_nesting(leaf, original), expected);
+            assert_eq!(without_nesting(leaf, expected), expected);
+        }
+    }
+
+    #[test]
+    fn only_nesting_and_relaxed_timing_are_removed_across_the_interface() {
+        for leaf in FIRST..=LAST {
+            let mask = match leaf {
+                RECOMMENDATIONS => (1 << 12) | (1 << 5),
+                HARDWARE => 0xF << 10,
+                _ => 0,
+            };
+            for bit in 0..u32::BITS {
+                let original = processor::CpuidResult {
+                    eax: 1 << bit,
+                    ebx: u32::MAX,
+                    ecx: u32::MAX,
+                    edx: u32::MAX,
+                };
+                assert_eq!(
+                    without_nesting(leaf, original),
+                    processor::CpuidResult {
+                        eax: original.eax & !mask,
+                        ..original
+                    }
+                );
+            }
+        }
     }
 }
