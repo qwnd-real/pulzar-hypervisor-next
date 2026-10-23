@@ -63,7 +63,10 @@ mod segments;
 use apic::{Controller, FirmwareState};
 use log::info;
 use paging::DirectMap;
-use svm::{SaveArea, msr::IA32_PAT};
+use svm::{
+    SaveArea,
+    msr::{DEBUG_CTL, IA32_PAT},
+};
 use x86_64::registers::{
     control::{Cr0, Cr2, Cr3, Cr4, Cr4Flags},
     debug::{Dr6, Dr7},
@@ -273,6 +276,10 @@ fn model_specific(cpu: &mut SaveArea) {
     // separate registers: this value is the guest's, and every guest write of it
     // is intercepted so that the machine's own copy stays the host's.
     cpu.g_pat = read(IA32_PAT);
+    // The guest's branch-recording and single-step controls. The processor swaps
+    // them around the guest's run, and the register itself is cleared for the host
+    // before the first entry, so what firmware set is the guest's from here on.
+    cpu.dbgctl = read(DEBUG_CTL);
 }
 
 /// Reads a model-specific register.
