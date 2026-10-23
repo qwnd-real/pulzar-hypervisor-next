@@ -178,6 +178,22 @@ impl Roots {
         )
     }
 
+    /// The first root from record `from` on that is emptied at every flush
+    /// point and was built for the guest's tables on the page of `l1_ncr3`.
+    pub(crate) fn flushed_for(
+        &self,
+        _held: &MutexGuard<'_, u64>,
+        l1_ncr3: PhysAddr,
+        from: usize,
+    ) -> Option<RootRef> {
+        self.indexed().skip(from).find_map(|(index, record)| {
+            (record.built()
+                && record.flushed()
+                && record.key().l1_ncr3.align_down(PAGE) == l1_ncr3.align_down(PAGE))
+            .then_some(index)
+        })
+    }
+
     /// Every record, with the reference a slot would hold it by.
     fn indexed(&self) -> impl Iterator<Item = (RootRef, &Root)> {
         (0..=u16::MAX).map(RootRef).zip(self.records.iter())
@@ -314,6 +330,10 @@ const fn unshape(word: u64) -> (NptFormat, bool, bool) {
     };
     (format, word & (1 << 8) != 0, word & (1 << 9) != 0)
 }
+
+/// Bytes in a page, which is what two roots naming the guest's tables on one
+/// page share.
+const PAGE: u64 = 4096;
 
 /// How many roots no slot holds are kept built.
 pub(crate) const WARM: usize = 16;

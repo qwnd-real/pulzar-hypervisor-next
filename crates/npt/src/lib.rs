@@ -728,6 +728,30 @@ impl Npt {
         self.coherence.barrier_own()
     }
 
+    /// Makes every processor inside the guest that `wanted` names leave it —
+    /// those on `tables` alone where that names some — and waits for each, for
+    /// something it owes that it settles on its own way back in, which the
+    /// caller published before asking.
+    ///
+    /// Nothing these tables say has changed, so no epoch moves and nothing is
+    /// discarded for it: what the processor owes, and that it owes it, is the
+    /// caller's. A processor outside the guest is not disturbed, and one that
+    /// enters after the caller's publication is visible here or reads it
+    /// there — the handshake [`coherence`] describes, with the caller's
+    /// publication in place of an epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`NptError::BarrierIncomplete`] if a processor that had to leave the
+    /// guest did not answer.
+    pub fn kick(
+        &self,
+        tables: Option<Tables>,
+        wanted: impl Fn(CpuIndex) -> bool,
+    ) -> Result<(), NptError> {
+        self.coherence.kick(tables, wanted)
+    }
+
     /// Watches the writes of one page of the guest's own memory: they fault and
     /// are reported as [`Outcome::Tracked`], while reads and fetches go on
     /// reaching the memory without an exit.
