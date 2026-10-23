@@ -102,7 +102,12 @@ pub fn format(save: &SaveArea) -> Option<NptFormat> {
 /// The guest's nested tables rooted where `nested_cr3` says, in the shape the
 /// guest's own state `save` gives them and judged against `physical_bits` of
 /// physical address, for a guest's guest running with the guest-mode execute
-/// trap where `gmet` says so — or `None` where the guest's paging is off.
+/// trap where `gmet` says so and with the supervisor shadow-stack check where
+/// `shadow_stack` does — or `None` where the guest's paging is off.
+///
+/// The check is one the processor ignores for a guest whose own paging has no
+/// no-execute bit to mark a page with, which is a guest without the physical
+/// address extension or with no-execute disabled.
 ///
 /// The root is kept to the bits that name it in that format: a page below
 /// four gigabytes for legacy tables, the 32 bytes of the four pointers for
@@ -113,6 +118,7 @@ pub fn format(save: &SaveArea) -> Option<NptFormat> {
 pub fn tables(
     nested_cr3: u64,
     gmet: bool,
+    shadow_stack: bool,
     save: &SaveArea,
     physical_bits: u8,
 ) -> Option<NestedTables> {
@@ -124,13 +130,15 @@ pub fn tables(
             NptFormat::Pae3 => POINTERS_ROOT,
             NptFormat::Long4 | NptFormat::Long5 => width & !PAGE_OFFSET,
         };
+    let nxe = save.efer & EferFlags::NO_EXECUTE_ENABLE.bits() != 0;
     Some(NestedTables {
         format,
         root,
-        nxe: save.efer & EferFlags::NO_EXECUTE_ENABLE.bits() != 0,
+        nxe,
         physical_bits,
         gib_pages: processor::features().contains(processor::Features::GIB_PAGES),
         gmet,
+        shadow_stack: shadow_stack && nxe && !matches!(format, NptFormat::Legacy2 { .. }),
     })
 }
 
@@ -177,6 +185,7 @@ impl Nested {
                 tables(
                     control.nested_cr3,
                     control.nested_paging.guest_mode_execute_trap(),
+                    control.nested_paging.supervisor_shadow_stack_check(),
                     guest,
                     self.limits.physical_bits,
                 )
@@ -354,23 +363,23 @@ mod tests {
     #[test]
     fn the_root_is_kept_to_the_bits_that_name_it() {
         let legacy = paged(Cr4Flags::empty(), EferFlags::empty());
-        let named = tables(0x1_2345_6018, false, &legacy, 48).expect("paging on");
+        let named = tables(0x1_2345_6018, false, false, &legacy, 48).expect("paging on");
         assert_eq!(named.root, 0x2345_6000, "a page below four gigabytes");
         let pae = paged(
             Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
             EferFlags::NO_EXECUTE_ENABLE,
         );
-        let named = tables(0x1_2345_6FF8, false, &pae, 48).expect("paging on");
+        let named = tables(0x1_2345_6FF8, false, false, &pae, 48).expect("paging on");
         assert_eq!(named.root, 0x2345_6FE0, "the pointers' 32 bytes");
         assert!(named.nxe);
         let long = paged(
             Cr4Flags::PHYSICAL_ADDRESS_EXTENSION,
             EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE,
         );
-        let named = tables(0xFFF0_1234_5678_9018, false, &long, 40).expect("paging on");
+        let named = tables(0xFFF0_1234_5678_9018, false, false, &long, 40).expect("paging on");
         assert_eq!(named.root, 0x34_5678_9000, "a page inside the width");
         assert!(!named.nxe);
-        let trapped = tables(0xFFF0_1234_5678_9018, true, &long, 40).expect("paging on");
+        let trapped = tables(0xFFF0_1234_5678_9018, true, false, &long, 40).expect("paging on");
         assert!(trapped.gmet);
         assert_ne!(
             key(&trapped, 7),
@@ -382,5 +391,25 @@ mod tests {
             7,
             "the guest's attribute table is part of the key"
         );
+    }
+
+    #[test]
+    fn the_shadow_stack_check_needs_a_no_execute_bit_to_mark_a_page_with() {
+        let long = EferFlags::LONG_MODE_ENABLE | EferFlags::LONG_MODE_ACTIVE;
+        let pae = Cr4Flags::PHYSICAL_ADDRESS_EXTENSION;
+        let checked = |save: &SaveArea| {
+            tables(0x1000, false, true, save, 48)
+                .expect("paging on")
+                .shadow_stack
+        };
+        assert!(checked(&paged(pae, long | EferFlags::NO_EXECUTE_ENABLE)));
+        assert!(checked(&paged(pae, EferFlags::NO_EXECUTE_ENABLE)));
+        assert!(!checked(&paged(pae, long)), "no-execute disabled");
+        assert!(
+            !checked(&paged(Cr4Flags::empty(), EferFlags::NO_EXECUTE_ENABLE)),
+            "legacy paging"
+        );
+        let unchecked = tables(0x1000, false, false, &paged(pae, long), 48).expect("paging on");
+        assert!(!unchecked.shadow_stack, "and nothing asked for it");
     }
 }

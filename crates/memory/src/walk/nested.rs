@@ -59,7 +59,10 @@ use npt::nested::{Chain, Link, NptFormat};
 use x86_64::{PhysAddr, structures::idt::PageFaultErrorCode};
 
 use super::{Mapped, Tables, Walk, WalkError, legacy, long, pae};
-use crate::{Access, Addressing, MemoryError, Physical, access::Permissions};
+use crate::{
+    Access, Addressing, MemoryError, Physical,
+    access::{Permissions, designates_shadow_stack},
+};
 
 /// A guest's nested page tables, and what of the machine the guest is shown
 /// decides how they are walked.
@@ -78,6 +81,10 @@ pub struct NestedTables {
     /// Whether the guest's guest runs with the guest-mode execute trap, which
     /// changes what the guest's entries' user bits mean.
     pub gmet: bool,
+    /// Whether the guest's guest runs with the supervisor shadow-stack check,
+    /// under which its shadow-stack accesses reach only the pages the guest's
+    /// entries mark for one.
+    pub shadow_stack: bool,
 }
 
 /// An access of a guest's guest, as the guest's nested tables judge it.
@@ -90,6 +97,10 @@ pub struct NestedAccess {
     /// the tables tell apart only under the guest-mode execute trap, and there
     /// only for an instruction fetch.
     pub supervisor: bool,
+    /// Whether it is a supervisor shadow-stack access, which the tables
+    /// judge only where the guest's guest runs with the supervisor
+    /// shadow-stack check.
+    pub shadow_stack: bool,
 }
 
 /// What a walk of a guest's nested tables came to.
@@ -106,6 +117,9 @@ pub enum Walked {
         present: bool,
         /// Whether it stopped at a reserved bit.
         reserved: bool,
+        /// Whether the leaf it stopped at marks its page for a supervisor
+        /// shadow stack, under the supervisor shadow-stack check.
+        supervisor_shadow_stack: bool,
     },
     /// The address is beyond any the tables of their format translate.
     Beyond,
@@ -131,6 +145,9 @@ pub struct NestedLeaf {
     pub dirty: bool,
     /// The entry of the guest's page-attribute table the leaf selects.
     pub memory: u8,
+    /// Whether the leaf marks its page for a supervisor shadow stack: it is
+    /// no-execute and supervisor, under entries that all permit a write.
+    pub shadow_stack: bool,
 }
 
 /// What a processor walking guests' nested tables found to be ordinary memory
@@ -256,7 +273,8 @@ fn walk<E: Entries>(
     if l2 >= reach(tables.format) {
         return Ok(Walked::Beyond);
     }
-    let addressing = Addressing::nested(&tables, access.supervisor);
+    let shadow_stack = tables.shadow_stack && access.shadow_stack;
+    let addressing = Addressing::nested(&tables, access.supervisor, shadow_stack);
     loop {
         recording.clear();
         let mut walk = Walk {
@@ -265,6 +283,7 @@ fn walk<E: Entries>(
             linear: l2,
             access: Some(access.access),
             update,
+            shadow_stack,
             permissions: Permissions::new(),
         };
         let attempt = match tables.format {
@@ -278,9 +297,18 @@ fn walk<E: Entries>(
             Err(WalkError::Retry) => {}
             Err(WalkError::Memory(MemoryError::PageFault { error_code, .. })) => {
                 let code = PageFaultErrorCode::from_bits_truncate(u64::from(error_code));
+                let present = code.contains(PageFaultErrorCode::PROTECTION_VIOLATION);
+                let reserved = code.contains(PageFaultErrorCode::MALFORMED_TABLE);
+                // A permission refusal is the walk's last word on the leaf,
+                // so the entries read reach it; any other stopped earlier.
+                let links = recording.links.borrow();
                 return Ok(Walked::Refused {
-                    present: code.contains(PageFaultErrorCode::PROTECTION_VIOLATION),
-                    reserved: code.contains(PageFaultErrorCode::MALFORMED_TABLE),
+                    present,
+                    reserved,
+                    supervisor_shadow_stack: tables.shadow_stack
+                        && present
+                        && !reserved
+                        && marks_shadow_stack(tables.format, &links.entries[..links.len]),
                 });
             }
             Err(WalkError::Memory(error)) => return Err(error),
@@ -301,6 +329,7 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
             _ => INDEX_BITS,
         } * u32::try_from(skipped).unwrap_or(0);
     let size = 1 << shift;
+    let shadow_stack = marks_shadow_stack(format, entries);
     let leaf = entries.last().map_or(0, |&(_, value)| value);
     // The four pointers of the physical-address extension carry no
     // permissions.
@@ -333,7 +362,23 @@ fn leaf<E: Entries>(format: NptFormat, recording: &Recording<'_, E>, mapped: Map
         user,
         dirty: leaf & DIRTY != 0,
         memory,
+        shadow_stack,
     }
+}
+
+/// Whether the last of `entries`, which a walk of `format` read from the top
+/// down to a leaf, marks its page for a supervisor shadow stack.
+fn marks_shadow_stack(format: NptFormat, entries: &[(u64, u64)]) -> bool {
+    let Some((&(_, leaf), above)) = entries.split_last() else {
+        return false;
+    };
+    // The four pointers of the physical-address extension carry no
+    // permissions.
+    let above = above.iter().skip(usize::from(format == NptFormat::Pae3));
+    designates_shadow_stack(
+        leaf,
+        above.into_iter().all(|&(_, value)| value & WRITE != 0),
+    )
 }
 
 /// One past the highest address tables of `format` translate.

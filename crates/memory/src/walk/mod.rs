@@ -75,6 +75,7 @@ fn attempt(
         linear,
         access,
         update,
+        shadow_stack: false,
         permissions: Permissions::new(),
     };
     match addressing.mode() {
@@ -98,6 +99,9 @@ struct Walk<'a, T> {
     linear: u64,
     access: Option<Access>,
     update: bool,
+    /// Whether the access is a supervisor shadow-stack access to the second
+    /// set of page tables, which only a page marked for one permits.
+    shadow_stack: bool,
     permissions: Permissions,
 }
 
@@ -220,6 +224,9 @@ impl<T: Tables> Walk<'_, T> {
 
     fn finish(&self, entry: u64, base: u64, shift: u32) -> Result<Mapped, WalkError> {
         if let Some(access) = self.access {
+            if self.shadow_stack && !self.permissions.shadow_stack_page(entry) {
+                return Err(fault(self.addressing, self.linear, access, PROTECTION).into());
+            }
             self.permissions
                 .check(self.addressing, self.linear, access, entry)?;
         }

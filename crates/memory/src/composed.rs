@@ -218,6 +218,7 @@ impl<'a> Composed<'a> {
             NestedAccess {
                 access,
                 supervisor: false,
+                shadow_stack: false,
             },
             update,
             &mut chain,

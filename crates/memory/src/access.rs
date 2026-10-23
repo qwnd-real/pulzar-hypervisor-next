@@ -15,12 +15,29 @@ pub enum Access {
     Execute,
 }
 
+/// The bit of an entry permitting a write through it.
+const WRITE: u64 = 1 << 1;
+/// The bit of an entry marking what it describes user.
+const USER: u64 = 1 << 2;
+/// The bit of an entry denying execution through it.
+const NO_EXECUTE: u64 = 1 << 63;
+
 /// The page permissions accumulated over all traversed entries.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Permissions {
     writable: bool,
+    /// What `writable` was before the entry last included.
+    parents_writable: bool,
     user: bool,
     executable: bool,
+}
+
+/// Whether a leaf marks the page it describes for a supervisor shadow stack
+/// of the second set of page tables: no-execute and supervisor, under
+/// entries that all permit a write, `parents_writable` saying whether they
+/// do.
+pub(crate) const fn designates_shadow_stack(leaf: u64, parents_writable: bool) -> bool {
+    parents_writable && leaf & NO_EXECUTE != 0 && leaf & USER == 0
 }
 
 impl Permissions {
@@ -28,6 +45,7 @@ impl Permissions {
     pub(crate) const fn new() -> Self {
         Self {
             writable: true,
+            parents_writable: true,
             user: true,
             executable: true,
         }
@@ -35,12 +53,16 @@ impl Permissions {
 
     /// Accumulates restrictions from one paging entry.
     pub(crate) fn include(&mut self, entry: u64) {
-        const WRITE: u64 = 1 << 1;
-        const USER: u64 = 1 << 2;
-        const NX: u64 = 1 << 63;
+        self.parents_writable = self.writable;
         self.writable &= entry & WRITE != 0;
         self.user &= entry & USER != 0;
-        self.executable &= entry & NX == 0;
+        self.executable &= entry & NO_EXECUTE == 0;
+    }
+
+    /// Whether `leaf`, the entry included last, marks its page for a
+    /// supervisor shadow stack.
+    pub(crate) const fn shadow_stack_page(&self, leaf: u64) -> bool {
+        designates_shadow_stack(leaf, self.parents_writable)
     }
 
     /// Checks the final effective rights against the attempted guest access.

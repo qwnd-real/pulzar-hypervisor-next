@@ -124,7 +124,11 @@ impl Nested {
         } else {
             Access::Read
         };
-        let access = NestedAccess { access, supervisor };
+        let access = NestedAccess {
+            access,
+            supervisor,
+            shadow_stack: cause.shadow_stack(),
+        };
         for _ in 0..ATTEMPTS {
             let fill = composing.begin(paging.root)?;
             let mut chain = Chain::new();
@@ -142,7 +146,9 @@ impl Nested {
             })?;
             let leaf = match walked {
                 Walked::Leaf(leaf) => leaf,
-                Walked::Refused { present, reserved } => {
+                Walked::Refused {
+                    present, reserved, ..
+                } => {
                     self.reflect_fault(vcpu, partition, slot, cause, l2, present, reserved)?;
                     return Ok(Faulted::Reflected);
                 }
@@ -324,6 +330,7 @@ mod tests {
             user: true,
             dirty,
             memory: 0,
+            shadow_stack: false,
         }
     }
 

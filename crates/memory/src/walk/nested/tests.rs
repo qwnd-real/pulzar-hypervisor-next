@@ -34,6 +34,7 @@ const fn user(access: Access) -> NestedAccess {
     NestedAccess {
         access,
         supervisor: false,
+        shadow_stack: false,
     }
 }
 
@@ -139,6 +140,7 @@ impl Fixture {
                 physical_bits: 48,
                 gib_pages: true,
                 gmet: false,
+                shadow_stack: false,
             },
             addresses,
         }
@@ -216,6 +218,7 @@ fn every_format_and_leaf_size_translates_to_the_region_its_leaf_describes() {
                 user: true,
                 dirty: false,
                 memory: 0,
+                shadow_stack: false,
             }),
             "{format:?} after {levels}"
         );
@@ -304,7 +307,8 @@ fn every_entry_must_permit_a_user_access() {
                 fixture.walk(Access::Read, true).0,
                 Walked::Refused {
                     present: true,
-                    reserved: false
+                    reserved: false,
+                    supervisor_shadow_stack: false
                 },
                 "{format:?} after {levels}, level {level}"
             );
@@ -328,7 +332,16 @@ fn under_the_execute_trap_an_entry_marked_supervisor_permits_every_access() {
                 for supervisor in [false, true] {
                     assert!(
                         matches!(
-                            fixture.walk_as(NestedAccess { access, supervisor }, true).0,
+                            fixture
+                                .walk_as(
+                                    NestedAccess {
+                                        access,
+                                        supervisor,
+                                        shadow_stack: false
+                                    },
+                                    true
+                                )
+                                .0,
                             Walked::Leaf(NestedLeaf { user: false, .. })
                         ),
                         "{format:?} after {levels}, level {level}: {access:?},                          supervisor {supervisor}"
@@ -347,12 +360,14 @@ fn under_the_execute_trap_supervisor_code_executes_only_from_what_is_marked_supe
         let fetch = |supervisor| NestedAccess {
             access: Access::Execute,
             supervisor,
+            shadow_stack: false,
         };
         assert_eq!(
             fixture.walk_as(fetch(true), true).0,
             Walked::Refused {
                 present: true,
-                reserved: false
+                reserved: false,
+                supervisor_shadow_stack: false
             },
             "{format:?} after {levels}"
         );
@@ -367,7 +382,8 @@ fn under_the_execute_trap_supervisor_code_executes_only_from_what_is_marked_supe
                         .walk_as(
                             NestedAccess {
                                 access,
-                                supervisor: true
+                                supervisor: true,
+                                shadow_stack: false
                             },
                             true
                         )
@@ -384,14 +400,16 @@ fn under_the_execute_trap_supervisor_code_executes_only_from_what_is_marked_supe
                 .walk_as(
                     NestedAccess {
                         access: Access::Write,
-                        supervisor: true
+                        supervisor: true,
+                        shadow_stack: false
                     },
                     true
                 )
                 .0,
             Walked::Refused {
                 present: true,
-                reserved: false
+                reserved: false,
+                supervisor_shadow_stack: false
             },
             "and a read-only entry still refuses a supervisor's write"
         );
@@ -404,6 +422,7 @@ fn without_the_execute_trap_the_privilege_changes_nothing() {
     let fetch = NestedAccess {
         access: Access::Execute,
         supervisor: true,
+        shadow_stack: false,
     };
     assert!(matches!(
         fixture.walk_as(fetch, true).0,
@@ -421,7 +440,8 @@ fn a_write_needs_every_entry_writable_and_a_read_learns_it_is_not() {
                 fixture.walk(Access::Write, true).0,
                 Walked::Refused {
                     present: true,
-                    reserved: false
+                    reserved: false,
+                    supervisor_shadow_stack: false
                 },
                 "{format:?} after {levels}, level {level}"
             );
@@ -440,7 +460,8 @@ fn an_entry_not_present_refuses_without_saying_it_was() {
                 fixture.walk(Access::Execute, true).0,
                 Walked::Refused {
                     present: false,
-                    reserved: false
+                    reserved: false,
+                    supervisor_shadow_stack: false
                 },
                 "{format:?} after {levels}, level {level}"
             );
@@ -459,7 +480,8 @@ fn execution_is_denied_where_the_guest_enabled_no_execute_and_reserved_where_not
                 fixture.walk(Access::Execute, true).0,
                 Walked::Refused {
                     present: true,
-                    reserved: false
+                    reserved: false,
+                    supervisor_shadow_stack: false
                 }
             );
             assert!(!fixture.leaf().access.contains(npt::Access::EXECUTE));
@@ -468,7 +490,8 @@ fn execution_is_denied_where_the_guest_enabled_no_execute_and_reserved_where_not
                 fixture.walk(Access::Read, true).0,
                 Walked::Refused {
                     present: true,
-                    reserved: true
+                    reserved: true,
+                    supervisor_shadow_stack: false
                 },
                 "{format:?} level {level}"
             );
@@ -484,7 +507,8 @@ fn an_address_bit_beyond_the_guests_width_is_reserved() {
         fixture.walk(Access::Read, true).0,
         Walked::Refused {
             present: true,
-            reserved: true
+            reserved: true,
+            supervisor_shadow_stack: false
         }
     );
 }
@@ -497,7 +521,8 @@ fn gigabyte_leaves_are_reserved_where_the_guest_is_not_shown_them() {
         fixture.walk(Access::Read, true).0,
         Walked::Refused {
             present: true,
-            reserved: true
+            reserved: true,
+            supervisor_shadow_stack: false
         }
     );
 }
@@ -561,4 +586,179 @@ fn a_walk_overtaken_by_the_guest_starts_over_from_what_the_guest_wrote() {
     ));
     assert_eq!(links.len(), 4, "one walk's worth, not two");
     assert_eq!(links[3].1, read_only | ACCESSED);
+}
+
+/// What marks an entry writable.
+const WRITABLE: u64 = 0b10;
+
+/// A fixture of `format` whose leaf is marked for a supervisor shadow stack —
+/// no-execute, supervisor and read-only, as the architecture recommends —
+/// running with the check and, where `gmet` says so, the execute trap.
+fn marked(format: NptFormat, levels: usize, gmet: bool) -> Fixture {
+    let mut fixture = Fixture::new(format, levels);
+    fixture.tables.shadow_stack = true;
+    fixture.tables.gmet = gmet;
+    fixture.change(levels - 1, |entry| {
+        (entry & !(USER | WRITABLE)) | NO_EXECUTE
+    });
+    fixture
+}
+
+/// A supervisor shadow-stack access for `access`.
+const fn shadow(access: Access) -> NestedAccess {
+    NestedAccess {
+        access,
+        supervisor: false,
+        shadow_stack: true,
+    }
+}
+
+#[test]
+fn a_leaf_is_marked_for_a_shadow_stack_by_no_execute_and_supervisor_under_writable_entries() {
+    for (format, levels, _) in every_shape() {
+        if matches!(format, NptFormat::Legacy2 { .. }) {
+            continue;
+        }
+        let fixture = marked(format, levels, true);
+        assert!(fixture.leaf().shadow_stack, "{format:?} after {levels}");
+        let leaf = levels - 1;
+        let first = usize::from(format == NptFormat::Pae3);
+        for (name, change) in [
+            (
+                "executable",
+                (|entry| entry & !NO_EXECUTE) as fn(u64) -> u64,
+            ),
+            ("user", |entry| entry | USER),
+        ] {
+            let fixture = marked(format, levels, true);
+            fixture.change(leaf, change);
+            // Executable and user pages are no shadow stacks, but are walked.
+            assert!(
+                !fixture.leaf().shadow_stack,
+                "{format:?} after {levels}: {name}"
+            );
+        }
+        for level in first..leaf {
+            let fixture = marked(format, levels, true);
+            fixture.change(level, |entry| entry & !WRITABLE);
+            assert!(
+                !fixture.leaf().shadow_stack,
+                "{format:?} after {levels}: a read-only entry at {level}"
+            );
+        }
+    }
+}
+
+#[test]
+fn under_the_check_a_shadow_stack_access_reaches_only_a_marked_page() {
+    for (format, levels, _) in every_shape() {
+        if matches!(format, NptFormat::Legacy2 { .. }) {
+            continue;
+        }
+        for gmet in [false, true] {
+            let fixture = marked(format, levels, gmet);
+            for access in [Access::Read, Access::Write] {
+                assert!(
+                    matches!(
+                        fixture.walk_as(shadow(access), true).0,
+                        Walked::Leaf(NestedLeaf {
+                            shadow_stack: true,
+                            ..
+                        })
+                    ),
+                    "{format:?} after {levels}, execute trap {gmet}: {access:?}"
+                );
+            }
+            assert_eq!(
+                fixture.entry(levels - 1) & DIRTY,
+                DIRTY,
+                "a write through a read-only mark is recorded, as the processor does"
+            );
+            let unmarked = Fixture::new(format, levels);
+            let mut unmarked = unmarked;
+            unmarked.tables.shadow_stack = true;
+            unmarked.tables.gmet = gmet;
+            let leaf = unmarked.entry(levels - 1);
+            assert_eq!(
+                unmarked.walk_as(shadow(Access::Write), true).0,
+                Walked::Refused {
+                    present: true,
+                    reserved: false,
+                    supervisor_shadow_stack: false
+                },
+                "{format:?} after {levels}, execute trap {gmet}: a user page"
+            );
+            assert_eq!(
+                unmarked.entry(levels - 1),
+                leaf,
+                "and nothing is recorded in the leaf it refused"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_page_marked_for_a_shadow_stack_is_any_other_access_s_to_judge() {
+    for (format, levels, _) in every_shape() {
+        if matches!(format, NptFormat::Legacy2 { .. }) {
+            continue;
+        }
+        // Without the execute trap every access is a user's, which refuses
+        // the supervisor page, and the refusal says the page was marked.
+        let fixture = marked(format, levels, false);
+        assert_eq!(
+            fixture.walk(Access::Read, true).0,
+            Walked::Refused {
+                present: true,
+                reserved: false,
+                supervisor_shadow_stack: true
+            },
+            "{format:?} after {levels}"
+        );
+        // Under it, a supervisor's read is permitted and its write is not,
+        // the mark being read-only; and nothing executes.
+        let fixture = marked(format, levels, true);
+        let supervisor = |access| NestedAccess {
+            access,
+            supervisor: true,
+            shadow_stack: false,
+        };
+        assert!(matches!(
+            fixture.walk_as(supervisor(Access::Read), true).0,
+            Walked::Leaf(_)
+        ));
+        for access in [Access::Write, Access::Execute] {
+            assert_eq!(
+                fixture.walk_as(supervisor(access), true).0,
+                Walked::Refused {
+                    present: true,
+                    reserved: false,
+                    supervisor_shadow_stack: true
+                },
+                "{format:?} after {levels}: {access:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn without_the_check_a_shadow_stack_access_is_an_ordinary_one() {
+    let mut fixture = marked(NptFormat::Long4, 4, true);
+    fixture.tables.shadow_stack = false;
+    fixture.change(3, |entry| (entry | USER | WRITABLE) & !NO_EXECUTE);
+    assert!(matches!(
+        fixture.walk_as(shadow(Access::Write), true).0,
+        Walked::Leaf(_)
+    ));
+    fixture.change(3, |entry| entry & !USER);
+    fixture.tables.gmet = false;
+    assert_eq!(
+        fixture.walk(Access::Read, true).0,
+        Walked::Refused {
+            present: true,
+            reserved: false,
+            supervisor_shadow_stack: false
+        },
+        "and the refusal of a marked page does not say so"
+    );
 }

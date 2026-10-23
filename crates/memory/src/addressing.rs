@@ -109,9 +109,17 @@ impl Addressing {
     /// standing for the trap where `supervisor` says the guest's guest made
     /// it at a supervisor privilege.
     ///
+    /// A supervisor shadow-stack access, which only a page marked for one
+    /// permits, is a supervisor's that neither an entry's user bit nor its
+    /// write protection restricts: the page's marking is what is judged.
+    ///
     /// The physical address width and 1 GiB pages are what the guest is shown
     /// of the machine, which is what its entries are judged against.
-    pub(crate) const fn nested(tables: &NestedTables, supervisor: bool) -> Self {
+    pub(crate) const fn nested(
+        tables: &NestedTables,
+        supervisor: bool,
+        shadow_stack: bool,
+    ) -> Self {
         let NestedTables {
             format,
             root,
@@ -119,6 +127,7 @@ impl Addressing {
             physical_bits,
             gib_pages,
             gmet,
+            ..
         } = *tables;
         let no_execute = if nxe {
             EferFlags::NO_EXECUTE_ENABLE.bits()
@@ -133,10 +142,11 @@ impl Addressing {
             NptFormat::Long4 => (PAE, long),
             NptFormat::Long5 => (PAE | LA57, long),
         };
-        let (cr0, cr4, cpl) = match (gmet, supervisor) {
-            (false, _) => (0, cr4, USER),
-            (true, false) => (Cr0Flags::WRITE_PROTECT.bits(), cr4, SUPERVISOR),
-            (true, true) => (
+        let (cr0, cr4, cpl) = match (shadow_stack, gmet, supervisor) {
+            (true, ..) => (0, cr4, SUPERVISOR),
+            (false, false, _) => (0, cr4, USER),
+            (false, true, false) => (Cr0Flags::WRITE_PROTECT.bits(), cr4, SUPERVISOR),
+            (false, true, true) => (
                 Cr0Flags::WRITE_PROTECT.bits(),
                 cr4 | Cr4Flags::SUPERVISOR_MODE_EXECUTION_PROTECTION.bits(),
                 SUPERVISOR,
