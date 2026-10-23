@@ -125,6 +125,7 @@ name = "avic"
 version = "0.1.0"
 dependencies = [
  "apic",
+ "config",
  "cpu",
  "log",
  "paging",
@@ -1294,6 +1295,7 @@ version = "0.1.0"
 dependencies = [
  "bitfield-struct",
  "bitflags",
+ "config",
  "cpu",
  "log",
  "probe",
@@ -1819,6 +1821,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
+]
+
+[[package]]
+name = "tlfs"
+version = "0.1.0"
+dependencies = [
+ "bitfield-struct",
+ "bitflags",
+ "config",
+ "processor",
+ "spin 0.12.2",
 ]
 
 [[package]]

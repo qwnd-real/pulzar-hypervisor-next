@@ -92,3 +92,17 @@ pub const PMU: bool = !cfg!(feature = "pmu-passthrough");
 /// is never given the guest's controllers, and every interrupt is delivered by
 /// this hypervisor from the emulated controllers.
 pub const AVIC: bool = !cfg!(feature = "no-avic");
+
+/// Whether the guest is shown the hypervisor interface Hyper-V defines, so
+/// that a Hyper-V running as the guest uses the enlightenments that interface
+/// gives a hypervisor running under another.
+///
+/// Off unless the image is built with the `tlfs` feature, which only an image
+/// that lets the guest run guests of its own may be. Off, `CPUID` says there is
+/// no hypervisor, as it does without this constant.
+pub const TLFS: bool = cfg!(feature = "tlfs");
+
+// The interface is offered for the sake of a guest that is a hypervisor, and
+// everything it accelerates is the running of that guest's guests.
+#[cfg(all(feature = "tlfs", not(feature = "nested")))]
+compile_error!("the `tlfs` feature requires the `nested` feature");

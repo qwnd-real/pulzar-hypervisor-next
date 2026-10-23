@@ -35,5 +35,10 @@ pmu-passthrough = []
 # given the guest's controllers, and every interrupt exits to be delivered.
 no-avic = []
 
+# Shows the guest the hypervisor interface Hyper-V defines, with the
+# enlightenments a Hyper-V running as the guest uses for its own guests. Only
+# together with `nested`: the interface accelerates nothing else.
+tlfs = []
+
 [lints]
 workspace = true
