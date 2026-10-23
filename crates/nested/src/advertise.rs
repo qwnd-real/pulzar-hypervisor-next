@@ -27,7 +27,9 @@ use processor::{CpuidResult, Svm, SvmFeatures};
 /// carries across in both directions. The virtual global interrupt flag and
 /// virtual non-maskable-interrupt masking, which the processor keeps for the
 /// guest's guests out of the same fields of their blocks, carried across the
-/// same way. The spin filter and its cycle threshold, which the processor runs
+/// same way. The branch records, which the processor keeps apart for the
+/// guest's guests out of their blocks where the guest asks, and which the
+/// guest shares with them where it does not ([`crate::branch`]). The spin filter and its cycle threshold, which the processor runs
 /// for the guest's guests out of their blocks' own count and threshold. And
 /// nested paging, which the guest's guests run with on tables composed for
 /// them, the guest-mode execute trap, which the processor enforces on those
@@ -35,6 +37,7 @@ use processor::{CpuidResult, Svm, SvmFeatures};
 /// check, which it enforces on them the same way — all three where anything
 /// composes them, which [`Advertised::new`] is told.
 pub const ADVERTISABLE: SvmFeatures = SvmFeatures::NEXT_RIP
+    .union(SvmFeatures::LBR_VIRTUALIZATION)
     .union(SvmFeatures::VMCB_CLEAN)
     .union(SvmFeatures::FLUSH_BY_ASID)
     .union(SvmFeatures::DECODE_ASSISTS)
@@ -243,6 +246,7 @@ mod tests {
                 ebx: 16,
                 ecx: 0,
                 edx: 1
+                    | (1 << 1)
                     | (1 << 3)
                     | (1 << 5)
                     | (1 << 6)
