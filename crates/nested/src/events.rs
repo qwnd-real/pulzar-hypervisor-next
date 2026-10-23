@@ -189,15 +189,19 @@ bitflags! {
         /// Its non-maskable-interrupt masking, with a non-maskable interrupt
         /// the guest posts for it.
         const NMI = 1 << 1;
+        /// Its branch records, which are its own rather than the guest's: held
+        /// in the guest's block instead of shared with the guest.
+        const BRANCH_RECORDS = 1 << 2;
     }
 }
 
 impl Virtualized {
-    /// What a block with `interrupts` asks for of what the guest was told of,
-    /// `features`: a feature it was not told of is one a machine without it
-    /// would have ignored.
+    /// What `control` asks for of what the guest was told of, `features`: a
+    /// feature it was not told of is one a machine without it would have
+    /// ignored.
     #[must_use]
-    pub fn of(interrupts: InterruptControl, features: SvmFeatures) -> Self {
+    pub fn of(control: &ControlArea, features: SvmFeatures) -> Self {
+        let interrupts = control.interrupt_control;
         let mut virtualized = Self::empty();
         virtualized.set(
             Self::GIF,
@@ -206,6 +210,11 @@ impl Virtualized {
         virtualized.set(
             Self::NMI,
             interrupts.virtual_nmi_enable() && features.contains(SvmFeatures::VNMI),
+        );
+        virtualized.set(
+            Self::BRANCH_RECORDS,
+            control.virtualization_control.last_branch_record()
+                && features.contains(SvmFeatures::LBR_VIRTUALIZATION),
         );
         virtualized
     }
@@ -864,7 +873,11 @@ mod tests {
 
     use descriptors::Vector;
     use processor::SvmFeatures;
-    use svm::{ControlArea, Event, ExitCode, control::InterruptControl, intercept::Intercepts1};
+    use svm::{
+        ControlArea, Event, ExitCode,
+        control::{InterruptControl, VirtualizationControl},
+        intercept::Intercepts1,
+    };
 
     use super::{
         Gate, Intercepted, Interrupted, PAGE_FAULT, Request, Virtualized, WINDOW, intercepted_exit,
@@ -1020,16 +1033,22 @@ mod tests {
 
     #[test]
     fn only_what_the_guest_was_told_of_is_kept_for_its_guest() {
-        let both = InterruptControl::new()
+        let mut both = ControlArea::zeroed();
+        both.interrupt_control = InterruptControl::new()
             .with_virtual_gif_enable(true)
             .with_virtual_nmi_enable(true);
+        both.virtualization_control = VirtualizationControl::new().with_last_branch_record(true);
         assert_eq!(
-            Virtualized::of(both, SvmFeatures::VGIF | SvmFeatures::VNMI),
+            Virtualized::of(&both, SvmFeatures::VGIF | SvmFeatures::VNMI),
             Virtualized::GIF | Virtualized::NMI
         );
-        assert_eq!(Virtualized::of(both, SvmFeatures::VGIF), Virtualized::GIF);
+        assert_eq!(Virtualized::of(&both, SvmFeatures::VGIF), Virtualized::GIF);
         assert_eq!(
-            Virtualized::of(InterruptControl::new(), SvmFeatures::all()),
+            Virtualized::of(&both, SvmFeatures::LBR_VIRTUALIZATION),
+            Virtualized::BRANCH_RECORDS
+        );
+        assert_eq!(
+            Virtualized::of(&ControlArea::zeroed(), SvmFeatures::all()),
             Virtualized::empty()
         );
     }
