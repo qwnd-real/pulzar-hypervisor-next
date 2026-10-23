@@ -53,8 +53,9 @@ use core::num::NonZeroU16;
 use bitflags::bitflags;
 use log::info;
 use raw_cpuid::{
-    ApmInfo, CpuId, ExtendedFeatures, ExtendedProcessorFeatureIdentifiers, FeatureInfo,
-    ProcessorCapacityAndFeatureInfo, native_cpuid::cpuid_count,
+    ApmInfo, CpuId, ExtendedFeatures, ExtendedPerformanceMonitoringDebug,
+    ExtendedProcessorFeatureIdentifiers, FeatureInfo, ProcessorCapacityAndFeatureInfo,
+    native_cpuid::cpuid_count,
 };
 use spin::Once;
 
@@ -133,6 +134,11 @@ bitflags! {
         /// privilege, which can also be bounded by a count of timestamp
         /// ticks.
         const MONITORX = 1 << 14;
+        /// The branch-record stack is implemented: a deeper history of control
+        /// transfers than the last one, kept in registers of its own, with an
+        /// enable and a filter beside them. Where the processor virtualizes
+        /// branch records, the stack is part of what it swaps for a guest.
+        const LBR_STACK = 1 << 15;
     }
 }
 
@@ -240,6 +246,13 @@ impl Features {
             extended
                 .as_ref()
                 .is_some_and(ExtendedProcessorFeatureIdentifiers::has_monitorx_mwaitx),
+        );
+        features.set(
+            Self::LBR_STACK,
+            cpuid
+                .get_extended_performance_monitoring_and_debug()
+                .as_ref()
+                .is_some_and(ExtendedPerformanceMonitoringDebug::has_lbr_stack),
         );
         features
     }
