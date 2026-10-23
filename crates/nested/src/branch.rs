@@ -98,20 +98,13 @@ impl Records {
         }
     }
 
-    /// Puts these into `save`, answering whether the debug control or the last
-    /// transfers — the part the processor caches under its clean field —
-    /// changed.
+    /// Puts these into `save`.
     ///
-    /// The stack's registers are not cached under any group, so a change to
-    /// them is not reported.
-    pub fn load(&self, save: &mut SaveArea) -> bool {
-        let before = (
-            save.dbgctl,
-            save.br_from,
-            save.br_to,
-            save.last_excp_from,
-            save.last_excp_to,
-        );
+    /// The block the processor reads them from is then owed a clean field that
+    /// has them as changed, whether or not they were: the processor writes
+    /// every one of them back at each exit, so nothing here knows what it
+    /// holds without reading it all again.
+    pub fn load(&self, save: &mut SaveArea) {
         save.dbgctl = self.debug_control;
         save.br_from = self.branch_from;
         save.br_to = self.branch_to;
@@ -122,14 +115,6 @@ impl Records {
             save.lbr_stack = stack.entries;
             save.lbr_select = stack.select;
         }
-        before
-            != (
-                save.dbgctl,
-                save.br_from,
-                save.br_to,
-                save.last_excp_from,
-                save.last_excp_to,
-            )
     }
 
     /// Writes these into the guest's block, each with one store.
@@ -200,9 +185,8 @@ mod tests {
     fn records_are_loaded_whole_and_nothing_else_is() {
         let mut save = SaveArea::zeroed();
         save.rip = 0x1000;
-        let changed = Records::of(&recording(), true).load(&mut save);
+        Records::of(&recording(), true).load(&mut save);
         let expected = recording();
-        assert!(changed);
         assert_eq!(
             (
                 save.dbgctl,
@@ -225,29 +209,12 @@ mod tests {
     }
 
     #[test]
-    fn a_change_to_the_cached_part_alone_is_reported() {
-        let mut save = recording();
-        assert!(!Records::of(&save, true).load(&mut save), "nothing changed");
-        let mut other = recording();
-        other.lbr_select = 8;
-        other.lbr_stack[3].from = 0;
-        other.dbgextnctl = 0;
-        assert!(
-            !Records::of(&other, true).load(&mut save),
-            "the stack is not part of what the processor caches"
-        );
-        assert_eq!(save.lbr_select, 8);
-        other.br_to = 9;
-        assert!(Records::of(&other, true).load(&mut save));
-    }
-
-    #[test]
     fn a_machine_without_the_stack_has_none_of_its_registers_touched() {
         let mut save = SaveArea::zeroed();
         save.dbgextnctl = 0x11;
         save.lbr_select = 0x22;
         save.lbr_stack[1].to = 0x33;
-        assert!(Records::of(&recording(), false).load(&mut save));
+        Records::of(&recording(), false).load(&mut save);
         assert_eq!(save.br_to, 3);
         assert_eq!(save.dbgextnctl, 0x11);
         assert_eq!(save.lbr_select, 0x22);

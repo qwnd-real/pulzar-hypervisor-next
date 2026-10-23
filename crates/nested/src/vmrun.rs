@@ -199,9 +199,8 @@ impl Nested {
         } else {
             Records::of(vcpu.primary_save(), self.lbr_stack)
         };
-        if records.load(&mut vcpu.block_mut().save) {
-            vcpu.soil(CleanBits::LAST_BRANCH);
-        }
+        records.load(&mut vcpu.block_mut().save);
+        vcpu.soil(CleanBits::LAST_BRANCH);
         Ok(())
     }
 

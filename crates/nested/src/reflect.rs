@@ -265,12 +265,11 @@ impl Nested {
         if pat {
             to.g_pat = ran.g_pat;
         }
-        let mut recorded = false;
         if let Some(records) = records {
             if own_records {
                 records.leave(to);
             } else {
-                recorded = records.load(to);
+                records.load(to);
             }
         }
         let control = vcpu.primary_control_mut();
@@ -282,7 +281,7 @@ impl Nested {
         if pat {
             soiled |= CleanBits::NESTED_PAGING;
         }
-        if recorded {
+        if records.is_some() {
             soiled |= CleanBits::LAST_BRANCH;
         }
         vcpu.soil_block(BlockId::Primary, soiled);
