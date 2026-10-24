@@ -10,7 +10,6 @@
 //! control block.
 
 use descriptors::Vector;
-use log::error;
 use memory::NestedTables;
 use partition::{Addressing, Partition};
 use svm::{CleanBits, Event, ExitCode, exit::MovCr};
@@ -53,7 +52,7 @@ pub(crate) fn exit(
         Ok(None) => completed.apply(vcpu, deliver),
         Ok(Some(fault)) => deliver.exception(vcpu, fault, None),
         Err(error) => {
-            error!("exits: the move of CR8 could not be answered: {error}");
+            leaving!("exits: the move of CR8 could not be answered: {error}");
             return Flow::Leave;
         }
     }

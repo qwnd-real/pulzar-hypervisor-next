@@ -781,6 +781,9 @@ impl<A: Arena> State<A> {
             return Commit::Done;
         }
         self.reconcile(cx);
+        if self.phase == Phase::FailStopped {
+            return Commit::Done;
+        }
         if let Some(commands) = &mut self.commands {
             commands.ring.started();
         }
@@ -1288,6 +1291,20 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
         }
     }
 
+    /// Stops owned hardware when required deferred service cannot be
+    /// scheduled. Does not reset or reclaim DMA memory, touch guest EOI
+    /// state, or withdraw interrupts already delivered.
+    pub(crate) fn fail_stop(&self, guest: &impl DmaSpace, now: Nanos) {
+        if self.shared.detached() || self.phase() == Phase::Legacy {
+            return;
+        }
+        self.locked(guest, now, |state, cx| {
+            if state.shadowing() {
+                state.fail_stop(cx);
+            }
+        });
+    }
+
     /// What the controller stands in need of from the passing of time.
     ///
     /// Read without the controller's lock: this is asked at every safe point
@@ -1302,7 +1319,7 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
     /// than late, each moment being kept as its distance from when the
     /// standing was published.
     pub fn standing(&self, now: Nanos) -> Standing {
-        if self.shared.detached() {
+        if self.shared.detached() || self.phase() == Phase::FailStopped {
             return Standing::default();
         }
         let mut standing = self.shared.published_standing();
@@ -1459,6 +1476,8 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
 
 #[cfg(test)]
 mod tests {
+    //! Published deadlines, retained handoff, and controller fail-stop.
+
     use core::sync::atomic::Ordering;
 
     use super::{MOMENT_BITS, MOMENT_CAP, Shared, StandingWord};
@@ -1486,6 +1505,70 @@ mod tests {
         controller.tick(&memory, now, duties);
         assert!(!controller.handoff.is_pending());
         assert_eq!(controller.standing(now).timers, None);
+    }
+
+    #[test]
+    fn a_replenished_batch_is_scheduled_without_another_arrival_or_mmio_access() {
+        let host = Shadowed::scheduled(&SimConfig::default());
+        let controller = host.layer();
+        let clock = host.clock().expect("a scheduled controller");
+        let memory = TestMemory::new();
+        let now = host.hc().now();
+        let target = InterrupterTarget::default();
+        let cx = controller.cx(&memory, now);
+        assert_eq!(clock.deadline(), None);
+        let mut batches = 0;
+        controller.state.run(
+            &controller.handoff,
+            |_| {
+                assert!(controller.arrived(&memory, target, now).contended);
+            },
+            |state, bits| {
+                batches += 1;
+                state.pump_signalled(&cx, bits);
+                if batches <= 2 {
+                    assert!(controller.arrived(&memory, target, now).contended);
+                }
+                state.standing(&controller.shared, &controller.registers, now);
+            },
+        );
+        assert_eq!(batches, 1);
+        assert!(controller.handoff.is_pending());
+        assert_eq!(controller.standing(now).timers, Some(now));
+        assert!(clock.take_ticks().is_empty());
+
+        // The same activity notification and safe point as the machine uses
+        // must start an idle scheduler and drain the retained handoff.
+        host.keep_time(now);
+        assert_eq!(clock.take_ticks(), [(now, Duties::TIMERS)]);
+        assert!(!controller.handoff.is_pending());
+        assert_eq!(controller.standing(now).timers, None);
+        assert_eq!(clock.deadline(), None);
+    }
+
+    #[test]
+    fn an_unarmable_retained_handoff_fail_stops_and_stops_demanding_ticks() {
+        let host = Shadowed::scheduled(&SimConfig::default());
+        let controller = host.layer();
+        let clock = host.clock().expect("a scheduled controller");
+        let memory = TestMemory::new();
+        let now = host.hc().now();
+        {
+            let guard = controller.state.lock();
+            assert!(
+                controller
+                    .arrived(&memory, InterrupterTarget::default(), now)
+                    .contended
+            );
+            drop(guard);
+        }
+        assert!(controller.handoff.is_pending());
+        clock.accept_deadlines(false);
+        host.keep_time(now);
+        assert_eq!(controller.phase(), super::Phase::FailStopped);
+        assert_eq!(controller.standing(now), Standing::default());
+        assert_eq!(clock.deadline(), None);
+        assert!(clock.take_ticks().is_empty());
     }
 
     #[test]

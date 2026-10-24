@@ -30,6 +30,8 @@
 //!   tick that is arming just then.
 //! - A duty a controller did not clear is not retried at once: the next look is
 //!   at least a millisecond away.
+//! - A required deadline or carrier nudge that cannot be kept fail-stops the
+//!   owned controllers without certifying DMA quiescence.
 
 use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -37,7 +39,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering}
 use spin::Mutex;
 
 use super::{Cadence, Duties, Outcome, Standing};
-use crate::controller::Nanos;
+use crate::{controller::Nanos, takeover::Refusal};
 
 /// What the scheduler needs of the processors and the clock it runs on.
 pub trait Host {
@@ -60,8 +62,8 @@ pub trait Host {
     fn available(&self, cpu: usize) -> bool;
 
     /// Makes `cpu` leave its guest at the next opportunity, so that it
-    /// reaches its safe point.
-    fn nudge(&self, cpu: usize);
+    /// reaches its safe point. Answers whether the nudge was queued.
+    fn nudge(&self, cpu: usize) -> bool;
 }
 
 /// A controller as the scheduler asks about it.
@@ -72,6 +74,10 @@ pub trait Ticked {
 
     /// Does what `duties` say is due at `now`.
     fn tick(&self, now: Nanos, duties: Duties) -> Outcome;
+
+    /// Stops owned hardware at `now` because its required continuation
+    /// cannot be scheduled. Retains DMA memory until actual quiescence.
+    fn fail_stop(&self, now: Nanos);
 }
 
 /// The processor carries the tick: its deadline is armed.
@@ -88,6 +94,25 @@ const UNARMED: u64 = u64::MAX;
 
 /// How soon a duty a controller did not clear is looked at again.
 const RETRY: Nanos = 1_000_000;
+
+/// Proves that this processor can keep and remove a deadline before any
+/// controller is touched. The caller must have installed the clock and its
+/// virtual interrupt controller, including the calibrated host timer.
+///
+/// # Errors
+///
+/// [`Refusal::Deadline`] if arming or removing the probe was refused.
+pub(crate) fn probe(host: &impl Host) -> Result<(), Refusal> {
+    let armed = host.arm(Some(host.now().saturating_add(RETRY)));
+    let removed = host.arm(None);
+    // Forget only this source's probe expiry, if it raced its removal.
+    let _ = host.fell_due();
+    if armed && removed {
+        Ok(())
+    } else {
+        Err(Refusal::Deadline)
+    }
+}
 
 /// What the scheduler keeps of one processor, on a line of its own because
 /// each processor reads its flags on every exit and others write them.
@@ -127,7 +152,7 @@ pub struct Scheduler<H, T> {
     carrier: AtomicUsize,
     /// The moment the carrier's deadline is armed for, or [`UNARMED`].
     armed: AtomicU64,
-    /// Whether the timer's refusal to keep a deadline was said.
+    /// Whether a required continuation's refusal was said.
     said: AtomicBool,
     /// The controllers and the cadence.
     inner: Mutex<Inner<T>>,
@@ -186,7 +211,7 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
             return;
         }
         self.carrier.store(here, Ordering::Release);
-        self.arm(here, Some(at));
+        self.arm(&inner, here, Some(at));
     }
 
     /// Serves the tick if the calling processor carries it and it has fallen
@@ -238,7 +263,7 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
             inner.cadence.ran(now, duties, moved);
         }
         if let Some(at) = inner.cadence.next(now, standing) {
-            self.arm(here, Some(if at <= now { now + RETRY } else { at }));
+            self.arm(&inner, here, Some(if at <= now { now + RETRY } else { at }));
         } else {
             let _ =
                 self.carrier
@@ -252,7 +277,7 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
     /// can, or to nobody until the next work.
     pub fn release(&self) {
         let here = self.host.cpu();
-        let _inner = self.inner.lock();
+        let inner = self.inner.lock();
         if self.carrier.load(Ordering::Acquire) != here {
             return;
         }
@@ -269,7 +294,10 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
         };
         self.carrier.store(next.0, Ordering::Release);
         next.1.flags.fetch_or(HANDED, Ordering::Release);
-        self.host.nudge(next.0);
+        if !self.host.nudge(next.0) {
+            next.1.flags.fetch_and(!HANDED, Ordering::AcqRel);
+            self.fail_stop(&inner, here);
+        }
     }
 
     /// The tick on the calling processor, whose flags are not zero.
@@ -288,16 +316,16 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
         if seat.flags.load(Ordering::Relaxed) & HANDED == 0 {
             return;
         }
-        let _inner = self.inner.lock();
+        let inner = self.inner.lock();
         seat.flags.fetch_and(!HANDED, Ordering::AcqRel);
         if self.carrier.load(Ordering::Acquire) == here {
             let armed = self.armed.load(Ordering::Acquire);
-            self.arm(here, (armed != UNARMED).then_some(armed));
+            self.arm(&inner, here, (armed != UNARMED).then_some(armed));
         }
     }
 
     /// Arms the calling processor's deadline at `at` as the carrier's.
-    fn arm(&self, here: usize, at: Option<Nanos>) {
+    fn arm(&self, inner: &Inner<T>, here: usize, at: Option<Nanos>) {
         let Some(at) = at else {
             self.disarm(here);
             return;
@@ -306,12 +334,25 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
         if let Some(seat) = self.seats.get(here) {
             seat.flags.fetch_or(TICKING, Ordering::Release);
         }
-        if !self.host.arm(Some(at)) && !self.said.swap(true, Ordering::Relaxed) {
+        if !self.host.arm(Some(at)) {
+            self.fail_stop(inner, here);
+        }
+    }
+
+    /// A required wake could not be kept. No owned controller may continue
+    /// DMA while its events or hidden commands have no reliable service.
+    fn fail_stop(&self, inner: &Inner<T>, here: usize) {
+        if !self.said.swap(true, Ordering::Relaxed) {
             log::warn!(
-                "xhci: the timer keeps no deadline for the host, so the controllers are \
-                 served only when the guest touches them"
+                "xhci: required continuation cannot be scheduled; owned controllers are stopped"
             );
         }
+        let now = self.host.now();
+        for controller in &inner.controllers {
+            controller.fail_stop(now);
+        }
+        self.carrier.store(NOBODY, Ordering::Release);
+        self.disarm(here);
     }
 
     /// Takes the calling processor's deadline off.
@@ -328,6 +369,8 @@ impl<H: Host, T: Ticked> Scheduler<H, T> {
 
 #[cfg(test)]
 mod tests {
+    //! Admission, deferred retries, and carrier handoff on simulated timers.
+
     use alloc::{rc::Rc, vec};
     use core::cell::{Cell, RefCell};
 
@@ -342,6 +385,9 @@ mod tests {
         timers: RefCell<Vec<Option<Nanos>>>,
         available: RefCell<Vec<bool>>,
         nudged: RefCell<Vec<usize>>,
+        accepts: Cell<bool>,
+        removes: Cell<bool>,
+        can_nudge: Cell<bool>,
     }
 
     impl Machine {
@@ -352,6 +398,9 @@ mod tests {
                 timers: RefCell::new(vec![None; cpus]),
                 available: RefCell::new(vec![true; cpus]),
                 nudged: RefCell::new(Vec::new()),
+                accepts: Cell::new(true),
+                removes: Cell::new(true),
+                can_nudge: Cell::new(true),
             })
         }
 
@@ -370,6 +419,9 @@ mod tests {
         }
 
         fn arm(&self, at: Option<Nanos>) -> bool {
+            if (at.is_some() && !self.accepts.get()) || (at.is_none() && !self.removes.get()) {
+                return false;
+            }
             self.timers.borrow_mut()[self.here.get()] = at;
             true
         }
@@ -388,8 +440,12 @@ mod tests {
             self.available.borrow()[cpu]
         }
 
-        fn nudge(&self, cpu: usize) {
+        fn nudge(&self, cpu: usize) -> bool {
+            if !self.can_nudge.get() {
+                return false;
+            }
             self.nudged.borrow_mut().push(cpu);
+            true
         }
     }
 
@@ -401,6 +457,8 @@ mod tests {
         ticks: RefCell<Vec<(Nanos, Duties)>>,
         /// What it stands in need of after being ticked, if that differs.
         after: Cell<Option<Standing>>,
+        /// Times required continuation failed.
+        stopped: RefCell<Vec<Nanos>>,
     }
 
     impl Ticked for Rc<Fake> {
@@ -417,6 +475,11 @@ mod tests {
                 moved: self.moved.get(),
                 standing: self.standing.get(),
             }
+        }
+
+        fn fail_stop(&self, now: Nanos) {
+            self.stopped.borrow_mut().push(now);
+            self.standing.set(Standing::default());
         }
     }
 
@@ -435,6 +498,85 @@ mod tests {
         let scheduler = Scheduler::new(Rc::clone(&machine), cpus);
         scheduler.add(Rc::clone(&fake));
         (scheduler, machine, fake)
+    }
+
+    #[test]
+    fn admission_requires_a_deadline_that_can_be_armed_and_removed() {
+        let machine = Machine::new(1);
+        assert_eq!(probe(&machine), Ok(()));
+        assert_eq!(machine.armed(), [None]);
+        assert!(!machine.fell_due());
+        machine.accepts.set(false);
+        assert_eq!(probe(&machine), Err(Refusal::Deadline));
+        assert_eq!(machine.armed(), [None]);
+        machine.accepts.set(true);
+        machine.removes.set(false);
+        assert_eq!(probe(&machine), Err(Refusal::Deadline));
+        machine.removes.set(true);
+        assert!(machine.arm(None));
+    }
+
+    #[test]
+    fn an_unarmable_initial_continuation_fail_stops_instead_of_waiting_for_guest_work() {
+        let (scheduler, machine, fake) = scheduler(1);
+        fake.standing.set(Standing {
+            timers: Some(0),
+            ..Standing::default()
+        });
+        machine.accepts.set(false);
+        scheduler.activity();
+        assert_eq!(*fake.stopped.borrow(), [0]);
+        assert_eq!(machine.armed(), [None]);
+        assert_eq!(scheduler.carrier.load(Ordering::Acquire), NOBODY);
+        scheduler.safe_point();
+        assert!(fake.ticks.borrow().is_empty());
+    }
+
+    #[test]
+    fn an_unarmable_retry_fail_stops_after_one_bounded_tick() {
+        let (scheduler, machine, fake) = scheduler(1);
+        fake.standing.set(Standing {
+            timers: Some(0),
+            ..Standing::default()
+        });
+        scheduler.activity();
+        machine.accepts.set(false);
+        scheduler.safe_point();
+        assert_eq!(*fake.ticks.borrow(), [(0, Duties::TIMERS)]);
+        assert_eq!(*fake.stopped.borrow(), [0]);
+        assert_eq!(machine.armed(), [None]);
+        scheduler.safe_point();
+        assert_eq!(fake.ticks.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_successor_that_cannot_arm_the_handed_deadline_fail_stops() {
+        let (scheduler, machine, fake) = scheduler(2);
+        fake.standing.set(polling());
+        scheduler.activity();
+        scheduler.safe_point();
+        scheduler.release();
+        machine.here.set(1);
+        machine.accepts.set(false);
+        scheduler.safe_point();
+        assert_eq!(*fake.stopped.borrow(), [0]);
+        assert_eq!(machine.armed(), [None, None]);
+        assert_eq!(scheduler.carrier.load(Ordering::Acquire), NOBODY);
+    }
+
+    #[test]
+    fn a_refused_carrier_nudge_fail_stops_without_waiting_for_an_unrelated_exit() {
+        let (scheduler, machine, fake) = scheduler(2);
+        fake.standing.set(polling());
+        scheduler.activity();
+        machine.can_nudge.set(false);
+        scheduler.release();
+        assert_eq!(*fake.stopped.borrow(), [0]);
+        assert!(machine.nudged.borrow().is_empty());
+        assert_eq!(machine.armed(), [None, None]);
+        machine.here.set(1);
+        scheduler.safe_point();
+        assert!(fake.ticks.borrow().is_empty());
     }
 
     /// Runs every processor's safe point, as the exit loops would.

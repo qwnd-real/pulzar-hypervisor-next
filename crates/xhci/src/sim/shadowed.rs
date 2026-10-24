@@ -761,7 +761,7 @@ impl Shadowed {
 
     /// Time reaches the layer: as it falls due on an ideal clock, or as the
     /// scheduler serves it.
-    fn keep_time(&self, now: Nanos) {
+    pub(crate) fn keep_time(&self, now: Nanos) {
         match &self.scheduled {
             Some(scheduled) => {
                 scheduled.scheduler.activity();

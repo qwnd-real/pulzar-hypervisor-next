@@ -116,6 +116,19 @@ pub fn xhci_inject(block: &InjectBlock, into: &mut InjectResult) -> Answer {
     unsafe { issue(Command::XHCI_INJECT, arguments) }
 }
 
+/// Asks the hypervisor to stop the whole machine with a report, as a failure
+/// would.
+///
+/// Returns only where the hypervisor will not: [`Status::Denied`] from an
+/// image that does not trust its guest with the machine, or whatever a host
+/// that is not this one answers.
+#[must_use]
+pub fn stop() -> Answer {
+    // SAFETY: the arguments name no buffer and no input, so the host is given
+    // no memory of the caller's to write or read.
+    unsafe { issue(Command::STOP, Arguments::buffer(0, 0)) }
+}
+
 /// Tells the hypervisor where the fields of a Windows kernel's structures are,
 /// and writes the level it tracks at into `into`, which is none until
 /// [`ntos_track`].

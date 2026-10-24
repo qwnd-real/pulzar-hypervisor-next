@@ -2,11 +2,12 @@
 //!
 //! Software callers serialize through the controller value. SB800 and later
 //! additionally acquire the chipset semaphore; long `KernCZ` transfers
-//! coordinate with the IMC mailbox. Every wait is bounded and every acquired
-//! route and semaphore is restored even when the target reports an error.
+//! coordinate with the IMC mailbox. One inherited budget bounds all polling in
+//! an operation. An unfinished packet or restoration retains its ownership;
+//! neither the mux nor the semaphore is surrendered underneath an active bus.
 
 use alloc::vec::Vec;
-use core::ptr;
+use core::{ptr, time::Duration};
 
 use bitflags::bitflags;
 use paging::{AddressSpace, CacheType, Mapping, PagingError, Protection};
@@ -34,6 +35,52 @@ pub const MAIN_ALIAS_OFFSET: u16 = 0xa00;
 /// The entire page containing the controller's configuration and engine
 /// aliases.
 pub const ACPI_ALIAS_BYTES: u16 = 0x1000;
+
+/// One inherited 500 ms allowance for acquisition, packets and restoration.
+///
+/// Requested polling delays and elapsed clock time share this limit. Register
+/// I/O, mutex starvation and firmware interruptions do not have a hard latency
+/// guarantee; exhaustion prevents further polling, not those external delays.
+#[derive(Debug)]
+pub struct Budget {
+    started: Option<Duration>,
+    remaining_delay: Duration,
+}
+
+impl Budget {
+    /// Starts the fixed operation budget without changing any hardware.
+    #[must_use]
+    pub fn start() -> Self {
+        Self {
+            started: clock::now().map(|now| Duration::from_nanos(now.nanos())),
+            remaining_delay: Duration::from_micros(OPERATION_MICROS),
+        }
+    }
+
+    fn check(&mut self, registers: &mut impl Registers) -> Result<(), HardwareError> {
+        if self.available(registers)?.is_zero() {
+            return Err(HardwareError::OperationTimeout);
+        }
+        Ok(())
+    }
+
+    fn delay(&mut self, registers: &mut impl Registers, micros: u64) -> Result<(), HardwareError> {
+        let delay = Duration::from_micros(micros);
+        if self.available(registers)? < delay {
+            return Err(HardwareError::OperationTimeout);
+        }
+        self.remaining_delay = self.remaining_delay.saturating_sub(delay);
+        registers.delay(micros)
+    }
+
+    fn available(&mut self, registers: &mut impl Registers) -> Result<Duration, HardwareError> {
+        let now = registers.now()?;
+        let started = *self.started.get_or_insert(now);
+        Ok(Duration::from_micros(OPERATION_MICROS)
+            .saturating_sub(now.saturating_sub(started))
+            .min(self.remaining_delay))
+    }
+}
 
 /// A discovered enabled controller and all native addresses used to reach it.
 #[derive(Clone, Copy, Debug)]
@@ -139,16 +186,32 @@ impl Physical {
         &mut self,
         engine: Engine,
         route: u8,
-        work: impl FnOnce(&mut Session) -> R,
+        work: impl FnOnce(&mut Session<'_>) -> R,
+    ) -> Result<R, HardwareError> {
+        self.with_bus_budget(engine, route, &mut Budget::start(), work)
+    }
+
+    /// Keeps bus ownership while consuming the caller's complete-operation
+    /// budget, including recovery, acquisition and post-transaction cleanup.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::with_bus`]. Exhausted cleanup retains its exact unfinished
+    /// ownership and cannot admit another packet until recovery succeeds.
+    pub fn with_bus_budget<R>(
+        &mut self,
+        engine: Engine,
+        route: u8,
+        budget: &mut Budget,
+        work: impl FnOnce(&mut Session<'_>) -> R,
     ) -> Result<R, HardwareError> {
         if route >= self.descriptor.profile.buses() || (engine == Engine::Auxiliary && route != 0) {
             return Err(HardwareError::Route(route));
         }
         let base = self.base(engine)?;
-        clock::now().ok_or(HardwareError::NoClock)?;
         interrupts::without_interrupts(|| {
             let _lock = CONFIGURATION.lock();
-            self.with_bus_locked(base, engine, route, work)
+            self.with_bus_locked(base, engine, route, budget, work)
         })
     }
 
@@ -168,25 +231,21 @@ impl Physical {
     /// The terminal flag remains latched when the line is masked. This lets a
     /// virtual status acknowledgement lower the interrupt without destroying
     /// the native completion used to signal a later software-side error.
-    /// Reading native control rewinds its FIFO, whose payload has already been
-    /// copied into the virtual controller before this method is called.
+    /// Reading native control rewinds its FIFO, so any payload to be published
+    /// must already be captured in [`Completion`]. The service holds its owner
+    /// mutex across source validation and virtual latch publication; a guest
+    /// register access cannot observe an armed line with the old latches.
     ///
     /// # Errors
     ///
     /// Reports a disabled engine, or an attempt to arm an engine without a
-    /// settled native terminal status capable of asserting its interrupt line.
+    /// settled native terminal status capable of asserting its interrupt line,
+    /// or while any prior ownership restoration remains pending.
     pub fn interrupt(&mut self, engine: Engine, enabled: bool) -> Result<(), HardwareError> {
         let base = self.base(engine)?;
         interrupts::without_interrupts(|| {
             let _lock = CONFIGURATION.lock();
-            let status = Status::from_bits_retain(read_port(base.get() + STATUS));
-            if enabled && (status.contains(Status::BUSY) || !status.intersects(Status::TERMINAL)) {
-                return Err(HardwareError::NoCompletionSignal);
-            }
-            let control =
-                read_port(base.get() + CONTROL) & !(START | KILL | RESET | INTERRUPT_ENABLE);
-            write_port(base.get() + CONTROL, control | u8::from(enabled));
-            Ok(())
+            signal(&mut Native(base), enabled, self.pending.is_some())
         })
     }
 
@@ -264,7 +323,7 @@ impl Physical {
     pub fn release(mut self, space: &mut AddressSpace) -> Result<(), HardwareError> {
         interrupts::without_interrupts(|| {
             let _lock = CONFIGURATION.lock();
-            self.recover()
+            self.recover(&mut Budget::start())
         })?;
         if let Some(mapping) = self.mapping {
             // SAFETY: consuming this owner removes the only retained addresses
@@ -368,15 +427,29 @@ impl Physical {
         base: PortBase,
         engine: Engine,
         route: u8,
-        work: impl FnOnce(&mut Session) -> R,
+        budget: &mut Budget,
+        work: impl FnOnce(&mut Session<'_>) -> R,
     ) -> Result<R, HardwareError> {
-        self.recover()?;
+        let mut registers = Native(base);
+        budget.check(&mut registers)?;
+        self.recover(budget)?;
         let semaphore = engine == Engine::Main && self.descriptor.profile.semaphore();
         if semaphore {
-            acquire(base)?;
+            acquire(&mut registers, budget)?;
         }
+        self.pending = Some(Ownership {
+            base,
+            semaphore,
+            sleeping: false,
+            previous_mux: None,
+        });
+        mask_interrupt(&mut registers);
+        // A semaphore grant is not proof that an earlier packet is idle.
+        // Changing its route or releasing ownership while BUSY is unsafe.
+        wait_idle(&mut registers, budget)?;
         let mut session = Session {
-            registers: Native(base),
+            registers,
+            budget,
             notify_imc: semaphore && self.descriptor.notify_imc,
             sleeping: false,
             stuck: false,
@@ -393,7 +466,7 @@ impl Physical {
                     .mux()
                     .replace(before, route)
                     .ok_or(HardwareError::Route(route))?;
-                previous_mux = Some((register, before));
+                previous_mux = (after != before).then_some((register, before));
                 if after != before {
                     self.pm_write(register, after)?;
                 }
@@ -409,51 +482,41 @@ impl Physical {
         if session.stuck {
             return Err(HardwareError::Stuck);
         }
-        self.restore()?;
+        self.recover(session.budget)?;
+        session.budget.check(&mut session.registers)?;
         result
     }
 
-    fn recover(&mut self) -> Result<(), HardwareError> {
-        if let Some(ownership) = &self.pending {
-            if read_port(ownership.base.get() + STATUS) & Status::BUSY.bits() != 0 {
-                return Err(HardwareError::Stuck);
-            }
-            self.restore()?;
+    fn recover(&mut self, budget: &mut Budget) -> Result<(), HardwareError> {
+        if self.pending.is_some() {
+            self.restore(budget)?;
         }
         Ok(())
     }
 
-    fn restore(&mut self) -> Result<(), HardwareError> {
+    fn restore(&mut self, budget: &mut Budget) -> Result<(), HardwareError> {
         let Some(mut ownership) = self.pending.take() else {
             return Ok(());
         };
-        let restored = ownership.previous_mux.map_or(Ok(()), |(register, before)| {
-            let mux = self.descriptor.profile.mux();
-            let current = self.pm_read(register)?;
-            let restored = mux
-                .replace(current, mux.selected(before))
-                .ok_or(HardwareError::Route(mux.selected(before)))?;
-            self.pm_write(register, restored)
-        });
-        if restored.is_ok() {
-            ownership.previous_mux = None;
-        }
-        if ownership.semaphore {
-            release_semaphore(ownership.base);
-            ownership.semaphore = false;
-        }
-        let awake = if ownership.sleeping {
-            imc_command(IMC_RELEASE)
-        } else {
-            Ok(())
-        };
-        ownership.sleeping &= awake.is_err();
-        if restored.is_err() || awake.is_err() {
+        let base = ownership.base;
+        let result = restore_ownership(
+            &mut ownership,
+            budget,
+            &mut Native(base),
+            &mut Imc,
+            |register, before| {
+                let mux = self.descriptor.profile.mux();
+                let current = self.pm_read(register)?;
+                let restored = mux
+                    .replace(current, mux.selected(before))
+                    .ok_or(HardwareError::Route(mux.selected(before)))?;
+                self.pm_write(register, restored)
+            },
+        );
+        if result.is_err() {
             self.pending = Some(ownership);
         }
-        restored?;
-        awake?;
-        Ok(())
+        result
     }
 
     fn pm_read(&self, offset: u8) -> Result<u8, HardwareError> {
@@ -476,17 +539,18 @@ impl Physical {
 
 /// Packet access while the controller semaphore and mux remain owned.
 ///
-/// Only [`Physical::with_bus`] can create a session. It cannot escape the
-/// closure, so a transport cannot accidentally issue a helper after ownership
-/// has been released.
-pub struct Session {
+/// Only [`Physical`]'s owned bus calls can create a session. It cannot escape
+/// the closure, so a transport cannot accidentally issue a helper after
+/// ownership has been released.
+pub struct Session<'a> {
     registers: Native,
+    budget: &'a mut Budget,
     notify_imc: bool,
     sleeping: bool,
     stuck: bool,
 }
 
-impl Session {
+impl Session<'_> {
     /// Executes a native packet without releasing ownership between helpers.
     ///
     /// # Errors
@@ -500,10 +564,13 @@ impl Session {
         }
         if self.notify_imc && !self.sleeping && transaction.protocol == Protocol::Block {
             self.sleeping = true;
-            imc_command(IMC_REQUEST)?;
+            if let Err(error) = imc_command(&mut Imc, IMC_REQUEST, self.budget) {
+                self.stuck = true;
+                return Err(error);
+            }
         }
-        let result = run(&mut self.registers, transaction);
-        self.stuck = matches!(result, Err(HardwareError::Stuck));
+        let result = run(&mut self.registers, transaction, self.budget);
+        self.stuck = matches!(result, Err(HardwareError::Stuck | HardwareError::Busy));
         result
     }
 }
@@ -547,6 +614,9 @@ pub enum HardwareError {
     /// A started packet did not complete before its deadline.
     #[error("the SMBus transaction timed out")]
     Timeout,
+    /// The inherited acquisition, packet and cleanup polling allowance ended.
+    #[error("the complete SMBus operation exhausted its polling budget")]
+    OperationTimeout,
     /// The physical owner did not grant the hardware semaphore.
     #[error("the SMBus ownership semaphore timed out")]
     Semaphore,
@@ -579,7 +649,14 @@ struct Ownership {
 trait Registers {
     fn read(&mut self, offset: u16) -> u8;
     fn write(&mut self, offset: u16, value: u8);
-    fn delay(&mut self, micros: u64) -> Result<(), HardwareError>;
+    fn delay(&mut self, micros: u64) -> Result<(), HardwareError> {
+        delay(micros)
+    }
+    fn now(&mut self) -> Result<Duration, HardwareError> {
+        clock::now()
+            .map(|now| Duration::from_nanos(now.nanos()))
+            .ok_or(HardwareError::NoClock)
+    }
 }
 
 struct Native(PortBase);
@@ -592,26 +669,29 @@ impl Registers for Native {
     fn write(&mut self, offset: u16, value: u8) {
         write_port(self.0.get() + offset, value);
     }
+}
 
-    fn delay(&mut self, micros: u64) -> Result<(), HardwareError> {
-        delay(micros)
+struct Imc;
+
+impl Registers for Imc {
+    fn read(&mut self, offset: u16) -> u8 {
+        indexed_read(IMC_INDEX, offset.to_le_bytes()[0])
+    }
+
+    fn write(&mut self, offset: u16, value: u8) {
+        indexed_write(IMC_INDEX, offset.to_le_bytes()[0], value);
     }
 }
 
 fn run(
     registers: &mut impl Registers,
     transaction: &Transaction,
+    budget: &mut Budget,
 ) -> Result<Completion, HardwareError> {
     validate(transaction)?;
-    for attempt in 0..POLL_ATTEMPTS {
-        if registers.read(STATUS) & Status::BUSY.bits() == 0 {
-            break;
-        }
-        if attempt == POLL_ATTEMPTS - 1 {
-            return Err(HardwareError::Busy);
-        }
-        registers.delay(POLL_MICROS)?;
-    }
+    budget.check(registers)?;
+    mask_interrupt(registers);
+    wait_idle(registers, budget)?;
     registers.write(STATUS, Status::TERMINAL.bits());
     if registers.read(STATUS) & Status::ALL.bits() != 0 {
         return Err(HardwareError::Busy);
@@ -644,9 +724,14 @@ fn run(
             _ => {}
         }
     }
+    budget.check(registers)?;
     registers.write(CONTROL, control | START);
+    let mut failure = HardwareError::Timeout;
     for _ in 0..POLL_ATTEMPTS {
-        registers.delay(POLL_MICROS)?;
+        if let Err(error) = budget.delay(registers, POLL_MICROS) {
+            failure = error;
+            break;
+        }
         let status = Status::from_bits_retain(registers.read(STATUS));
         if !status.contains(Status::BUSY) && status.intersects(Status::TERMINAL) {
             return read_completion(registers, transaction, status.bits());
@@ -654,14 +739,82 @@ fn run(
     }
     registers.write(CONTROL, control | KILL);
     for _ in 0..POLL_ATTEMPTS {
-        registers.delay(POLL_MICROS)?;
         if registers.read(STATUS) & Status::BUSY.bits() == 0 {
             registers.write(CONTROL, control);
-            return Err(HardwareError::Timeout);
+            return Err(failure);
+        }
+        if budget.delay(registers, POLL_MICROS).is_err() {
+            break;
         }
     }
     registers.write(CONTROL, control);
     Err(HardwareError::Stuck)
+}
+
+fn wait_idle(registers: &mut impl Registers, budget: &mut Budget) -> Result<(), HardwareError> {
+    for attempt in 0..POLL_ATTEMPTS {
+        budget.check(registers)?;
+        if registers.read(STATUS) & Status::BUSY.bits() == 0 {
+            return Ok(());
+        }
+        if attempt == POLL_ATTEMPTS - 1 {
+            break;
+        }
+        budget.delay(registers, POLL_MICROS)?;
+    }
+    Err(HardwareError::Busy)
+}
+
+fn mask_interrupt(registers: &mut impl Registers) -> u8 {
+    let control = registers.read(CONTROL) & !(START | KILL | RESET | INTERRUPT_ENABLE);
+    registers.write(CONTROL, control);
+    control
+}
+
+fn signal(
+    registers: &mut impl Registers,
+    enabled: bool,
+    pending: bool,
+) -> Result<(), HardwareError> {
+    // Mask before inspecting an asynchronously changing terminal source. An
+    // unavailable source must never return with the old enable bit still set.
+    let control = mask_interrupt(registers);
+    if enabled {
+        let status = Status::from_bits_retain(registers.read(STATUS));
+        if pending || status.contains(Status::BUSY) || !status.intersects(Status::TERMINAL) {
+            return Err(HardwareError::NoCompletionSignal);
+        }
+        registers.write(CONTROL, control | INTERRUPT_ENABLE);
+    }
+    Ok(())
+}
+
+fn restore_ownership(
+    ownership: &mut Ownership,
+    budget: &mut Budget,
+    registers: &mut impl Registers,
+    imc: &mut impl Registers,
+    mut restore_mux: impl FnMut(u8, u8) -> Result<(), HardwareError>,
+) -> Result<(), HardwareError> {
+    mask_interrupt(registers);
+    budget.check(registers)?;
+    if registers.read(STATUS) & Status::BUSY.bits() != 0 {
+        return Err(HardwareError::Stuck);
+    }
+    if let Some((register, before)) = ownership.previous_mux {
+        restore_mux(register, before)?;
+        ownership.previous_mux = None;
+    }
+    if ownership.sleeping {
+        imc_command(imc, IMC_RELEASE, budget)?;
+        ownership.sleeping = false;
+    }
+    if ownership.semaphore {
+        budget.check(registers)?;
+        release_semaphore(registers);
+        ownership.semaphore = false;
+    }
+    Ok(())
 }
 
 fn read_completion(
@@ -787,32 +940,39 @@ fn pm_read(profile: Profile, mapping: Option<&Mapping>, offset: u8) -> Result<u8
     }
 }
 
-fn acquire(base: PortBase) -> Result<(), HardwareError> {
+fn acquire(registers: &mut impl Registers, budget: &mut Budget) -> Result<(), HardwareError> {
     for _ in 0..OWNERSHIP_ATTEMPTS {
-        let current = read_port(base.get() + SLAVE_CONTROL);
-        write_port(base.get() + SLAVE_CONTROL, current | SEMAPHORE_REQUEST);
-        if read_port(base.get() + SLAVE_CONTROL) & SEMAPHORE_REQUEST != 0 {
+        budget.check(registers)?;
+        let current = registers.read(SLAVE_CONTROL);
+        registers.write(SLAVE_CONTROL, current | SEMAPHORE_REQUEST);
+        if registers.read(SLAVE_CONTROL) & SEMAPHORE_REQUEST != 0 {
             return Ok(());
         }
-        delay(OWNERSHIP_MICROS)?;
+        budget.delay(registers, OWNERSHIP_MICROS)?;
     }
     Err(HardwareError::Semaphore)
 }
 
-fn release_semaphore(base: PortBase) {
-    let current = read_port(base.get() + SLAVE_CONTROL);
-    write_port(base.get() + SLAVE_CONTROL, current | SEMAPHORE_RELEASE);
+fn release_semaphore(registers: &mut impl Registers) {
+    let current = registers.read(SLAVE_CONTROL);
+    registers.write(SLAVE_CONTROL, current | SEMAPHORE_RELEASE);
 }
 
-fn imc_command(command: u8) -> Result<(), HardwareError> {
-    indexed_write(IMC_INDEX, IMC_RESPONSE_REGISTER, 0);
-    indexed_write(IMC_INDEX, IMC_ARGUMENT_REGISTER, command);
-    indexed_write(IMC_INDEX, IMC_COMMAND_REGISTER, IMC_OWNERSHIP_COMMAND);
+fn imc_command(
+    registers: &mut impl Registers,
+    command: u8,
+    budget: &mut Budget,
+) -> Result<(), HardwareError> {
+    budget.check(registers)?;
+    registers.write(u16::from(IMC_RESPONSE_REGISTER), 0);
+    registers.write(u16::from(IMC_ARGUMENT_REGISTER), command);
+    registers.write(u16::from(IMC_COMMAND_REGISTER), IMC_OWNERSHIP_COMMAND);
     for _ in 0..OWNERSHIP_ATTEMPTS {
-        if indexed_read(IMC_INDEX, IMC_RESPONSE_REGISTER) == IMC_ACKNOWLEDGE {
+        budget.check(registers)?;
+        if registers.read(u16::from(IMC_RESPONSE_REGISTER)) == IMC_ACKNOWLEDGE {
             return Ok(());
         }
-        delay(OWNERSHIP_MICROS)?;
+        budget.delay(registers, OWNERSHIP_MICROS)?;
     }
     Err(HardwareError::Imc)
 }
@@ -880,8 +1040,9 @@ const SEMAPHORE_RELEASE: u8 = 1 << 5;
 const MAX_ADDRESS: u8 = 0x7f;
 const POLL_ATTEMPTS: usize = 500;
 const POLL_MICROS: u64 = 250;
-const OWNERSHIP_ATTEMPTS: usize = 500;
+const OWNERSHIP_ATTEMPTS: u64 = 500;
 const OWNERSHIP_MICROS: u64 = 1000;
+const OPERATION_MICROS: u64 = OWNERSHIP_ATTEMPTS * OWNERSHIP_MICROS;
 const PM_DECODE: u8 = 0;
 const PM_ACPI_BASE: u8 = 0x24;
 const PM_MUX_SELECT: u8 = 0x2f;

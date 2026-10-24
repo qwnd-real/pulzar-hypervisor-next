@@ -131,6 +131,12 @@ impl Roots {
         self.records.get(usize::from(root.0))
     }
 
+    /// Every built root, including those no slot holds. The lock keeps an
+    /// unheld root's record and table from being rebuilt during the scan.
+    pub(crate) fn built(&self, _held: &MutexGuard<'_, u64>) -> impl Iterator<Item = &Root> {
+        self.records.iter().filter(|record| record.built())
+    }
+
     /// The root built for `key`, held or not.
     pub(crate) fn find(&self, _held: &MutexGuard<'_, u64>, key: RootKey) -> Option<RootRef> {
         self.indexed()

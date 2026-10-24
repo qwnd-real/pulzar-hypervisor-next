@@ -253,11 +253,16 @@ fn reach<'a>(window: DirectMap, at: PhysAddr) -> Result<&'a Table, NptError> {
         .map_err(|_| NptError::Unreachable { phys: at.as_u64() })?;
     // SAFETY: `ptr` proved that the window reaches all four kilobytes of the
     // table and that `at` is aligned for one, so the pointer is valid for a
-    // whole `Table`. The frame behind it was handed out zeroed by the chunk's
-    // allocator and has held nothing but entries since, so every quadword is
-    // initialised. The other writer of those quadwords is the processor's own
-    // page walker recording accessed and dirty bits, which a shared reference
-    // tolerates precisely because each entry is an `AtomicU64` — and the
+    // whole `Table`. The frame was fully initialized by the chunk's allocator;
+    // every quadword remains initialized, and an `AtomicU64` accepts every bit
+    // pattern, including a retired buffer's contents. A buffer's caller owns
+    // it exclusively: guest and hardware users have stopped, no DMA owner or
+    // incompatible Rust reference remains, and it is not published again until
+    // this access finishes. Reclamation's successful barrier excludes guest
+    // accesses; the private sink frame is not delegated to DMA, which that
+    // barrier would not fence. For a live table, the other writer is the
+    // processor's page walker recording accessed and dirty bits, which a shared
+    // reference tolerates precisely because each entry is an `AtomicU64`. The
     // reference outlives nothing, every caller being in this module and done
     // with it before it returns.
     Ok(unsafe { table.as_ref() })

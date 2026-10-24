@@ -43,7 +43,7 @@ use crate::{
     mouse::registry,
     plan::{self, Trap},
     takeover::{self, Refusal},
-    tick::Scheduler,
+    tick::{Scheduler, probe},
 };
 
 /// A controller of the machine, as the layer runs it.
@@ -98,8 +98,8 @@ pub enum Stage {
     Map,
     /// Setting the layer's memory aside.
     Arena,
-    /// Taking the controller from its firmware: it was not ready, had failed,
-    /// or would not halt.
+    /// Taking the controller from its firmware: required deadlines were
+    /// unavailable, it was not ready, had failed, or would not halt.
     Halt,
     /// Intercepting the controller's pages.
     Interpose,
@@ -200,6 +200,11 @@ pub fn take_over(partition: &'static Partition) {
         let roster = cpu::roster().map_err(|error| warn!("xhci: no processor roster: {error}"))?;
         let processors = Processors::new(time, roster)
             .map_err(|error| warn!("xhci: no interrupt to hand the tick over with: {error}"))?;
+        // The clock, this processor's calibrated virtual controller and the
+        // host timer vector are live before the first guest entry. Firmware's
+        // ExitBootServices handoff reaches this later, with the guest parked.
+        // Probe before adoption, including BAR sizing, can touch a controller.
+        let deadline = probe(&processors);
         let routes = Arc::new(Routes::new(Box::new(Apics(roster))));
         let mut controllers = Vec::new();
         let mut records = Vec::new();
@@ -210,7 +215,9 @@ pub fn take_over(partition: &'static Partition) {
             .filter(|function| function.class().is_xhci())
         {
             let number = u16::try_from(controllers.len()).unwrap_or(u16::MAX);
-            let outcome = if controllers.len() >= CONTROLLERS {
+            let outcome = if let Err(reason) = deadline {
+                left(Stage::Halt, refusal(reason))
+            } else if controllers.len() >= CONTROLLERS {
                 left(Stage::Registers, "more controllers than the layer takes")
             } else {
                 match adopt(partition, function, number, &routes) {
@@ -377,6 +384,7 @@ fn adopt(
 /// Why a takeover was refused, as text.
 const fn refusal(refusal: Refusal) -> &'static str {
     match refusal {
+        Refusal::Deadline => "the host cannot keep the controller's deadlines",
         Refusal::NotReady => "the controller is not ready",
         Refusal::Failed => "the controller reports an internal error",
         Refusal::Running => "the controller did not halt within 16 ms",
@@ -488,12 +496,15 @@ pub fn tick() {
 }
 
 /// Says whether the calling processor is running its guest: one that is not
-/// cannot carry the tick, and hands it on.
+/// cannot carry the tick, and hands it on. A resumed processor picks up any
+/// duty left unowned while none could run the guest.
 pub fn present(running: bool) {
     if let Some(machine) = MACHINE.get() {
-        machine.scheduler.host().set_present(running);
+        let changed = machine.scheduler.host().set_present(running);
         if !running {
             machine.scheduler.release();
+        } else if changed {
+            machine.scheduler.activity();
         }
     }
 }

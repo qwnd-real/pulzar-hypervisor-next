@@ -628,12 +628,7 @@ impl Npt {
         // this advanced — the coherence epoch is advanced after it, inside the
         // barrier, with the same ordering.
         self.tightened.fetch_add(1, Ordering::Release);
-        self.coherence.barrier(first, bytes)?;
-        // Only now, and only where the barrier finished: a table the tree gave up
-        // could have been handed out for something else while a walk in progress
-        // was still reading it.
-        self.frames.restore();
-        Ok(())
+        self.reclaim(|| self.coherence.barrier(first, bytes))
     }
 
     /// Publishes that this processor is entering the guest, and arms the
@@ -704,9 +699,7 @@ impl Npt {
     /// [`NptError::BarrierIncomplete`] if a processor that had to leave the
     /// guest did not answer.
     pub fn settle(&self) -> Result<(), NptError> {
-        self.coherence.barrier(PhysAddr::zero(), 0)?;
-        self.frames.restore();
-        Ok(())
+        self.reclaim(|| self.coherence.barrier(PhysAddr::zero(), 0))
     }
 
     /// Passes a barrier for write permission watching pages has taken away,
@@ -1116,22 +1109,34 @@ impl Npt {
     /// # Errors
     ///
     /// [`NptError::Map`] if the page is not page aligned or was not being sunk,
-    /// or [`NptError::Unreachable`] if the window does not reach one of these
-    /// tables.
+    /// [`NptError::RetirementFull`] if pending and captured retirements occupy
+    /// all storage, in which case the page and its frame remain owned as
+    /// before, or [`NptError::Unreachable`] if the window does not reach
+    /// one of these tables.
+    ///
+    /// If the entry cannot be abandoned, the sink record has already been
+    /// removed, but its frame stays allocated and is not retired. An unchanged
+    /// entry may still name it, and even a later barrier cannot authorize
+    /// reuse.
     pub fn unsink(&self, gpa: PhysAddr) -> Result<Change, NptError> {
         let page = Range::new(gpa, chunk::FRAME_SIZE)?;
         self.exclusively(|map| {
+            if !self.frames.detainable() {
+                return Err(NptError::RetirementFull);
+            }
             // Forgotten first, so that a failure part-way through leaves a page that
             // `fault` is willing to describe rather than one it describes as a sink
             // the map no longer holds a frame for.
             let frame = map.unsink(gpa)?;
+            // On failure this allocation stays quarantined: an unchanged entry
+            // can still name it, and a barrier does not remove entries.
+            self.tree.abandon(gpa)?;
             // Before the compaction below, which stops detaining tables once there is
             // nowhere left to keep one: the frame this page was given must be the
             // first thing to get a place, since handing it out again while a
             // processor still writes to it is the one failure that corrupts memory
             // rather than costing a table.
             self.frames.detain(frame);
-            self.tree.abandon(gpa)?;
             Ok(Change::Tightened {
                 first: page.base(),
                 bytes: page.bytes(),
@@ -1324,6 +1329,23 @@ impl Npt {
     #[must_use]
     pub fn footprint(&self) -> usize {
         self.tree.frames() + self.map.read().sunk_frames()
+    }
+
+    /// Captures retirements before a barrier starts and reclaims only that
+    /// batch after success, requeueing every unreclaimed frame.
+    ///
+    /// Capture and requeue hold the map only briefly: no map or retirement
+    /// lock is held across a remote acknowledgement. The writer synchronizes
+    /// capture with mutations, so every captured frame has been fully detached
+    /// before the barrier starts.
+    fn reclaim(&self, barrier: impl FnOnce() -> Result<(), NptError>) -> Result<(), NptError> {
+        let retired = self.exclusively(|_| self.frames.capture());
+        let result = barrier();
+        if result.is_ok() {
+            self.frames.restore(self.window(), &retired);
+        }
+        self.exclusively(|_| self.frames.requeue(retired));
+        result
     }
 
     /// Describes every region of `range` that has stopped needing to be written
@@ -1663,6 +1685,10 @@ pub enum NptError {
     /// The chunk has no frame left for a table.
     #[error("the reserved chunk has no frame left for a nested page table")]
     OutOfFrames,
+    /// Retirement storage is full, including frames captured by barriers that
+    /// have not reclaimed them yet. The requested removal has not happened.
+    #[error("there is no room to hold another retired nested paging frame")]
+    RetirementFull,
     /// The window onto physical memory does not reach a table.
     #[error("nested page table at physical {phys:#x} is outside the window onto physical memory")]
     Unreachable {
@@ -1841,9 +1867,9 @@ pub(crate) mod tests {
     use x86_64::{PhysAddr, VirtAddr};
 
     use super::{
-        Answered, AtomicU64, AtomicUsize, Change, Coherence, Exposure, FRAME_BUDGET, FrameCache,
-        Map, MapError, Npt, NptError, Ordering, Outcome, Range, Refusals, TRACKING_BUDGET,
-        Translation, Trap, Tree, as_usize, chunk, frame, hypervisors,
+        Access, Answered, AtomicU64, AtomicUsize, Change, Coherence, Exposure, FRAME_BUDGET,
+        FrameCache, Map, MapError, Npt, NptError, Ordering, Outcome, Range, Refusals,
+        TRACKING_BUDGET, Translation, Trap, Tree, as_usize, chunk, frame, hypervisors, map, tree,
     };
 
     /// Where the interrupt controllers' register page is, which is the one page
@@ -2704,6 +2730,387 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retirement_after_a_barrier_started_waits_for_the_next_barrier() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let page = PhysAddr::new(REGISTER_PAGE);
+        npt.sink(&mut frames, page)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the page can be sunk");
+        let buffer = translated(&npt, page).spa;
+        tree::walk::store_each(window, buffer, |_| Some(u64::MAX))
+            .expect("the sunk buffer can be written");
+        let early = dirty_retirement(&npt, &mut frames);
+        while npt.frames.take().is_ok() {}
+
+        npt.reclaim(|| {
+            assert!(
+                npt.map.try_write().is_some(),
+                "the remote acknowledgement phase must not hold the map"
+            );
+            npt.coherence.barrier(page, FRAME_SIZE)?;
+            let late = npt.unsink(page)?;
+            assert!(matches!(late, Change::Tightened { .. }));
+            Ok(())
+        })
+        .expect("the earlier barrier completes");
+
+        assert!(
+            tree::walk::any(window, buffer, |value| value != 0)
+                .expect("the late buffer can be inspected"),
+            "an earlier barrier must not clear a later retirement"
+        );
+        assert!(
+            !tree::walk::any(window, early, |value| value != 0)
+                .expect("the earlier frame can be inspected"),
+            "the barrier may reclaim the frame it captured"
+        );
+        assert!(npt.frames.detained() > 0);
+        npt.settle().expect("a later barrier covers the buffer");
+        assert_eq!(npt.frames.detained(), 0);
+        assert!(
+            !tree::walk::any(window, buffer, |value| value != 0)
+                .expect("the reclaimed buffer can be inspected")
+        );
+    }
+
+    #[test]
+    fn retirement_captured_by_a_failed_barrier_survives_an_overlapping_barrier() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let early = dirty_retirement(&npt, &mut frames);
+        let late = frame(&mut frames, window).expect("a frame for a later retirement");
+        tree::walk::store_each(window, late, |_| Some(u64::MAX))
+            .expect("the later frame can be written");
+        while npt.frames.take().is_ok() {}
+        let failure = NptError::BarrierIncomplete { unanswered: 1 };
+
+        let result = npt.reclaim(|| {
+            std::thread::scope(|threads| {
+                threads
+                    .spawn(|| {
+                        npt.exclusively(|_| npt.frames.detain(late));
+                        npt.reclaim(|| Ok(()))
+                            .expect("the overlapping barrier completes");
+                    })
+                    .join()
+                    .expect("the overlapping barrier thread finishes");
+            });
+            assert!(
+                tree::walk::any(window, early, |value| value != 0)
+                    .expect("the captured frame can be inspected"),
+                "another barrier must not reclaim this barrier's captured frame"
+            );
+            assert!(
+                !tree::walk::any(window, late, |value| value != 0)
+                    .expect("the later frame can be inspected")
+            );
+            Err(failure)
+        });
+
+        assert_eq!(result, Err(failure));
+        assert_eq!(npt.frames.detained(), 1);
+        npt.settle().expect("the failed batch can be retried");
+        assert_eq!(npt.frames.detained(), 0);
+        assert!(
+            !tree::walk::any(window, early, |value| value != 0)
+                .expect("the retried frame can be inspected")
+        );
+    }
+
+    #[test]
+    fn retirement_failure_preserves_capacity_and_every_frame_under_pressure() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let budget = npt.frames.held();
+        let mut retired = (0..budget / 2)
+            .map(|_| dirty_retirement(&npt, &mut frames))
+            .collect::<Vec<_>>();
+        while npt.frames.take().is_ok() {}
+        let failure = NptError::BarrierIncomplete { unanswered: 1 };
+
+        let result = npt.reclaim(|| {
+            for _ in retired.len()..budget {
+                retired.push(dirty_retirement(&npt, &mut frames));
+            }
+            assert!(
+                !npt.frames.detainable(),
+                "captured frames must still consume retirement capacity"
+            );
+            Err(failure)
+        });
+
+        assert_eq!(result, Err(failure));
+        assert_eq!(npt.frames.detained(), budget);
+        assert_eq!(npt.frames.held(), 0);
+        for frame in &retired {
+            assert!(
+                !tree::walk::any(window, *frame, |value| value != u64::MAX)
+                    .expect("the failed retirement can be inspected"),
+                "a failed barrier must not clear any frame"
+            );
+        }
+        npt.settle().expect("the full failed batch can be retried");
+        assert_eq!(npt.frames.detained(), 0);
+        let mut reclaimed = core::iter::from_fn(|| npt.frames.take().ok()).collect::<Vec<_>>();
+        retired.sort_unstable();
+        reclaimed.sort_unstable();
+        assert_eq!(
+            reclaimed, retired,
+            "every retired frame returns exactly once"
+        );
+    }
+
+    #[test]
+    fn retirement_pressure_refuses_unsink_without_removing_ownership() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let page = PhysAddr::new(REGISTER_PAGE);
+        npt.sink(&mut frames, page)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the page can be sunk");
+        let buffer = translated(&npt, page).spa;
+        tree::walk::store_each(window, buffer, |_| Some(u64::MAX))
+            .expect("the sunk buffer can be written");
+        while npt.frames.detainable() {
+            dirty_retirement(&npt, &mut frames);
+        }
+        let detained = npt.frames.detained();
+        let free = frames.free();
+
+        assert_eq!(npt.unsink(page), Err(NptError::RetirementFull));
+        let failure = NptError::BarrierIncomplete { unanswered: 1 };
+        assert_eq!(
+            npt.reclaim(|| {
+                assert_eq!(
+                    npt.unsink(page),
+                    Err(NptError::RetirementFull),
+                    "capturing a full batch must not admit another removal"
+                );
+                Err(failure)
+            }),
+            Err(failure)
+        );
+
+        assert_eq!(translated(&npt, page).spa, buffer);
+        assert_eq!(frames.free(), free);
+        assert_eq!(npt.frames.detained(), detained);
+        assert!(
+            !tree::walk::any(window, buffer, |value| value != u64::MAX)
+                .expect("the still-owned buffer can be inspected")
+        );
+        while npt.frames.take().is_ok() {}
+        npt.settle().expect("pending retirements can make room");
+        let change = npt
+            .unsink(page)
+            .expect("removal can be retried after reclamation");
+        while npt.frames.take().is_ok() {}
+        discharge(&npt, change);
+        assert_eq!(npt.frames.detained(), 0);
+    }
+
+    #[test]
+    fn retirement_never_reclaims_a_sink_whose_entry_could_not_be_abandoned() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let page = PhysAddr::new(REGISTER_PAGE);
+        npt.sink(&mut frames, page)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the page can be sunk");
+        let buffer = translated(&npt, page).spa;
+        tree::walk::store_each(window, buffer, |_| Some(u64::MAX))
+            .expect("the sunk buffer can be written");
+        let index = tree::walk::Level::Root.index(page);
+        let original =
+            tree::walk::load(window, npt.root(), index).expect("the original path can be saved");
+        let outside = PhysAddr::new(window.size());
+        tree::walk::store(
+            window,
+            npt.root(),
+            index,
+            tree::entry::encode(tree::entry::Entry::Table { frame: outside }),
+        )
+        .expect("the test can make the path unreachable");
+        let free = frames.free();
+
+        let result = npt.unsink(page);
+
+        tree::walk::store(window, npt.root(), index, original)
+            .expect("the original path can be repaired");
+        assert_eq!(
+            result,
+            Err(NptError::Unreachable {
+                phys: outside.as_u64(),
+            })
+        );
+        assert_eq!(
+            translated(&npt, page).spa,
+            buffer,
+            "the failed abandon left the leaf naming the sunk buffer"
+        );
+        while npt.frames.take().is_ok() {}
+        npt.settle().expect("an unrelated later barrier completes");
+        assert_eq!(translated(&npt, page).spa, buffer);
+        assert!(
+            !tree::walk::any(window, buffer, |value| value != u64::MAX)
+                .expect("the quarantined buffer can be inspected"),
+            "a barrier cannot make an unchanged leaf stop naming its frame"
+        );
+        assert_eq!(npt.frames.detained(), 0);
+        assert_eq!(npt.frames.take(), Err(NptError::OutOfFrames));
+        assert_eq!(
+            frames.free(),
+            free,
+            "the quarantined allocation is not freed"
+        );
+    }
+
+    #[test]
+    fn retirement_is_not_reclaimed_by_an_own_only_watching_barrier() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let retired = dirty_retirement(&npt, &mut frames);
+        let epoch = npt.epoch();
+
+        npt.settle_watching()
+            .expect("an own-only barrier completes");
+
+        assert_eq!(npt.epoch(), epoch);
+        assert_eq!(npt.frames.detained(), 1);
+        assert!(
+            !tree::walk::any(window, retired, |value| value != u64::MAX)
+                .expect("the pending retirement can be inspected")
+        );
+    }
+
+    #[test]
+    fn reusing_an_unsunk_buffer_does_not_map_untouched_neighbors() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        let page = PhysAddr::new(REGISTER_PAGE);
+        npt.sink(&mut frames, page)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the page can be sunk");
+        let buffer = translated(&npt, page).spa;
+        // Every slot is a present, writable page entry, so a buffer mistaken
+        // for an empty table would describe every untouched neighbor.
+        let dirty = tree::entry::encode(tree::entry::Entry::Table { frame: buffer });
+        tree::walk::store_each(window, buffer, |_| Some(dirty))
+            .expect("the guest's buffer can be written");
+        let change = npt.unsink(page).expect("the buffer can be given up");
+        assert!(
+            tree::walk::any(window, buffer, |value| value == dirty)
+                .expect("the detached buffer can be inspected"),
+            "detaining a frame must not clear it before its barrier"
+        );
+        for free in [Change::None, Change::Loosened] {
+            discharge(&npt, free);
+            assert!(
+                tree::walk::any(window, buffer, |value| value == dirty)
+                    .expect("the detained buffer can be inspected"),
+                "a change owing no barrier must not reclaim or clear a frame"
+            );
+        }
+        let detained = npt.frames.detained();
+        for _ in 0..detained {
+            npt.frames.take().expect("a stocked cache has spare frames");
+        }
+        let held = npt.frames.held();
+        discharge(&npt, change);
+        assert_eq!(
+            (npt.frames.held(), npt.frames.detained()),
+            (held + detained, 0),
+            "the buffer and compacted tables return after the barrier"
+        );
+        assert_eq!(
+            npt.frames.take(),
+            Ok(buffer),
+            "the buffer was detained first and is the next frame to reuse"
+        );
+        npt.frames.give(buffer);
+
+        let new_page = PhysAddr::new(RAM + tree::walk::Level::Root.span());
+        // The simulated map covers one root slot, so describe the new region
+        // directly to exercise reuse of the buffer as a pointer table.
+        let verdict = map::Verdict {
+            base: new_page,
+            span: FRAME_SIZE,
+            kind: map::Kind::Ram {
+                spa: new_page,
+                access: Access::all(),
+            },
+        };
+        npt.tree
+            .fill(&npt.frames, verdict, new_page)
+            .expect("the reclaimed buffer can become a table");
+        assert_eq!(translated(&npt, new_page).spa, new_page);
+        assert_eq!(
+            npt.translate(new_page + FRAME_SIZE)
+                .expect("the untouched neighbor can be walked"),
+            None,
+            "the buffer's previous contents must not become translations"
+        );
+    }
+
+    #[test]
+    fn reusing_compacted_tables_does_not_map_untouched_neighbors() {
+        let (mut frames, window) = reserved();
+        let npt = simulated(&mut frames, window);
+        // The released page leaves slot eight absent in the detached page
+        // table. The new region uses that slot at directory level, so both
+        // reclaimed frames are linked without following a stale pointer.
+        let slot = 8;
+        let page = PhysAddr::new(RAM + LARGE + slot * FRAME_SIZE);
+        npt.fault(page, fault(false))
+            .expect("the original region can be described");
+        npt.protect(&mut frames, page, FRAME_SIZE, Trap::Everything)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the original page can be trapped");
+        let change = npt
+            .release(page, FRAME_SIZE)
+            .expect("the original region can be given back");
+        let detained = npt.frames.detained();
+        assert_eq!(
+            detained, 2,
+            "compaction detaches a page table and directory"
+        );
+        for _ in 0..detained {
+            npt.frames.take().expect("a stocked cache has spare frames");
+        }
+        let held = npt.frames.held();
+        discharge(&npt, change);
+        assert_eq!(
+            (npt.frames.held(), npt.frames.detained()),
+            (held + detained, 0),
+            "both detached frames have returned to the cache"
+        );
+
+        let new_page = PhysAddr::new(RAM + HUGE + slot * LARGE + slot * FRAME_SIZE);
+        let neighbor = new_page + FRAME_SIZE;
+        assert_eq!(
+            npt.translate(neighbor)
+                .expect("the new region can be walked"),
+            None,
+            "the new region has never been described"
+        );
+        npt.protect(&mut frames, new_page, FRAME_SIZE, Trap::Everything)
+            .map(|(_, change)| discharge(&npt, change))
+            .expect("the new page can be trapped using reclaimed tables");
+        assert_eq!(
+            npt.translate(new_page)
+                .expect("the trapped page can be walked"),
+            None,
+            "the requested page remains trapped"
+        );
+        assert_eq!(
+            npt.translate(neighbor)
+                .expect("the untouched neighbor can be walked"),
+            None,
+            "reused tables must not map an untouched neighbor with stale entries"
+        );
+    }
+
+    #[test]
     fn two_processors_describing_memory_at_once_build_one_set_of_tables() {
         let (mut frames, window) = reserved();
         // The same addresses, which race on the entry describing a page, and
@@ -3030,6 +3437,18 @@ pub(crate) mod tests {
                 "gigabyte {giga} of the machine"
             );
         }
+    }
+
+    /// A dirty frame held back as a retirement under the map's write lock.
+    fn dirty_retirement(npt: &Npt, frames: &mut Frames) -> PhysAddr {
+        let frame = frame(frames, npt.window()).expect("a frame to retire");
+        tree::walk::store_each(npt.window(), frame, |_| Some(u64::MAX))
+            .expect("the retired frame can hold initialized contents");
+        npt.exclusively(|_| {
+            assert!(npt.frames.detainable(), "the retirement budget has room");
+            npt.frames.detain(frame);
+        });
+        frame
     }
 
     /// Tables over a simulated machine, rather than over the one running the

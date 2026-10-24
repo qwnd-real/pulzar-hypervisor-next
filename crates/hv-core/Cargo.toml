@@ -27,6 +27,10 @@ clock = { workspace = true }
 # of its own among them.
 config = { workspace = true }
 cpu = { workspace = true }
+# Stopping the machine with a report on whatever screen can be taken over, and
+# the driver that takes over the display controllers this machine has.
+crash = { workspace = true }
+amdgpu = { workspace = true }
 descriptors = { workspace = true }
 dimm = { workspace = true }
 emulate = { workspace = true }
@@ -116,6 +120,11 @@ pmu-passthrough = ["config/pmu-passthrough"]
 # Leaves the guest's interrupts to software: the hardware is never given the
 # guest's controllers, and every interrupt is delivered by this image.
 no-avic = ["config/no-avic"]
+
+# Leaves the crash report out, for the image with nothing on the guest's path
+# but the guest: no entry or exit is recorded, no screen is taken over at a
+# stop, and a guest's triple fault resets the machine.
+no-crash = ["config/no-crash"]
 
 [lints]
 workspace = true

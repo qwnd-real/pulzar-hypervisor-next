@@ -32,6 +32,7 @@ mod scheduler;
 
 use bitflags::bitflags;
 
+pub(crate) use self::scheduler::probe;
 pub use self::scheduler::{Host, Scheduler, Ticked};
 use crate::controller::Nanos;
 

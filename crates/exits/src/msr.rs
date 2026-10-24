@@ -69,7 +69,7 @@
 //! in, which leaves the guest a consistent view and the processor the bit it
 //! insists on.
 
-use log::{error, trace};
+use log::trace;
 use nested::{
     Nested,
     virtual_svm::{self, Register},
@@ -183,7 +183,7 @@ impl Virtualization {
             // one of the registers answered here, so a register the map covers
             // arriving here is the map disagreeing with this handler rather
             // than anything the guest did.
-            error!("exits: unexpected intercepted MSR {msr:#x}");
+            leaving!("exits: unexpected intercepted MSR {msr:#x}");
             return Flow::Leave;
         }
         passthrough(vcpu, msr, deliver, completed)
@@ -422,7 +422,7 @@ fn timestamp(
         }
         Err(TimestampError::Fault) => refuse(vcpu, deliver),
         Err(TimestampError::Controller(error)) => {
-            error!("exits: the guest's timestamp state could not be updated: {error}");
+            leaving!("exits: the guest's timestamp state could not be updated: {error}");
             Flow::Leave
         }
     }
@@ -693,7 +693,7 @@ fn controller(
         }
         Err(vlapic::VlapicError::Fault) => refuse(vcpu, deliver),
         Err(error) => {
-            error!("exits: the guest's controller could not answer for {msr:#x}: {error}");
+            leaving!("exits: the guest's controller could not answer for {msr:#x}: {error}");
             Flow::Leave
         }
     }

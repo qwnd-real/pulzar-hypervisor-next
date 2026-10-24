@@ -521,7 +521,7 @@ fn unreachable(at: Iova, error: PagingError) -> DmaError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     //! The arena, carved from host memory standing in for the chunk.
 
     extern crate std;
@@ -548,7 +548,7 @@ mod tests {
     /// Host memory standing in for the reserved chunk, given back when
     /// dropped — after every arena and run carved from it, which each test
     /// declares after it.
-    struct Chunk {
+    pub(crate) struct Chunk {
         /// Where it begins.
         base: *mut u8,
         /// How it was allocated.
@@ -561,7 +561,7 @@ mod tests {
 
     impl Chunk {
         /// A zeroed chunk.
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let size = usize::try_from(chunk::CHUNK_SIZE).expect("a chunk fits a host pointer");
             let align = usize::try_from(chunk::CHUNK_ALIGN).expect("an alignment fits");
             let layout = Layout::from_size_align(size, align).expect("a chunk layout");
@@ -584,7 +584,7 @@ mod tests {
         }
 
         /// An arena for a controller of `geometry`.
-        fn arena(&mut self, geometry: &Geometry) -> DmaArena {
+        pub(crate) fn arena(&mut self, geometry: &Geometry) -> DmaArena {
             DmaArena::carve(&mut self.frames, self.window, geometry).expect("an arena")
         }
     }
@@ -612,7 +612,7 @@ mod tests {
     }
 
     /// Runs of `bytes` of `class` taken until none is left.
-    fn drain(arena: &mut DmaArena, class: Class, bytes: u64) -> Vec<HostDma> {
+    pub(crate) fn drain(arena: &mut DmaArena, class: Class, bytes: u64) -> Vec<HostDma> {
         let mut taken = Vec::new();
         loop {
             match arena.alloc(class, bytes) {

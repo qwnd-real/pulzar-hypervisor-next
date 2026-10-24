@@ -28,6 +28,9 @@ const HALT_POLL: Nanos = 1_000_000;
 /// Why a controller is left to the guest.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum Refusal {
+    /// Required host deadlines cannot be kept.
+    #[error("the host cannot keep the controller's deadlines")]
+    Deadline,
     /// It is not ready (USBSTS.CNR).
     #[error("the controller is not ready")]
     NotReady,

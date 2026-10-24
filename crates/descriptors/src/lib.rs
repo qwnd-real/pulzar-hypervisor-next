@@ -95,6 +95,7 @@ use x86_64::{
 
 pub use crate::{
     dispatch::{Disposition, Handler, Interrupt, Unclaimed, adopt, claim, is_claimed, register},
+    fatal::{Fatal, adopt_fatal},
     gdt::Selectors,
     vector::{InterruptStack, Resumption, Vector},
 };

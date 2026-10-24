@@ -1359,7 +1359,7 @@ impl<A: Arena> State<A> {
     }
 
     /// Hands `memory`, which the controller was never given, back at once.
-    fn discard(&mut self, memory: A::Memory) {
+    pub(super) fn discard(&mut self, memory: A::Memory) {
         let until = Quiescence::Completed(CommandId::new(self.next_command));
         self.next_command += 1;
         self.arena.retire(memory, until);

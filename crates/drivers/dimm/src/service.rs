@@ -5,6 +5,9 @@
 //! intercepted before publication; moving an MMIO alias is staged until its
 //! new page has been trapped. Native transaction completion remains masked
 //! until all transport helpers finish, then carries the virtual interrupt.
+//! Recoverable packet and signal failures expose FAILED with delivery blocked;
+//! they do not poison shared reconciliation. Mapping and configuration safety
+//! failures remain sticky and prevent guest entry.
 //!
 //! The owner mutex serializes both setting and clearing the reconcile flag.
 //! Callbacks publish pending aliases and sticky failures before unlocking. A
@@ -36,7 +39,7 @@ use x86_64::{PhysAddr, instructions::interrupts};
 use crate::{
     amd::{Engine, PM_INDEX_PORT, Profile},
     hardware::{
-        ACPI_ALIAS_BYTES, AUXILIARY_ALIAS_OFFSET, Controller as Descriptor, HardwareError,
+        ACPI_ALIAS_BYTES, AUXILIARY_ALIAS_OFFSET, Budget, Controller as Descriptor, HardwareError,
         MAIN_ALIAS_OFFSET, PM_ALIAS_OFFSET, Physical,
     },
     proxy::{Completion, Controller},
@@ -457,6 +460,7 @@ impl State {
         let bytes = value.to_le_bytes();
         let mut controls = [None; 2];
         let mut touched = [false; 2];
+        let mut budget = None;
         for lane in 0..width.bytes() {
             let Some(at) = port.checked_add(u16::from(lane)) else {
                 continue;
@@ -498,19 +502,26 @@ impl State {
                 && let Some(request) =
                     self.engines[index].write(HOST_CONTROL, 1, u32::from(control))?
             {
-                self.execute(engine, &request);
+                self.execute(engine, &request, budget.get_or_insert_with(Budget::start))?;
+                touched[index] = false;
             }
             if touched[index]
                 && (self.physical.descriptor().auxiliary.is_some() || engine == Engine::Main)
             {
-                self.physical
-                    .interrupt(engine, self.engines[index].interrupt_pending())?;
+                signal_completion(&mut self.engines[index], |enabled| {
+                    self.physical.interrupt(engine, enabled)
+                })?;
             }
         }
         Ok(())
     }
 
-    fn execute(&mut self, engine: Engine, request: &crate::proxy::Transaction) {
+    fn execute(
+        &mut self,
+        engine: Engine,
+        request: &crate::proxy::Transaction,
+        budget: &mut Budget,
+    ) -> Result<(), ServiceError> {
         let route = if engine == Engine::Main {
             self.configuration.route()
         } else {
@@ -521,21 +532,19 @@ impl State {
         } else {
             self.routes.get_mut(usize::from(route))
         };
-        let result = transport.map_or_else(Completion::failed, |transport| {
-            self.physical
-                .with_bus(engine, route, |session| {
-                    transport.execute(
-                        &mut |request: &crate::proxy::Transaction| {
-                            session
-                                .execute(request)
-                                .unwrap_or_else(|_| Completion::failed())
-                        },
-                        request,
-                    )
-                })
-                .unwrap_or_else(|_| Completion::failed())
-        });
-        self.engines[engine_index(engine)].complete(result);
+        let result = transport.map_or_else(
+            || Err(HardwareError::Route(route)),
+            |transport| {
+                self.physical
+                    .with_bus_budget(engine, route, budget, |session| {
+                        run_transport(transport, request, |packet| session.execute(packet))
+                    })
+                    .and_then(core::convert::identity)
+            },
+        );
+        finish_transaction(&mut self.engines[engine_index(engine)], result, |enabled| {
+            self.physical.interrupt(engine, enabled)
+        })
     }
 
     fn read_engine(&mut self, engine: Engine, offset: u8) -> Result<u8, ServiceError> {
@@ -771,6 +780,7 @@ impl Device for AliasDevice {
                 state.configuration.alias == Some(self.base) && state.configuration.alias_enabled();
             let bytes = access.value().as_u64().to_le_bytes();
             let mut control = None;
+            let mut budget = None;
             for (lane, &byte) in bytes[..access.width().bytes()].iter().enumerate() {
                 let offset = access.offset() + lane as u64;
                 if matches!(self.alias, Alias::Acpi)
@@ -782,13 +792,13 @@ impl Device for AliasDevice {
                 let result = match self.alias {
                     Alias::Pci => state.write_pci(page_offset(offset), byte),
                     Alias::Acpi if !alias_visible => Ok(()),
-                    Alias::Acpi => alias_write(&mut state, page_offset(offset), byte),
+                    Alias::Acpi => alias_write(&mut state, page_offset(offset), byte, &mut budget),
                 };
                 state.record(result, &self.owner.reconcile_required);
             }
             if let Some((offset, byte)) = control {
                 let result = if alias_visible {
-                    alias_write(&mut state, offset, byte)
+                    alias_write(&mut state, offset, byte, &mut budget)
                 } else {
                     Ok(())
                 };
@@ -895,7 +905,12 @@ fn alias_read(state: &mut State, offset: u16) -> Result<u8, ServiceError> {
     Ok(state.physical.read_alias(offset)?)
 }
 
-fn alias_write(state: &mut State, offset: u16, value: u8) -> Result<(), ServiceError> {
+fn alias_write(
+    state: &mut State,
+    offset: u16,
+    value: u8,
+    budget: &mut Option<Budget>,
+) -> Result<(), ServiceError> {
     if offset < PCI_ALIAS_BYTES {
         return state.write_pci(offset, value);
     }
@@ -911,11 +926,15 @@ fn alias_write(state: &mut State, offset: u16, value: u8) -> Result<(), ServiceE
             if register < HOST_BYTES && register != SLAVE_STATUS {
                 let index = engine_index(engine);
                 if let Some(request) = state.engines[index].write(register, 1, u32::from(value))? {
-                    state.execute(engine, &request);
+                    return state.execute(
+                        engine,
+                        &request,
+                        budget.get_or_insert_with(Budget::start),
+                    );
                 }
-                state
-                    .physical
-                    .interrupt(engine, state.engines[index].interrupt_pending())?;
+                signal_completion(&mut state.engines[index], |enabled| {
+                    state.physical.interrupt(engine, enabled)
+                })?;
             } else {
                 state.write_engine_native(engine, register, value)?;
             }
@@ -923,6 +942,107 @@ fn alias_write(state: &mut State, offset: u16, value: u8) -> Result<(), ServiceE
         }
     }
     Ok(native::write_alias(&mut state.physical, offset, value)?)
+}
+
+fn signal_completion(
+    controller: &mut Controller,
+    mut signal: impl FnMut(bool) -> Result<(), HardwareError>,
+) -> Result<(), ServiceError> {
+    match signal(controller.interrupt_pending()) {
+        Ok(()) => Ok(()),
+        Err(HardwareError::NoCompletionSignal | HardwareError::Disabled) => {
+            controller.fail_stop();
+            mask_completion(&mut signal)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Runs transport bookkeeping without hiding errors behind an accepted packet.
+///
+/// The first hardware error prevents any more native packets in this operation.
+/// The caller separately classifies that error and any ownership restoration
+/// failure before publishing a guest completion.
+pub(crate) fn run_transport(
+    transport: &mut Transport,
+    request: &crate::proxy::Transaction,
+    mut execute: impl FnMut(&crate::proxy::Transaction) -> Result<Completion, HardwareError>,
+) -> Result<Completion, HardwareError> {
+    let mut packet_error = None;
+    let completion = transport.execute(
+        &mut |packet: &crate::proxy::Transaction| {
+            if packet_error.is_some() {
+                return Completion::failed();
+            }
+            match execute(packet) {
+                Ok(completion) => completion,
+                Err(error) => {
+                    packet_error = Some(error);
+                    Completion::failed()
+                }
+            }
+        },
+        request,
+    );
+    packet_error.map_or(Ok(completion), Err)
+}
+
+// Called with the owner mutex held across IRQ arming and latch publication.
+// Another guest CPU can receive the IRQ but cannot read stale registers in
+// between; a refused source leaves the previous payload untouched.
+fn finish_transaction(
+    controller: &mut Controller,
+    result: Result<Completion, HardwareError>,
+    mut signal: impl FnMut(bool) -> Result<(), HardwareError>,
+) -> Result<(), ServiceError> {
+    match result {
+        Ok(completion) => match signal(controller.completion_interrupt(completion)) {
+            Ok(()) => {
+                controller.complete(completion);
+                Ok(())
+            }
+            Err(HardwareError::NoCompletionSignal | HardwareError::Disabled) => {
+                controller.fail_stop();
+                mask_completion(&mut signal)
+            }
+            Err(error) => Err(error.into()),
+        },
+        Err(error) => {
+            controller.fail_stop();
+            mask_completion(&mut signal)?;
+            match error {
+                HardwareError::NoClock
+                | HardwareError::Disabled
+                | HardwareError::Route(_)
+                | HardwareError::UnsupportedPacket
+                | HardwareError::InvalidPacket
+                | HardwareError::Busy
+                | HardwareError::Timeout
+                | HardwareError::OperationTimeout
+                | HardwareError::Semaphore
+                | HardwareError::Imc
+                | HardwareError::BlockCount(_)
+                | HardwareError::NoCompletionSignal
+                | HardwareError::Stuck => Ok(()),
+                HardwareError::Pci(_)
+                | HardwareError::Paging(_)
+                | HardwareError::MissingLpc
+                | HardwareError::NoAlias
+                | HardwareError::AliasOffset(_)
+                | HardwareError::AutoPolling => Err(error.into()),
+            }
+        }
+    }
+}
+
+fn mask_completion(
+    signal: &mut impl FnMut(bool) -> Result<(), HardwareError>,
+) -> Result<(), ServiceError> {
+    match signal(false) {
+        // An engine which firmware never enabled has no native line to mask.
+        Ok(()) | Err(HardwareError::Disabled) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 const fn engine_index(engine: Engine) -> usize {

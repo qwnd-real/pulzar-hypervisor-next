@@ -55,7 +55,7 @@ pub(crate) fn exit(
         }
         Ok(Outcome::Tracked { page }) => watched(vcpu, partition, page, gpa, cause, deliver),
         Err(error) => {
-            error!("exits: nested fault at {gpa:#x} could not be resolved: {error}");
+            leaving!("exits: nested fault at {gpa:#x} could not be resolved: {error}");
             Flow::Leave
         }
     }
@@ -165,7 +165,7 @@ fn unwatched(partition: &Partition, page: PhysAddr) -> Flow {
     {
         Ok(()) => Flow::Resume,
         Err(error) => {
-            error!("exits: the watched page at {page:#x} could not be given back: {error}");
+            leaving!("exits: the watched page at {page:#x} could not be given back: {error}");
             Flow::Leave
         }
     }
@@ -260,7 +260,7 @@ const WALK_REFUSED: u32 = 0b11;
 /// answers. There is no exception the architecture owes for it either — a real
 /// machine simply has no such address — so the guest stops.
 fn unaddressable(gpa: u64) -> Flow {
-    error!(
+    leaving!(
         "exits: the guest reached {gpa:#x}, which is above the physical addresses this processor \
          has; no description of its memory can cover one"
     );

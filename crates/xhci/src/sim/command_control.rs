@@ -10,16 +10,18 @@ use super::{
     driver::DriverApi,
     guest,
     producer::Producer,
-    shadowed::Shadowed,
+    shadowed::{Shadowed, TestArena},
 };
 use crate::{
     Iova,
+    backend::Registers,
     controller::{Phase, events::MADE},
     layout::{
         CommandCompletionEventTrb, CommandRingControl, CommandRingControlWrite, CompletionCode,
-        EventRingDequeuePointer, HostControllerEventTrb, PortStatusChangeEventTrb, Trb, TrbView,
-        UsbCommand, UsbStatus, UsbStatusClear,
+        EventRingDequeuePointer, HostControllerEventTrb, InterrupterTarget,
+        PortStatusChangeEventTrb, Trb, TrbView, UsbCommand, UsbStatus, UsbStatusClear,
     },
+    mmio::Commit,
     tick::Duties,
 };
 
@@ -43,6 +45,108 @@ struct Commands {
     ring: Producer,
     /// The guest's completion consumer.
     events: EventReader,
+}
+
+#[test]
+fn continuation_failure_retains_dma_and_an_already_delivered_guest_interrupt() {
+    let mut commands = Commands::scheduled(SETTLE);
+    let host = &mut commands.host;
+    let now = host.now();
+    let outstanding = host.layer().with_arena(TestArena::outstanding);
+    assert!(outstanding > 0);
+    let _ = host.interrupts();
+    host.layer().owe(0, now);
+    host.layer().with_arena(|_| {
+        assert!(
+            host.layer()
+                .arrived(host.memory(), InterrupterTarget::default(), now)
+                .contended
+        );
+    });
+    let clock = host.clock().expect("a scheduled controller").clone();
+    clock.accept_deadlines(false);
+    host.keep_time(now);
+    assert_eq!(host.layer().phase(), Phase::FailStopped);
+    assert!(!host.layer().registers().usbcmd().run_stop());
+    assert_eq!(host.layer().with_arena(TestArena::outstanding), outstanding);
+    assert_eq!(host.interrupts().len(), 1);
+    assert_eq!(host.layer().standing(now), crate::tick::Standing::default());
+    assert_eq!(clock.deadline(), None);
+    host.wait(SETTLE);
+    assert_eq!(host.layer().with_arena(TestArena::outstanding), outstanding);
+    assert_eq!(host.layer().phase(), Phase::FailStopped);
+}
+
+#[test]
+fn scheduler_fail_stop_does_not_stop_a_controller_returned_to_native_operation() {
+    let mut host = Shadowed::scheduled(&SimConfig::default());
+    let command = host.layout().operational + USBCMD;
+    host.write(command, Width::Dword, u64::from(RUN));
+    assert_eq!(host.layer().phase(), Phase::Legacy);
+    host.layer().fail_stop(host.memory(), host.now());
+    assert_eq!(host.layer().phase(), Phase::Legacy);
+    assert!(host.layer().registers().usbcmd().run_stop());
+}
+
+#[test]
+fn startup_reconciliation_failure_keeps_the_controller_fail_stopped() {
+    let config = SimConfig::default();
+    let mut host = Shadowed::new(&config);
+    let layout = host.layout();
+    let commands = host.allocate(PAGE, PAGE);
+    let mut producer = Producer::new(host.memory(), commands, &[TRBS]);
+    producer.push(host.memory(), guest::no_op());
+    let (start, cycle) = producer.start();
+    host.write(
+        layout.operational + CRCR,
+        Width::Qword,
+        start.as_u64() + u64::from(cycle),
+    );
+    let table = host.allocate(PAGE, PAGE);
+    let interrupter = layout.runtime + 0x20;
+    // Programming the base before ERSTSZ leaves the shadow missing.
+    // Its zeroed first entry becomes unusable only at reconciliation.
+    host.write(interrupter + 16, Width::Qword, table.as_u64());
+    host.write(interrupter + 8, Width::Dword, 1);
+    assert_eq!(host.layer().phase(), Phase::Configuring);
+
+    let command = layout.operational + USBCMD;
+    assert_eq!(
+        host.layer().write(
+            host.memory(),
+            command,
+            Width::Dword,
+            u64::from(RUN),
+            host.now()
+        ),
+        Commit::Done,
+    );
+    assert_eq!(host.layer().phase(), Phase::FailStopped);
+    assert!(!host.layer().registers().usbcmd().run_stop());
+    assert_eq!(host.layer().census().fail_stops.load(Ordering::Relaxed), 1);
+    assert_eq!(host.layer().census().commands.load(Ordering::Relaxed), 0);
+    assert_eq!(host.layer().census().forwarded.load(Ordering::Relaxed), 0);
+    assert_eq!(host.layer().census().hidden.load(Ordering::Relaxed), 0);
+
+    // Further Run and doorbell requests complete as MMIO writes, not
+    // as successful commands: the failed controller stays stopped.
+    host.write(command, Width::Dword, u64::from(RUN));
+    host.write(layout.doorbells, Width::Dword, 0);
+    host.wait(SETTLE);
+    let status = UsbStatus::from_bits(
+        u32::try_from(host.read(layout.operational + USBSTS, Width::Dword))
+            .expect("a status Dword"),
+    );
+    assert!(status.hc_halted() && status.host_controller_error());
+    let command = UsbCommand::from_bits(
+        u32::try_from(host.read(command, Width::Dword)).expect("a command Dword"),
+    );
+    assert!(!command.run_stop());
+    assert_eq!(host.layer().phase(), Phase::FailStopped);
+    assert_eq!(host.layer().census().commands.load(Ordering::Relaxed), 0);
+    assert_eq!(host.layer().census().forwarded.load(Ordering::Relaxed), 0);
+    assert_eq!(host.layer().census().hidden.load(Ordering::Relaxed), 0);
+    assert!(host.interrupts().is_empty());
 }
 
 #[test]

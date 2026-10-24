@@ -7,7 +7,10 @@ members = [
     "crates/clock",
     "crates/config",
     "crates/cpu",
+    "crates/crash",
     "crates/descriptors",
+    "crates/display",
+    "crates/drivers/amdgpu",
     "crates/drivers/dimm",
     "crates/drivers/ethernet",
     "crates/drivers/nvme",
@@ -45,8 +48,10 @@ members = [
     "crates/xtask",
     "tools/apic-dump",
     "tools/debug-dump",
+    "tools/mem-bench",
     "tools/mouse",
     "tools/ntos",
+    "tools/test-crash",
 ]
 
 [workspace.package]
@@ -105,7 +110,14 @@ avic = { path = "crates/avic" }
 clock = { path = "crates/clock" }
 config = { path = "crates/config" }
 cpu = { path = "crates/cpu" }
+# What the machine shows when it stops: every processor frozen where it was,
+# what each was last doing, and a report on whatever screen can be taken over.
+crash = { path = "crates/crash" }
 descriptors = { path = "crates/descriptors" }
+# Screens the hypervisor can draw a report on, and the text and QR codes it is
+# drawn in; `amdgpu` is the driver for AMD display controllers behind it.
+display = { path = "crates/display" }
+amdgpu = { path = "crates/drivers/amdgpu" }
 dimm = { path = "crates/drivers/dimm" }
 ethernet = { path = "crates/drivers/ethernet" }
 emulate = { path = "crates/emulate" }
@@ -204,6 +216,21 @@ x86_64 = "0.15"
 # this crate's own feature and stays off, and so does `std`: the tables are
 # constants and nothing here allocates.
 font8x8 = { version = "0.3", default-features = false }
+
+# Anti-aliased glyphs for the crash report: pre-rasterized, so drawing needs
+# neither floating point nor allocation. Only the two weights and sizes the
+# report uses, and only basic Latin.
+noto-sans-mono-bitmap = { version = "0.3.2", default-features = false, features = [
+    "regular",
+    "bold",
+    "size_16",
+    "size_24",
+    "unicode-basic-latin",
+] }
+
+# QR codes for the crash report, encoded into caller-provided buffers: no
+# allocation, which the stopped machine it is drawn on cannot offer.
+qrcodegen-no-heap = "1.8.1"
 
 # Instruction decoding on the VM-exit path. Only the decoder is built, using
 # iced-x86's no-std table initialization; formatting, encoding and assemblers

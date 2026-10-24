@@ -24,6 +24,8 @@ pub(crate) struct Clock {
     deadline: Cell<Option<Nanos>>,
     /// Every tick served, and what it was asked to do.
     ticks: RefCell<Vec<(Nanos, Duties)>>,
+    /// Whether the simulated timer accepts a deadline.
+    accepts: Cell<bool>,
 }
 
 impl Clock {
@@ -33,6 +35,7 @@ impl Clock {
             layer,
             deadline: Cell::new(None),
             ticks: RefCell::new(Vec::new()),
+            accepts: Cell::new(true),
         })
     }
 
@@ -44,6 +47,11 @@ impl Clock {
     /// The ticks served since the last time this was asked.
     pub(crate) fn take_ticks(&self) -> Vec<(Nanos, Duties)> {
         core::mem::take(&mut *self.ticks.borrow_mut())
+    }
+
+    /// Makes future arming succeed or fail.
+    pub(crate) fn accept_deadlines(&self, accepts: bool) {
+        self.accepts.set(accepts);
     }
 }
 
@@ -57,6 +65,9 @@ impl Host for Rc<Clock> {
     }
 
     fn arm(&self, at: Option<Nanos>) -> bool {
+        if at.is_some() && !self.accepts.get() {
+            return false;
+        }
         self.deadline.set(at);
         true
     }
@@ -73,7 +84,9 @@ impl Host for Rc<Clock> {
         true
     }
 
-    fn nudge(&self, _: usize) {}
+    fn nudge(&self, _: usize) -> bool {
+        true
+    }
 }
 
 /// The layer as the scheduler ticks it, its guest's memory being `memory`.
@@ -92,6 +105,10 @@ impl Ticked for Served {
     fn tick(&self, now: Nanos, duties: Duties) -> Outcome {
         self.clock.ticks.borrow_mut().push((now, duties));
         self.clock.layer.tick(&*self.memory, now, duties)
+    }
+
+    fn fail_stop(&self, now: Nanos) {
+        self.clock.layer.fail_stop(&*self.memory, now);
     }
 }
 

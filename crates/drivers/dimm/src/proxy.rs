@@ -147,6 +147,7 @@ pub struct Controller {
     fifo: [u8; BLOCK_BYTES],
     cursor: usize,
     pending: Option<Transaction>,
+    interrupt_blocked: bool,
 }
 
 impl Controller {
@@ -237,6 +238,7 @@ impl Controller {
         let Some(transaction) = self.pending.take() else {
             return;
         };
+        self.interrupt_blocked = false;
         self.registers[STATUS] = result.status & STATUS_TERMINAL;
         if !result.succeeded() || !transaction.receives_data() {
             return;
@@ -258,8 +260,34 @@ impl Controller {
     /// Whether the completed virtual request requests a host interrupt.
     #[must_use]
     pub fn interrupt_pending(&self) -> bool {
-        HostControl::from_bits(self.registers[CONTROL]).interrupt_enable()
+        !self.interrupt_blocked
+            && HostControl::from_bits(self.registers[CONTROL]).interrupt_enable()
             && self.registers[STATUS] & STATUS_TERMINAL != 0
+    }
+
+    /// Whether a pending request's outcome would require a completion signal.
+    ///
+    /// Used before latching data, so an unavailable native signal can fail-stop
+    /// the request without overwriting the previous successful payload.
+    #[must_use]
+    pub fn completion_interrupt(&self, result: Completion) -> bool {
+        self.pending.is_some()
+            && HostControl::from_bits(self.registers[CONTROL]).interrupt_enable()
+            && result.status & STATUS_TERMINAL != 0
+    }
+
+    /// Stops completion delivery and exposes FAILED without changing payload.
+    ///
+    /// Guest interrupt-enable writes cannot undo this gate. Only a newly
+    /// admitted completed request or an architectural reset clears it; reset
+    /// does not discharge the physical owner's retained restoration.
+    pub fn fail_stop(&mut self) {
+        self.pending = None;
+        self.interrupt_blocked = true;
+        self.registers[STATUS] = STATUS_FAILED;
+        self.registers[CONTROL] = HostControl::from_bits(self.registers[CONTROL])
+            .with_interrupt_enable(false)
+            .into_bits();
     }
 
     fn snapshot(&self) -> Transaction {

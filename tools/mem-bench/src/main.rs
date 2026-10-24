@@ -2,12 +2,12 @@
 //! tool.
 //!
 //! It allocates a region, fills it with a pattern, and asks the hypervisor
-//! where each page of it is (`TRANSLATE_GVA`). Then it reads the region back a
-//! page at a time into a page of its own, by physical address
-//! (`READ_GPA`) and, for comparison, by linear address (`READ_GVA`), timing
-//! every call, and checks that what came back is what it wrote. An empty call
-//! is timed first: it is the cost of the exit alone, which everything else
-//! pays and nothing can be below.
+//! where each page of it is (`TRANSLATE_GVA`). Then it reads the region back
+//! `--read-size` bytes at a time (a page by default) into a buffer of its own,
+//! by physical address (`READ_GPA`) and, for comparison, by linear address
+//! (`READ_GVA`), timing every call, and checks that what came back is what it
+//! wrote. An empty call is timed first: it is the cost of the exit alone, which
+//! everything else pays and nothing can be below.
 //!
 //! # Which memory
 //!
@@ -53,7 +53,7 @@ use hypercall::{Answer, MemorySpace, Status};
 
 use crate::stats::{Clock, Latency, float, gibibytes_per_second, gigabytes_per_second};
 
-/// How much each read moves, and the size of a page.
+/// The size of a page, and the most one read may move.
 const PAGE: usize = 4096;
 
 /// How long the cycle counter is watched to find its rate.
@@ -99,6 +99,9 @@ struct Cli {
     /// How big the region is, in mebibytes.
     #[arg(long, default_value_t = 16)]
     size: usize,
+    /// How many bytes each read moves, in one call: at most one page.
+    #[arg(long, default_value_t = PAGE)]
+    read_size: usize,
     /// How many timed passes over the region each phase makes.
     #[arg(long, default_value_t = 8)]
     passes: usize,
@@ -143,6 +146,10 @@ fn run(cli: &Cli) -> Result<()> {
         cli.size > 0 && cli.passes > 0,
         "the region and the passes must not be empty"
     );
+    ensure!(
+        (1..=PAGE).contains(&cli.read_size),
+        "the read size must be between 1 and {PAGE} bytes, a page"
+    );
     let pages = cli.size * (1 << 20) / PAGE;
     let clock = calibrate();
     let mut region = vec![Page([0; PAGE]); pages];
@@ -168,6 +175,7 @@ fn run(cli: &Cli) -> Result<()> {
         "  passes          {} timed after {} warm-up",
         cli.passes, cli.warmup
     );
+    println!("  read size       {} bytes a call", cli.read_size);
     println!("  cycle counter   {:.3} GHz", clock.0);
 
     let bench = Bench {
@@ -175,6 +183,7 @@ fn run(cli: &Cli) -> Result<()> {
         root: cli.root,
         clock,
         verify: !cli.no_verify,
+        read: cli.read_size,
     };
     let order = visit(pages, cli.order);
 
@@ -208,9 +217,11 @@ struct Bench {
     root: u64,
     clock: Clock,
     verify: bool,
+    /// How many bytes each read asks for, at most a page.
+    read: usize,
 }
 
-/// How a read finds its page.
+/// How a read finds its bytes.
 #[derive(Clone, Copy)]
 enum Reader<'a> {
     /// By the physical address, from the translation of each page.
@@ -290,7 +301,7 @@ impl Bench {
         Ok((physical, contiguous))
     }
 
-    /// Reads the region a page at a time, `passes` times.
+    /// Reads the region in chunks of [`Bench::read`] bytes, `passes` times.
     fn reads(
         &self,
         name: &str,
@@ -300,8 +311,10 @@ impl Bench {
         passes: usize,
         reader: Reader<'_>,
     ) -> Result<()> {
-        let mut buffer = Box::new(Page([0; PAGE]));
-        let mut samples = Vec::with_capacity(order.len() * passes);
+        let mut buffer = vec![0; self.read];
+        let chunks = PAGE.div_ceil(self.read);
+        let mut samples = Vec::with_capacity(order.len() * chunks * passes);
+        let mut bytes = 0_u64;
         let mut mismatches = 0_u64;
         let mut started = Instant::now();
         for pass in 0..warmup + passes {
@@ -309,37 +322,43 @@ impl Bench {
                 started = Instant::now();
             }
             for &index in order {
-                let before = tsc();
-                let moved = match reader {
-                    Reader::Physical(physical) => {
-                        hypercall::read_gpa(self.space, physical[index], &mut buffer.0)
+                for (chunk, expected) in region[index].0.chunks(self.read).enumerate() {
+                    let offset = chunk * self.read;
+                    let before = tsc();
+                    let moved = match reader {
+                        Reader::Physical(physical) => hypercall::read_gpa(
+                            self.space,
+                            physical[index] + offset as u64,
+                            &mut buffer[..expected.len()],
+                        ),
+                        Reader::Linear => hypercall::read_gva(
+                            self.space,
+                            self.root,
+                            region[index].0.as_ptr() as u64 + offset as u64,
+                            &mut buffer[..expected.len()],
+                        ),
+                    };
+                    let after = tsc();
+                    served(moved.answer)?;
+                    ensure!(
+                        moved.bytes == expected.len() as u64,
+                        "{name} moved {} of {} bytes at offset {offset} of page {index}",
+                        moved.bytes,
+                        expected.len()
+                    );
+                    if pass >= warmup {
+                        samples.push(after - before);
+                        bytes += moved.bytes;
                     }
-                    Reader::Linear => hypercall::read_gva(
-                        self.space,
-                        self.root,
-                        region[index].0.as_ptr() as u64,
-                        &mut buffer.0,
-                    ),
-                };
-                let after = tsc();
-                served(moved.answer)?;
-                ensure!(
-                    moved.bytes == PAGE as u64,
-                    "{name} moved {} of {PAGE} bytes of page {index}",
-                    moved.bytes
-                );
-                if pass >= warmup {
-                    samples.push(after - before);
-                }
-                if self.verify && buffer.0 != region[index].0 {
-                    mismatches += 1;
+                    if self.verify && &buffer[..expected.len()] != expected {
+                        mismatches += 1;
+                    }
                 }
             }
         }
         let elapsed = started.elapsed();
         let calls = samples.len();
-        let bytes = (calls * PAGE) as u64;
-        println!("\n{name}, {PAGE} bytes a call");
+        println!("\n{name}, {} bytes a call", self.read);
         self.latency(&mut samples);
         println!(
             "  moved           {} MiB in {:.3} ms",
@@ -356,7 +375,7 @@ impl Bench {
             println!(
                 "  checked         {}",
                 if mismatches == 0 {
-                    "every page read back as it was written".to_owned()
+                    "every byte read back as it was written".to_owned()
                 } else {
                     format!("{mismatches} read(s) came back different from what was written")
                 }

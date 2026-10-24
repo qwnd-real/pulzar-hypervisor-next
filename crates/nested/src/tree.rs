@@ -42,6 +42,12 @@
 //! every processor writing them faulted are settled, and a tree in which
 //! something could not be watched is emptied: so no edit of the guest's
 //! survives one in a composed table that does not follow it.
+//!
+//! A flush of all address-space identifiers covers every composed tree of the
+//! guest, including cached trees no slot holds, not just the tree entered.
+//! Roots are shared across processors and are not keyed by an identifier;
+//! clearing their fallback contents here does not flush another partition's
+//! software cache or broadcast the guest's hardware TLB command.
 
 use memory::NestedTables;
 use npt::nested::{NptFormat, RootKey, RootRef};
@@ -206,9 +212,9 @@ impl Nested {
     }
 
     /// Answers the flush point the guest's `VMRUN` of a block with `control`
-    /// in `slot` is, where it is one and the slot's guest's guest runs with
-    /// nested paging of the guest's: the block asks for a flush, or names
-    /// another address-space identifier than the slot's last entry did.
+    /// in `slot` is: a flush of all identifiers covers every composed tree
+    /// of this guest, even where this entry uses none. A guest-only flush or
+    /// identifier change covers the tree this entry uses.
     ///
     /// # Errors
     ///
@@ -220,16 +226,23 @@ impl Nested {
         control: &ControlArea,
     ) -> Result<(), NestedError> {
         let held = self.slots.slot(slot);
-        let Some(paging) = held.paging() else {
-            return Ok(());
-        };
-        let flushes =
-            control.tlb_control != TlbControl::DoNothing || held.asid12() != Some(control.asid);
-        self.slots.slot_mut(slot).set_asid12(control.asid);
-        if flushes {
-            self.census.flush_point();
-            flush_point(partition, paging.root)?;
+        let paging = held.paging();
+        let flush = entry_flush(control, held.asid12());
+        if paging.is_some() {
+            self.slots.slot_mut(slot).set_asid12(control.asid);
         }
+        let root = match flush {
+            TlbControl::DoNothing => return Ok(()),
+            TlbControl::FlushAll => None,
+            TlbControl::FlushGuest | TlbControl::FlushGuestNonGlobal => {
+                let Some(paging) = paging else {
+                    return Ok(());
+                };
+                Some(paging.root)
+            }
+        };
+        self.census.flush_point();
+        flush_point(partition, root)?;
         Ok(())
     }
 
@@ -250,7 +263,7 @@ impl Nested {
                 && slot.asid12() == Some(asid)
             {
                 self.census.flush_point();
-                flush_point(partition, paging.root)?;
+                flush_point(partition, Some(paging.root))?;
             }
         }
         Ok(())
@@ -271,23 +284,39 @@ impl Nested {
     }
 }
 
-/// Answers a flush point of the guest's for the tree `root`: every page of
-/// the guest's that is unsynced has what was composed from it compared against
-/// it, every page composed tables were derived from before watching it was in
-/// force everywhere is settled, and the tree is emptied where something it was
-/// composed from could not be watched.
+/// The flush requested at entry, including an identifier change's flush
+/// point for the current tree.
+fn entry_flush(control: &ControlArea, previous_asid: Option<u32>) -> TlbControl {
+    if control.tlb_control == TlbControl::DoNothing && previous_asid != Some(control.asid) {
+        TlbControl::FlushGuest
+    } else {
+        control.tlb_control
+    }
+}
+
+/// Answers a flush point of the guest's for the tree `root`, or every built
+/// tree of this guest where `root` is `None`. Every unsynced page has what
+/// was composed from it compared against it, every page composed tables were
+/// derived from before watching was in force everywhere is settled, and a
+/// tree is emptied where something it was composed from could not be watched.
 ///
 /// # Errors
 ///
-/// [`NestedError::Uncomposed`] for a guest with no composed tables, or
-/// [`NestedError::Partition`] if a processor did not leave the guest for
-/// the barrier settling takes — which leaves edits of the guest's that a
+/// [`NestedError::Uncomposed`] for a specific tree of a guest with no composed
+/// tables, or [`NestedError::Partition`] if a processor did not leave the guest
+/// for the barrier settling takes — which leaves edits of the guest's that a
 /// processor still holding a writable translation made unseen.
-fn flush_point(partition: &Partition, root: RootRef) -> Result<(), NestedError> {
-    let composing = partition.composing().ok_or(NestedError::Uncomposed)?;
+fn flush_point(partition: &Partition, root: Option<RootRef>) -> Result<(), NestedError> {
+    let Some(composing) = partition.composing() else {
+        return root.map_or(Ok(()), |_| Err(NestedError::Uncomposed));
+    };
     composing.sync(compose::keeps);
     composing.settle_pending(compose::keeps)?;
-    composing.flush(root);
+    if let Some(root) = root {
+        composing.flush(root);
+    } else {
+        composing.flush_all();
+    }
     Ok(())
 }
 
@@ -306,13 +335,13 @@ const MAXIMUM_PHYSICAL_BITS: u8 = 52;
 
 #[cfg(test)]
 mod tests {
-    //! The format and root of the guest's tables, out of the guest's state.
+    //! The guest's table format and root, and its entry's flush command scope.
 
     use npt::nested::NptFormat;
-    use svm::SaveArea;
+    use svm::{ControlArea, SaveArea, intercept::TlbControl};
     use x86_64::registers::control::{Cr0Flags, Cr4Flags, EferFlags};
 
-    use super::{format, key, tables};
+    use super::{entry_flush, format, key, tables};
 
     /// A guest's state with paging on, under `cr4` and `efer`.
     fn paged(cr4: Cr4Flags, efer: EferFlags) -> SaveArea {
@@ -321,6 +350,30 @@ mod tests {
         save.cr4 = cr4.bits();
         save.efer = efer.bits();
         save
+    }
+
+    #[test]
+    fn an_entry_keeps_the_requested_asid_scope() {
+        const ASID: u32 = 7;
+        for command in [
+            TlbControl::DoNothing,
+            TlbControl::FlushAll,
+            TlbControl::FlushGuest,
+            TlbControl::FlushGuestNonGlobal,
+        ] {
+            let mut control = ControlArea::zeroed();
+            control.asid = ASID;
+            control.tlb_control = command;
+            assert_eq!(entry_flush(&control, Some(ASID)), command);
+            for previous in [None, Some(ASID + 1)] {
+                let expected = if command == TlbControl::DoNothing {
+                    TlbControl::FlushGuest
+                } else {
+                    command
+                };
+                assert_eq!(entry_flush(&control, previous), expected);
+            }
+        }
     }
 
     #[test]

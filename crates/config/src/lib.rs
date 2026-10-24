@@ -90,3 +90,15 @@ pub const PMU: bool = !cfg!(feature = "pmu-passthrough");
 /// is never given the guest's controllers, and every interrupt is delivered by
 /// this hypervisor from the emulated controllers.
 pub const AVIC: bool = !cfg!(feature = "no-avic");
+
+/// Whether a stop is reported: every processor records its guest's last
+/// entries and exits as it goes, and when the machine has to stop, the other
+/// processors are frozen and the report is drawn on whatever screen can be
+/// taken over. The guest's shutdowns and double faults are intercepted to be
+/// reported too.
+///
+/// On unless the image is built with the `no-crash` feature. Off, nothing is
+/// recorded on the way into or out of the guest, a stop halts only the
+/// processor it happens on after one line to the port, and a guest's triple
+/// fault resets the machine.
+pub const CRASH: bool = !cfg!(feature = "no-crash");

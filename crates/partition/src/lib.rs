@@ -918,6 +918,13 @@ impl Composing<'_> {
     pub fn flush(&self, root: RootRef) {
         self.composer.flush(self.npt, root);
     }
+
+    /// Answers an all-address-space flush point for this guest's composed
+    /// trees, including cached trees no slot holds: every tree whose source
+    /// could not be watched is emptied. Other guests' composers are untouched.
+    pub fn flush_all(&self) {
+        self.composer.flush_all(self.npt);
+    }
 }
 
 /// How the interrupt controllers' register page is withheld from the

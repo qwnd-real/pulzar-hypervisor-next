@@ -74,7 +74,7 @@ pub use crate::{
     dump::{Dump, DumpHeader, UNKNOWN},
     issue::{
         Answer, apic_dump, issue, machine_dump, nested_dump, ntos_dump, ntos_initialize,
-        ntos_track, ntos_untrack, vtpm_dump, xhci_dump, xhci_enumerate, xhci_inject,
+        ntos_track, ntos_untrack, stop, vtpm_dump, xhci_dump, xhci_enumerate, xhci_inject,
     },
     machine::{
         ClockSource, Exits, Hypercalls, MACHINE_CODES, MachineDump, MachinePresent, Memory,
@@ -248,6 +248,18 @@ impl Command {
     /// `CR3` that were followed. What was learned is kept.
     pub const NTOS_UNTRACK: Self = Self(16);
 
+    /// Stops the whole machine as a failure would: every processor frozen
+    /// where it is, and the report drawn on whatever screen the hypervisor
+    /// can take over. Nothing comes back from it.
+    ///
+    /// For seeing that a stop works and that its report can be read off the
+    /// screen, before one is needed. Only in an image built to trust its
+    /// guest with the machine; any other refuses it with [`Status::Denied`],
+    /// since the instruction has no privilege restriction and any process
+    /// could otherwise stop the machine. An image built without the report
+    /// refuses it the same way. No buffer: the buffer arguments are zero.
+    pub const STOP: Self = Self(17);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -269,6 +281,7 @@ impl Command {
             code if code == Self::TRANSLATE_GVA.0 => Some(Self::TRANSLATE_GVA),
             code if code == Self::NTOS_TRACK.0 => Some(Self::NTOS_TRACK),
             code if code == Self::NTOS_UNTRACK.0 => Some(Self::NTOS_UNTRACK),
+            code if code == Self::STOP.0 => Some(Self::STOP),
             _ => None,
         }
     }
@@ -340,7 +353,8 @@ impl Command {
             | Self::WRITE_GPA
             | Self::READ_GVA
             | Self::WRITE_GVA
-            | Self::TRANSLATE_GVA => 0,
+            | Self::TRANSLATE_GVA
+            | Self::STOP => 0,
             // Every command this interface defines is answered above; a value
             // that reached here would be one `from_code` had accepted and this
             // had not, which is a mistake in this crate rather than in a caller.
@@ -611,7 +625,8 @@ pub enum Status {
     BadArgument = 8,
     /// This image does not do what was asked: it is not built to trust its
     /// guest, and the memory command names a space that exists only in one
-    /// that is.
+    /// that is, or the command is [`Command::STOP`] and the image does not
+    /// trust its guest or has no report to show.
     Denied = 9,
     /// The command needs something an earlier call sets up, and none has.
     NotReady = 10,
@@ -681,7 +696,7 @@ impl Display for Status {
             Self::BadArgument => {
                 "a register the command does not use was not zero, or its input is not valid"
             }
-            Self::Denied => "this image is not built to trust its guest with that memory",
+            Self::Denied => "this image is not built to trust its guest with that",
             Self::NotReady => "an earlier call the command depends on has not been made",
         };
         formatter.write_str(said)
@@ -756,6 +771,7 @@ mod tests {
             (Command::READ_GVA, 0),
             (Command::WRITE_GVA, 0),
             (Command::TRANSLATE_GVA, 0),
+            (Command::STOP, 0),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -946,7 +962,7 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::NTOS_UNTRACK.code() + 1, u16::MAX] {
+        for code in [0, Command::STOP.code() + 1, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),
                 Decoded::Refused(Status::UnknownCommand),

@@ -9,12 +9,46 @@
 //! Output written this way can interleave with a line another processor is
 //! writing. That is the trade being made — a mangled line is worth more than a
 //! silent machine.
+//!
+//! What stops the machine after that line is the hypervisor's to say, through
+//! [`adopt_fatal`]: it can freeze the other processors and draw a report where
+//! this crate can only halt the one it is on.
 
 use core::fmt::Arguments;
 
+use spin::Once;
 use x86_64::VirtAddr;
 
-use crate::{Interrupt, Vector, halt};
+use crate::{DescriptorError, Interrupt, Vector, halt};
+
+/// What stops the machine once something here cannot go on, given what
+/// happened.
+///
+/// It must not return, and it runs where [`crate::Unclaimed`] runs for an
+/// exception: on an interrupt stack, with anything at all interrupted.
+pub type Fatal = fn(Arguments<'_>) -> !;
+
+/// What stops the machine, once the hypervisor has said.
+static FATAL: Once<Fatal> = Once::new();
+
+/// Records what stops the machine when something here cannot go on.
+///
+/// # Errors
+///
+/// [`DescriptorError::AlreadyAdopted`] for a second call: one answer for the
+/// whole machine, as for the unclaimed interrupts.
+pub fn adopt_fatal(fatal: Fatal) -> Result<(), DescriptorError> {
+    let mut adopted = false;
+    FATAL.call_once(|| {
+        adopted = true;
+        fatal
+    });
+    if adopted {
+        Ok(())
+    } else {
+        Err(DescriptorError::AlreadyAdopted)
+    }
+}
 
 /// Reports an interrupt whose handler must not return, and stops.
 pub(crate) fn interrupt(interrupt: &Interrupt) -> ! {
@@ -58,8 +92,12 @@ pub(crate) fn foreign_gdt(base: VirtAddr, limit: u16) -> ! {
     ))
 }
 
-/// Writes one line to the port and stops this processor.
+/// Writes one line to the port and stops: the machine, where the hypervisor
+/// said how, or else this processor.
 fn report(what: Arguments<'_>) -> ! {
     serial::emergency(format_args!("descriptors: {what}"));
-    halt()
+    match FATAL.get() {
+        Some(fatal) => fatal(what),
+        None => halt(),
+    }
 }

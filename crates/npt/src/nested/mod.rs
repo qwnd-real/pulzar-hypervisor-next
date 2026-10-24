@@ -805,20 +805,27 @@ impl Composer {
         let Some(record) = self.roots.get(root) else {
             return false;
         };
-        if !record.flushed() {
+        if !self.flush_root(npt, record) {
             return false;
         }
-        // The root watched again before it is emptied rather than after: what
-        // it held was derived while nothing reported the guest's writes to its
-        // table, and only an emptying after the registration leaves nothing of
-        // that behind — a page someone else already watches reports a write
-        // only to the tables registered for it when the write is made.
-        if self.watch(npt, record) {
-            record.flush_on_flush(false);
-        }
-        self.empty(record);
         self.retire(npt);
         true
+    }
+
+    /// Answers an all-address-space flush point for this guest: every built
+    /// tree whose source could not be watched is emptied, including cached
+    /// trees no slot holds. Trees whose sources are watched are left intact.
+    ///
+    /// The root-record lock keeps cached roots from being released or rebuilt
+    /// while they are scanned. Retirement happens only after it is let go.
+    pub fn flush_all(&self, npt: &Npt) {
+        {
+            let held = self.roots.lock();
+            for record in self.roots.built(&held) {
+                self.flush_root(npt, record);
+            }
+        }
+        self.retire(npt);
     }
 
     /// Empties tree `root` if these tables have been made stricter since it
@@ -887,6 +894,25 @@ impl Composer {
             }
         }
         self.recycle(npt)
+    }
+
+    /// Empties a fallback tree at a flush point, watching its root again
+    /// where possible. The caller keeps the record built with a slot's hold
+    /// or the root-record lock.
+    fn flush_root(&self, npt: &Npt, record: &Root) -> bool {
+        if !record.flushed() {
+            return false;
+        }
+        // The root watched again before it is emptied rather than after: what
+        // it held was derived while nothing reported the guest's writes to its
+        // table, and only an emptying after the registration leaves nothing of
+        // that behind — a page someone else already watches reports a write
+        // only to the tables registered for it when the write is made.
+        if self.watch(npt, record) {
+            record.flush_on_flush(false);
+        }
+        self.empty(record);
+        true
     }
 
     /// Makes sure this processor has the frames a description can take,
@@ -1838,12 +1864,17 @@ mod tests {
 
         /// The walk to `L2`, as the guest's tables say now.
         fn chain(&self) -> Chain {
+            self.chain_from(TABLES)
+        }
+
+        /// The walk to `L2` through the guest's tables at `tables`.
+        fn chain_from(&self, tables: [u64; 4]) -> Chain {
             let mut chain = Chain::new();
             for (level, &(table, index)) in [
-                (TABLES[0], 0),
-                (TABLES[1], 0),
-                (TABLES[2], 0),
-                (TABLES[3], 5),
+                (tables[0], 0),
+                (tables[1], 0),
+                (tables[2], 0),
+                (tables[3], 5),
             ]
             .iter()
             .enumerate()
@@ -2636,6 +2667,136 @@ mod tests {
             "so that a write to the guest's root table takes away what was \
              derived from it"
         );
+    }
+
+    #[test]
+    fn an_all_asid_flush_at_a_discards_an_unheld_fallback_tree_b() {
+        let (_frames, machine, a) = Machine::held();
+        let (_other_frames, other, other_root) = Machine::held();
+        other.composer.forsake(&other.npt, other.key().l1_ncr3);
+        other.describe(other_root);
+        let other_zaps = other
+            .composer
+            .roots
+            .get(other_root)
+            .expect("other tree")
+            .zaps();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        let tables_b = TABLES.map(|table| table + 4 * PAGE);
+        for tables in tables_b.windows(2) {
+            machine.put(tables[0], 0, tables[1]);
+        }
+        machine.put(tables_b[3], 5, TARGETS[0]);
+        let key_b = RootKey {
+            l1_ncr3: PhysAddr::new(machine.ram + tables_b[0]),
+            ..machine.key()
+        };
+        let b = composer.root(npt, key_b).expect("tree B");
+        composer.forsake(npt, key_b.l1_ncr3);
+        let chain_b = machine.chain_from(tables_b);
+        let fill_b = composer.begin(npt, b).expect("frames for B");
+        composer
+            .install(npt, b, Machine::leaf(&chain_b), &chain_b, fill_b)
+            .expect("B described");
+        machine.describe(a);
+        assert_eq!(machine.composed(b), Some(machine.ram + TARGETS[0]));
+        assert!(composer.roots.get(b).expect("B").flushed());
+        composer.release(npt, b);
+        assert_eq!(composer.roots.get(b).expect("cached B").refs(), 0);
+
+        let source_b = PhysAddr::new(machine.ram + tables_b[3]);
+        assert!(
+            !npt.watching(source_b),
+            "B's fallback does not watch its leaf"
+        );
+        machine.put(tables_b[3], 5, TARGETS[1]);
+        let follows = |shadowed: Shadowed| shadowed.leaf.frame.as_u64() == shadowed.entry & !0xFFF;
+        composer.sync(npt, follows);
+        composer
+            .settle_pending(npt, follows)
+            .expect("a barrier with nobody inside the guest");
+        composer.flush_all(npt);
+
+        assert_eq!(composer.roots.get(b).expect("cached B").refs(), 0);
+        assert_eq!(composer.root(npt, key_b), Ok(b), "B is still cached");
+        assert_eq!(
+            machine.composed(b),
+            None,
+            "an all-ASID flush while entering A must discard B's stale translation"
+        );
+        assert_eq!(
+            machine.composed(a),
+            Some(machine.ram + TARGETS[0]),
+            "A's watched, unchanged translation need not be recomposed"
+        );
+        assert_eq!(
+            other.composed(other_root),
+            Some(other.ram + TARGETS[0]),
+            "another guest's fallback tree is outside the flush scope"
+        );
+        assert_eq!(
+            other
+                .composer
+                .roots
+                .get(other_root)
+                .expect("other tree")
+                .zaps(),
+            other_zaps,
+            "another composer was not invalidated"
+        );
+
+        let chain_b = machine.chain_from(tables_b);
+        let fill_b = composer.begin(npt, b).expect("frames for B");
+        composer
+            .install(npt, b, Machine::leaf(&chain_b), &chain_b, fill_b)
+            .expect("B described again");
+        assert_eq!(machine.composed(b), Some(machine.ram + TARGETS[1]));
+    }
+
+    #[test]
+    fn a_current_root_flush_keeps_other_roots_and_an_all_flush_overtakes_their_fills() {
+        let (_frames, machine, a) = Machine::held();
+        let (npt, composer) = (&machine.npt, &machine.composer);
+        let b = composer
+            .root(
+                npt,
+                RootKey {
+                    nxe: false,
+                    ..machine.key()
+                },
+            )
+            .expect("another root");
+        machine.describe(a);
+        machine.describe(b);
+        composer.forsake(npt, PhysAddr::new(machine.ram + TABLES[3]));
+        machine.describe(a);
+        machine.describe(b);
+        let record_b = composer.roots.get(b).expect("B");
+        assert!(record_b.flushed());
+        assert!(composer.flush(npt, a));
+        assert_eq!(machine.composed(a), None);
+        assert_eq!(
+            machine.composed(b),
+            Some(machine.ram + TARGETS[0]),
+            "a current-root flush does not discard another fallback tree"
+        );
+
+        let fill_b = composer.begin(npt, b).expect("frames for B");
+        let chain_b = machine.chain();
+        let zaps_b = record_b.zaps();
+        composer.flush_all(npt);
+        assert_eq!(machine.composed(b), None, "the all-root flush covers B");
+        assert!(
+            record_b.zaps() > zaps_b,
+            "in-flight descriptions see the flush"
+        );
+        assert_eq!(
+            composer.install(npt, b, Machine::leaf(&chain_b), &chain_b, fill_b),
+            Ok(Installed::Raced),
+            "a description begun before the flush cannot restore B's translation"
+        );
+        assert_eq!(machine.composed(b), None);
+        assert_eq!(record_b.refs(), 1, "B's slot still holds its root");
     }
 
     #[test]

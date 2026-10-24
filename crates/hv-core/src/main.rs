@@ -50,6 +50,7 @@ use core::{convert::Infallible, ffi::c_void, hint::black_box, panic::PanicInfo};
 use acpi::Acpi;
 use apic::Apic;
 use clock::{Clock, Wall};
+use crash::{Cause, Context};
 use descriptors::{Descriptors, Interrupt, Tables, Vector, halt};
 use exits::{Boot, Exits};
 use handoff::{Handoff, HandoffError};
@@ -160,7 +161,7 @@ extern "efiapi" fn efi_main(argument: *const c_void) -> Status {
             // they were doing is what an interrupt storm, a lost wakeup and a
             // stranded acknowledgement all show up as.
             vlapic::describe("core");
-            halt()
+            crash::stop(Cause::Stopped(&error), Context::NONE)
         }
     }
 }
@@ -193,6 +194,7 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // descriptor tables are one set per processor. Saying the first is what
     // makes the second allowed.
     descriptors::adopt(unclaimed)?;
+    descriptors::adopt_fatal(fatal)?;
     Tables::build(&mut space)?.activate()?.describe("core");
     emulate::install()?;
     // With the tables live and before any guest exists, which is the window this
@@ -289,6 +291,11 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     // vCPU; final bus ownership follows the host's ACPI initialization below.
     let pci = Pci::install(&mut space, &acpi)?;
     pci.describe("core");
+    // While the address space is still a value, because finding a screen maps
+    // its apertures; and before any other processor runs, because each of
+    // them records its guest's entries and exits from the first, and a freeze
+    // has to be able to reach every one.
+    install_crash_report(&mut space, pci, handoff);
     // Kept here rather than published until the machine's namespace has said
     // which ports enter its idle states, because those are intercepted in the
     // same permission map and the map is fixed once a processor can reach it.
@@ -415,6 +422,23 @@ fn bring_up(handoff: &'static Handoff) -> Result<Infallible, CoreError> {
     run_guest(&mut vcpu, nested, partition, portal, handoff)
 }
 
+/// Finds the screens a report can be drawn on and arms the stop that draws
+/// one; nothing in an image built with `no-crash`, which maps no screen.
+///
+/// Not fatal: a machine with nowhere to draw a report runs just the same.
+fn install_crash_report(space: &mut AddressSpace, pci: &'static Pci, handoff: &Handoff) {
+    if !config::CRASH {
+        return;
+    }
+    let boot_framebuffer = Some(&handoff.framebuffer)
+        .filter(|screen| screen.usable())
+        .and_then(|screen| PhysAddr::try_new(screen.base).ok());
+    let screens = amdgpu::discover(space, pci.topology(), boot_framebuffer);
+    if let Err(error) = crash::install(screens) {
+        warn!("core: a stop will not be reported: {error}");
+    }
+}
+
 /// Publishes the machine's idle states as its namespace describes them — none
 /// where `described` says the namespace did not load — and intercepts the
 /// ports among them in `partition`'s permission map.
@@ -501,12 +525,14 @@ fn attach_screen(space: &mut AddressSpace, screen: &handoff::Framebuffer) {
 }
 
 /// Enters the guest on the boot processor and stays in its exits until one of
-/// them ends the guest.
+/// them ends the guest, which stops the machine with a report.
 ///
 /// # Errors
 ///
-/// [`CoreError::Exit`] with whichever exit the guest stopped at, or with the
-/// rule the processor refused its control block for.
+/// None: the result is the shape [`bring_up`] returns in, and a guest that
+/// cannot go on stops the machine rather than returning
+/// [`CoreError::Exit`] with whichever exit it stopped at, or with the rule the
+/// processor refused its control block for.
 fn run_guest(
     vcpu: &mut Vcpu,
     nested: Option<Nested>,
@@ -532,7 +558,8 @@ fn run_guest(
     // control block has not moved, and its save area holds the captured firmware
     // state with the portal as its first instruction — a guest this hypervisor
     // built and is entitled to run.
-    Ok(unsafe { exits.run(vcpu) }?)
+    let Err(error) = unsafe { exits.run(vcpu) };
+    exits.stop(vcpu, Cause::Stopped(&CoreError::from(error)))
 }
 
 /// What every processor other than the boot processor runs, for good.
@@ -558,7 +585,7 @@ fn ap_main() -> ! {
         }
         Err(error) => {
             error!("core: an application processor could not come up: {error}");
-            halt()
+            crash::stop(Cause::Stopped(&error), Context::NONE)
         }
     };
     // SAFETY: nothing can deliver below the first external vector. The boot
@@ -568,7 +595,7 @@ fn ap_main() -> ! {
     // handed out by `descriptors::claim`, which refuses the architecture's own.
     if let Err(error) = unsafe { descriptors.unmask() } {
         error!("core: an application processor could not take interrupts: {error}");
-        halt()
+        crash::stop(Cause::Stopped(&error), Context::NONE)
     }
     match join_guest() {
         // `join_guest` only ever returns by failing; its success type is
@@ -576,7 +603,7 @@ fn ap_main() -> ! {
         Ok(never) => match never {},
         Err(error) => {
             error!("core: an application processor left the guest: {error}");
-            halt()
+            crash::stop(Cause::Stopped(&error), Context::NONE)
         }
     }
 }
@@ -592,8 +619,9 @@ fn ap_main() -> ! {
 ///
 /// [`CoreError::NoPartition`] if this processor came up before the guest
 /// existed, [`CoreError::Paging`] if the machine's address space cannot be
-/// reached, [`CoreError::Vcpu`] or [`CoreError::Partition`] if it cannot be
-/// given a control block, or [`CoreError::Exit`] with whatever ended the guest.
+/// reached, or [`CoreError::Vcpu`] or [`CoreError::Partition`] if it cannot be
+/// given a control block. Whatever ends the guest once it has one stops the
+/// machine with a report instead.
 fn join_guest() -> Result<Infallible, CoreError> {
     let partition = PARTITION.get().ok_or(CoreError::NoPartition)?;
     let (mut vcpu, nested) = paging::with(virtualize)??;
@@ -603,7 +631,8 @@ fn join_guest() -> Result<Infallible, CoreError> {
     // control block has not moved, and it holds no guest state at all — the exit
     // loop will not enter it until a startup message from the guest has put the
     // state of a processor coming out of reset into it.
-    Ok(unsafe { exits.run(&mut vcpu) }?)
+    let Err(error) = unsafe { exits.run(&mut vcpu) };
+    exits.stop(&vcpu, Cause::Stopped(&CoreError::from(error)))
 }
 
 /// Everything an application processor does before it is one of the machine's.
@@ -730,6 +759,18 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
         pmu::claim();
     }
     vcpu.primary_control_mut().intercept_1 |= Intercepts1::CPUID | Intercepts1::INVLPGA;
+    // A shutdown and a double fault too, which are the guest stopping: without
+    // the first a triple fault in the guest resets the whole machine, with
+    // nothing said, and the second is where what led to one can still be
+    // seen. Either stops the machine with a report — so not in an image built
+    // with `no-crash`, which has none, and where a reset is the better end.
+    if config::CRASH {
+        vcpu.primary_control_mut().intercept_1 |= Intercepts1::SHUTDOWN;
+        vcpu.primary_control_mut().intercept_exceptions = vcpu
+            .primary_control()
+            .intercept_exceptions
+            .with(Vector::DOUBLE_FAULT);
+    }
     vcpu.primary_control_mut().intercept_2 = vcpu.primary_control().intercept_2.with_flags(
         Intercepts2Flags::VMMCALL
             | Intercepts2Flags::VMLOAD
@@ -1031,8 +1072,7 @@ fn unclaimed(interrupt: &Interrupt) {
         return;
     }
     if interrupt.vector().is_exception() {
-        serial::emergency(format_args!("core: {interrupt}"));
-        halt()
+        crash::stop(Cause::Host(interrupt), Context::NONE)
     }
     // Every other unclaimed arrival is the guest's. On a machine whose I/O
     // controllers are passed through, a vector nothing in the hypervisor
@@ -1052,6 +1092,14 @@ fn unclaimed(interrupt: &Interrupt) {
             );
         }
     }
+}
+
+/// What stops the machine when the descriptor tables meet an event nothing
+/// may return from — a double fault or a machine check in the host — or find
+/// themselves in a state nothing can carry on from: halts this processor
+/// alone in an image built with `no-crash`.
+fn fatal(what: core::fmt::Arguments<'_>) -> ! {
+    crash::stop(Cause::Host(&what), Context::NONE)
 }
 
 /// Whether an arrival on `vector` was raised by a USB host controller for
@@ -1144,6 +1192,5 @@ fn inherited(handoff: &Handoff) -> Result<&'static FirmwareContext, CoreError> {
 /// before any guest existed, and there is nothing to hand control back to.
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    error!("core: panic: {info}");
-    halt()
+    crash::stop(Cause::Panic(info), Context::NONE)
 }

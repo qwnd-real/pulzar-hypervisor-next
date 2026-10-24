@@ -56,6 +56,163 @@ fn a_partially_failed_operand_publishes_both_pending_work_and_the_first_error() 
 }
 
 #[test]
+fn an_unavailable_completion_signal_does_not_poison_every_reconcile() {
+    let model = Model::new();
+    let mut controller = Controller::default();
+    controller.write(HOST_CONTROL, 1, 0x49).unwrap();
+    controller.complete(Completion::failed());
+    let mut signals = Vec::new();
+    model.callback::<()>(|_| {
+        signal_completion(&mut controller, |enabled| {
+            signals.push(enabled);
+            if enabled {
+                Err(HardwareError::NoCompletionSignal)
+            } else {
+                Ok(())
+            }
+        })
+    });
+    model.reconcile().unwrap();
+    model.reconcile().unwrap();
+    assert_idle_at(&model, Some(ORIGINAL));
+    assert_eq!(signals, [true, false]);
+    assert!(!controller.interrupt_pending());
+    assert_eq!(
+        controller.read(0, 1).unwrap(),
+        u32::from(crate::proxy::STATUS_FAILED)
+    );
+}
+
+#[test]
+fn completion_containment_does_not_hide_an_alias_safety_failure() {
+    let model = Model::new();
+    let mut controller = Controller::default();
+    controller.write(HOST_CONTROL, 1, 0x49).unwrap();
+    controller.complete(Completion::failed());
+    model.callback::<()>(|_| signal_completion(&mut controller, |_| Err(HardwareError::NoAlias)));
+    assert!(matches!(
+        model.reconcile(),
+        Err(ServiceError::Hardware(HardwareError::NoAlias))
+    ));
+    assert!(matches!(model.reconcile(), Err(ServiceError::Faulted)));
+}
+
+#[test]
+fn recoverable_packet_failure_preserves_payload_and_blocks_irq_reenable() {
+    for error in [
+        HardwareError::Busy,
+        HardwareError::Stuck,
+        HardwareError::Timeout,
+        HardwareError::OperationTimeout,
+        HardwareError::Semaphore,
+        HardwareError::Imc,
+        HardwareError::BlockCount(33),
+        HardwareError::UnsupportedPacket,
+        HardwareError::InvalidPacket,
+        HardwareError::NoClock,
+        HardwareError::Disabled,
+    ] {
+        let model = Model::new();
+        let mut controller = Controller::default();
+        controller.write(4, 1, 0xa1).unwrap();
+        controller.write(HOST_CONTROL, 1, 0x4d).unwrap();
+        let mut old = Completion::failed();
+        old.status = crate::proxy::STATUS_COMPLETE;
+        old.length = 2;
+        old.data[..2].copy_from_slice(&[0xaa, 0xbb]);
+        controller.complete(old);
+        controller.write(HOST_CONTROL, 1, 0x4d).unwrap();
+        let mut signals = Vec::new();
+        model.callback::<()>(|_| {
+            finish_transaction(&mut controller, Err(error), |enabled| {
+                signals.push(enabled);
+                Ok(())
+            })
+        });
+        model.reconcile().unwrap();
+        model.reconcile().unwrap();
+        assert_idle_at(&model, Some(ORIGINAL));
+        assert_eq!(
+            controller.read(0, 1).unwrap(),
+            u32::from(crate::proxy::STATUS_FAILED)
+        );
+        assert_eq!(controller.read(5, 2).unwrap(), 0xbbaa);
+        // Rewriting enable cannot arm a late native completion, even after the
+        // old hardware packet has become idle.
+        controller.write(HOST_CONTROL, 1, 0x0d).unwrap();
+        signal_completion(&mut controller, |enabled| {
+            signals.push(enabled);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(signals, [false, false]);
+        assert!(!controller.interrupt_pending());
+        // A new request is admitted only by physical recovery. Simulate its
+        // settled, fully restored completion rather than resuming the old one.
+        controller.write(HOST_CONTROL, 1, 0x4d).unwrap();
+        finish_transaction(&mut controller, Ok(old), |enabled| {
+            signals.push(enabled);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(signals, [false, false, true]);
+        assert!(controller.interrupt_pending());
+    }
+}
+
+#[test]
+fn missing_signal_before_publication_preserves_the_previous_successful_latches() {
+    let mut controller = Controller::default();
+    controller.write(4, 1, 0xa1).unwrap();
+    controller.write(HOST_CONTROL, 1, 0x4d).unwrap();
+    let mut completion = Completion::failed();
+    completion.status = crate::proxy::STATUS_COMPLETE;
+    completion.length = 2;
+    completion.data[..2].copy_from_slice(&[0xaa, 0xbb]);
+    controller.complete(completion);
+    controller.write(HOST_CONTROL, 1, 0x4d).unwrap();
+    completion.data[..2].copy_from_slice(&[0x33, 0x44]);
+    let mut signals = Vec::new();
+    finish_transaction(&mut controller, Ok(completion), |enabled| {
+        signals.push(enabled);
+        if enabled {
+            Err(HardwareError::NoCompletionSignal)
+        } else {
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(signals, [true, false]);
+    assert_eq!(
+        controller.read(0, 1).unwrap(),
+        u32::from(crate::proxy::STATUS_FAILED)
+    );
+    assert_eq!(controller.read(5, 2).unwrap(), 0xbbaa);
+    assert!(!controller.interrupt_pending());
+}
+
+#[test]
+fn packet_containment_keeps_mapping_errors_shared_and_fatal() {
+    for error in [
+        HardwareError::NoAlias,
+        HardwareError::AliasOffset(0x1000),
+        HardwareError::Paging(PagingError::OutOfFrames { order: 0 }),
+    ] {
+        let model = Model::new();
+        let mut controller = Controller::default();
+        controller.write(HOST_CONTROL, 1, 0x49).unwrap();
+        model.callback::<()>(|_| {
+            finish_transaction(&mut controller, Err(error), |enabled| {
+                assert!(!enabled);
+                Ok(())
+            })
+        });
+        assert!(model.reconcile().is_err());
+        assert!(matches!(model.reconcile(), Err(ServiceError::Faulted)));
+    }
+}
+
+#[test]
 fn alias_is_not_published_until_interposition_and_the_barrier_finish() {
     let model = Arc::new(Model::new());
     model.request(Some(RELOCATED));

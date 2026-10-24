@@ -17,6 +17,7 @@ use super::{Adopted, here};
 use crate::{
     Identity,
     controller::Nanos,
+    takeover::Refusal,
     tick::{Duties, Host, Outcome, Standing, Ticked},
 };
 
@@ -50,6 +51,13 @@ impl Time {
     /// The reading of the timestamp counter at `at`, if the clock runs on it.
     fn timestamp(self, at: Nanos) -> Option<u64> {
         self.rate.map(|rate| rate.ticks_ceil(at))
+    }
+
+    /// The host deadline's timestamp, refusing clocks the processor's timer
+    /// cannot count in. Removing a deadline requires no timestamp rate.
+    fn deadline(self, at: Option<Nanos>) -> Result<Option<u64>, Refusal> {
+        at.map(|at| self.timestamp(at).ok_or(Refusal::Deadline))
+            .transpose()
     }
 }
 
@@ -86,11 +94,17 @@ impl Processors {
         })
     }
 
-    /// Says whether the calling processor is running its guest.
-    pub(super) fn set_present(&self, running: bool) {
-        if let Some(present) = self.present.get(here()) {
-            present.store(running, Ordering::Release);
+    /// Says whether the calling processor is running its guest. Answers
+    /// whether its availability changed.
+    pub(super) fn set_present(&self, running: bool) -> bool {
+        let Some(present) = self.present.get(here()) else {
+            return false;
+        };
+        if present.load(Ordering::Relaxed) == running {
+            return false;
         }
+        present.store(running, Ordering::Release);
+        true
     }
 }
 
@@ -104,12 +118,8 @@ impl Host for Processors {
     }
 
     fn arm(&self, at: Option<Nanos>) -> bool {
-        let deadline = match at {
-            None => None,
-            Some(at) => match self.time.timestamp(at) {
-                Some(deadline) => Some(deadline),
-                None => return false,
-            },
+        let Ok(deadline) = self.time.deadline(at) else {
+            return false;
         };
         match vlapic::set_host_deadline(HostSource::Xhci, deadline) {
             Ok(()) => true,
@@ -130,13 +140,15 @@ impl Host for Processors {
             .is_some_and(|present| present.load(Ordering::Acquire))
     }
 
-    fn nudge(&self, cpu: usize) {
+    fn nudge(&self, cpu: usize) -> bool {
         let Some(entry) = self.roster.entries().get(cpu) else {
-            return;
+            return false;
         };
         if let Err(error) = self.nudge.send(entry.index(), NUDGE) {
             warn!("xhci: processor {cpu} could not be handed the controllers' tick: {error}");
+            return false;
         }
+        true
     }
 }
 
@@ -167,5 +179,35 @@ impl Ticked for Ticker {
                 .controller
                 .tick(&Identity::new(physical), now, duties)
         })
+    }
+
+    fn fail_stop(&self, now: Nanos) {
+        let adopted = self.0;
+        adopted.partition.with_physical(|physical| {
+            adopted.controller.fail_stop(&Identity::new(physical), now);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Deadline conversion refuses unsupported clocks before timer access.
+
+    use super::{Frequency, Refusal, Time};
+
+    #[test]
+    fn a_non_tsc_clock_cannot_admit_a_required_deadline() {
+        let time = Time { rate: None };
+        assert_eq!(time.deadline(Some(1)), Err(Refusal::Deadline));
+        assert_eq!(time.deadline(None), Ok(None));
+    }
+
+    #[test]
+    fn a_known_tsc_rate_can_admit_and_remove_a_deadline() {
+        let time = Time {
+            rate: Frequency::from_hz(1_000_000_000),
+        };
+        assert_eq!(time.deadline(Some(1)), Ok(Some(1)));
+        assert_eq!(time.deadline(None), Ok(None));
     }
 }

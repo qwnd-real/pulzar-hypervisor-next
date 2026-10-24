@@ -17,8 +17,14 @@ avic = { workspace = true }
 # How long the hypervisor has been running, and by what counter, for a dump of
 # the machine's own numbers.
 clock = { workspace = true }
+# Whether the image trusts its guest with the machine, which a requested stop
+# needs.
+config = { workspace = true }
 # Which processor answered a dump, by the roster firmware published.
 cpu = { workspace = true }
+# Stopping the machine with a report when the guest cannot go on: each
+# processor's record of its entries and exits, and why it left its guest.
+crash = { workspace = true }
 emulate = { workspace = true }
 # The interface a guest's own debugging tool reaches this hypervisor through,
 # and the layout of what it is answered with.

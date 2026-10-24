@@ -1,0 +1,37 @@
+[package]
+name = "crash"
+description = "What the machine shows when it stops: every processor frozen where it was, what each was last doing, and a report on whatever screen can be taken over"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Sending the other processors the non-maskable interrupt that freezes them.
+apic = { workspace = true }
+# Bounding how long the stopping processor waits for the others.
+clock = { workspace = true }
+# Whether the image reports a stop at all.
+config = { workspace = true }
+# Which processor this is, and how many there are.
+cpu = { workspace = true }
+# Claiming the non-maskable vector, and the halt every processor ends in.
+descriptors = { workspace = true }
+# The screens the report is drawn on, and drawing it.
+display = { workspace = true }
+# The time stamp each flight record carries.
+processor = { workspace = true }
+# The report, line by line, for a machine that has a serial port after all.
+serial = { workspace = true }
+# The report's scratch memory, and the table of processors' records.
+spin = { workspace = true }
+# The control blocks a report describes.
+svm = { workspace = true }
+# The error type.
+thiserror = { workspace = true }
+# The virtual processor whose entries and exits are recorded.
+vcpu = { workspace = true }
+# Masking interrupts, and reading where a processor is.
+x86_64 = { workspace = true }
+
+[lints]
+workspace = true

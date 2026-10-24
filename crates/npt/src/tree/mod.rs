@@ -743,9 +743,9 @@ impl Tree {
     /// table. Neither processor can tell afterwards which of them it was,
     /// and neither has to.
     ///
-    /// Every table this creates is zeroed by the allocator that handed out its
-    /// frame, so an entry nothing has written yet reads as not present rather
-    /// than as whatever the frame last held.
+    /// Every frame the cache hands out is zeroed, whether freshly allocated or
+    /// reclaimed after a barrier, so an entry nothing has written yet reads as
+    /// not present rather than as whatever the frame last held.
     fn link(
         &self,
         frames: &FrameCache,
@@ -1228,6 +1228,66 @@ mod tests {
             None,
             "and its neighbour is left for the map to answer for"
         );
+    }
+
+    #[test]
+    fn reclaimed_tables_start_empty_at_other_levels_with_either_large_page_size() {
+        for large in [false, true] {
+            let (tree, cache, mut frames, _) = empty(large);
+            // Slot eight is absent in the retired page table and is where the
+            // next region descends at pointer level. Stale entries therefore
+            // stay inside the test chunk until the neighbor is inspected.
+            let slot = 8;
+            let page = PhysAddr::new(RAM + slot * PAGE);
+            let region = open(RAM, HUGE);
+            tree.fill(&cache, region, page)
+                .expect("the original region can be described");
+            tree.split(&cache, page)
+                .expect("the original page can be described separately");
+            tree.abandon(page)
+                .expect("the original page can be left absent");
+            for level in [Level::Directory, Level::Pointer] {
+                if let Some(frame) = tree
+                    .compact(region, level, page)
+                    .expect("the original region can be compacted")
+                {
+                    cache.detain(frame);
+                }
+            }
+            let detained = cache.detained();
+            assert_eq!(
+                detained,
+                if large { 2 } else { 1 },
+                "a directory is reclaimed only where gigabyte leaves are supported"
+            );
+            cache.stock(&mut frames);
+            for _ in 0..detained {
+                cache.take().expect("the full cache can make room");
+            }
+            // No processor has entered this test tree, so no hardware walker
+            // can still hold either detached frame.
+            let batch = cache.capture();
+            cache.restore(tree.window(), &batch);
+            cache.requeue(batch);
+
+            let new_page = PhysAddr::new(Level::Root.span() + RAM + slot * LARGE + slot * PAGE);
+            tree.fill(&cache, open(new_page.as_u64(), PAGE), new_page)
+                .expect("reclaimed frames can become pointer and directory tables");
+            assert_eq!(described(&tree, new_page).spa, new_page);
+            for neighbor in [
+                new_page - PAGE,
+                new_page + PAGE,
+                new_page + LARGE,
+                new_page + HUGE,
+            ] {
+                assert_eq!(
+                    tree.translate(neighbor)
+                        .expect("the untouched region can be walked"),
+                    None,
+                    "a reclaimed frame used at a different level must start empty"
+                );
+            }
+        }
     }
 
     /// An empty tree over a run of host memory standing in for the chunk, the

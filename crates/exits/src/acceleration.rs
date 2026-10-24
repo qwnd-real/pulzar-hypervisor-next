@@ -147,7 +147,7 @@ fn emulate(
         // tables trap it, so an address inside it that is in no region means the
         // guest was entered before its own memory was described, and resuming
         // would exit here for ever.
-        error!(
+        leaving!(
             "exits: no region of the guest holds the unaccelerated access at offset {:#x}",
             exit.offset()
         );

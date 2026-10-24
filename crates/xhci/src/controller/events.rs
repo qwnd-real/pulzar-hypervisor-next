@@ -11,6 +11,9 @@
 
 use zerocopy::FromBytes;
 
+#[cfg(test)]
+mod tests;
+
 use super::{Census, Cx, Nanos, State, Virtual, journal::Kind, mice::ENDPOINTS};
 use crate::{
     DmaSpace, Iova,
@@ -562,8 +565,9 @@ impl<A: Arena> State<A> {
             }
         }
         if held == 0 {
-            self.arena.retire(table, Quiescence::Reset);
-            self.arena.reclaim(Quiescence::Reset);
+            // No table pointer reached hardware. Returning only this run
+            // must not release memory retired for earlier DMA operations.
+            self.discard(table);
             return None;
         }
         // A ring smaller than the guest's plus the margin pauses the

@@ -70,7 +70,7 @@
 //! | vectors | whose | what makes them so |
 //! | --- | --- | --- |
 //! | below [`Vector::FIRST_EXTERNAL`] | the architecture's exceptions | the host has a gate for every one it can return from, and an arrival on one nothing claimed stops the machine |
-//! | [`Vector::NON_MASKABLE`] | the guest's, by way of the host | no handler claims it: it is counted against the guest's own controller and given to the guest on the way back in |
+//! | [`Vector::NON_MASKABLE`] | the guest's, by way of the host, until the machine stops | the crash report's handler passes every arrival on while nothing is stopping the machine, and it is counted against the guest's own controller and given to the guest on the way back in; once something is, an arrival is the freeze |
 //! | [`Vector::FIRST_EXTERNAL`] up to [`ipi::FIRST`] | the guest's, entirely | nothing in the host claims one of these, which is the whole of what makes them the guest's |
 //! | [`ipi::FIRST`] through [`ipi::LAST`] | the host's interprocessor interrupts, and the vector its own timer deadlines arrive on | taken by [`descriptors::claim`] as each subsystem needs one, highest first, so which of them are claimed is not a compile-time fact |
 //! | [`apic::ERROR`] | the host | the real controller's report of its own errors, which the guest cannot act on because they are the real controller's |

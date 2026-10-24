@@ -150,7 +150,7 @@ impl Firmware {
             Some(Notification::StartReturned)
                 if matches!(self.stage, Stage::Portal | Stage::LoaderHandled) =>
             {
-                error!(
+                leaving!(
                     "exits: firmware StartImage returned status {:#x}",
                     vcpu.primary_save().rax
                 );
@@ -208,7 +208,7 @@ impl Firmware {
         let succeeded = match result {
             Ok(succeeded) => succeeded,
             Err(error) => {
-                error!("exits: EFI variable output page restoration failed: {error}");
+                leaving!("exits: EFI variable output page restoration failed: {error}");
                 return Ok(Flow::Leave);
             }
         };
@@ -236,7 +236,7 @@ impl Firmware {
         match self.variable.cancel(partition) {
             Ok(()) => true,
             Err(error) => {
-                error!("exits: EFI variable output page cleanup failed: {error}");
+                leaving!("exits: EFI variable output page cleanup failed: {error}");
                 false
             }
         }
@@ -281,7 +281,7 @@ impl Firmware {
             self.portal.mark_loader_skipped()
         };
         if let Err(error) = transition {
-            error!("exits: could not publish the loader state: {error}");
+            leaving!("exits: could not publish the loader state: {error}");
             return Ok(Flow::Leave);
         }
         self.stage = Stage::LoaderHandled;
@@ -375,7 +375,7 @@ impl Firmware {
         }
         if self.stage == Stage::LoaderHandled {
             if let Err(error) = self.portal.restore_boot_services() {
-                error!("exits: the original BootServices table could not be restored: {error}");
+                leaving!("exits: the original BootServices table could not be restored: {error}");
                 return Ok(Flow::Leave);
             }
             info!("exits: restored the original BootServices table");
@@ -434,7 +434,7 @@ impl Firmware {
                     );
                 }
                 Err(error) => {
-                    error!("exits: application processors could not start: {error}");
+                    leaving!("exits: application processors could not start: {error}");
                     return Ok(Flow::Leave);
                 }
             }

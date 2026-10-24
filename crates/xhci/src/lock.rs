@@ -11,7 +11,7 @@
 //! An interrupt handler must not wait for a holder on another processor
 //! either. It [signals](IrqLock::signal) its work through a [`Handoff`]
 //! instead and takes the lock only if it is free. A [`IrqLock::run`] holder
-//! drains the work on release; users of plain guards must arrange another
+//! takes one batch of work on release. Every user must arrange another
 //! draining entry while [`Handoff::is_pending`] reports work.
 //!
 //! # Invariants
@@ -20,7 +20,7 @@
 //!   released, and come back as they were found.
 //! - A signal is never lost: once [`IrqLock::signal`] returns, the work it
 //!   signalled has been done, is being done, or remains pending for a draining
-//!   entry. Plain guard users must schedule that entry.
+//!   entry. The user must schedule that entry or stop the source safely.
 
 use core::{
     ops::{Deref, DerefMut},
@@ -106,8 +106,8 @@ impl Handoff {
         }
     }
 
-    /// Whether signalled work still needs a draining entry. A plain guard
-    /// does not drain it on release; its owner must arrange that entry.
+    /// Whether signalled work still needs a draining entry. Even a draining
+    /// holder can leave replenished work; its owner must arrange that entry.
     #[must_use]
     pub fn is_pending(&self) -> bool {
         self.pending.load(Ordering::Acquire) != 0
@@ -144,7 +144,8 @@ impl<T> IrqLock<T> {
 
     /// Runs `work` with the lock held; then, the lock released, does the work
     /// signalled through `handoff` meanwhile, by `drain` with the lock held
-    /// again, as long as some is left and no one else holds the lock.
+    /// again, in at most one batch if no one else holds the lock. Replenished
+    /// work stays pending for a scheduled entry.
     pub fn run<R>(
         &self,
         handoff: &Handoff,
@@ -157,15 +158,16 @@ impl<T> IrqLock<T> {
     }
 
     /// From a context that must not wait: leaves `bits` in `handoff`, then
-    /// does the work left there by `drain` if the lock is free. Otherwise it
-    /// stays pending for a draining holder or an explicitly scheduled entry.
+    /// takes at most one batch by `drain` if the lock is free. Contended or
+    /// replenished work stays pending for a draining holder or a scheduled
+    /// entry.
     pub fn signal(&self, handoff: &Handoff, bits: u64, mut drain: impl FnMut(&mut T, u64)) {
         handoff.pending.fetch_or(bits, Ordering::Release);
         self.drain(handoff, &mut drain);
     }
 
-    /// Does the work left in `handoff` while some is left and the lock can be
-    /// taken without waiting.
+    /// Takes one snapshot of the work left in `handoff`, without waiting for
+    /// the lock. Concurrent replenishment cannot extend this entry.
     ///
     /// The release of the lock and the look at `handoff` that follows it, on
     /// one side, and the signal and the attempt to take the lock, on the
@@ -173,18 +175,16 @@ impl<T> IrqLock<T> {
     /// them a processor may see the work as not left while the signaller sees
     /// the lock as still held, and the work would be lost.
     fn drain(&self, handoff: &Handoff, drain: &mut impl FnMut(&mut T, u64)) {
-        loop {
-            fence(Ordering::SeqCst);
-            if handoff.pending.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            let Some(mut guard) = self.try_lock() else {
-                return;
-            };
-            let bits = handoff.pending.swap(0, Ordering::Acquire);
-            if bits != 0 {
-                drain(&mut guard, bits);
-            }
+        fence(Ordering::SeqCst);
+        if handoff.pending.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let Some(mut guard) = self.try_lock() else {
+            return;
+        };
+        let bits = handoff.pending.swap(0, Ordering::Acquire);
+        if bits != 0 {
+            drain(&mut guard, bits);
         }
     }
 }
@@ -239,6 +239,8 @@ mod simulated {
 
 #[cfg(test)]
 mod tests {
+    //! Interrupt masking and bounded handoff on simulated processors.
+
     use alloc::{rc::Rc, sync::Arc, vec::Vec};
     use core::{
         cell::Cell,
@@ -318,11 +320,107 @@ mod tests {
     }
 
     #[test]
+    fn run_and_signal_take_one_batch_under_continual_concurrent_handoff() {
+        const REFILLS: usize = 64;
+        for run_original in [false, true] {
+            let lock = Arc::new(IrqLock::new(0_usize));
+            let handoff = Arc::new(Handoff::new());
+            let (request, requested) = std::sync::mpsc::sync_channel(0);
+            let (done, completed) = std::sync::mpsc::sync_channel(0);
+            let (shared, pending) = (Arc::clone(&lock), Arc::clone(&handoff));
+            let producer = std::thread::spawn(move || {
+                while requested.recv().is_ok() {
+                    shared.signal(&pending, 0b10, |_, _| {
+                        panic!("the servicing processor still holds the lock");
+                    });
+                    done.send(()).expect("the service is waiting");
+                }
+            });
+            let mut batches = 0;
+            {
+                let mut drain = |served: &mut usize, _bits: u64| {
+                    batches += 1;
+                    *served += 1;
+                    assert!(!simulated::are_enabled());
+                    // Refill every batch while its guard is held. The cap
+                    // makes an unbounded implementation fail instead of
+                    // leaving a test spinning forever.
+                    if batches <= REFILLS {
+                        request.send(()).expect("the producer is waiting");
+                        completed.recv().expect("the work was replenished");
+                    }
+                };
+                if run_original {
+                    let result = lock.run(
+                        &handoff,
+                        |served| {
+                            *served += 10;
+                            lock.signal(&handoff, 1, |_, _| {
+                                panic!("the original work still holds the lock");
+                            });
+                            7
+                        },
+                        &mut drain,
+                    );
+                    assert_eq!(result, 7);
+                } else {
+                    lock.signal(&handoff, 1, &mut drain);
+                }
+            }
+            drop(request);
+            producer.join().expect("a producer");
+            assert_eq!(batches, 1);
+            assert_eq!(*lock.lock(), if run_original { 11 } else { 1 });
+            assert_eq!(handoff.pending.load(Ordering::Acquire), 0b10);
+            lock.run(
+                &handoff,
+                |_| {},
+                |served, bits| {
+                    assert_eq!(bits, 0b10);
+                    *served += 1;
+                },
+            );
+            assert!(!handoff.is_pending());
+            assert_eq!(*lock.lock(), if run_original { 12 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn masked_service_guards_do_not_reenter_an_interrupt_handler_on_drop() {
+        let lock = Rc::new(IrqLock::new(0));
+        let handoff = Rc::new(Handoff::new());
+        let arrived = Rc::new(Cell::new(false));
+        // A hardware interrupt gate leaves IF disabled throughout its handler.
+        simulated::disable();
+        lock.run(
+            &handoff,
+            |_| lock.signal(&handoff, 1, |_, _| panic!("the original guard is held")),
+            |served, _| {
+                *served += 1;
+                let (shared, pending) = (Rc::clone(&lock), Rc::clone(&handoff));
+                let arrived = Rc::clone(&arrived);
+                simulated::arrive(move || {
+                    arrived.set(true);
+                    shared.signal(&pending, 1, |served, _| *served += 1);
+                });
+            },
+        );
+        assert_eq!(*lock.lock(), 1);
+        assert!(!arrived.get());
+        assert!(!simulated::are_enabled());
+        simulated::enable();
+        assert!(arrived.get());
+        assert_eq!(*lock.lock(), 2);
+        assert!(!handoff.is_pending());
+    }
+
+    #[test]
     fn a_signal_is_never_lost_whoever_holds_the_lock() {
         // Workers take the lock for work of their own; signallers leave work
         // and take the lock only if it is free. Every signal is counted
         // before it is left, and the work done records the count it saw: once
-        // everyone is done, the last count must have been seen.
+        // everyone and any remaining scheduled entry are done, the last
+        // count must have been seen.
         const ROUNDS: u64 = 20_000;
         let lock = Arc::new(IrqLock::new(0_u64));
         let handoff = Arc::new(Handoff::new());
@@ -349,6 +447,16 @@ mod tests {
         }
         for thread in threads {
             thread.join().expect("a thread");
+        }
+        if handoff.is_pending() {
+            lock.run(
+                &handoff,
+                |_| {},
+                |work, _bits| {
+                    *work += 1;
+                    served.fetch_max(requests.load(Ordering::SeqCst), Ordering::SeqCst);
+                },
+            );
         }
         assert_eq!(requests.load(Ordering::SeqCst), 3 * ROUNDS);
         assert_eq!(served.load(Ordering::SeqCst), 3 * ROUNDS);

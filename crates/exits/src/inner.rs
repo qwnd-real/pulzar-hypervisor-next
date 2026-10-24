@@ -18,11 +18,11 @@
 //! done and then raised in the guest's guest, which may end the guest's run
 //! instead.
 
+use ::crash::Cause;
 use ::hypercall::NtosLevel;
 use ::idle::Monitor;
 use descriptors::Vector;
 use inject::Pending;
-use log::{error, trace};
 use memory::NestedTables;
 use nested::{
     Nested, NestedError,
@@ -47,7 +47,7 @@ use crate::{
     mtrr::Mtrrs,
     npf,
     sleep::{self, Answered, Asleep},
-    task_priority,
+    stop, task_priority,
 };
 
 /// What of the guest's own an exit of its guest may need answering.
@@ -97,7 +97,7 @@ pub(crate) fn exit(
     match answer(nested, slot, vcpu, &mut guest, code, routed) {
         Ok(flow) => flow,
         Err(error) => {
-            error!("exits: the guest's guest's {code:?} could not be answered: {error}");
+            leaving!("exits: the guest's guest's {code:?} could not be answered: {error}");
             Flow::Leave
         }
     }
@@ -160,7 +160,7 @@ fn answer(
             return Ok(Flow::Resume);
         }
         Owed::Nobody => {
-            error!("exits: nothing answers the guest's guest's {code:?}, routed {routed:?}");
+            leaving!("exits: nothing answers the guest's guest's {code:?}, routed {routed:?}");
             return Ok(Flow::Leave);
         }
         Owed::Here(answer) => answer,
@@ -246,11 +246,10 @@ fn perform(
         // A wait the guest is not given, of either kind: answered here on the
         // monitor its processor has.
         Answer::Wait(_) => wait(nested, vcpu, guest, running, raised, asleep),
-        Answer::Shutdown => {
-            trace!("exits: the guest's guest shut down, and with it the guest's processor");
-            guest.pending.shut_down();
-            Flow::Resume
-        }
+        // The guest does not intercept its guest shutting down, so its own
+        // processor shuts down with it: what a machine resets for, and what
+        // this one stops and reports.
+        Answer::Shutdown => stop::stop(partition, Some(nested), vcpu, Cause::InnerShutdown),
         Answer::Cpuid => completed(
             vcpu,
             partition,

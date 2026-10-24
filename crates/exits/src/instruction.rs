@@ -2,7 +2,6 @@
 
 use descriptors::Vector;
 use emulate::EmulateError;
-use log::error;
 use memory::NestedTables;
 use partition::{Addressing, Partition};
 use svm::Event;
@@ -82,7 +81,7 @@ pub(crate) fn failed(vcpu: &mut Vcpu, error: EmulateError, deliver: &mut impl De
     if let Some(fault) = error.guest_fault() {
         return crate::npf::raise(vcpu, fault, deliver);
     }
-    error!(
+    leaving!(
         "exits: could not decode instruction at {:#x}: {error}",
         vcpu.save().rip
     );

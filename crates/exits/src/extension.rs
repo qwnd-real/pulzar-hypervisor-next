@@ -7,7 +7,6 @@
 //! answered, whether the guest resumes there or takes an exception instead.
 
 use emulate::{EmulateError, Extension, Operation};
-use log::error;
 use memory::NestedTables;
 use nested::{
     Nested,
@@ -117,7 +116,7 @@ fn perform(
     match nested.execute(vcpu, partition, instruction) {
         Ok(performed) => performed_as(vcpu, performed, completed, deliver),
         Err(error) => {
-            error!("exits: the guest's {instruction:?} could not be performed: {error}");
+            leaving!("exits: the guest's {instruction:?} could not be performed: {error}");
             Flow::Leave
         }
     }

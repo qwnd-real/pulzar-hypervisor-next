@@ -1,0 +1,15 @@
+[package]
+name = "display"
+description = "Screens the hypervisor can take over when it has something to say, and drawing text and QR codes on them"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Pre-rasterized, anti-aliased glyphs: no floating point, no allocation.
+noto-sans-mono-bitmap = { workspace = true }
+# QR codes into caller-provided buffers, for a report too long to copy by eye.
+qrcodegen-no-heap = { workspace = true }
+
+[lints]
+workspace = true

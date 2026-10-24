@@ -51,6 +51,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use ::crash::Cause;
 use apic::{LocalApic, Source};
 use descriptors::Vector;
 use hypercall::{
@@ -193,12 +194,25 @@ fn serve(
         Command::NTOS_TRACK => ntos_track(vcpu, partition, tables, sources, request),
         Command::NTOS_UNTRACK => ntos_untrack(vcpu, partition, tables, request),
         Command::NTOS_DUMP => ntos_dump(vcpu, partition, tables, request),
+        Command::STOP => stop(vcpu, partition, sources.nested),
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than
         // anything a guest did.
         _ => Status::UnknownCommand,
     }
+}
+
+/// Stops the machine with a report, as a failure would, for a guest the image
+/// trusts with the machine: the way to see a stop work before one is needed.
+///
+/// Refused in every other image, because any process of the guest can make
+/// the call, and in one built with `no-crash`, which has no report to show.
+fn stop(vcpu: &Vcpu, partition: &Partition, nested: Option<&Nested>) -> Status {
+    if !config::TRUSTED_GUEST || !config::CRASH {
+        return Status::Denied;
+    }
+    crate::stop::stop(partition, nested, vcpu, Cause::Requested)
 }
 
 /// Writes everything the calling processor's interrupt controllers hold into

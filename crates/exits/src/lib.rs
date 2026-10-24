@@ -80,6 +80,16 @@
 
 #![no_std]
 
+/// Logs why this processor is giving up on its guest, and keeps the same
+/// words as its note for a crash report: the one record of it in an image
+/// built without logging.
+macro_rules! leaving {
+    ($($argument:tt)*) => {{
+        ::log::error!($($argument)*);
+        ::crash::note(format_args!($($argument)*));
+    }};
+}
+
 mod acceleration;
 mod address_space;
 mod census;
@@ -98,6 +108,7 @@ mod msr;
 pub mod mtrr;
 mod npf;
 mod sleep;
+mod stop;
 mod task_priority;
 mod tpm;
 mod usb;
@@ -105,6 +116,7 @@ mod variable;
 
 use core::convert::Infallible;
 
+use ::crash::{Cause, Station};
 use ::hypercall::NtosLevel;
 use ::idle::{Breaks, Monitor};
 use avic::Driver;
@@ -162,6 +174,9 @@ pub struct Exits {
     retrying: bool,
     left: Left,
     census: Census,
+    /// Where this processor records its entries and exits for a crash
+    /// report, once there is one.
+    station: Option<&'static Station>,
 }
 
 impl RunHandler for Exits {
@@ -179,6 +194,14 @@ impl RunHandler for Exits {
                 .is_some_and(|nested| nested.svm().enabled());
             pmu::entering(vcpu, svme, avic::face(vcpu).is_some());
         }
+        // Compiled out of an image built with `no-crash`, which records
+        // nothing on the guest's path.
+        if config::CRASH
+            && flow == Flow::Resume
+            && let Some(station) = self.station
+        {
+            station.entering(vcpu);
+        }
         flow
     }
 
@@ -187,6 +210,11 @@ impl RunHandler for Exits {
         // First, before level dispatch or any exit-specific service work.
         if pmu::ENABLED {
             pmu::exited();
+        }
+        if config::CRASH
+            && let Some(station) = self.station
+        {
+            station.exited(vcpu);
         }
         let flow = if let Some(nested) = self.nested.as_ref()
             && let Some(slot) = nested.inner()
@@ -237,6 +265,7 @@ impl Exits {
             retrying: false,
             left: Left::Stopped,
             census: Census::new(),
+            station: crash::station(),
         }
     }
 
@@ -268,6 +297,7 @@ impl Exits {
             retrying: false,
             left: Left::Stopped,
             census: Census::new(),
+            station: crash::station(),
         }
     }
 
@@ -324,7 +354,7 @@ impl Exits {
             if let Err(VcpuError::Invalid(invalid)) = ran
                 && vcpu.selected() != BlockId::Primary
             {
-                error!(
+                leaving!(
                     "exits: the processor refused the block the guest's guest runs with, which is \
                      this hypervisor's mistake rather than the guest's: {invalid}"
                 );
@@ -369,7 +399,7 @@ impl Exits {
     #[cold]
     #[inline(never)]
     fn reconfiguration_failed(&mut self, error: &dimm::service::ServiceError) -> Flow {
-        error!("exits: DIMM alias reconfiguration failed: {error}");
+        leaving!("exits: DIMM alias reconfiguration failed: {error}");
         self.left = Left::Stopped;
         Flow::Leave
     }
@@ -462,6 +492,19 @@ impl Exits {
     /// or a vector, and nothing here answers one of those.
     fn exit(&mut self, vcpu: &mut Vcpu) -> Flow {
         let code = vcpu.primary_control().exit_code;
+        // Before anything takes the exit apart, so that the report shows the
+        // block exactly as the processor left it: the event whose delivery
+        // ended in a double fault is still in it, and a shutdown is the guest
+        // stopping in a way a machine without this intercept resets for. Only
+        // intercepted where a stop is reported, so not even compared in an
+        // image built with `no-crash`.
+        if config::CRASH {
+            match code {
+                DOUBLE_FAULT_EXCEPTION => self.stop(vcpu, Cause::GuestDoubleFault),
+                ExitCode::SHUTDOWN => self.stop(vcpu, Cause::GuestShutdown),
+                _ => {}
+            }
+        }
         // First, and one relaxed store: a change to the guest's memory makes
         // every processor inside the guest leave it and waits for each of them,
         // so a processor that has left and not said so is one such a change
@@ -489,7 +532,7 @@ impl Exits {
             {
                 Ok(next_rip) => Some(next_rip),
                 Err(error) => {
-                    error!("exits: could not recover an interrupted software event: {error}");
+                    leaving!("exits: could not recover an interrupted software event: {error}");
                     self.left = Left::Stopped;
                     return Flow::Leave;
                 }
@@ -578,7 +621,7 @@ impl Exits {
                 Flow::Resume
             }
             _ => {
-                error!("exits: unhandled {code:?}");
+                leaving!("exits: unhandled {code:?}");
                 Flow::Leave
             }
         };
@@ -732,7 +775,7 @@ impl Exits {
                 Flow::Resume
             }
             Err(stray) => {
-                error!("exits: {stray}");
+                leaving!("exits: {stray}");
                 Flow::Leave
             }
         }
@@ -778,8 +821,7 @@ impl Exits {
     #[inline(never)]
     fn enter(&mut self, vcpu: &mut Vcpu) -> Flow {
         if self.interrupts.shutdown() {
-            self.left = Left::Stopped;
-            return Flow::Leave;
+            self.stop(vcpu, Cause::DeliveryShutdown);
         }
         let _ = vlapic::set_away(true);
         // Before the guest's guest is built an entry, which composes its
@@ -835,7 +877,7 @@ impl Exits {
         match vlapic::avic_reconcile(vcpu, self.partition) {
             Ok(()) => {}
             Err(VlapicError::Unenterable(error)) => {
-                error!("exits: the guest cannot be entered: {error}");
+                leaving!("exits: the guest cannot be entered: {error}");
                 self.left = Left::Stopped;
                 return Flow::Leave;
             }
@@ -1010,7 +1052,7 @@ impl Exits {
         let entered = nested
             .enter_inner(vcpu, partition, interrupts, slot)
             .map_err(|error| {
-                error!("exits: the guest's guest could not be entered: {error}");
+                leaving!("exits: the guest's guest could not be entered: {error}");
                 Left::Stopped
             })?;
         if entered == Entered::Inner {
@@ -1137,6 +1179,12 @@ impl Exits {
 const DEBUG_EXCEPTION: ExitCode = match ExitCode::exception(Vector::DEBUG) {
     Some(code) => code,
     None => panic!("a debug exception has an exit code"),
+};
+
+/// The exit of a double fault the guest raised.
+const DOUBLE_FAULT_EXCEPTION: ExitCode = match ExitCode::exception(Vector::DOUBLE_FAULT) {
+    Some(code) => code,
+    None => panic!("a double fault has an exit code"),
 };
 
 /// Why the exit loop stopped entering the guest.

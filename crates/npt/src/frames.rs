@@ -7,9 +7,11 @@
 //! against every mapping operation in the hypervisor.
 //!
 //! So each processor keeps a short list of frames of its own and fills from
-//! that. The allocator is asked for anything only when a list runs low, a batch
-//! at a time, and a guest whose memory has been described once never reaches
-//! even that.
+//! that. Every frame in those lists is zeroed: freshly allocated by the chunk,
+//! or cleared after the barrier that permits a detached frame to be reused.
+//! The allocator is asked for anything only when a list runs low, a batch at a
+//! time, and a guest whose memory has been described once never reaches even
+//! that.
 //!
 //! # Why a list is made of atomics rather than owned
 //!
@@ -32,13 +34,16 @@
 //! is an ordering to keep, and there is no reason here to have one.
 
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use log::{error, info};
-use paging::{Frames, PagingError, chunk};
+use paging::{DirectMap, Frames, PagingError, chunk};
 use x86_64::{PhysAddr, instructions::interrupts, structures::paging::PhysFrame};
 
-use crate::{NptError, tree::walk::Level};
+use crate::{
+    NptError,
+    tree::walk::{self, Level},
+};
 
 /// The frames each processor of a machine fills tables from.
 #[derive(Debug)]
@@ -55,6 +60,13 @@ pub(crate) struct FrameCache {
     /// because those are exactly the same thing to a fill and it must not
     /// take one of these.
     detached: List,
+    /// Retirement capacity occupied by pending and captured frames together.
+    ///
+    /// Capturing does not free capacity: a failed barrier must be able to put
+    /// its whole batch back even after other processors have retired frames.
+    /// Unlike a list's occupancy, this cannot be counted from shared slots,
+    /// because a captured batch belongs to the barrier's stack.
+    retained: AtomicUsize,
 }
 
 impl FrameCache {
@@ -68,10 +80,11 @@ impl FrameCache {
         Self {
             lists: (0..processors.max(1)).map(|_| List::new()).collect(),
             detached: List::new(),
+            retained: AtomicUsize::new(0),
         }
     }
 
-    /// One frame for a table.
+    /// One zeroed frame for a table.
     ///
     /// # Errors
     ///
@@ -83,7 +96,8 @@ impl FrameCache {
         self.mine().take().ok_or(NptError::OutOfFrames)
     }
 
-    /// Puts a frame back, for the loser of a race to install a table.
+    /// Puts a still-zeroed frame back, for the loser of a race to install a
+    /// table that no walk ever reached.
     ///
     /// A list has room for whatever a fill hands back to it, the fill having
     /// taken that frame out of the same list a moment earlier. A refusal is
@@ -155,50 +169,119 @@ impl FrameCache {
     ///
     /// Asked before a compaction detaches anything, because a frame with
     /// nowhere to wait would have to be either handed out early or lost.
-    /// Added to only under the map's write lock, so a vacancy seen here is
-    /// a vacancy still there when the frame arrives — and taken from only
-    /// by a barrier, which makes room and never uses it.
+    /// Added to only under the map's write lock, so capacity seen here is
+    /// still available when the frame arrives. Captured batches keep their
+    /// capacity until a successful barrier publishes or releases each frame.
     pub(crate) fn detainable(&self) -> bool {
         self.detained() < DEPTH
     }
 
-    /// How many frames the tree has given up that no barrier has passed for
-    /// yet.
+    /// How many retired frames are pending or captured but not reclaimed yet.
     pub(crate) fn detained(&self) -> usize {
-        self.detached.held()
+        self.retained.load(Ordering::Acquire)
     }
 
     /// Holds back a frame the tree has stopped naming, until a barrier has
     /// passed.
+    ///
+    /// The caller holds the map's write lock and checked [`Self::detainable`]
+    /// before removing the frame. No other producer can consume that capacity
+    /// while the lock is held.
     pub(crate) fn detain(&self, frame: PhysAddr) {
-        if !self.detached.give(frame) {
+        if self.detached.give(frame) {
+            self.retained.fetch_add(1, Ordering::Release);
+        } else {
             error!("npt: the detached table frame at {frame:#x} has nowhere to wait and is lost");
         }
     }
 
-    /// Hands back every frame the tree gave up, now that a barrier has passed
-    /// and no walk can still be reading one.
+    /// Captures the pending retirements before a barrier advances its epoch.
+    ///
+    /// Called under the map's write lock, which excludes another capture,
+    /// requeue, and an unfinished removal. Every occupied slot moves into the
+    /// same slot of an owned list; no frame is cleared and no capacity freed.
+    pub(crate) fn capture(&self) -> List {
+        List {
+            slots: self
+                .detached
+                .slots
+                .each_ref()
+                .map(|slot| AtomicU64::new(slot.swap(EMPTY, Ordering::Acquire))),
+        }
+    }
+
+    /// Hands back only the captured frames, after their barrier has passed and
+    /// no walk can still be reading one.
     ///
     /// Into this processor's own list where it fits, because a frame that was a
     /// table is a frame for a table and the list is where a fill looks for one;
     /// to the chunk otherwise, so that a full list does not turn a frame the
     /// tree released into a frame nothing holds.
-    pub(crate) fn restore(&self) {
+    ///
+    /// A frame entering a list is cleared before publication: a compacted
+    /// table still holds its entries, and an unsunk buffer holds whatever the
+    /// guest wrote. Nothing is cleared before the barrier, while a processor
+    /// could still be reading or writing it. A frame returned to the chunk
+    /// needs no clearing here, because the allocator zeroes it on allocation.
+    ///
+    /// Successful publication or allocator release empties the batch slot and
+    /// frees its retirement capacity. On failure this and all remaining slots
+    /// stay occupied, for the caller to requeue.
+    pub(crate) fn restore(&self, window: DirectMap, batch: &List) {
         let list = self.mine();
-        while let Some(frame) = self.detached.take() {
-            if list.give(frame) {
+        for slot in &batch.slots {
+            let address = slot.load(Ordering::Relaxed);
+            if address == EMPTY {
                 continue;
             }
-            if let Err(cause) = paging::with(|space| release(space.frames(), frame)) {
-                // Nowhere to put it: this processor's list is full and there is no
-                // address space to reach the chunk through. Held where it was, for
-                // whichever barrier comes next, rather than lost.
+            let frame = PhysAddr::new_truncate(address);
+            let cached = if list.held() < DEPTH {
+                if let Err(cause) = walk::store_each(window, frame, |_| Some(0)) {
+                    error!("npt: the detached frame at {frame:#x} could not be cleared: {cause}");
+                    return;
+                }
+                list.give(frame)
+            } else {
+                false
+            };
+            if !cached
+                && let Err(cause) = paging::with(|space| {
+                    space
+                        .frames()
+                        .release(PhysFrame::containing_address(frame), 0)
+                })
+                .and_then(core::convert::identity)
+            {
                 error!(
                     "npt: the detached table frame at {frame:#x} could not be handed back: {cause}"
                 );
-                self.detain(frame);
                 return;
             }
+            slot.store(EMPTY, Ordering::Relaxed);
+            self.retained.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Returns unreclaimed batch slots to pending retirement without charging
+    /// their capacity a second time.
+    ///
+    /// Called under the map's write lock. Pending slots and every captured
+    /// batch together occupy at most [`DEPTH`], so pending vacancies suffice
+    /// for every occupied batch slot. No other producer or capture changes
+    /// those vacancies while they are paired with the batch.
+    pub(crate) fn requeue(&self, batch: List) {
+        let vacancies = self
+            .detached
+            .slots
+            .iter()
+            .filter(|slot| slot.load(Ordering::Relaxed) == EMPTY);
+        let retained = batch
+            .slots
+            .into_iter()
+            .map(AtomicU64::into_inner)
+            .filter(|address| *address != EMPTY);
+        for (pending, captured) in vacancies.zip(retained) {
+            pending.store(captured, Ordering::Release);
         }
     }
 
@@ -296,8 +379,8 @@ impl List {
     /// Puts a frame in the list, or answers `false` if every slot is taken.
     ///
     /// Releasing, and paired with the acquiring exchange that takes one out, so
-    /// that whoever fills a table out of this frame sees the zeroes the
-    /// allocator wrote into it.
+    /// that whoever fills a table out of this frame sees the initialization
+    /// done before it was published.
     pub(crate) fn give(&self, frame: PhysAddr) -> bool {
         self.slots.iter().any(|slot| {
             slot.compare_exchange(EMPTY, frame.as_u64(), Ordering::Release, Ordering::Relaxed)
@@ -357,9 +440,9 @@ mod tests {
     //! back is handed out again — over a run of host memory standing in for the
     //! reserved chunk.
 
-    use paging::Frames;
+    use paging::{DirectMap, Frames, chunk::FRAME_SIZE};
 
-    use super::{DEPTH, FrameCache, NptError};
+    use super::{DEPTH, FrameCache, NptError, walk};
 
     #[test]
     fn a_refill_fills_the_list_and_takes_exactly_that_many_frames() {
@@ -437,6 +520,158 @@ mod tests {
             Err(NptError::OutOfFrames),
             "the chunk being empty is reported where a frame is needed"
         );
+    }
+
+    #[test]
+    fn a_detached_frame_is_zeroed_before_an_empty_or_partial_list_publishes_it() {
+        let (mut frames, window) = crate::tests::reserved();
+        for held in [0, DEPTH / 2, DEPTH - 1] {
+            let cache = FrameCache::new(1);
+            cache.stock(&mut frames);
+            let frame = cache.take().expect("the stocked list has a frame");
+            for _ in held..DEPTH - 1 {
+                cache.take().expect("the stocked list can be shortened");
+            }
+            walk::store_each(window, frame, |_| Some(u64::MAX))
+                .expect("the frame can hold arbitrary initialized contents");
+            cache.detain(frame);
+            assert_eq!(cache.held(), held);
+            assert!(
+                walk::any(window, frame, |value| value != 0).expect("the frame can be read"),
+                "detaining a frame does not clear it before a barrier"
+            );
+
+            reclaim(&cache, window);
+
+            assert_eq!((cache.held(), cache.detained()), (held + 1, 0));
+            assert_eq!(cache.take(), Ok(frame));
+            assert!(
+                !walk::any(window, frame, |value| value != 0)
+                    .expect("the reclaimed frame can be read"),
+                "every entry must be zero before the reserve hands it out"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_list_defers_reclamation_when_the_chunk_is_unreachable() {
+        let (mut frames, window) = crate::tests::reserved();
+        let cache = FrameCache::new(1);
+        cache.stock(&mut frames);
+        let frame = frames
+            .allocate(0)
+            .expect("a frame outside the cache")
+            .start_address();
+        walk::store_each(window, frame, |_| Some(u64::MAX))
+            .expect("the detached frame can be written");
+        cache.detain(frame);
+
+        // Host tests own an allocator but have no adopted address space
+        // through which a full reserve could return this frame to it.
+        reclaim(&cache, window);
+
+        assert_eq!((cache.held(), cache.detained()), (DEPTH, 1));
+        assert!(
+            walk::any(window, frame, |value| value != 0).expect("the deferred frame can be read"),
+            "a frame headed for the allocator needs no redundant clearing"
+        );
+        cache.take().expect("the full list can make room");
+        reclaim(&cache, window);
+        assert_eq!((cache.held(), cache.detained()), (DEPTH, 0));
+        assert_eq!(cache.take(), Ok(frame));
+        assert!(
+            !walk::any(window, frame, |value| value != 0).expect("the reclaimed frame can be read"),
+            "a retry clears the frame before publishing it into the reserve"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_cannot_be_cleared_is_not_published_or_lost() {
+        let (mut frames, window) = crate::tests::reserved();
+        let cache = FrameCache::new(1);
+        let frame = frames
+            .allocate(0)
+            .expect("a frame to detain")
+            .start_address();
+        walk::store_each(window, frame, |_| Some(u64::MAX))
+            .expect("the detached frame can be written");
+        cache.detain(frame);
+        let short = DirectMap::new(window.base(), frame.as_u64() + FRAME_SIZE - 1)
+            .expect("a window ending one byte short of the frame");
+
+        reclaim(&cache, short);
+
+        assert_eq!((cache.held(), cache.detained()), (0, 1));
+        assert_eq!(cache.take(), Err(NptError::OutOfFrames));
+        assert!(
+            !walk::any(window, frame, |value| value != u64::MAX)
+                .expect("the deferred frame can be read"),
+            "the whole frame is checked before any entry is cleared"
+        );
+        reclaim(&cache, window);
+        assert_eq!((cache.held(), cache.detained()), (1, 0));
+        assert_eq!(cache.take(), Ok(frame));
+        assert!(
+            !walk::any(window, frame, |value| value != 0).expect("the reclaimed frame can be read")
+        );
+    }
+
+    #[test]
+    fn a_failed_clear_requeues_its_captured_budget_beside_later_retirements() {
+        let (mut frames, window) = crate::tests::reserved();
+        let cache = FrameCache::new(1);
+        let frame = frames
+            .allocate(0)
+            .expect("the first retirement's frame")
+            .start_address();
+        walk::store_each(window, frame, |_| Some(u64::MAX)).expect("the frame can be written");
+        cache.detain(frame);
+        let batch = cache.capture();
+        assert_eq!((cache.detained(), cache.detached.held()), (1, 0));
+        for _ in 1..DEPTH {
+            let late = frames
+                .allocate(0)
+                .expect("a later retirement's frame")
+                .start_address();
+            assert!(cache.detainable());
+            cache.detain(late);
+        }
+        let short = DirectMap::new(window.base(), frame.as_u64() + FRAME_SIZE - 1)
+            .expect("a window ending before the first frame ends");
+
+        cache.restore(short, &batch);
+
+        assert_eq!(
+            batch.held(),
+            1,
+            "an unsuccessful clear keeps the batch slot"
+        );
+        assert_eq!(cache.detained(), DEPTH);
+        assert!(!cache.detainable());
+        cache.requeue(batch);
+        assert_eq!(
+            (cache.detained(), cache.detached.held()),
+            (DEPTH, DEPTH),
+            "reserved capacity lets every failed slot return without charging twice"
+        );
+        assert!(
+            !walk::any(window, frame, |value| value != u64::MAX)
+                .expect("the uncleared frame can be read")
+        );
+        reclaim(&cache, window);
+        assert_eq!((cache.detained(), cache.held()), (0, DEPTH));
+        assert!(
+            !walk::any(window, frame, |value| value != 0)
+                .expect("the safely reclaimed frame can be read")
+        );
+    }
+
+    /// Reclaims a batch while the test exclusively owns the cache and no
+    /// hardware has ever reached its frames.
+    fn reclaim(cache: &FrameCache, window: DirectMap) {
+        let batch = cache.capture();
+        cache.restore(window, &batch);
+        cache.requeue(batch);
     }
 
     /// Takes everything the chunk has left, for the paths that must answer for
