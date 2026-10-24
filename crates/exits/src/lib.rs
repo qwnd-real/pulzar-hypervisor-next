@@ -226,7 +226,9 @@ impl RunHandler for Exits {
         if flow == Flow::Resume {
             // INS may hold a destination NPT mapping during the port access.
             // Deferred aliases are installed only after those guards are gone.
-            if let Err(error) = dimm::service::reconcile(self.partition) {
+            if config::DIMM
+                && let Err(error) = dimm::service::reconcile(self.partition)
+            {
                 self.cancel_variable();
                 return self.reconfiguration_failed(&error);
             }

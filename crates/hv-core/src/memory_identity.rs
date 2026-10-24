@@ -24,7 +24,12 @@ use thiserror::Error;
 use crate::smbios::{MemoryError, MemoryPublication};
 
 /// Installs every legal controller port aperture before vCPU attachment.
+///
+/// Does nothing when DIMM spoofing is disabled.
 pub fn intercept(partition: &mut Partition, pci: &Pci) {
+    if !config::DIMM {
+        return;
+    }
     for function in pci.topology().functions() {
         if let Some(profile) =
             Profile::select(function.vendor(), function.device(), function.revision())
@@ -38,6 +43,9 @@ pub fn intercept(partition: &mut Partition, pci: &Pci) {
 
 /// Prepares and publishes the complete DIMM identity during BSP bring-up.
 ///
+/// Leaves controllers and memory-device records untouched when DIMM spoofing
+/// is disabled.
+///
 /// # Errors
 ///
 /// Reports unsupported or busy hardware, incomplete inventory or table binding,
@@ -48,6 +56,9 @@ pub fn activate(
     handoff: &Handoff,
     pci: &Pci,
 ) -> Result<(), Error> {
+    if !config::DIMM {
+        return Ok(());
+    }
     let mut physical = Physical::discover(space, pci)?;
     if physical.is_empty() {
         info!("dimm: no enabled AMD SMBus controller");

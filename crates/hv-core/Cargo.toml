@@ -107,6 +107,10 @@ vtpm = ["config/vtpm", "dep:vtpm", "exits/vtpm"]
 # into what the guest sees of its USB devices.
 xhci = ["config/xhci", "dep:xhci", "exits/xhci"]
 
+# Disables SMBus/DIMM spoofing, retaining native controller access and the
+# original SPD and SMBIOS memory-device serials.
+dimm = ["config/dimm"]
+
 # Trusts the guest with the machine: its debugging calls may reach the physical
 # memory of the guest it runs under, and the machine's own, the hypervisor's
 # included.

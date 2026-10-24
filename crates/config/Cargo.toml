@@ -22,6 +22,9 @@ vtpm = []
 # its own to what the guest sees.
 xhci = []
 
+# Leaves the machine's SMBus controllers and DIMM identities untouched.
+dimm = []
+
 # Trusts the guest with the machine: its debugging calls may reach the physical
 # memory of the guest it runs under, and the machine's own, the hypervisor's
 # included.

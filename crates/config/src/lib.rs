@@ -67,6 +67,14 @@ pub const VTPM: bool = cfg!(feature = "vtpm");
 /// stay exactly as the firmware left them.
 pub const XHCI: bool = cfg!(feature = "xhci");
 
+/// Whether the guest's DIMM identities are spoofed through `SMBus` and SMBIOS
+/// memory-device records.
+///
+/// On unless the image is built with the `dimm` feature. Off, no `SMBus`
+/// controller is probed or intercepted, and the original SPD and SMBIOS
+/// memory-device serials remain unchanged.
+pub const DIMM: bool = !cfg!(feature = "dimm");
+
 /// Whether the guest is trusted with the machine: the memory commands of the
 /// debugging interface may address the physical memory of the guest it runs
 /// under, and the machine's own with no tables in between, which includes the

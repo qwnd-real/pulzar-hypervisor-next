@@ -29,7 +29,9 @@ struct Native;
 
 impl Ports for Native {
     fn input(&mut self, port: u16, width: IoWidth) -> u32 {
-        if let Some(value) = dimm::service::input(port, width) {
+        if config::DIMM
+            && let Some(value) = dimm::service::input(port, width)
+        {
             return value;
         }
         // Only a string read of a port entering an idle state gets here, and
@@ -55,7 +57,7 @@ impl Ports for Native {
     }
 
     fn output(&mut self, port: u16, width: IoWidth, value: u32) {
-        if dimm::service::output(port, width, value) {
+        if config::DIMM && dimm::service::output(port, width, value) {
             return;
         }
         let bytes = value.to_le_bytes();
