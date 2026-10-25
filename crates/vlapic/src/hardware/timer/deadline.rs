@@ -12,7 +12,9 @@
 //! block, so a deadline is translated on the way in and out by the face that
 //! carries it. An offset change rebases the armed deadline here, before the new
 //! offset is published, so an absolute appointment stays the same guest-visible
-//! number.
+//! number. If the adjusted guest timestamp has reached it, a nonzero
+//! already-due physical value is used instead of letting offset subtraction
+//! wrap it into the distant future.
 //!
 //! # A deadline that is no longer in the future is not rebased
 //!
@@ -49,20 +51,21 @@ use crate::{
 /// Keeps an armed timestamp-counter deadline fixed while the guest's timestamp
 /// offset changes.
 ///
-/// `adjustment` is the wrapping difference between the new offset and the old
-/// one. A deadline in physical timestamp space moves by the opposite amount;
-/// counting timers and disarmed deadline timers are unchanged.
+/// The old offset recovers the guest's absolute deadline; the new one decides
+/// whether it is now due before translating it back to physical time.
+/// Counting timers and disarmed deadline timers are unchanged.
+/// A backend failure is latched to prevent further guest entry.
 ///
 /// # Errors
 ///
 /// [`VlapicError::NotInstalled`] before [`crate::install`],
 /// [`VlapicError::NoLapic`] on a processor with no controller, or
 /// [`VlapicError::Apic`] if the physical deadline cannot be read or rewritten.
-pub fn adjust_deadline(adjustment: u64) -> Result<(), VlapicError> {
-    if adjustment == 0 {
+pub fn adjust_deadline(old_offset: u64, new_offset: u64) -> Result<(), VlapicError> {
+    if old_offset == new_offset {
         return Ok(());
     }
-    Ok(rebase(current()?, adjustment)?)
+    Ok(rebase(current()?, old_offset, new_offset)?)
 }
 
 /// Arms this processor's timer at the deadline the guest just wrote.
@@ -75,7 +78,8 @@ pub fn adjust_deadline(adjustment: u64) -> Result<(), VlapicError> {
 /// A refusal is reported here, once per controller, because the guest's own
 /// write has already succeeded and the architecture has no bit for an
 /// appointment its controller declined to keep. The answer is returned as well,
-/// for the one caller with something of its own to say about it.
+/// for the one caller with something of its own to say about it, and the
+/// failure is latched to prevent further guest entry.
 ///
 /// # Errors
 ///
@@ -84,41 +88,132 @@ pub fn adjust_deadline(adjustment: u64) -> Result<(), VlapicError> {
 /// ignores the write, so an appointment reported as made would be one nobody is
 /// keeping.
 pub(crate) fn arm_deadline(vlapic: &Vlapic, deadline: u64) -> Result<(), apic::ApicError> {
-    let armed = keeping(vlapic, |timer| timer.set_deadline(deadline)).and_then(|armed| armed);
+    let armed = keeping(vlapic, |timer| {
+        #[cfg(not(feature = "no-crash"))]
+        let old = timer.deadline().ok();
+        let result = timer.set_deadline(deadline);
+        #[cfg(not(feature = "no-crash"))]
+        {
+            use super::record::DeadlineStage;
+            use crate::trace::{Event, Kind, Sticky};
+            vlapic.record(
+                Event::new(
+                    Kind::DeadlineWrite,
+                    [
+                        None,
+                        None,
+                        Some(deadline),
+                        old,
+                        timer.deadline().ok(),
+                        Some(u64::from(result.is_ok())),
+                        Some(u64::from(vlapic.lvt(Entry::Timer).into_bits())),
+                        Some(DeadlineStage::Program as u64),
+                    ],
+                )
+                .retain(if result.is_ok() {
+                    Sticky::TimerProgram
+                } else {
+                    Sticky::TimerFailure
+                }),
+            );
+        }
+        result
+    })
+    .and_then(|armed| armed);
     if let Err(error) = armed {
+        super::host::failed(vlapic);
+        #[cfg(not(feature = "no-crash"))]
+        super::record::failure(vlapic, error);
         sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
     }
     armed
 }
 
+/// Translates a guest deadline into the physical timestamp domain.
+///
+/// Zero is an explicit stop. A nonzero deadline at or before the current guest
+/// timestamp is due, even when subtracting the offset would wrap it into the
+/// physical future. Future deadlines retain wrapping offset arithmetic.
+/// Physical zero also means stop, so an armed deadline that translates to it
+/// uses the earliest nonzero timestamp instead.
+pub(crate) const fn physical_deadline(guest: u64, offset: u64, now: u64) -> u64 {
+    if guest == 0 {
+        return 0;
+    }
+    if guest <= now.wrapping_add(offset) {
+        return EARLIEST_DEADLINE;
+    }
+    let physical = guest.wrapping_sub(offset);
+    if physical == 0 {
+        EARLIEST_DEADLINE
+    } else {
+        physical
+    }
+}
+
 /// Rebases an armed physical deadline across a guest timestamp-offset change.
 ///
-/// `adjustment` is the amount added to the old offset. The physical deadline
-/// moves by the opposite amount so that adding the new offset still produces
-/// the same guest-visible absolute deadline. A disarmed deadline and every
-/// counting mode have nothing to rebase.
+/// The deadline keeps the same guest-visible absolute value unless the new
+/// guest timestamp has reached it, in which case it becomes immediately due.
+/// A disarmed deadline and every counting mode have nothing to rebase.
 ///
 /// # Errors
 ///
 /// The error returned by the physical controller if its timer cannot be read or
 /// rewritten.
-fn rebase(vlapic: &Vlapic, adjustment: u64) -> Result<(), apic::ApicError> {
-    if adjustment == 0 || vlapic.timer_mode() != Some(TimerMode::Deadline) {
+fn rebase(vlapic: &Vlapic, old_offset: u64, new_offset: u64) -> Result<(), apic::ApicError> {
+    if old_offset == new_offset || vlapic.timer_mode() != Some(TimerMode::Deadline) {
         return Ok(());
     }
-    interrupts::without_interrupts(|| {
+    let rebased = interrupts::without_interrupts(|| {
         keeping(vlapic, |timer| {
             let deadline = timer.deadline()?;
-            if !rebasable(deadline, processor::timestamp()) {
+            let Some(rebased) =
+                rebased_deadline(deadline, old_offset, new_offset, processor::timestamp())
+            else {
                 return Ok(());
+            };
+            let result = timer.set_deadline(rebased);
+            #[cfg(not(feature = "no-crash"))]
+            {
+                use super::record::DeadlineStage;
+                use crate::trace::{Event, Kind, Sticky};
+                vlapic.record(
+                    Event::new(
+                        Kind::DeadlineWrite,
+                        [
+                            Some(deadline.wrapping_add(old_offset)),
+                            Some(new_offset),
+                            Some(rebased),
+                            Some(deadline),
+                            timer.deadline().ok(),
+                            Some(u64::from(result.is_ok())),
+                            Some(u64::from(vlapic.lvt(Entry::Timer).into_bits())),
+                            Some(DeadlineStage::Rebase as u64),
+                        ],
+                    )
+                    .retain(if result.is_ok() {
+                        Sticky::TimerProgram
+                    } else {
+                        Sticky::TimerFailure
+                    }),
+                );
             }
-            timer.set_deadline(rebased_deadline(deadline, adjustment))
+            result
         })
         .and_then(|rebased| rebased)
-    })
+    });
+    if let Err(error) = rebased {
+        super::host::failed(vlapic);
+        #[cfg(not(feature = "no-crash"))]
+        super::record::failure(vlapic, error);
+        #[cfg(feature = "no-crash")]
+        let _ = error;
+    }
+    rebased
 }
 
-/// Whether an armed deadline is one that may still be rewritten.
+/// The replacement deadline, or no write when it must be left alone.
 ///
 /// Two things it may not be. Zero is not a deadline at all: it is how the
 /// architecture spells a disarmed timer, and it is what hardware leaves behind
@@ -131,43 +226,215 @@ fn rebase(vlapic: &Vlapic, adjustment: u64) -> Result<(), apic::ApicError> {
 /// What is left is the few dozen cycles between this comparison and the write,
 /// which no ordering of a read-modify-write against a register hardware also
 /// writes can close.
-const fn rebasable(deadline: u64, now: u64) -> bool {
-    deadline != 0 && deadline > now
+const fn rebased_deadline(
+    deadline: u64,
+    old_offset: u64,
+    new_offset: u64,
+    now: u64,
+) -> Option<u64> {
+    if old_offset == new_offset || deadline == 0 || deadline <= now {
+        return None;
+    }
+    let guest = deadline.wrapping_add(old_offset);
+    // The physical timer is armed even if its nonzero surrogate for physical
+    // zero wraps to guest zero. An offset change is not an explicit stop.
+    Some(if guest == 0 {
+        EARLIEST_DEADLINE
+    } else {
+        physical_deadline(guest, new_offset, now)
+    })
 }
 
-/// Moves a physical deadline opposite to a guest timestamp-offset change.
-///
-/// Physical zero disarms the deadline timer. The single wrapping combination
-/// that would produce it is therefore represented by the earliest armed value
-/// instead, one physical timestamp tick away.
-const fn rebased_deadline(deadline: u64, adjustment: u64) -> u64 {
-    let rebased = deadline.wrapping_sub(adjustment);
-    if rebased == 0 { 1 } else { rebased }
-}
+/// The earliest armed physical timestamp: zero would disarm the timer.
+const EARLIEST_DEADLINE: u64 = 1;
 
 #[cfg(test)]
 mod tests {
-    use super::{rebasable, rebased_deadline};
+    //! Deadline-domain conversion and its effect on the software keeper.
+
+    use apic::{Divisor, TimerMode as HardwareMode};
+    use clock::Frequency;
+    use descriptors::Vector;
+
+    use super::{physical_deadline, rebased_deadline};
+    use crate::hardware::timer::software::{
+        Captured, Expiry, HandBack, Plan, Rates, Restart, Software, plan,
+    };
 
     #[test]
     fn deadline_rebasing_moves_opposite_to_the_offset() {
-        assert_eq!(rebased_deadline(0x2000, 0x300), 0x1D00);
-        assert_eq!(rebased_deadline(0x100, u64::MAX), 0x101);
-        assert_eq!(rebased_deadline(0x1234, 0x1234), 1);
+        assert_eq!(rebased_deadline(0x2000, 0, 0x300, 100), Some(0x1D00));
+        assert_eq!(rebased_deadline(0x100, 0, u64::MAX, 100), Some(0x101));
+        assert_eq!(rebased_deadline(0x2000, 0x300, 0, 100), Some(0x2300));
+        assert_eq!(
+            rebased_deadline(u64::MAX - 49, 0, 1 << 63, 100),
+            Some((1 << 63) - 50)
+        );
+    }
+
+    #[test]
+    fn a_forward_offset_makes_a_newly_due_deadline_immediate() {
+        for deadline in [200, 300, 350, 400] {
+            assert_eq!(rebased_deadline(deadline, 0, 300, 100), Some(1));
+        }
+    }
+
+    #[test]
+    fn the_same_wrapping_adjustment_can_leave_a_deadline_due_or_future() {
+        let old_offset = u64::MAX - 249;
+        let new_offset = 50_u64;
+        assert_eq!(new_offset.wrapping_sub(old_offset), 300);
+        assert_eq!(rebased_deadline(200, 0, 300, 100), Some(1));
+        assert_eq!(
+            rebased_deadline(200, old_offset, new_offset, 100),
+            Some(u64::MAX - 99)
+        );
+    }
+
+    #[test]
+    fn backward_offsets_preserve_the_absolute_guest_deadline() {
+        for (old_offset, new_offset, expected) in
+            [(300, 0, 1500), (0, u64::MAX - 299, 1500), (300, 100, 1400)]
+        {
+            let rebased =
+                rebased_deadline(1200, old_offset, new_offset, 1000).expect("still future");
+            assert_eq!(rebased, expected);
+            assert_eq!(
+                rebased.wrapping_add(new_offset),
+                1200_u64.wrapping_add(old_offset)
+            );
+        }
     }
 
     #[test]
     fn a_deadline_that_is_no_longer_in_the_future_is_not_rebased() {
-        // The race the comparison exists for: hardware clears the register when
-        // the deadline fires, and it does that between the read and the write of
-        // a read-modify-write however host interrupts are masked. An appointment
-        // that has come due is one hardware has kept or is keeping, and the guest
-        // is owed exactly one interrupt for it.
         const NOW: u64 = 0x1_0000;
-        assert!(rebasable(NOW + 1, NOW), "still in the future");
-        assert!(!rebasable(NOW, NOW), "due exactly now");
-        assert!(!rebasable(NOW - 1, NOW), "already due");
-        assert!(!rebasable(0, NOW), "not armed at all");
-        assert!(!rebasable(0, 0), "nor at the beginning of time");
+        for new_offset in [300, u64::MAX - 299] {
+            for deadline in [0, NOW - 1, NOW] {
+                assert_eq!(rebased_deadline(deadline, 0, new_offset, NOW), None);
+            }
+            assert_eq!(rebased_deadline(0, 0, new_offset, 0), None);
+        }
     }
+
+    #[test]
+    fn an_unchanged_offset_does_not_rearm_the_deadline() {
+        for offset in [0, 300, u64::MAX] {
+            assert_eq!(rebased_deadline(200, offset, offset, 100), None);
+        }
+    }
+
+    #[test]
+    fn rebasing_an_armed_timer_never_writes_the_disarm_value() {
+        assert_eq!(rebased_deadline(0x1234, 0, 0x1234, 100), Some(1));
+        assert_eq!(rebased_deadline(1, u64::MAX, 0, 0), Some(1));
+    }
+
+    #[test]
+    fn software_consumes_newly_due_writes_and_rebases_once() {
+        const NOW: u64 = 100;
+        for delivery in [None, Some(VECTOR)] {
+            for deadline in [200, 300, 350, 400] {
+                for (old, translated) in [
+                    (0, physical_deadline(deadline, 300, NOW)),
+                    (
+                        deadline,
+                        rebased_deadline(deadline, 0, 300, NOW).expect("armed and future"),
+                    ),
+                ] {
+                    let timer = software(old, NOW, delivery);
+                    assert_eq!(timer.catch_up(NOW, rates()), None);
+                    timer.set_deadline(translated).expect("deadline mode");
+                    assert_eq!(timer.next(rates()), Some(1));
+                    assert_eq!(
+                        timer.catch_up(NOW, rates()),
+                        Some(delivery.map_or(Expiry::Masked, Expiry::Delivers))
+                    );
+                    assert_eq!(timer.catch_up(NOW, rates()), None);
+                    assert_eq!((timer.deadline(), timer.next(rates())), (0, None));
+                    assert_eq!(
+                        timer.hand_back(NOW, rates(), false),
+                        HandBack::Now(Restart::Stopped)
+                    );
+                    assert_eq!(
+                        plan(Some(NOW + 1000), &timer, NOW, rates(), false),
+                        Plan::Arm(NOW + 1000)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn software_waits_for_the_deadline_after_a_backward_offset() {
+        const NOW: u64 = 1000;
+        let timer = software(1200, NOW, Some(VECTOR));
+        let rebased =
+            rebased_deadline(timer.deadline(), 0, u64::MAX - 299, NOW).expect("future deadline");
+        timer.set_deadline(rebased).expect("deadline mode");
+        assert_eq!(timer.next(rates()), Some(1500));
+        assert_eq!(
+            plan(Some(1400), &timer, NOW, rates(), false),
+            Plan::Arm(1400)
+        );
+        assert_eq!(
+            timer.hand_back(NOW, rates(), false),
+            HandBack::Now(Restart::Deadline(1500))
+        );
+        assert_eq!(timer.catch_up(1499, rates()), None);
+        assert_eq!(
+            timer.catch_up(1500, rates()),
+            Some(Expiry::Delivers(VECTOR))
+        );
+        assert_eq!(timer.catch_up(1500, rates()), None);
+    }
+
+    #[test]
+    fn software_keeps_a_legitimate_wrapped_rebase_in_the_future() {
+        const NOW: u64 = 100;
+        let timer = software(200, NOW, Some(VECTOR));
+        let rebased =
+            rebased_deadline(timer.deadline(), u64::MAX - 249, 50, NOW).expect("future deadline");
+        timer.set_deadline(rebased).expect("deadline mode");
+        assert_eq!(timer.next(rates()), Some(u64::MAX - 99));
+        assert_eq!(timer.catch_up(NOW, rates()), None);
+    }
+
+    #[test]
+    fn a_zero_write_stops_the_software_timer_without_an_expiry() {
+        const NOW: u64 = 100;
+        let timer = software(200, NOW, Some(VECTOR));
+        timer
+            .set_deadline(physical_deadline(0, 300, NOW))
+            .expect("deadline mode");
+        assert_eq!(timer.catch_up(NOW, rates()), None);
+        assert_eq!((timer.deadline(), timer.next(rates())), (0, None));
+    }
+
+    /// A guest timer already in deadline mode.
+    fn software(deadline: u64, now: u64, delivery: Option<Vector>) -> Software {
+        Software::captured(
+            Captured {
+                mode: HardwareMode::Deadline,
+                delivery,
+                divisor: Divisor::By1,
+                initial: 0,
+                remaining: 0,
+                deadline,
+            },
+            now,
+            rates(),
+        )
+    }
+
+    /// Rates are required by the keeper but do not change absolute deadlines.
+    fn rates() -> Rates {
+        Rates {
+            timestamp: Frequency::from_hz(3_000_000_000).expect("nonzero rate"),
+            timer: Frequency::from_hz(100_000_000).expect("nonzero rate"),
+        }
+    }
+
+    /// A guest timer vector.
+    const VECTOR: Vector = Vector::new(0x30);
 }

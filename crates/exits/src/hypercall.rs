@@ -195,6 +195,13 @@ fn serve(
         Command::NTOS_UNTRACK => ntos_untrack(vcpu, partition, tables, request),
         Command::NTOS_DUMP => ntos_dump(vcpu, partition, tables, request),
         Command::STOP => stop(vcpu, partition, sources.nested),
+        #[cfg(not(feature = "no-crash"))]
+        Command::HANG => {
+            if config::TRUSTED_GUEST && config::CRASH && crash::watchdog::testable() {
+                crash::watchdog::test_hang();
+            }
+            Status::Denied
+        }
         // Every command this interface defines is answered above. One that
         // reached here would be a command the shared decoder accepted and this
         // did not, which is a disagreement inside this hypervisor rather than

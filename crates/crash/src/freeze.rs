@@ -120,6 +120,8 @@ pub(crate) fn others(me: Option<usize>) -> Census {
 
 /// The handler on the non-maskable vector.
 pub(crate) fn interrupt(interrupt: &Interrupt) -> Disposition {
+    #[cfg(not(feature = "no-crash"))]
+    crate::watchdog::interrupt(interrupt);
     let owner = OWNER.load(Ordering::Acquire);
     if owner == NOBODY {
         return Disposition::Passed;

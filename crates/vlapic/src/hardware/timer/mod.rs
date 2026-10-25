@@ -90,19 +90,25 @@ mod clamp;
 mod deadline;
 mod host;
 mod inherit;
+#[cfg(not(feature = "no-crash"))]
+mod record;
 mod software;
 
 use apic::{ApicError, Divisor, Source, TimerMode as HardwareMode};
 use descriptors::Vector;
+#[cfg(not(feature = "no-crash"))]
+pub use host::{WatchdogDeadlines, WatchdogTimer};
 use log::{Level, log_enabled, trace, warn};
+#[cfg(not(feature = "no-crash"))]
+pub(crate) use record::{deadline_input, writing, written};
 
 pub use crate::hardware::timer::{
     appointments::HostSource,
     deadline::adjust_deadline,
-    host::{host_deadline_due, retry_external, set_host_deadline},
+    host::{check_timer, host_deadline_due, retry_external, set_host_deadline},
 };
 pub(crate) use crate::hardware::timer::{
-    deadline::arm_deadline,
+    deadline::{arm_deadline, physical_deadline},
     host::{HostTimer, claim as claim_host_vector},
     inherit::{calibrate, inherit},
 };
@@ -167,6 +173,18 @@ pub(crate) fn deadline(vlapic: &Vlapic) -> u64 {
 /// Answers whether the hardware agrees with the guest's entry afterwards.
 #[must_use]
 pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
+    let agreed = reprogram_guest(vlapic);
+    #[cfg(not(feature = "no-crash"))]
+    record::backend(vlapic, record::Operation::Configure, agreed);
+    if !agreed {
+        host::failed(vlapic);
+    }
+    agreed
+}
+
+/// Applies the guest configuration without turning a host failure into a
+/// guest architectural fault.
+fn reprogram_guest(vlapic: &Vlapic) -> bool {
     let Some(mode) = hardware_mode(vlapic) else {
         // The encoding the architecture reserves. A controller given it does
         // nothing defined, so the timer is stopped and left delivering nothing.
@@ -175,7 +193,7 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
     let divisor = divisor(vlapic);
     let delivery = armed(vlapic);
     let floor = floor(vlapic.timer_frequency(), divisor);
-    let Ok(reconfigured) = keeping(vlapic, |timer| {
+    let reconfigured = keeping(vlapic, |timer| {
         let reconfigured = reconfigure(timer, delivery, mode, divisor, floor);
         if reconfigured.is_err() {
             // A configuration hardware refused is one it never took, so the
@@ -185,12 +203,18 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
             timer.disarm();
         }
         reconfigured
-    }) else {
-        warn!(
-            "vlapic: {} could not reach its controller to program its timer",
-            vlapic.index()
-        );
-        return false;
+    });
+    let reconfigured = match reconfigured {
+        Ok(value) => value,
+        Err(error) => {
+            #[cfg(not(feature = "no-crash"))]
+            record::failure(vlapic, error);
+            warn!(
+                "vlapic: {} could not reach its controller to program its timer: {error}",
+                vlapic.index()
+            );
+            return false;
+        }
     };
     match reconfigured {
         Ok(Reconfigured::Applied) => {
@@ -206,6 +230,8 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
         // entry: the guest's timer has stopped and its own registers say it
         // should be running.
         Ok(Reconfigured::Stopped) => {
+            #[cfg(not(feature = "no-crash"))]
+            record::failure(vlapic, ApicError::Calibration);
             sources::refused(
                 vlapic,
                 Entry::Timer,
@@ -217,6 +243,8 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
         // Stopped already, and the answer is that hardware does not hold what
         // the guest asked for.
         Err(error) => {
+            #[cfg(not(feature = "no-crash"))]
+            record::failure(vlapic, error);
             sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
             false
         }
@@ -242,6 +270,14 @@ pub(crate) fn reprogram(vlapic: &Vlapic) -> bool {
 /// which case the timer is stopped rather than started; otherwise whatever the
 /// controller refused.
 pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
+    let result = reload_guest(vlapic);
+    #[cfg(not(feature = "no-crash"))]
+    record::backend(vlapic, record::Operation::Reload, result.is_ok());
+    result
+}
+
+/// Performs the initial-count action, retaining failures before returning them.
+fn reload_guest(vlapic: &Vlapic) -> Result<(), ApicError> {
     if hardware_mode(vlapic).is_none() {
         // The encoding the architecture reserves defines nothing for a count
         // either, so nothing is started and nothing has gone wrong. `reprogram`
@@ -260,9 +296,15 @@ pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
             Entry::Timer,
             Refusal::Rate(vlapic.timer_frequency()),
         );
+        host::failed(vlapic);
+        #[cfg(not(feature = "no-crash"))]
+        record::failure(vlapic, ApicError::Calibration);
         return Err(ApicError::Calibration);
     };
     if let Err(error) = keeping(vlapic, |timer| timer.reload(count)).and_then(|reloaded| reloaded) {
+        host::failed(vlapic);
+        #[cfg(not(feature = "no-crash"))]
+        record::failure(vlapic, error);
         sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
         return Err(error);
     }
@@ -270,6 +312,26 @@ pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
         report_floor(vlapic, guest_count, count);
     }
     report(vlapic, "started");
+    #[cfg(not(feature = "no-crash"))]
+    {
+        use crate::trace::{Event, Kind, Outcome, Sticky};
+        vlapic.record(
+            Event::new(
+                Kind::TimerArm,
+                [
+                    None,
+                    Some(u64::from(count)),
+                    Some(Outcome::Success as u64),
+                    Some(u64::from(vlapic.lvt(Entry::Timer).into_bits())),
+                    Some(u64::from(vlapic.timer_divide())),
+                    None,
+                    None,
+                    Some(u64::from(vlapic.host_timer().owned())),
+                ],
+            )
+            .retain(Sticky::TimerProgram),
+        );
+    }
     Ok(())
 }
 
@@ -290,6 +352,14 @@ pub(crate) fn reload(vlapic: &Vlapic) -> Result<(), ApicError> {
 ///
 /// Answers whether it really was masked.
 pub(crate) fn mask(vlapic: &Vlapic) -> bool {
+    let masked = mask_guest(vlapic);
+    #[cfg(not(feature = "no-crash"))]
+    record::backend(vlapic, record::Operation::Mask, masked);
+    masked
+}
+
+/// Masks the keeper without changing its counting state.
+fn mask_guest(vlapic: &Vlapic) -> bool {
     let Some(mode) = hardware_mode(vlapic) else {
         // The reserved encoding, for which `reprogram` has already stopped the
         // timer: there is nothing to mask and nothing that can deliver.
@@ -297,14 +367,20 @@ pub(crate) fn mask(vlapic: &Vlapic) -> bool {
     };
     match keeping(vlapic, |timer| timer.configure(None, mode, divisor(vlapic))) {
         Ok(Ok(())) => true,
-        Err(_) => {
+        Err(error) => {
+            host::failed(vlapic);
+            #[cfg(not(feature = "no-crash"))]
+            record::failure(vlapic, error);
             warn!(
-                "vlapic: {} could not reach its controller to mask its timer",
+                "vlapic: {} could not reach its controller to mask its timer: {error}",
                 vlapic.index()
             );
             false
         }
         Ok(Err(error)) => {
+            host::failed(vlapic);
+            #[cfg(not(feature = "no-crash"))]
+            record::failure(vlapic, error);
             sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error));
             false
         }
@@ -322,12 +398,17 @@ pub(crate) fn disarm(vlapic: &Vlapic) -> bool {
         timer.disarm();
         trace!("vlapic: {} disarmed its timer", vlapic.index());
     });
-    if disarmed.is_err() {
+    if let Err(error) = disarmed {
+        host::failed(vlapic);
+        #[cfg(not(feature = "no-crash"))]
+        record::failure(vlapic, error);
         warn!(
-            "vlapic: {} could not reach its controller to disarm its timer",
+            "vlapic: {} could not reach its controller to disarm its timer: {error}",
             vlapic.index()
         );
     }
+    #[cfg(not(feature = "no-crash"))]
+    record::backend(vlapic, record::Operation::Disarm, disarmed.is_ok());
     disarmed.is_ok()
 }
 

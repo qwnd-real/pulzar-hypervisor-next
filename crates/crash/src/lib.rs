@@ -12,7 +12,8 @@
 //! processors failing at once agree on which reports; freezes every other
 //! processor with a non-maskable interrupt, so that nothing moves while the
 //! report is written ([`freeze`] says how a freeze is told apart from the
-//! guest's own interrupt); writes the report; draws it; and halts.
+//! guest's own interrupt); captures the report once; and displays repeating
+//! QR pages without returning to the guest.
 //!
 //! # What is known
 //!
@@ -46,12 +47,17 @@ mod flight;
 mod freeze;
 mod render;
 mod report;
+#[cfg(not(feature = "no-crash"))]
+pub mod watchdog;
 
 use alloc::{boxed::Box, vec::Vec};
-use core::fmt::{self, Display, Formatter};
+use core::{
+    fmt::{self, Display, Formatter, Write},
+    sync::atomic::{Ordering, fence},
+};
 
 use descriptors::{DescriptorError, Vector, halt};
-use display::{Screen, Surfaces};
+use display::{MAX_SURFACES, Screen, Surfaces};
 use spin::{Mutex, Once};
 use vcpu::Vcpu;
 use x86_64::instructions::interrupts;
@@ -60,14 +66,99 @@ pub use crate::flight::{DEPTH, Record, Station};
 use crate::{
     buffer::Buffer,
     freeze::Claim,
-    render::{Canvas, REPORT_BYTES},
+    render::{Canvas, Layout, Presentation, REPORT_BYTES, SUMMARY_BYTES},
 };
 
 /// Every processor's station, one per processor firmware listed.
 static STATIONS: Once<Box<[Station]>> = Once::new();
 
 /// What the report is drawn on.
-static SCREENS: Once<Vec<Box<dyn Screen>>> = Once::new();
+static SCREENS: Once<Mutex<Box<[Output]>>> = Once::new();
+
+/// Time to photograph one page, without installing a guest wake deadline.
+const PAGE_MICROS: u64 = 15_000_000;
+
+/// A controller and its retained surfaces, allocated during bring-up.
+///
+/// Preparing again would replace the controller's takeover plan. Each
+/// controller is therefore prepared and shown once, then only its retained
+/// pixels are updated. The sole reporting processor holds the enclosing lock.
+struct Output {
+    surfaces: Surfaces,
+    layouts: [Option<Layout>; MAX_SURFACES],
+    turn: usize,
+    /// Kept last so its memory owner outlives every returned surface.
+    screen: Box<dyn Screen>,
+}
+
+impl Output {
+    /// Reserves the surface/layout slots before any guest runs.
+    fn new(screen: Box<dyn Screen>) -> Self {
+        Self {
+            surfaces: Surfaces::new(),
+            layouts: [None; MAX_SURFACES],
+            turn: 0,
+            screen,
+        }
+    }
+
+    /// Takes over once, draws the initial frame, then enables scanout.
+    fn prepare(&mut self, presentation: &Presentation<'_>, canvas: &mut Canvas) {
+        if let Err(refusal) = self.screen.prepare(&mut self.surfaces) {
+            serial::emergency(format_args!("crash: {}: {refusal}", self.screen.name()));
+            return;
+        }
+        for (surface, slot) in self.surfaces.iter_mut().zip(&mut self.layouts) {
+            match canvas.layout(surface, presentation) {
+                Ok(layout) => *slot = Some(layout),
+                Err(refusal) => {
+                    Canvas::refused(surface);
+                    serial::emergency(format_args!(
+                        "crash: {}: QR layout {refusal:?}",
+                        self.screen.name()
+                    ));
+                }
+            }
+        }
+        self.draw(presentation, canvas);
+        if let Err(refusal) = self.screen.show() {
+            serial::emergency(format_args!("crash: {}: {refusal}", self.screen.name()));
+            self.layouts.fill(None);
+        }
+    }
+
+    /// Updates pixels only. No controller resurvey or guest-state recapture.
+    fn draw(&mut self, presentation: &Presentation<'_>, canvas: &mut Canvas) {
+        for (surface, slot) in self.surfaces.iter_mut().zip(&mut self.layouts) {
+            let Some(layout) = *slot else {
+                continue;
+            };
+            if self.turn != 0 && layout.pages() == 1 {
+                continue;
+            }
+            if let Err(refusal) = canvas.draw(surface, presentation, layout, self.turn) {
+                Canvas::refused(surface);
+                serial::emergency(format_args!(
+                    "crash: {}: QR drawing {refusal:?}",
+                    self.screen.name()
+                ));
+                *slot = None;
+            }
+        }
+        // The controller already scans these write-combined surfaces. Drain
+        // their stores without programming the controller again.
+        fence(Ordering::SeqCst);
+        self.turn = self.turn.wrapping_add(1);
+    }
+
+    /// Whether a visible surface still has pages to rotate.
+    fn rotating(&self) -> bool {
+        self.layouts
+            .iter()
+            .flatten()
+            .any(|layout| layout.pages() > 1)
+    }
+}
 
 /// The memory a report is written and drawn in.
 ///
@@ -75,6 +166,7 @@ static SCREENS: Once<Vec<Box<dyn Screen>>> = Once::new();
 /// processor that claimed the machine.
 static SCRATCH: Mutex<Scratch> = Mutex::new(Scratch {
     report: Buffer::new(),
+    summary: Buffer::new(),
     canvas: Canvas::new(),
 });
 
@@ -82,6 +174,8 @@ static SCRATCH: Mutex<Scratch> = Mutex::new(Scratch {
 struct Scratch {
     /// The report's text.
     report: Buffer<REPORT_BYTES>,
+    /// The independently curated summary, never a silent report prefix.
+    summary: Buffer<SUMMARY_BYTES>,
     /// The encoder's memory and one code's bytes.
     canvas: Canvas,
 }
@@ -104,6 +198,12 @@ pub enum Cause<'a> {
     DeliveryShutdown,
     /// A trusted guest asked for a stop, to see this work.
     Requested,
+    /// A parent caught its child going five seconds without a VMRUN.
+    #[cfg(not(feature = "no-crash"))]
+    Watchdog {
+        /// The child processor's roster index.
+        child: usize,
+    },
     /// An exception in pulzar itself.
     Host(&'a dyn Display),
     /// A panic in pulzar.
@@ -128,6 +228,13 @@ impl Display for Cause<'_> {
                 formatter.write_str("delivering an event would shut the guest down")
             }
             Self::Requested => formatter.write_str("a trusted guest asked for a test stop"),
+            #[cfg(not(feature = "no-crash"))]
+            Self::Watchdog { child } => {
+                write!(
+                    formatter,
+                    "watchdog: cpu {child} has not executed VMRUN for 5 s"
+                )
+            }
             Self::Host(what) => write!(formatter, "host exception: {what}"),
             Self::Panic(what) => write!(formatter, "panic: {what}"),
             Self::Stopped(what) => write!(formatter, "a processor left its guest: {what}"),
@@ -187,8 +294,22 @@ pub fn install(screens: Vec<Box<dyn Screen>>) -> Result<(), CrashError> {
     }
     let count = cpu::roster().map_err(|_| CrashError::NotSurveyed)?.count();
     STATIONS.call_once(|| (0..count).map(|_| Station::new()).collect());
-    SCREENS.call_once(|| screens);
+    #[cfg(not(feature = "no-crash"))]
+    vlapic::trace::register_context(trace_context);
+    SCREENS.call_once(|| Mutex::new(screens.into_iter().map(Output::new).collect()));
     descriptors::register(Vector::NON_MASKABLE, freeze::interrupt).map_err(CrashError::Vector)
+}
+
+/// Reads only the watchdog's compact copied execution context for a trace.
+#[cfg(not(feature = "no-crash"))]
+fn trace_context(index: cpu::CpuIndex) -> Option<vlapic::trace::Context> {
+    let execution = stations()?.get(index.get())?.watchdog.execution();
+    Some(vlapic::trace::Context {
+        selected_vmcb: execution.selected_vmcb,
+        level: execution.level,
+        exit_sequence: execution.exit_sequence,
+        coherent: execution.coherent,
+    })
 }
 
 /// Every processor's station, once [`install`] has run.
@@ -221,11 +342,13 @@ pub(crate) fn index() -> Option<usize> {
 }
 
 /// Stops the machine for `cause`: freezes every other processor, writes the
-/// report, draws it, and halts.
+/// report once, and displays repeating QR pages without resuming the guest.
 ///
 /// From anywhere, including a handler that interrupted anything at all: it
 /// allocates nothing, waits only a bounded time for the other processors, and
-/// takes no lock but its own scratch, and that only once.
+/// takes only its private scratch and output locks, each once and without
+/// waiting. The page interval is a host spin, not a guest heartbeat or sleep
+/// appointment.
 ///
 /// In an image built with `no-crash`, writes the cause to the port and halts
 /// this processor alone.
@@ -238,6 +361,10 @@ pub fn stop(cause: Cause<'_>, context: Context<'_>) -> ! {
     let me = index();
     match freeze::claim(me) {
         Claim::Owner => {}
+        // The watchdog claims the reporting processor before sending its NMI,
+        // so no other processor can take the report while it waits for capture.
+        #[cfg(not(feature = "no-crash"))]
+        Claim::Again if matches!(cause, Cause::Watchdog { .. }) => {}
         // Failing again while reporting: the report would only fail again.
         Claim::Again => halt(),
         // Another processor is stopping the machine. Keep this one's own cause
@@ -258,30 +385,70 @@ pub fn stop(cause: Cause<'_>, context: Context<'_>) -> ! {
     let Some(mut scratch) = SCRATCH.try_lock() else {
         halt()
     };
-    let Scratch { report, canvas } = &mut *scratch;
+    let Scratch {
+        report,
+        summary,
+        canvas,
+    } = &mut *scratch;
+    let id = processor::timestamp();
     report.clear();
-    // A buffer never fails a write; a report cut short is still worth drawing.
-    let _ = report::compose(report, &cause, &context, me, census);
+    if report::compose(report, &cause, &context, me, census).is_err() {
+        report.truncate();
+    }
+    summary.clear();
+    #[cfg(not(feature = "no-crash"))]
+    let summarized = watchdog::summary(summary, &cause);
+    #[cfg(feature = "no-crash")]
+    let summarized = writeln!(summary, "pulzar stopped: {cause}");
+    if summarized.is_err() {
+        summary.truncate();
+    }
+    if summary.truncated() {
+        serial::emergency(format_args!("crash: summary [TRUNCATED]"));
+        if writeln!(report, "summary [TRUNCATED]").is_err() {
+            report.truncate();
+        }
+    }
     for line in report.text().lines() {
         serial::emergency(format_args!("crash: {line}"));
     }
-    draw(report.text(), canvas);
+    let presentation = Presentation::new(
+        report.text(),
+        summary.text(),
+        id,
+        report.truncated() || summary.truncated(),
+    );
+    draw(&presentation, canvas)
+}
+
+/// Prepares every controller once and rotates only already captured bytes.
+fn draw(presentation: &Presentation<'_>, canvas: &mut Canvas) -> ! {
+    let Some(mut outputs) = SCREENS.get().and_then(Mutex::try_lock) else {
+        halt()
+    };
+    for output in outputs.iter_mut() {
+        output.prepare(presentation, canvas);
+    }
+    while outputs.iter().any(Output::rotating) {
+        if clock::sleep_micros(PAGE_MICROS).is_err() {
+            serial::emergency(format_args!("crash: no clock; QR rotation unavailable"));
+            for output in outputs.iter_mut() {
+                for surface in output.surfaces.iter_mut() {
+                    Canvas::paused(surface);
+                }
+            }
+            fence(Ordering::SeqCst);
+            halt()
+        }
+        for output in outputs.iter_mut() {
+            if output.rotating() {
+                output.draw(presentation, canvas);
+            }
+        }
+    }
     halt()
 }
 
-/// Draws `report` on every screen, as best each allows.
-fn draw(report: &str, canvas: &mut Canvas) {
-    for screen in SCREENS.get().into_iter().flatten() {
-        let mut surfaces = Surfaces::new();
-        if let Err(refusal) = screen.prepare(&mut surfaces) {
-            serial::emergency(format_args!("crash: {}: {refusal}", screen.name()));
-            continue;
-        }
-        for surface in surfaces.iter_mut() {
-            canvas.draw(surface, report);
-        }
-        if let Err(refusal) = screen.show() {
-            serial::emergency(format_args!("crash: {}: {refusal}", screen.name()));
-        }
-    }
-}
+#[cfg(test)]
+#[path = "../tests/output/mod.rs"]
+mod output_tests;

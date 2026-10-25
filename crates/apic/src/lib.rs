@@ -105,6 +105,8 @@ use core::{
 };
 
 use acpi::{LocalNmi, Madt, NmiTarget};
+#[cfg(not(feature = "no-crash"))]
+pub use capture::{DeadlineSample, WatchdogSnapshot};
 use cpu::{ApicId, CpuError};
 use descriptors::{DescriptorError, Disposition, Interrupt, Vector};
 use log::{info, warn};
@@ -567,6 +569,16 @@ impl LocalApic {
     #[must_use]
     pub const fn timer(self) -> Timer {
         Timer::new(self)
+    }
+
+    /// Samples this CPU's physical controller without writes or locks.
+    ///
+    /// Reuses the firmware capture's register sweep, including its checks
+    /// for registers absent in a controller mode or on this processor.
+    #[cfg(not(feature = "no-crash"))]
+    #[must_use]
+    pub fn watchdog_snapshot(self) -> WatchdogSnapshot {
+        capture::watchdog(self.access())
     }
 
     /// Whether the interrupt this processor accepted on `vector` arrived level

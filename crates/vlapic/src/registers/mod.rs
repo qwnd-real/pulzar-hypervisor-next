@@ -152,6 +152,9 @@ pub(crate) struct Vlapic {
     /// The host's deadlines on this processor's timer, and the guest's timer
     /// while one of them holds the real one.
     host_timer: HostTimer,
+    /// Preallocated diagnostics, retained across guest controller resets.
+    #[cfg(not(feature = "no-crash"))]
+    trace: crate::trace::History,
     errors: ErrorStatus,
     ledger: Ledger,
     epoch: AtomicU64,

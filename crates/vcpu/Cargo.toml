@@ -13,5 +13,9 @@ svm = { workspace = true }
 thiserror = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Removes the watchdog's state and world-switch observations.
+no-crash = []
+
 [lints]
 workspace = true

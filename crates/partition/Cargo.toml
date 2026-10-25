@@ -28,5 +28,17 @@ vcpu = { workspace = true }
 vlapic = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = [
+    "avic/no-crash",
+    "config/no-crash",
+    "emulate/no-crash",
+    "memory/no-crash",
+    "npt/no-crash",
+    "vcpu/no-crash",
+    "vlapic/no-crash",
+]
+
 [lints]
 workspace = true

@@ -18,5 +18,9 @@ spin = { workspace = true }
 thiserror = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Removes the watchdog's read-only physical-controller capture.
+no-crash = []
+
 [lints]
 workspace = true

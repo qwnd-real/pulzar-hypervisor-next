@@ -36,6 +36,17 @@ x86_64 = { workspace = true }
 zerocopy = { workspace = true }
 
 [features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = [
+    "config/no-crash",
+    "emulate/no-crash",
+    "ipi/no-crash",
+    "memory/no-crash",
+    "npt/no-crash",
+    "partition/no-crash",
+    "vlapic/no-crash",
+]
+
 # Makes the layer's locks mask a simulated interrupt flag rather than the
 # processor's, so that other crates' host tests can take them: a host test is
 # a process, which may not mask interrupts.

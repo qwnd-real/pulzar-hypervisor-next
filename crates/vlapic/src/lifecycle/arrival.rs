@@ -92,11 +92,31 @@ pub fn arrived(vector: Vector) -> Result<(), VlapicError> {
         vlapic.task_priority(),
         vlapic.ledger().debts()
     );
-    match taken(
-        local.in_service(vector),
-        vlapic.ledger().holds(vector),
-        withholdable(vector, level),
-    ) {
+    let in_service = local.in_service(vector);
+    let debt = vlapic.ledger().holds(vector);
+    #[cfg(not(feature = "no-crash"))]
+    if vector == vlapic.lvt(crate::registers::lvt::Entry::Timer).vector() {
+        use crate::trace::{Event, Kind, Sticky};
+        vlapic.record(
+            Event::new(
+                Kind::PhysicalArrival,
+                [
+                    Some(u64::from(vector.number())),
+                    Some(u64::from(in_service)),
+                    Some(u64::from(level)),
+                    Some(u64::from(debt)),
+                    None,
+                    vlapic
+                        .request_slot(usize::from(vector.number()) / u32::BITS as usize)
+                        .map(u64::from),
+                    None,
+                    None,
+                ],
+            )
+            .retain(Sticky::PhysicalTimer),
+        );
+    }
+    match taken(in_service, debt, withholdable(vector, level)) {
         Taken::Injected => external(vlapic, vector),
         Taken::Withheld => withhold(vlapic, local, vector),
         Taken::Acknowledged => acknowledge(vlapic, local, vector, level),
@@ -263,17 +283,40 @@ pub(crate) fn withholdable(vector: Vector, level: bool) -> bool {
 /// The acknowledgement is owed to hardware however the guest's controller
 /// answered, so it is issued before the answer is looked at.
 fn acknowledge(vlapic: &Vlapic, local: LocalApic, vector: Vector, level: bool) {
+    #[cfg(not(feature = "no-crash"))]
+    let sampled = (vector == vlapic.lvt(crate::registers::lvt::Entry::Timer).vector())
+        .then(|| local.in_service(vector));
     let accepted = vlapic.accept(vector, Trigger::Edge);
     local.end_of_interrupt();
+    #[cfg(not(feature = "no-crash"))]
+    if let Some(in_service) = sampled {
+        use crate::trace::{Event, Kind, Outcome, Sticky};
+        vlapic.record(
+            Event::new(
+                Kind::PhysicalEoi,
+                [
+                    Some(u64::from(vector.number())),
+                    Some(u64::from(in_service)),
+                    Some(u64::from(local.in_service(vector))),
+                    Some(u64::from(vlapic.ledger().holds(vector))),
+                    vlapic
+                        .request_slot(usize::from(vector.number()) / u32::BITS as usize)
+                        .map(u64::from),
+                    Some(Outcome::accepted(accepted) as u64),
+                    None,
+                    Some(u64::from(level)),
+                ],
+            )
+            .retain(Sticky::PhysicalTimer),
+        );
+    }
     match accepted {
-        // A controller that was mid-reset has dropped an interrupt that reached
-        // this machine, which is this hypervisor losing one rather than a guest
-        // declining it.
+        // Publication across a reset could not be confirmed. This does not say
+        // whether the bit survived, or whether the reset legitimately erased it.
         Accepted::Resetting => {
             vlapic.diagnostics().dropped();
             warn!(
-                "vlapic: {} dropped real {vector}, which arrived while its register file was being \
-                 reset",
+                "vlapic: {} could not confirm real {vector} across its register-file reset",
                 vlapic.index()
             );
         }

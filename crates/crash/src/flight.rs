@@ -8,18 +8,17 @@
 //!
 //! # Cost
 //!
-//! One record per round trip: a handful of relaxed stores into the
-//! processor's own cache lines and one time stamp read, against an exit that
-//! costs a thousand cycles or more. Relaxed atomics compile to plain moves;
-//! they are atomics so the stopped machine's reader needs no `unsafe` to read
-//! what another processor wrote.
+//! One record per round trip: atomic stores into the processor's own cache
+//! lines, a publication stamp and one timestamp read. Release stores compile
+//! to ordinary moves on this target; they let a reader detect an interrupted
+//! overwrite without an unsafe read of another processor's memory.
 //!
 //! # Who reads it
 //!
 //! Only the processor that stops the machine, and only once every other
 //! processor is frozen or has been given up on. A record a processor was
-//! part-way through writing when it froze is possible and is printed as it
-//! stands: its sequence number says it is the newest.
+//! part-way through writing when it froze is possible and is marked partial
+//! rather than decoded as if all fields belonged to the previous round trip.
 
 use core::{
     fmt::{self, Write},
@@ -41,6 +40,8 @@ const NOTE_BYTES: usize = 512;
 /// One round trip, as the stopped machine reads it back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Record {
+    /// Every field belonged to this completed sequence across the read.
+    pub coherent: bool,
     /// Which round trip of the processor's this was, counting from zero.
     pub sequence: u64,
     /// The block entered: zero for the guest's own, one more than the slot
@@ -68,6 +69,7 @@ pub struct Record {
 /// What one round trip is stored as.
 #[derive(Debug)]
 struct Slot {
+    stamp: AtomicU64,
     block: AtomicU64,
     injected: AtomicU64,
     interrupts: AtomicU64,
@@ -83,6 +85,7 @@ impl Slot {
     /// A slot never written.
     const fn new() -> Self {
         Self {
+            stamp: AtomicU64::new(0),
             block: AtomicU64::new(0),
             injected: AtomicU64::new(0),
             interrupts: AtomicU64::new(0),
@@ -101,6 +104,9 @@ impl Slot {
 #[derive(Debug)]
 #[repr(align(64))]
 pub struct Station {
+    /// The vCPU's shared state, also readable from its NMI handler.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) watchdog: vcpu::watchdog::Progress,
     ring: [Slot; DEPTH],
     /// Round trips begun: the next one goes in this modulo [`DEPTH`].
     started: AtomicU64,
@@ -123,6 +129,8 @@ impl Station {
     /// A processor that has recorded nothing.
     pub(crate) const fn new() -> Self {
         Self {
+            #[cfg(not(feature = "no-crash"))]
+            watchdog: vcpu::watchdog::Progress::new(crate::watchdog::check),
             ring: [const { Slot::new() }; DEPTH],
             started: AtomicU64::new(0),
             control: AtomicUsize::new(0),
@@ -163,13 +171,16 @@ impl Station {
     /// Records the entry `vcpu` is about to make, as its control block now
     /// stands.
     pub fn entering(&self, vcpu: &Vcpu) {
-        let slot = self.slot(self.started.load(Ordering::Relaxed));
+        let sequence = self.started.load(Ordering::Relaxed);
+        let slot = self.slot(sequence);
+        slot.stamp
+            .store(sequence.wrapping_mul(2).wrapping_add(1), Ordering::Release);
         let control = vcpu.control();
-        slot.block.store(block(vcpu.selected()), Ordering::Relaxed);
+        slot.block.store(block(vcpu.selected()), Ordering::Release);
         slot.injected
-            .store(control.event_injection.into_bits(), Ordering::Relaxed);
+            .store(control.event_injection.into_bits(), Ordering::Release);
         slot.interrupts
-            .store(control.interrupt_control.into_bits(), Ordering::Relaxed);
+            .store(control.interrupt_control.into_bits(), Ordering::Release);
         self.control
             .store(core::ptr::from_ref(control).addr(), Ordering::Relaxed);
         self.save
@@ -181,13 +192,15 @@ impl Station {
         let started = self.started.load(Ordering::Relaxed);
         let slot = self.slot(started);
         let control = vcpu.control();
-        slot.exit.store(control.exit_code.bits(), Ordering::Relaxed);
-        slot.rip.store(vcpu.save().rip, Ordering::Relaxed);
-        slot.info1.store(control.exit_info_1, Ordering::Relaxed);
-        slot.info2.store(control.exit_info_2, Ordering::Relaxed);
+        slot.exit.store(control.exit_code.bits(), Ordering::Release);
+        slot.rip.store(vcpu.save().rip, Ordering::Release);
+        slot.info1.store(control.exit_info_1, Ordering::Release);
+        slot.info2.store(control.exit_info_2, Ordering::Release);
         slot.interrupted
-            .store(control.exit_interrupt_info.into_bits(), Ordering::Relaxed);
-        slot.tsc.store(processor::timestamp(), Ordering::Relaxed);
+            .store(control.exit_interrupt_info.into_bits(), Ordering::Release);
+        slot.tsc.store(processor::timestamp(), Ordering::Release);
+        slot.stamp
+            .store(started.wrapping_mul(2).wrapping_add(2), Ordering::Release);
         self.started
             .store(started.wrapping_add(1), Ordering::Release);
     }
@@ -199,18 +212,23 @@ impl Station {
         (0..count.min(recorded)).map(move |back| {
             let sequence = started - 1 - back as u64;
             let slot = self.slot(sequence);
-            Record {
+            let stamp = slot.stamp.load(Ordering::Acquire);
+            let mut record = Record {
+                coherent: false,
                 sequence,
-                block: slot.block.load(Ordering::Relaxed),
-                injected: slot.injected.load(Ordering::Relaxed),
-                interrupts: slot.interrupts.load(Ordering::Relaxed),
-                exit: slot.exit.load(Ordering::Relaxed),
-                rip: slot.rip.load(Ordering::Relaxed),
-                info1: slot.info1.load(Ordering::Relaxed),
-                info2: slot.info2.load(Ordering::Relaxed),
-                interrupted: slot.interrupted.load(Ordering::Relaxed),
-                tsc: slot.tsc.load(Ordering::Relaxed),
-            }
+                block: slot.block.load(Ordering::Acquire),
+                injected: slot.injected.load(Ordering::Acquire),
+                interrupts: slot.interrupts.load(Ordering::Acquire),
+                exit: slot.exit.load(Ordering::Acquire),
+                rip: slot.rip.load(Ordering::Acquire),
+                info1: slot.info1.load(Ordering::Acquire),
+                info2: slot.info2.load(Ordering::Acquire),
+                interrupted: slot.interrupted.load(Ordering::Acquire),
+                tsc: slot.tsc.load(Ordering::Acquire),
+            };
+            record.coherent = stamp == sequence.wrapping_mul(2).wrapping_add(2)
+                && stamp == slot.stamp.load(Ordering::Acquire);
+            record
         })
     }
 
@@ -273,5 +291,30 @@ pub(crate) fn block(id: BlockId) -> u64 {
             .iter()
             .position(|place| *place == slot)
             .map_or(0, |index| index as u64 + 1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! An in-progress reuse must not be reported as the previous round trip.
+
+    use super::*;
+
+    #[test]
+    fn an_incomplete_wrapped_slot_is_not_a_coherent_old_record() {
+        let station = Station::new();
+        for sequence in 0..DEPTH as u64 {
+            let slot = station.slot(sequence);
+            slot.rip.store(sequence, Ordering::Release);
+            slot.stamp.store(sequence * 2 + 2, Ordering::Release);
+        }
+        station.started.store(DEPTH as u64, Ordering::Release);
+        assert!(station.latest(DEPTH).all(|record| record.coherent));
+        let slot = station.slot(DEPTH as u64);
+        slot.stamp.store(DEPTH as u64 * 2 + 1, Ordering::Release);
+        slot.block.store(1, Ordering::Release);
+        let records: alloc::vec::Vec<_> = station.latest(DEPTH).collect();
+        assert!(records[..DEPTH - 1].iter().all(|record| record.coherent));
+        assert!(!records[DEPTH - 1].coherent);
     }
 }

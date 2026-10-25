@@ -280,6 +280,9 @@ pub struct Vcpu {
     host: &'static Host,
     tsc_adjust: u64,
     entries: Entries,
+    /// Shared observations, rather than an interrupt-time borrow of this vCPU.
+    #[cfg(not(feature = "no-crash"))]
+    watchdog: Option<&'static crate::watchdog::Progress>,
 }
 
 impl Vcpu {
@@ -354,6 +357,8 @@ impl Vcpu {
             host,
             tsc_adjust,
             entries: Entries::new(flush_command(host.svm().features)),
+            #[cfg(not(feature = "no-crash"))]
+            watchdog: None,
         };
 
         let control = vcpu.primary_control_mut();
@@ -512,6 +517,45 @@ impl Vcpu {
         self.host
     }
 
+    /// Binds this processor's permanent crash station before its first run.
+    #[cfg(not(feature = "no-crash"))]
+    pub fn watch(&mut self, progress: &'static crate::watchdog::Progress) {
+        self.watchdog = Some(progress);
+    }
+
+    /// The shared watchdog observations, once this processor has a station.
+    #[cfg(not(feature = "no-crash"))]
+    #[must_use]
+    pub const fn watchdog(&self) -> Option<&'static crate::watchdog::Progress> {
+        self.watchdog
+    }
+
+    /// Borrows the selected block and the distinct primary block for recording.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) fn watched(&self) -> (crate::watchdog::Run<'_>, Option<crate::watchdog::Run<'_>>) {
+        use crate::watchdog::{Level, Run};
+
+        let primary = Run {
+            level: Level::L1,
+            physical: self.vmcb_phys,
+            control: self.primary_control(),
+            save: self.primary_save(),
+        };
+        if self.selected() == BlockId::Primary {
+            (primary, None)
+        } else {
+            (
+                Run {
+                    level: Level::L2,
+                    physical: self.block.vmrun_target(),
+                    control: self.control(),
+                    save: self.save(),
+                },
+                Some(primary),
+            )
+        }
+    }
+
     /// Runs the guest until `handler` says to stop.
     ///
     /// [`RunHandler::exited`] runs when the host's own
@@ -559,6 +603,10 @@ impl Vcpu {
         interrupts::enable();
 
         loop {
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = self.watchdog {
+                watchdog.set_state(crate::watchdog::State::Preparing);
+            }
             // SAFETY: `Host::install` enabled SVM on this processor. VMRUN
             // restores GIF on the successful path; the early return below
             // restores it explicitly.
@@ -577,6 +625,12 @@ impl Vcpu {
             control.clean = entry.clean;
             control.tlb_control = entry.tlb;
 
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = self.watchdog {
+                let (run, primary) = self.watched();
+                watchdog.entering(&run, primary.as_ref());
+            }
+
             // SAFETY: the block was checked above and after every exit that
             // edited it, `Host::install` enabled the extension and programmed
             // the host state-save address on this processor, and the snapshot
@@ -590,6 +644,19 @@ impl Vcpu {
             // not been cleared since.
             unsafe {
                 switch::enter(&mut self.block, self.vmcb_phys);
+            }
+
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = self.watchdog {
+                let (run, primary) = self.watched();
+                watchdog.exited(&run, primary.as_ref());
+            }
+            // SAFETY: the switch restored every host register and left GIF
+            // clear. Publish the exit before delivering any NMI it raised.
+            unsafe { switch::enable_global_interrupts() };
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = self.watchdog {
+                watchdog.resumed();
             }
 
             if self.control().exit_code == ExitCode::INVALID {

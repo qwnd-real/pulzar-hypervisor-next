@@ -237,6 +237,60 @@ impl LocalState {
     }
 }
 
+/// A runtime register sweep with availability kept outside the boot protocol.
+#[cfg(not(feature = "no-crash"))]
+#[derive(Clone, Copy, Debug)]
+pub struct WatchdogSnapshot {
+    /// The local processor's APIC base register, when implemented.
+    pub base: Option<u64>,
+    /// Physical registers sampled on the calling processor only.
+    pub local: LocalState,
+    /// Whether the deadline MSR was actually read during this sweep.
+    pub deadline: DeadlineSample,
+}
+
+/// Provenance of a physical deadline diagnostic, independent of its value.
+#[cfg(not(feature = "no-crash"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeadlineSample {
+    /// The processor does not implement the deadline MSR.
+    Unsupported,
+    /// The register was not read because the timer was not in deadline mode.
+    ModeUnsampled,
+    /// The register was read, including when the sampled value was zero.
+    Sampled(u64),
+}
+
+#[cfg(not(feature = "no-crash"))]
+impl DeadlineSample {
+    /// Uses exactly the gates the register sweep uses before its MSR read.
+    fn of(supported: bool, lvt: u32, value: u64) -> Self {
+        if !supported {
+            Self::Unsupported
+        } else if !matches!(TimerMode::of(lvt), Some(TimerMode::Deadline)) {
+            Self::ModeUnsampled
+        } else {
+            Self::Sampled(value)
+        }
+    }
+}
+
+/// The runtime wrapper does not extend either boot handoff structure.
+#[cfg(not(feature = "no-crash"))]
+pub(crate) fn watchdog(access: Access) -> WatchdogSnapshot {
+    let base = base::read();
+    let local = read(access);
+    WatchdogSnapshot {
+        base,
+        deadline: DeadlineSample::of(
+            processor::features().contains(Features::TSC_DEADLINE),
+            local.lvt_timer,
+            local.tsc_deadline,
+        ),
+        local,
+    }
+}
+
 /// Reads the interrupt controllers as firmware left them, writing to none of
 /// them.
 ///
@@ -296,7 +350,7 @@ unsafe fn reached(base: Option<u64>, window: DirectMap) -> Result<Access, Contro
 }
 
 /// Every register the controller reached through `access` has.
-fn read(access: Access) -> LocalState {
+pub(crate) fn read(access: Access) -> LocalState {
     let version = access.read(Register::VERSION);
     let entries = register::lvt_entries(version);
     let lvt_timer = entry(access, Register::LVT_TIMER, entries);
@@ -374,10 +428,35 @@ fn bank(access: Access, first: Register) -> [u32; VECTOR_WORDS] {
 
 #[cfg(test)]
 mod tests {
+    //! Register availability and the unchanged firmware handoff layout.
+
     use core::mem::{align_of, size_of};
 
     use super::{Controller, FirmwareState, LVT_ENTRIES, LocalState, VECTOR_WORDS};
     use crate::register;
+
+    #[cfg(not(feature = "no-crash"))]
+    #[test]
+    fn deadline_zero_is_a_sample_only_when_both_read_gates_hold() {
+        use super::DeadlineSample;
+        let deadline = 0b10 << crate::lvt::MODE_SHIFT;
+        assert_eq!(
+            DeadlineSample::of(false, deadline, 0),
+            DeadlineSample::Unsupported
+        );
+        assert_eq!(
+            DeadlineSample::of(true, 0, 0),
+            DeadlineSample::ModeUnsampled
+        );
+        assert_eq!(
+            DeadlineSample::of(true, deadline, 0),
+            DeadlineSample::Sampled(0)
+        );
+        assert_eq!(
+            DeadlineSample::of(true, deadline, 42),
+            DeadlineSample::Sampled(42)
+        );
+    }
 
     #[test]
     fn a_bank_here_is_as_wide_as_the_registers_it_is_read_from() {

@@ -12,5 +12,9 @@ bitflags = { workspace = true }
 # The error types a reader reports a buffer it cannot read with.
 thiserror = { workspace = true }
 
+[features]
+# Removes the watchdog's deliberate-hang test interface.
+no-crash = []
+
 [lints]
 workspace = true

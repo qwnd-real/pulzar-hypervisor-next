@@ -52,6 +52,10 @@ impl Default for Scratch {
 pub enum Unencoded {
     /// More bytes than [`CAPACITY`].
     TooLong,
+    /// Fewer than two pixels per module, unsuitable for camera capture.
+    TooSmall,
+    /// The whole symbol and its quiet zone do not fit on the surface.
+    OutsideSurface,
 }
 
 /// Pixels along one side of a code of `modules` with its margin, at `scale`
@@ -77,7 +81,10 @@ pub fn modules(bytes: &[u8], scratch: &mut Scratch) -> Result<u32, Unencoded> {
 ///
 /// # Errors
 ///
-/// [`Unencoded::TooLong`] for more than [`CAPACITY`] bytes.
+/// [`Unencoded::TooLong`] for more than [`CAPACITY`] bytes,
+/// [`Unencoded::TooSmall`] below two pixels per module, or
+/// [`Unencoded::OutsideSurface`] if any part, including its quiet zone,
+/// would be clipped. A refusal leaves the surface unchanged.
 pub fn draw(
     surface: &mut Surface,
     x: u32,
@@ -86,9 +93,21 @@ pub fn draw(
     bytes: &[u8],
     scratch: &mut Scratch,
 ) -> Result<u32, Unencoded> {
+    if scale < 2 {
+        return Err(Unencoded::TooSmall);
+    }
     let code = encode(bytes, scratch)?;
     let modules = u32::try_from(code.size()).map_err(|_| Unencoded::TooLong)?;
-    let total = side(modules, scale);
+    let total = (modules + 2 * QUIET_ZONE)
+        .checked_mul(scale)
+        .ok_or(Unencoded::OutsideSurface)?;
+    if x.checked_add(total)
+        .is_none_or(|right| right > surface.width())
+        || y.checked_add(total)
+            .is_none_or(|bottom| bottom > surface.height())
+    {
+        return Err(Unencoded::OutsideSurface);
+    }
     surface.fill(
         Rect {
             x,

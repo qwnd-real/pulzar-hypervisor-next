@@ -97,7 +97,9 @@ impl Vlapic {
     /// level-triggered device could meet.
     #[must_use]
     pub(crate) fn accept(&self, vector: Vector, trigger: Trigger) -> Accepted {
-        self.publish(vector, || {
+        #[cfg(not(feature = "no-crash"))]
+        let before = self.requests(vector);
+        let accepted = self.publish(vector, || {
             match trigger {
                 Trigger::Level => {
                     self.trigger_mode().set(vector);
@@ -111,7 +113,16 @@ impl Vlapic {
                 }
             }
             self.request().set(vector)
-        })
+        });
+        #[cfg(not(feature = "no-crash"))]
+        self.record_acceptance(
+            vector,
+            Some(trigger),
+            accepted,
+            before,
+            self.requests(vector),
+        );
+        accepted
     }
 
     /// Accepts an interrupt that came in through the pin that bypasses this
@@ -124,7 +135,40 @@ impl Vlapic {
     /// terms as any other interrupt.
     #[must_use]
     pub(crate) fn accept_external(&self, vector: Vector) -> Accepted {
-        self.publish(vector, || self.external.set(vector))
+        #[cfg(not(feature = "no-crash"))]
+        let before = self.external.get(vector);
+        let accepted = self.publish(vector, || self.external.set(vector));
+        #[cfg(not(feature = "no-crash"))]
+        self.record_acceptance(vector, None, accepted, before, self.external.get(vector));
+        accepted
+    }
+
+    /// Records acceptance without treating a later bank sample as publication
+    /// proof.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_acceptance(
+        &self,
+        vector: Vector,
+        trigger: Option<Trigger>,
+        accepted: Accepted,
+        before: bool,
+        after: bool,
+    ) {
+        use crate::trace::{Event, Kind, Outcome};
+
+        self.record(Event::new(
+            Kind::Acceptance,
+            [
+                Some(u64::from(vector.number())),
+                None,
+                trigger.map(|trigger| u64::from(trigger == Trigger::Level)),
+                Some(Outcome::accepted(accepted) as u64),
+                Some(u64::from(before)),
+                Some(u64::from(after)),
+                None,
+                Some(self.epoch()),
+            ],
+        ));
     }
 
     /// Publishes an interrupt into this controller with `set`, which answers
@@ -141,25 +185,41 @@ impl Vlapic {
         if !self.accepting() {
             return Accepted::Refused;
         }
-        for _ in 0..PUBLISHES {
-            let Some(epoch) = self.settled_epoch() else {
-                // A reset that never finishes is a broken invariant rather than
-                // contention, and spinning in a delivery path would take the
-                // sender down with it.
-                return Accepted::Resetting;
-            };
-            let coalesced = set();
-            if self.epoch.load(Ordering::SeqCst) == epoch {
-                // A request already there was counted when it was made.
-                return if coalesced {
-                    Accepted::Coalesced
-                } else {
-                    self.heard();
-                    Accepted::Requested
+        publish_epochs(
+            || self.settled_epoch(),
+            set,
+            || self.epoch.load(Ordering::SeqCst),
+            || self.heard(),
+            #[cfg(not(feature = "no-crash"))]
+            |attempt, before, after, coalesced| {
+                use crate::trace::{Event, Kind, Outcome, Sticky};
+
+                let outcome = match coalesced {
+                    None => Outcome::Uncertain,
+                    Some(_) if before != after => Outcome::EpochChanged,
+                    Some(true) => Outcome::Coalesced,
+                    Some(false) => Outcome::Requested,
                 };
-            }
-        }
-        Accepted::Resetting
+                let terminal = before.is_none() || before == after || attempt == PUBLISHES;
+                let mut event = Event::new(
+                    Kind::Publication,
+                    [
+                        Some(u64::from(vector.number())),
+                        Some(u64::from(attempt)),
+                        before,
+                        after,
+                        coalesced.map(u64::from),
+                        Some(outcome as u64),
+                        Some(u64::from(terminal)),
+                        None,
+                    ],
+                );
+                if terminal && matches!(outcome, Outcome::Uncertain | Outcome::EpochChanged) {
+                    event = event.retain(Sticky::PublicationUncertain);
+                }
+                self.record(event);
+            },
+        )
     }
 
     /// Counts something that may have given this controller an interrupt its
@@ -316,14 +376,44 @@ impl Vlapic {
     /// legacy controller for it.
     pub(crate) fn committed(&self, vector: Vector) -> bool {
         if self.external.clear(vector) {
+            #[cfg(not(feature = "no-crash"))]
+            self.record_commit(vector, true, true);
             return true;
         }
         if !self.request().clear(vector) {
+            #[cfg(not(feature = "no-crash"))]
+            self.record_commit(vector, false, false);
             return false;
         }
         self.in_service().set(vector);
         self.refresh_priority();
+        #[cfg(not(feature = "no-crash"))]
+        self.record_commit(vector, false, true);
         true
+    }
+
+    /// Records software commitment separately from asynchronous AVIC
+    /// consumption.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_commit(&self, vector: Vector, external: bool, present: bool) {
+        use crate::trace::{Event, Kind, Sticky};
+
+        self.record(
+            Event::new(
+                Kind::Commit,
+                [
+                    Some(u64::from(vector.number())),
+                    Some(u64::from(external)),
+                    Some(u64::from(present)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            )
+            .retain(Sticky::Commit),
+        );
     }
 
     /// Whether anything is requested at all, whatever its priority.
@@ -379,6 +469,8 @@ impl Vlapic {
         let vector = self.in_service().take_highest()?;
         self.refresh_priority();
         self.ledger.release(vector, controller);
+        #[cfg(not(feature = "no-crash"))]
+        self.record_eoi(vector, false, true);
         Some(vector)
     }
 
@@ -389,10 +481,36 @@ impl Vlapic {
     /// full: it names the vector, and may or may not have cleared its bit
     /// before it exited.
     pub(crate) fn acknowledged(&self, vector: Vector, controller: &impl Controller) {
-        if self.in_service().clear(vector) {
+        let removed = self.in_service().clear(vector);
+        if removed {
             self.refresh_priority();
         }
         self.ledger.release(vector, controller);
+        #[cfg(not(feature = "no-crash"))]
+        self.record_eoi(vector, true, removed);
+    }
+
+    /// Records only EOIs software actually observed.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_eoi(&self, vector: Vector, accelerated: bool, removed: bool) {
+        use crate::trace::{Event, Kind, Sticky};
+
+        self.record(
+            Event::new(
+                Kind::Eoi,
+                [
+                    Some(u64::from(vector.number())),
+                    Some(u64::from(accelerated)),
+                    Some(u64::from(removed)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            )
+            .retain(Sticky::Eoi),
+        );
     }
 
     /// The highest vector in service, if any.
@@ -514,13 +632,12 @@ pub(crate) enum Accepted {
     Illegal,
     /// Offered to a controller that is not accepting interrupts.
     Refused,
-    /// The register file was being reset underneath it and it was not
-    /// published.
+    /// Reset overlap prevented confirmation of a stable publication.
     ///
     /// Kept apart from [`Accepted::Refused`] because that one is the refusal
     /// the architecture defines — a controller its guest switched off,
     /// saying no to something it is entitled to say no to — and this one is
-    /// this hypervisor failing to record an interrupt it was given. A
+    /// uncertain publication: a request bit may already be present. A
     /// caller that treated them alike would issue the real acknowledgement
     /// a level-triggered interrupt is withholding, on the grounds that the
     /// guest will never acknowledge it, while the line that raised it is
@@ -539,6 +656,49 @@ pub(crate) enum Accepted {
 /// resets its own processor in a loop — which is bounded work that never ends,
 /// on a path entered from an interrupt handler.
 const PUBLISHES: u32 = 2;
+
+/// Publishes against a bounded sequence of reset epochs.
+///
+/// A stable retry must invalidate a cached empty nomination even if its bit
+/// was already set: the previous attempt can have set it after the reset's
+/// empty scan, without ever advancing the notification counter.
+fn publish_epochs(
+    settled: impl Fn() -> Option<u64>,
+    set: impl Fn() -> bool,
+    epoch: impl Fn() -> u64,
+    heard: impl Fn(),
+    #[cfg(not(feature = "no-crash"))] mut observe: impl FnMut(
+        u32,
+        Option<u64>,
+        Option<u64>,
+        Option<bool>,
+    ),
+) -> Accepted {
+    for attempt in 0..PUBLISHES {
+        let Some(before) = settled() else {
+            #[cfg(not(feature = "no-crash"))]
+            observe(attempt + 1, None, None, None);
+            return Accepted::Resetting;
+        };
+        let coalesced = set();
+        let after = epoch();
+        if after == before {
+            if !coalesced || attempt != 0 {
+                heard();
+            }
+            #[cfg(not(feature = "no-crash"))]
+            observe(attempt + 1, Some(before), Some(after), Some(coalesced));
+            return if coalesced {
+                Accepted::Coalesced
+            } else {
+                Accepted::Requested
+            };
+        }
+        #[cfg(not(feature = "no-crash"))]
+        observe(attempt + 1, Some(before), Some(after), Some(coalesced));
+    }
+    Accepted::Resetting
+}
 
 /// What [`Vlapic::reported`] holds before any selection has been reported.
 ///
@@ -569,10 +729,106 @@ mod tests {
     //! request bank, and the request the legacy pin brought in, which no
     //! priority holds back.
 
+    use core::cell::Cell;
+
     use descriptors::Vector;
 
-    use super::{Look, Nomination};
+    use super::{Accepted, Look, Nomination, PUBLISHES, publish_epochs};
     use crate::priority::Priority;
+
+    #[test]
+    fn a_stable_retry_invalidates_news_when_it_coalesces_with_its_own_write() {
+        let epoch = Cell::new(0);
+        let pending = Cell::new(false);
+        let news = Cell::new(7);
+        let cached_empty_news = Cell::new(0);
+        let writes = Cell::new(0);
+        let result = publish_epochs(
+            || Some(epoch.get()),
+            || {
+                if writes.get() == 0 {
+                    // The owner resets and caches an empty nomination after the
+                    // sender observed E but before its first bit publication.
+                    epoch.set(2);
+                    pending.set(false);
+                    cached_empty_news.set(news.get());
+                }
+                writes.set(writes.get() + 1);
+                pending.replace(true)
+            },
+            || epoch.get(),
+            || news.set(news.get() + 1),
+            #[cfg(not(feature = "no-crash"))]
+            |_, _, _, _| {},
+        );
+        assert_eq!(result, Accepted::Coalesced);
+        assert_eq!(writes.get(), 2);
+        assert!(pending.get());
+        assert_ne!(news.get(), cached_empty_news.get());
+        assert_eq!(news.get(), 8);
+    }
+
+    #[test]
+    fn first_attempt_coalescing_does_not_advance_news() {
+        let heard = Cell::new(0);
+        let result = publish_epochs(
+            || Some(0),
+            || true,
+            || 0,
+            || heard.set(heard.get() + 1),
+            #[cfg(not(feature = "no-crash"))]
+            |_, _, _, _| {},
+        );
+        assert_eq!(result, Accepted::Coalesced);
+        assert_eq!(heard.get(), 0);
+    }
+
+    #[test]
+    fn exhaustion_leaves_the_published_bit_and_reports_uncertainty() {
+        let epoch = Cell::new(0);
+        let pending = Cell::new(false);
+        let writes = Cell::new(0);
+        let heard = Cell::new(0);
+        let result = publish_epochs(
+            || Some(epoch.get()),
+            || {
+                writes.set(writes.get() + 1);
+                epoch.set(epoch.get() + 2);
+                pending.replace(true)
+            },
+            || epoch.get(),
+            || heard.set(heard.get() + 1),
+            #[cfg(not(feature = "no-crash"))]
+            |_, _, _, _| {},
+        );
+        assert_eq!(result, Accepted::Resetting);
+        assert_eq!(writes.get(), PUBLISHES);
+        assert!(
+            pending.get(),
+            "exhaustion must not withdraw another producer's bit"
+        );
+        assert_eq!(heard.get(), 0);
+    }
+
+    #[test]
+    fn an_unsettled_epoch_does_not_publish_or_advance_news() {
+        let writes = Cell::new(0);
+        let heard = Cell::new(0);
+        let result = publish_epochs(
+            || None,
+            || {
+                writes.set(writes.get() + 1);
+                false
+            },
+            || 1,
+            || heard.set(heard.get() + 1),
+            #[cfg(not(feature = "no-crash"))]
+            |_, _, _, _| {},
+        );
+        assert_eq!(result, Accepted::Resetting);
+        assert_eq!(writes.get(), 0);
+        assert_eq!(heard.get(), 0);
+    }
 
     /// A look at an accepting controller with nothing in it.
     fn empty() -> Look {

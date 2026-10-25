@@ -58,6 +58,15 @@ pub(super) fn initialize(from: &Vlapic, target: &Vlapic) {
     }
     target.startup().requested_init();
     target.summoned();
+    #[cfg(not(feature = "no-crash"))]
+    record_startup(
+        from,
+        target,
+        None,
+        true,
+        false,
+        crate::trace::Outcome::Success,
+    );
     nudge(from, target);
 }
 
@@ -83,6 +92,19 @@ pub(super) fn start(from: &Vlapic, target: &Vlapic, page: StartupPage) {
     // of the pair a guest sends harmless: the first starts the processor, and
     // the second finds it already running.
     let taken = target.startup().offered(page);
+    #[cfg(not(feature = "no-crash"))]
+    record_startup(
+        from,
+        target,
+        Some(page.number()),
+        taken,
+        false,
+        if taken {
+            crate::trace::Outcome::Success
+        } else {
+            crate::trace::Outcome::Refused
+        },
+    );
     // Once per target, for the reason [`initialize`] gives — and the message that
     // is *not* taken is the one worth reporting first, so a bring-up records the
     // pair's second message only if the first did not arrive.
@@ -151,6 +173,25 @@ fn forward(from: &Vlapic, target: &Vlapic, delivery: HardwareDelivery) {
             Target::One(target.apic_id()),
         ))
     });
+    #[cfg(not(feature = "no-crash"))]
+    {
+        let page = match delivery {
+            HardwareDelivery::Startup(page) => Some(page),
+            _ => None,
+        };
+        record_startup(
+            from,
+            target,
+            page,
+            outcome.is_ok(),
+            true,
+            if outcome.is_ok() {
+                crate::trace::Outcome::Success
+            } else {
+                crate::trace::Outcome::Failed
+            },
+        );
+    }
     match outcome {
         Ok(()) => info!(
             "vlapic: {} forwarded {delivery:?} to {} on real hardware",
@@ -163,6 +204,42 @@ fn forward(from: &Vlapic, target: &Vlapic, delivery: HardwareDelivery) {
             target.apic_id()
         ),
     }
+}
+
+/// Records INIT/SIPI disposition without changing either forwarding or wake
+/// policy.
+#[cfg(not(feature = "no-crash"))]
+fn record_startup(
+    from: &Vlapic,
+    target: &Vlapic,
+    page: Option<u8>,
+    taken: bool,
+    forwarded: bool,
+    outcome: crate::trace::Outcome,
+) {
+    use crate::trace::{Event, Kind, Sticky};
+
+    target.record(
+        Event::new(
+            Kind::Startup,
+            [
+                Some(u64::from(page.is_some())),
+                page.map(u64::from),
+                Some(u64::from(taken)),
+                Some(u64::from(forwarded)),
+                Some(outcome as u64),
+                None,
+                None,
+                None,
+            ],
+        )
+        .between(from.index(), target.index())
+        .retain(if taken {
+            Sticky::IpiReceived
+        } else {
+            Sticky::IpiRefused
+        }),
+    );
 }
 
 #[cfg(test)]

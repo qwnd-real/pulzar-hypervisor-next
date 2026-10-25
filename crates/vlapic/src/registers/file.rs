@@ -93,6 +93,8 @@ impl Vlapic {
             owned: AtomicBool::new(false),
             diagnostics: Diagnostics::new(),
             reported: AtomicU64::new(NOTHING_REPORTED),
+            #[cfg(not(feature = "no-crash"))]
+            trace: crate::trace::History::new(),
         };
         this.reset_registers();
         this
@@ -277,6 +279,18 @@ impl Vlapic {
         &self.diagnostics
     }
 
+    /// Bounded transition history, retained across register-file resets.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) const fn history(&self) -> &crate::trace::History {
+        &self.trace
+    }
+
+    /// Records an observation without changing the controller's state.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) fn record(&self, event: crate::trace::Event) {
+        self.trace.record(self.index(), self.epoch(), event);
+    }
+
     /// Everything an INIT leaves behind, which is everything but the
     /// identifier, the version and the face in use.
     ///
@@ -382,9 +396,36 @@ impl Vlapic {
     fn between_epochs(&self, publishing: impl FnOnce()) {
         interrupts::without_interrupts(|| {
             self.epoch.fetch_add(1, Ordering::SeqCst);
+            #[cfg(not(feature = "no-crash"))]
+            self.record_reset(false);
             publishing();
             self.epoch.fetch_add(1, Ordering::SeqCst);
+            #[cfg(not(feature = "no-crash"))]
+            self.record_reset(true);
         });
+    }
+
+    /// Records both sides of a reset or firmware seed, including timer zeroing.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_reset(&self, completed: bool) {
+        use crate::trace::{Event, Kind, Sticky};
+
+        self.record(
+            Event::new(
+                Kind::Reset,
+                [
+                    Some(u64::from(completed)),
+                    Some(self.epoch()),
+                    Some(u64::from(self.timer_initial())),
+                    Some(u64::from(self.lvt(Entry::Timer).into_bits())),
+                    Some(self.base().bits()),
+                    Some(u64::from(self.spurious())),
+                    None,
+                    None,
+                ],
+            )
+            .retain(Sticky::Reset),
+        );
     }
 
     /// The reset count, once no reset is in progress.

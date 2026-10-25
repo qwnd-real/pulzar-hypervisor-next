@@ -22,5 +22,9 @@ x86_64 = { workspace = true }
 npt = { workspace = true }
 svm = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["hypercall/no-crash", "memory/no-crash"]
+
 [lints]
 workspace = true

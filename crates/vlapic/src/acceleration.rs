@@ -163,6 +163,8 @@ pub fn incomplete_ipi(exit: IncompleteIpiExit) -> Result<(), VlapicError> {
     let sender = current()?;
     let lapics = registry::lapics()?;
     let (completion, demotion) = avic::incomplete(exit.cause());
+    #[cfg(not(feature = "no-crash"))]
+    record_incomplete(sender, exit, completion);
     if let Some(machine) = avic::machine() {
         if exit.cause() == IpiFailure::InvalidBackingPage {
             report_invalid_page(sender, machine, exit);
@@ -257,6 +259,24 @@ fn trapped(vlapic: &Vlapic, register: Register, reported: Option<u8>) {
                 .page()
                 .register(register)
                 .load(core::sync::atomic::Ordering::Acquire);
+            #[cfg(not(feature = "no-crash"))]
+            {
+                use crate::trace::{Event, Kind};
+
+                vlapic.record(Event::new(
+                    Kind::AvicTrap,
+                    [
+                        Some(u64::from(register.offset())),
+                        Some(u64::from(value)),
+                        reported.map(u64::from),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    ],
+                ));
+            }
             dispatch::acted(vlapic, dispatch::write(vlapic, register, value));
         }
         // The hardware stored the guest's word over a register the guest may
@@ -319,20 +339,86 @@ fn wake(from: &Vlapic, lapics: &[Vlapic], resolved: Resolved, vector: Vector) {
     let machine = avic::machine();
     for target in lapics {
         let running = machine.is_some_and(|machine| machine.running(target.apic_id()));
-        if resolved.names(target.apic_id())
-            && target.requests(vector)
+        let named = resolved.names(target.apic_id());
+        // Keep the original short-circuit read: unnamed controllers need not
+        // have their request bank touched just for diagnostics.
+        let requested = named && target.requests(vector);
+        let wake = requested
             && owed(
                 target.index() == from.index(),
                 ownership::owns(target),
                 running,
-            )
-        {
+            );
+        #[cfg(not(feature = "no-crash"))]
+        if named {
+            use crate::trace::{Event, Kind};
+
+            let entry = machine.and_then(|machine| {
+                usize::try_from(target.apic_id().get())
+                    .ok()
+                    .and_then(|index| machine.physical_entry(index))
+            });
+            target.record(
+                Event::new(
+                    Kind::AvicWake,
+                    [
+                        Some(u64::from(vector.number())),
+                        Some(u64::from(named)),
+                        Some(u64::from(requested)),
+                        Some(u64::from(ownership::owns(target))),
+                        Some(u64::from(running)),
+                        Some(u64::from(wake)),
+                        entry.map(svm::avic::PhysicalApicEntry::into_bits),
+                        Some(u64::from(target.apic_id().get())),
+                    ],
+                )
+                .between(from.index(), target.index()),
+            );
+        }
+        if wake {
             target.heard();
             target.summoned();
             doorbell::interrupt(from, target);
             from.diagnostics().kicked();
         }
     }
+}
+
+/// Keeps raw hardware cause encodings, without guessing a logical index's
+/// target.
+#[cfg(not(feature = "no-crash"))]
+fn record_incomplete(sender: &Vlapic, exit: IncompleteIpiExit, completion: Completion) {
+    use crate::trace::{Event, Kind, Sticky};
+
+    let command = Command::from_bits(exit.icr());
+    let physical_index = match exit.cause() {
+        IpiFailure::InvalidBackingPage => Some(usize::from(exit.index())),
+        IpiFailure::InvalidTarget | IpiFailure::TargetNotRunning
+            if command.destination_mode() == DestinationMode::Physical
+                && command.shorthand() == Shorthand::None =>
+        {
+            Some(usize::from(exit.index()))
+        }
+        _ => None,
+    };
+    let entry = avic::machine()
+        .and_then(|machine| physical_index.and_then(|index| machine.physical_entry(index)));
+    let mut event = Event::new(
+        Kind::AvicIncomplete,
+        [
+            Some(exit.icr()),
+            Some(u64::from(exit.reported())),
+            Some(u64::from(exit.index())),
+            entry.map(svm::avic::PhysicalApicEntry::into_bits),
+            entry.map(|entry| u64::from(entry.valid())),
+            entry.map(|entry| u64::from(entry.is_running())),
+            Some(completion as u64),
+            None,
+        ],
+    )
+    .retain(Sticky::AvicIncomplete);
+    event.source = Some(sender.index().into());
+    sender.record(event);
 }
 
 /// Which processors the hardware resolved a command to.

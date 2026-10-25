@@ -11,19 +11,18 @@
 //! Several dozen independent atomic loads, some of them of registers another
 //! processor is entitled to be changing while they happen: a bank read early
 //! and a count read late can disagree, and an interrupt that arrived in between
-//! appears in one and not the other. Nothing here takes a lock and nothing here
-//! waits for the reset count, deliberately — a debugging read must not be able
-//! to hold up interrupt delivery, and it is not a read anything decides
-//! anything from.
+//! appears in one and not the other. The ordinary snapshot takes no lock; the
+//! watchdog view makes one nonblocking attempt at the host timer's lock.
+//! Neither waits for the reset count — a debugging read must not hold up
+//! interrupt delivery, and it is not a read anything decides anything from.
 //!
 //! # What it deliberately does not carry
 //!
-//! Two things a reader might expect. The count of non-maskable interrupts this
-//! processor has been delivered is not readable without consuming one, and a
-//! read that consumed one would be a debugging tool swallowing an interrupt.
-//! And the one-shot log latches are not here either: what they record is which
-//! *lines* have already been printed, which is a fact about the log rather than
-//! about the controller.
+//! The ordinary snapshot omits the queued NMI count; the watchdog view reads
+//! it separately without consuming one. Neither carries the one-shot log
+//! latches: which *lines* have already been printed describes the log, not the
+//! controller. The watchdog uses stored LVT values, never readback that could
+//! overlay physical report bits from a different, reporting processor.
 
 use apic::{LVT_ENTRIES, VECTOR_WORDS};
 use avic::PAGE_BYTES;
@@ -97,6 +96,111 @@ pub fn snapshot() -> Result<Snapshot, VlapicError> {
         counted: Counted::of(vlapic),
         acceleration: Acceleration::of(vlapic.page_address(), vlapic.apic_id()),
     })
+}
+
+/// Interrupt-delivery state sampled without borrowing a running vCPU.
+#[cfg(not(feature = "no-crash"))]
+#[derive(Clone, Copy, Debug)]
+pub struct WatchdogStatus {
+    /// AVIC's running bit from the entry below, absent when no entry exists.
+    pub is_running: Option<bool>,
+    /// Provisioned AVIC tables and the raw entry, not the reporter's hardware.
+    pub acceleration: Option<Acceleration>,
+    /// Guest APIC base, including its global-enable and mode bits.
+    pub base: u64,
+    /// Guest spurious-vector register, including software enable.
+    pub spurious: u32,
+    /// Guest task priority.
+    pub task_priority: Priority,
+    /// Priority computed from the guest task priority and in-service bank.
+    pub processor_priority: Priority,
+    /// Controller acceptance, ownership and startup flags.
+    pub state: State,
+    /// Reset epoch read before the shared register sweep.
+    pub epoch_start: u64,
+    /// Reset epoch read after the sweep; a change or odd epoch exposes a reset.
+    pub epoch_end: u64,
+    /// Interrupt-publication sequence sampled before the sweep.
+    pub news_start: u32,
+    /// Interrupt-publication sequence sampled after the sweep.
+    pub news_end: u32,
+    /// Remote wake requests counted without consuming one.
+    pub summons: u32,
+    /// Physical interrupt debts, read independently without modifying them.
+    pub ledger: Ledger,
+    /// Whether software considers this processor away from its controller.
+    pub away: bool,
+    /// The actual AVIC backing page, also used by software delivery.
+    pub backing_page: PhysAddr,
+    /// The backing page's IRR, low vectors first.
+    pub irr: [u32; VECTOR_WORDS],
+    /// The backing page's ISR, low vectors first.
+    pub isr: [u32; VECTOR_WORDS],
+    /// The backing page's trigger-mode bank, low vectors first.
+    pub tmr: [u32; VECTOR_WORDS],
+    /// The separate legacy-external request bank, low vectors first.
+    pub external: [u32; VECTOR_WORDS],
+    /// NMIs queued by other processors, without consuming one.
+    pub nmis: u8,
+    /// Stored guest timer LVT; physical report bits are not overlaid.
+    pub timer_lvt: u32,
+    /// Guest timer divide register.
+    pub timer_divide: u32,
+    /// Guest timer initial-count register.
+    pub timer_initial: u32,
+    /// Host ownership and non-blocking deadline capture.
+    pub timer: timer::WatchdogTimer,
+}
+
+/// The watchdog's read-only interrupt-delivery view of processor `index`.
+///
+/// Independent atomic reads, plus one non-blocking attempt at the timer's
+/// existing lock. A busy timer is marked unavailable, never waited for.
+#[cfg(not(feature = "no-crash"))]
+#[must_use]
+pub fn watchdog_status(index: usize) -> Option<WatchdogStatus> {
+    let vlapic = registry::lapics().ok()?.all().get(index)?;
+    let acceleration = Acceleration::of(vlapic.page_address(), vlapic.apic_id());
+    Some(watchdog_shared(vlapic, acceleration))
+}
+
+/// No local hardware lookup: this is also used by a remote reporting CPU.
+#[cfg(not(feature = "no-crash"))]
+fn watchdog_shared(vlapic: &Vlapic, acceleration: Option<Acceleration>) -> WatchdogStatus {
+    let epoch_start = vlapic.epoch();
+    let news_start = vlapic.news();
+    WatchdogStatus {
+        is_running: watchdog_running(acceleration.and_then(|acceleration| acceleration.entry)),
+        acceleration,
+        base: vlapic.base().bits(),
+        spurious: vlapic.spurious(),
+        task_priority: vlapic.task_priority(),
+        processor_priority: vlapic.processor_priority(),
+        state: State::of(vlapic),
+        epoch_start,
+        news_start,
+        summons: vlapic.summons(),
+        ledger: Ledger::of(vlapic.ledger().debts()),
+        away: vlapic.away(),
+        backing_page: vlapic.page_address(),
+        irr: bank(|slot| vlapic.request_slot(slot)),
+        isr: bank(|slot| vlapic.in_service_slot(slot)),
+        tmr: bank(|slot| vlapic.trigger_mode_slot(slot)),
+        external: bank(|slot| vlapic.external_slot(slot)),
+        nmis: vlapic.watchdog_nmis(),
+        timer_lvt: vlapic.lvt(Entry::Timer).into_bits(),
+        timer_divide: vlapic.timer_divide(),
+        timer_initial: vlapic.timer_initial(),
+        timer: vlapic.host_timer().watchdog(),
+        news_end: vlapic.news(),
+        epoch_end: vlapic.epoch(),
+    }
+}
+
+/// A missing entry is not a sampled clear running bit.
+#[cfg(not(feature = "no-crash"))]
+fn watchdog_running(entry: Option<u64>) -> Option<bool> {
+    entry.map(|entry| svm::avic::PhysicalApicEntry::from_bits(entry).is_running())
 }
 
 /// One bank's slots, read one at a time.
@@ -541,5 +645,34 @@ impl Acceleration {
                 .and_then(|index| machine.physical_entry(index))
                 .map(svm::avic::PhysicalApicEntry::into_bits),
         })
+    }
+}
+
+#[cfg(all(test, not(feature = "no-crash")))]
+mod tests {
+    //! Remote table provenance and complete low-to-high shared bank reads.
+
+    use svm::avic::PhysicalApicEntry;
+
+    use super::{VECTOR_WORDS, bank, watchdog_running};
+
+    #[test]
+    fn unavailable_avic_is_distinct_from_a_sampled_clear_running_bit() {
+        assert_eq!(watchdog_running(None), None);
+        for valid in [false, true] {
+            for running in [false, true] {
+                let entry = PhysicalApicEntry::new()
+                    .with_valid(valid)
+                    .with_is_running(running);
+                assert_eq!(watchdog_running(Some(entry.into_bits())), Some(running));
+            }
+        }
+    }
+
+    #[test]
+    fn a_remote_bank_preserves_all_words_in_vector_order() {
+        let source =
+            core::array::from_fn::<_, VECTOR_WORDS, _>(|index| u32::try_from(index).unwrap() + 1);
+        assert_eq!(bank(|index| source.get(index).copied()), source);
     }
 }

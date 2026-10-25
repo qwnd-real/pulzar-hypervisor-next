@@ -430,6 +430,12 @@ fn install_crash_report(space: &mut AddressSpace, pci: &'static Pci, handoff: &H
     if !config::CRASH {
         return;
     }
+    #[cfg(not(feature = "no-crash"))]
+    if let Ok(base) = VirtAddr::try_new(handoff.core_image_base)
+        && !crash::watchdog::install(base, handoff.core_image_size)
+    {
+        warn!("core: the watchdog has no calibrated TSC and stays unarmed");
+    }
     let boot_framebuffer = Some(&handoff.framebuffer)
         .filter(|screen| screen.usable())
         .and_then(|screen| PhysAddr::try_new(screen.base).ok());
@@ -754,6 +760,8 @@ fn virtualize(space: &mut AddressSpace) -> Result<(Vcpu, Option<Nested>), CoreEr
     host.describe("core");
 
     let mut vcpu = partition.attach(host, space)?;
+    #[cfg(not(feature = "no-crash"))]
+    crash::watchdog::attach(&mut vcpu);
     // Before the first entry: from here on the counters count only the guest.
     if config::PMU {
         pmu::claim();

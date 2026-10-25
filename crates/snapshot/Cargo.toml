@@ -13,5 +13,9 @@ paging = { workspace = true }
 svm = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["apic/no-crash"]
+
 [lints]
 workspace = true

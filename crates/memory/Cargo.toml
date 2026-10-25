@@ -17,5 +17,9 @@ thiserror = { workspace = true }
 vcpu = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["config/no-crash", "npt/no-crash", "vcpu/no-crash"]
+
 [lints]
 workspace = true

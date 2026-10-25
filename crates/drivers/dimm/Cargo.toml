@@ -24,5 +24,9 @@ x86_64 = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["emulate/no-crash", "partition/no-crash"]
+
 [lints]
 workspace = true

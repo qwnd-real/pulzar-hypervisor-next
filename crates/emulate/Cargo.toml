@@ -25,5 +25,9 @@ x86_64 = { workspace = true }
 descriptors = { workspace = true }
 spin = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["memory/no-crash", "npt/no-crash", "vcpu/no-crash"]
+
 [lints]
 workspace = true

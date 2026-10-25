@@ -129,6 +129,19 @@ pub fn stop() -> Answer {
     unsafe { issue(Command::STOP, Arguments::buffer(0, 0)) }
 }
 
+/// Asks the hypervisor to wedge this processor with interrupts disabled.
+///
+/// The watchdog's parent, not this processor, must detect the hang and draw
+/// the report. Only a trusted-guest image with an armed watchdog accepts it.
+/// Unsaved work is lost, and a reset is needed afterwards.
+#[cfg(not(feature = "no-crash"))]
+#[must_use]
+pub fn hang() -> Answer {
+    // SAFETY: no buffer or input is named, so the host accesses no memory of
+    // the caller. The requested destructive operation is explicit in this API.
+    unsafe { issue(Command::HANG, Arguments::buffer(0, 0)) }
+}
+
 /// Tells the hypervisor where the fields of a Windows kernel's structures are,
 /// and writes the level it tracks at into `into`, which is none until
 /// [`ntos_track`].

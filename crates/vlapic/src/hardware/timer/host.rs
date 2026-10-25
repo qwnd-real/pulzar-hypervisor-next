@@ -43,6 +43,8 @@ use log::{trace, warn};
 use spin::{Mutex, Once};
 use x86_64::instructions::interrupts;
 
+#[cfg(not(feature = "no-crash"))]
+use crate::trace::{Event, Kind as TraceKind, Outcome, Sticky};
 use crate::{
     VlapicError,
     hardware::{
@@ -51,7 +53,7 @@ use crate::{
             appointments::{Appointments, HostSource},
             armed,
             clamp::Physical,
-            divisor, hardware_mode, reprogram,
+            divisor, hardware_mode,
             software::{Captured, Counting, Expiry, Plan, Rates, Restart, Software, plan},
         },
     },
@@ -84,29 +86,76 @@ use crate::{
 /// [`VlapicError::Apic`] if the real timer could not be taken.
 pub fn set_host_deadline(source: HostSource, deadline: Option<u64>) -> Result<(), VlapicError> {
     let vlapic = current()?;
+    vlapic.host_timer().check()?;
     let local = apic::local()?;
     let host = vlapic.host_timer();
     interrupts::without_interrupts(|| {
         let mut kept = host.kept.lock();
+        #[cfg(not(feature = "no-crash"))]
+        let old = kept
+            .as_ref()
+            .and_then(|held| held.deadlines.watchdog_deadline(source));
+        #[cfg(not(feature = "no-crash"))]
+        let due_before = host.due.load(Ordering::Acquire);
         let now = processor::timestamp();
         match (kept.as_mut(), deadline) {
             (None, None) => return Ok(()),
             (None, Some(_)) => {
-                *kept = Some(take(vlapic, local, now)?);
+                *kept = Some(take(vlapic, local, now).inspect_err(|error| {
+                    if matches!(error, VlapicError::Apic(_)) {
+                        failed(vlapic);
+                    }
+                })?);
                 host.held.store(true, Ordering::Release);
             }
             (Some(_), _) => {}
         }
         if let Some(held) = kept.as_mut() {
-            held.deadlines.set(source, deadline);
+            passed(vlapic, held.deadlines.set(source, deadline, now));
             held.waiting = false;
         }
         if deadline.is_some() {
             vlapic.diagnostics().host_armed();
         }
-        settle(vlapic, local, &mut kept, now, Moved::Changed);
+        let result = settle(vlapic, local, &mut kept, now, Moved::Changed);
+        #[cfg(not(feature = "no-crash"))]
+        vlapic.record(
+            Event::new(
+                TraceKind::TimerSources,
+                [
+                    Some(source as u64),
+                    old,
+                    deadline,
+                    Some(u64::from(due_before)),
+                    Some(u64::from(host.due.load(Ordering::Acquire))),
+                    kept.as_ref().and_then(|held| held.guest.next(held.rates)),
+                    kept.as_ref().and_then(|held| held.armed),
+                    Some(u64::from(host.held())),
+                ],
+            )
+            .retain(Sticky::TimerOwnership),
+        );
+        result?;
         Ok(())
     })
+}
+
+/// Refuses guest entry after an internal timer-programming failure.
+///
+/// A valid guest write must not become a guest fault because the host failed
+/// to program its timer. The failure stays latched until the machine stops.
+///
+/// # Errors
+///
+/// The controller lookup error, or [`VlapicError::TimerFailed`] after a
+/// programming failure.
+pub fn check_timer() -> Result<(), VlapicError> {
+    current()?.host_timer().check()
+}
+
+/// Keeps an internal programming failure visible even in a quiet image.
+pub(super) fn failed(vlapic: &Vlapic) {
+    vlapic.host_timer().failed.store(true, Ordering::Release);
 }
 
 /// Whether `source`'s deadline on this processor has passed since this was
@@ -219,12 +268,12 @@ pub(super) fn keeping<T>(
     if !host.held() {
         return Ok(operation(&Keeper::Real(local.timer())));
     }
-    Ok(interrupts::without_interrupts(|| {
+    interrupts::without_interrupts(|| {
         let mut kept = host.kept.lock();
         let Some(held) = kept.as_ref() else {
             // Given back between the flag and the masking.
             drop(kept);
-            return operation(&Keeper::Real(local.timer()));
+            return Ok(operation(&Keeper::Real(local.timer())));
         };
         let now = processor::timestamp();
         let expired = take_expiry(vlapic, &held.guest, now, held.rates);
@@ -243,9 +292,15 @@ pub(super) fn keeping<T>(
             } else {
                 Moved::Changed
             },
-        );
-        answer
-    }))
+        )?;
+        Ok(answer)
+    })
+    .inspect_err(|error| {
+        #[cfg(not(feature = "no-crash"))]
+        super::record::failure(vlapic, *error);
+        #[cfg(feature = "no-crash")]
+        let _ = error;
+    })
 }
 
 /// Whatever is keeping the guest's timer, for one operation.
@@ -348,6 +403,8 @@ pub(crate) struct HostTimer {
     /// Whether [`retry_external`] has a deadline set that has not been taken
     /// off. Only this processor reads or writes it.
     retrying: AtomicBool,
+    /// A programming failure that forbids further guest entry.
+    failed: AtomicBool,
     /// The deadline and the guest's timer, while the real timer is the host's.
     kept: Mutex<Option<Held>>,
 }
@@ -360,6 +417,7 @@ impl HostTimer {
             due: AtomicU8::new(0),
             stray: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             kept: Mutex::new(None),
         }
     }
@@ -368,6 +426,104 @@ impl HostTimer {
     fn held(&self) -> bool {
         self.held.load(Ordering::Acquire)
     }
+
+    /// The ownership flag alone, without acquiring the timer-state mutex.
+    #[cfg(not(feature = "no-crash"))]
+    pub(super) fn owned(&self) -> bool {
+        self.held()
+    }
+
+    /// A failed timer cannot be certified by a later unrelated operation.
+    fn check(&self) -> Result<(), VlapicError> {
+        if self.failed.load(Ordering::Acquire) {
+            Err(VlapicError::TimerFailed)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Consumes an old arrival's entitlement even after a new takeover.
+    fn claims_arrival(&self) -> bool {
+        let stray = self.stray.swap(false, Ordering::AcqRel);
+        self.held() || stray
+    }
+
+    /// Reads deadlines if their lock is free, never waiting on interrupted
+    /// code.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) fn watchdog(&self) -> WatchdogTimer {
+        WatchdogTimer {
+            held: self.held.load(Ordering::Acquire),
+            due: self.due.load(Ordering::Acquire),
+            stray: self.stray.load(Ordering::Acquire),
+            failed: self.failed.load(Ordering::Acquire),
+            vector: VECTOR.get().copied(),
+            deadlines: self.kept.try_lock().map(|kept| {
+                let held = kept.as_ref();
+                let sampled_at = processor::timestamp();
+                let guest = held.map(|held| held.guest.recorded(sampled_at, held.rates));
+                WatchdogDeadlines {
+                    host: HostSource::ALL.map(|source| {
+                        (
+                            source,
+                            held.and_then(|held| held.deadlines.watchdog_deadline(source)),
+                        )
+                    }),
+                    guest_next: held.and_then(|held| held.guest.next(held.rates)),
+                    armed: held.and_then(|held| held.armed),
+                    sampled_at,
+                    guest_origin: guest.as_ref().and_then(|guest| guest.origin),
+                    guest_initial: guest.as_ref().map(|guest| guest.initial),
+                    guest_remaining: guest.as_ref().map(|guest| guest.remaining),
+                    guest_deadline: guest.as_ref().map(|guest| guest.deadline),
+                    waiting: held.is_some_and(|held| held.waiting),
+                }
+            }),
+        }
+    }
+}
+
+/// An NMI-safe view of the host's timer ownership and deadlines.
+#[cfg(not(feature = "no-crash"))]
+#[derive(Clone, Copy, Debug)]
+pub struct WatchdogTimer {
+    /// Whether the host owns the physical timer.
+    pub held: bool,
+    /// Expired host sources that have not consumed their notifications.
+    pub due: u8,
+    /// A pending host-vector arrival still belongs to an earlier ownership.
+    pub stray: bool,
+    /// A latched backend failure forbids guest re-entry.
+    pub failed: bool,
+    /// The physical vector claimed for host timer appointments, if installed.
+    pub vector: Option<Vector>,
+    /// The deadlines, or none if their lock was busy at the observation.
+    pub deadlines: Option<WatchdogDeadlines>,
+}
+
+/// Deadlines read while a non-blocking attempt held their existing lock.
+#[cfg(not(feature = "no-crash"))]
+#[derive(Clone, Copy, Debug)]
+pub struct WatchdogDeadlines {
+    /// Each source's outstanding deadline, in physical TSC units.
+    pub host: [(HostSource, Option<u64>); HostSource::ALL.len()],
+    /// The emulated guest timer's next expiry while the host owns the timer.
+    pub guest_next: Option<u64>,
+    /// When the physical timer was armed to fire.
+    pub armed: Option<u64>,
+    /// Physical TSC of the private-state observation under the existing lock.
+    pub sampled_at: u64,
+    /// Private software count origin while held, not the guest's initial
+    /// shadow.
+    pub guest_origin: Option<u64>,
+    /// Private captured/emulated initial count; unavailable outside ownership.
+    pub guest_initial: Option<u32>,
+    /// Private remaining count at `sampled_at`; unavailable outside ownership.
+    pub guest_remaining: Option<u32>,
+    /// Private physical-domain deadline; unavailable outside ownership.
+    pub guest_deadline: Option<u64>,
+    /// Waiting for a periodic boundary before restoring the guest timer.
+    pub waiting: bool,
 }
 
 /// What is kept while the real timer is the host's.
@@ -421,25 +577,45 @@ fn take(vlapic: &Vlapic, local: LocalApic, now: u64) -> Result<Held, VlapicError
     let vector = *VECTOR.get().ok_or(VlapicError::NoHostDeadline)?;
     let rates = rates(vlapic).ok_or(VlapicError::NoHostDeadline)?;
     let timer = local.timer();
-    let guest = hardware_mode(vlapic).map_or_else(Software::stopped, |mode| {
-        Software::captured(
-            Captured {
-                mode,
-                delivery: armed(vlapic),
-                divisor: divisor(vlapic),
-                initial: timer.initial(),
-                remaining: timer.remaining(),
-                deadline: if mode == HardwareMode::Deadline {
-                    timer.deadline().unwrap_or(0)
-                } else {
-                    0
-                },
+    let captured = if let Some(mode) = hardware_mode(vlapic) {
+        Some(Captured {
+            mode,
+            delivery: armed(vlapic),
+            divisor: divisor(vlapic),
+            initial: timer.initial(),
+            remaining: timer.remaining(),
+            deadline: if mode == HardwareMode::Deadline {
+                timer.deadline()?
+            } else {
+                0
             },
-            now,
-            rates,
-        )
+        })
+    } else {
+        None
+    };
+    let guest = captured.map_or_else(Software::stopped, |state| {
+        Software::captured(state, now, rates)
     });
     timer.configure(Some(vector), HardwareMode::OneShot, Divisor::By1)?;
+    #[cfg(not(feature = "no-crash"))]
+    vlapic.record(
+        Event::new(
+            TraceKind::TimerOwnership,
+            [
+                None,
+                captured
+                    .filter(|state| state.mode == HardwareMode::Deadline)
+                    .map(|state| state.deadline),
+                guest.next(rates),
+                Some(u64::from(vlapic.host_timer().held())),
+                captured.map(|state| u64::from(state.initial)),
+                captured.map(|state| u64::from(state.remaining)),
+                Some(u64::from(vlapic.lvt(Entry::Timer).into_bits())),
+                Some(u64::from(vlapic.timer_divide())),
+            ],
+        )
+        .retain(Sticky::TimerOwnership),
+    );
     trace!(
         "vlapic: {} took its timer for a deadline of the host's",
         vlapic.index()
@@ -458,16 +634,18 @@ fn take(vlapic: &Vlapic, local: LocalApic, now: u64) -> Result<Held, VlapicError
 /// Takes the guest's expiries, notes the host's deadline if it has passed,
 /// and then either arms the real timer for the next moment either of them
 /// needs or gives the guest's timer back.
-fn settle(vlapic: &Vlapic, local: LocalApic, kept: &mut Option<Held>, now: u64, moved: Moved) {
+fn settle(
+    vlapic: &Vlapic,
+    local: LocalApic,
+    kept: &mut Option<Held>,
+    now: u64,
+    moved: Moved,
+) -> Result<(), ApicError> {
     let Some(held) = kept.as_mut() else {
-        return;
+        return Ok(());
     };
     let expired = take_expiry(vlapic, &held.guest, now, held.rates) || moved == Moved::Expired;
-    let passed = held.deadlines.pass(now);
-    if passed != 0 {
-        vlapic.host_timer().due.fetch_or(passed, Ordering::Release);
-        vlapic.diagnostics().host_passed();
-    }
+    passed(vlapic, held.deadlines.pass(now));
     let deadline = held.deadlines.earliest();
     match plan(
         deadline,
@@ -482,26 +660,135 @@ fn settle(vlapic: &Vlapic, local: LocalApic, kept: &mut Option<Held>, now: u64, 
             // it until it runs out: re-arming for the same moment would be an
             // uncached write for nothing.
             if moved == Moved::Fired || held.armed != Some(at) {
-                held.armed = Some(at);
-                arm(vlapic, local, held.rates.countdown(at.saturating_sub(now)));
+                let count = held.rates.countdown(at.saturating_sub(now));
+                let result = arm(&local.timer(), &mut held.armed, at, count);
+                #[cfg(not(feature = "no-crash"))]
+                vlapic.record(
+                    Event::new(
+                        TraceKind::TimerArm,
+                        [
+                            Some(at),
+                            Some(u64::from(count)),
+                            Some(if result.is_ok() {
+                                Outcome::Success
+                            } else {
+                                Outcome::Failed
+                            } as u64),
+                            VECTOR.get().map(|vector| u64::from(vector.number())),
+                            Some(u64::from(Divisor::By1.bits())),
+                            held.guest.next(held.rates),
+                            deadline,
+                            Some(1),
+                        ],
+                    )
+                    .retain(if result.is_ok() {
+                        Sticky::TimerProgram
+                    } else {
+                        Sticky::TimerFailure
+                    }),
+                );
+                result.inspect_err(|error| {
+                    failed(vlapic);
+                    #[cfg(not(feature = "no-crash"))]
+                    super::record::failure(vlapic, *error);
+                    if vlapic.diagnostics().say(Report::HostDeadline) {
+                        warn!(
+                            "vlapic: {} could not arm its host timer; guest entry is forbidden: \
+                             {error}",
+                            vlapic.index()
+                        );
+                    }
+                })?;
             }
         }
         Plan::Release(restart) => {
-            vlapic.host_timer().held.store(false, Ordering::Release);
-            *kept = None;
-            restore(vlapic, local, restart);
+            // Restoration reaches physical hardware directly. Keep the only
+            // remaining guest countdown until every programming step succeeds.
+            held.armed = None;
+            let restored = restore(vlapic, local, restart).inspect_err(|error| {
+                failed(vlapic);
+                #[cfg(not(feature = "no-crash"))]
+                super::record::failure(vlapic, *error);
+                sources::refused(vlapic, Entry::Timer, Refusal::Hardware(*error));
+            });
+            finish_release(kept, vlapic.host_timer(), restored)?;
         }
+    }
+    Ok(())
+}
+
+/// Gives up the saved countdown only after all physical restore steps succeed.
+fn finish_release(
+    kept: &mut Option<Held>,
+    host: &HostTimer,
+    restored: Result<(), ApicError>,
+) -> Result<(), ApicError> {
+    restored?;
+    *kept = None;
+    host.held.store(false, Ordering::Release);
+    Ok(())
+}
+
+/// Publishes earned host notifications before a caller can replace them.
+fn passed(vlapic: &Vlapic, sources: u8) {
+    if sources != 0 {
+        vlapic.host_timer().due.fetch_or(sources, Ordering::Release);
+        vlapic.diagnostics().host_passed();
     }
 }
 
 /// Takes whatever expiry of the guest's has fallen due by `now`, requests its
 /// vector if it delivers one, and answers whether there was one.
 fn take_expiry(vlapic: &Vlapic, guest: &Software, now: u64, rates: Rates) -> bool {
+    #[cfg(not(feature = "no-crash"))]
+    let before = guest.recorded(now, rates);
     match guest.catch_up(now, rates) {
         None => false,
-        Some(Expiry::Masked) => true,
+        Some(Expiry::Masked) => {
+            #[cfg(not(feature = "no-crash"))]
+            vlapic.record(
+                Event::new(
+                    TraceKind::TimerExpiry,
+                    [
+                        None,
+                        Some(Outcome::Skipped as u64),
+                        None,
+                        None,
+                        before.origin,
+                        Some(u64::from(before.initial)),
+                        Some(before.deadline),
+                        Some(1),
+                    ],
+                )
+                .retain(Sticky::TimerExpiry),
+            );
+            true
+        }
         Some(Expiry::Delivers(vector)) => {
-            deliver(vlapic, vector);
+            #[cfg(not(feature = "no-crash"))]
+            let requested = vlapic.request_slot(usize::from(vector.number()) / u32::BITS as usize);
+            let accepted = deliver(vlapic, vector);
+            #[cfg(not(feature = "no-crash"))]
+            vlapic.record(
+                Event::new(
+                    TraceKind::TimerExpiry,
+                    [
+                        Some(u64::from(vector.number())),
+                        Some(Outcome::accepted(accepted) as u64),
+                        requested.map(u64::from),
+                        vlapic
+                            .request_slot(usize::from(vector.number()) / u32::BITS as usize)
+                            .map(u64::from),
+                        before.origin,
+                        Some(u64::from(before.initial)),
+                        Some(before.deadline),
+                        Some(0),
+                    ],
+                )
+                .retain(Sticky::TimerExpiry),
+            );
+            #[cfg(feature = "no-crash")]
+            let _ = accepted;
             true
         }
     }
@@ -510,8 +797,9 @@ fn take_expiry(vlapic: &Vlapic, guest: &Software, now: u64, rates: Rates) -> boo
 /// Gives the guest the interrupt its timer delivers, as an arrival from the
 /// real timer would have been given: requested, edge triggered, and owing
 /// real hardware nothing.
-fn deliver(vlapic: &Vlapic, vector: Vector) {
-    match vlapic.accept(vector, Trigger::Edge) {
+fn deliver(vlapic: &Vlapic, vector: Vector) -> Accepted {
+    let accepted = vlapic.accept(vector, Trigger::Edge);
+    match accepted {
         Accepted::Requested | Accepted::Coalesced => {}
         Accepted::Resetting => vlapic.diagnostics().dropped(),
         declined @ (Accepted::Illegal | Accepted::Refused) => {
@@ -523,6 +811,7 @@ fn deliver(vlapic: &Vlapic, vector: Vector) {
             );
         }
     }
+    accepted
 }
 
 /// Starts the real timer counting `count` undivided ticks towards the host's
@@ -530,16 +819,16 @@ fn deliver(vlapic: &Vlapic, vector: Vector) {
 ///
 /// It was configured for that when it was taken and nothing has configured it
 /// since, so this is the one write that starts it.
-fn arm(vlapic: &Vlapic, local: LocalApic, count: u32) {
-    if let Err(error) = local.timer().reload(count)
-        && vlapic.diagnostics().say(Report::HostDeadline)
-    {
-        warn!(
-            "vlapic: {} could not arm its timer for a deadline of the host's, so the host's \
-             deadline and its guest's timer wait on another interrupt: {error}",
-            vlapic.index()
-        );
-    }
+fn arm(
+    timer: &impl Physical,
+    armed: &mut Option<u64>,
+    at: u64,
+    count: u32,
+) -> Result<(), ApicError> {
+    *armed = None;
+    timer.reload(count)?;
+    *armed = Some(at);
+    Ok(())
 }
 
 /// Gives the real timer back to the guest, restarted as `restart` says.
@@ -547,7 +836,7 @@ fn arm(vlapic: &Vlapic, local: LocalApic, count: u32) {
 /// The real timer is stopped first, and whether an expiry of the host's was
 /// raised before it stopped is read before anything else is put on it: that
 /// arrival is still on its way, and is the host's.
-fn restore(vlapic: &Vlapic, local: LocalApic, restart: Restart) {
+fn restore(vlapic: &Vlapic, local: LocalApic, restart: Restart) -> Result<(), ApicError> {
     let timer = local.timer();
     timer.disarm();
     if let Some(vector) = VECTOR.get()
@@ -555,24 +844,58 @@ fn restore(vlapic: &Vlapic, local: LocalApic, restart: Restart) {
     {
         vlapic.host_timer().stray.store(true, Ordering::Release);
     }
-    // Configured from the guest's registers, which is everything but the
-    // count or the deadline; whatever does not reach hardware there has been
-    // said there.
-    if !reprogram(vlapic) {
-        return;
+    // The physical timer has stopped, so configuring cannot restart a short
+    // periodic count. The saved restart already includes the periodic floor.
+    // Do not call `reprogram`: ownership must remain held during restoration.
+    let result = (|| {
+        if let Some(mode) = hardware_mode(vlapic) {
+            timer.configure(armed(vlapic), mode, divisor(vlapic))?;
+        }
+        match restart {
+            Restart::Stopped => Ok(()),
+            Restart::Count(count) => timer.reload(count),
+            Restart::Deadline(deadline) => timer.set_deadline(deadline),
+        }
+    })();
+    #[cfg(not(feature = "no-crash"))]
+    {
+        use super::record::Restoration;
+        let (kind, count, deadline) = match restart {
+            Restart::Stopped => (Restoration::Stopped, None, None),
+            Restart::Count(count) => (Restoration::Count, Some(u64::from(count)), None),
+            Restart::Deadline(at) => (Restoration::Deadline, None, Some(at)),
+        };
+        vlapic.record(
+            Event::new(
+                TraceKind::TimerRestore,
+                [
+                    Some(kind as u64),
+                    count,
+                    deadline,
+                    Some(if result.is_ok() {
+                        Outcome::Success
+                    } else {
+                        Outcome::Failed
+                    } as u64),
+                    Some(u64::from(vlapic.lvt(Entry::Timer).into_bits())),
+                    Some(u64::from(vlapic.timer_divide())),
+                    Some(u64::from(timer.initial())),
+                    Some(u64::from(vlapic.host_timer().stray.load(Ordering::Acquire))),
+                ],
+            )
+            .retain(if result.is_ok() {
+                Sticky::TimerOwnership
+            } else {
+                Sticky::TimerFailure
+            }),
+        );
     }
-    let restarted = match restart {
-        Restart::Stopped => Ok(()),
-        Restart::Count(count) => timer.reload(count),
-        Restart::Deadline(deadline) => timer.set_deadline(deadline),
-    };
-    match restarted {
-        Ok(()) => trace!(
-            "vlapic: {} gave its timer back to its guest, {restart:?}",
-            vlapic.index()
-        ),
-        Err(error) => sources::refused(vlapic, Entry::Timer, Refusal::Hardware(error)),
-    }
+    result?;
+    trace!(
+        "vlapic: {} gave its timer back to its guest, {restart:?}",
+        vlapic.index()
+    );
+    Ok(())
 }
 
 /// The rates a guest's timer is counted at in software, where both are known:
@@ -597,11 +920,36 @@ fn expired(_: &Interrupt) -> Disposition {
         return Disposition::Passed;
     };
     let host = vlapic.host_timer();
-    if !host.held() && !host.stray.swap(false, Ordering::AcqRel) {
+    if !host.claims_arrival() {
         return Disposition::Passed;
     }
+    #[cfg(not(feature = "no-crash"))]
+    let in_service = VECTOR.get().map(|vector| local.in_service(*vector));
     local.end_of_interrupt();
-    settle(
+    #[cfg(not(feature = "no-crash"))]
+    if let Some(vector) = VECTOR.get() {
+        vlapic.record(
+            Event::new(
+                TraceKind::PhysicalEoi,
+                [
+                    Some(u64::from(vector.number())),
+                    in_service.map(u64::from),
+                    Some(u64::from(local.in_service(*vector))),
+                    Some(u64::from(vlapic.ledger().holds(*vector))),
+                    vlapic
+                        .request_slot(usize::from(vector.number()) / u32::BITS as usize)
+                        .map(u64::from),
+                    Some(Outcome::Success as u64),
+                    None,
+                    Some(u64::from(local.arrived_level(*vector))),
+                ],
+            )
+            .retain(Sticky::PhysicalTimer),
+        );
+    }
+    // Failure is latched by `settle`; the exit loop stops rather than entering
+    // a guest whose timer no longer matches its recorded state.
+    let _settled = settle(
         vlapic,
         local,
         &mut host.kept.lock(),
@@ -609,4 +957,131 @@ fn expired(_: &Interrupt) -> Disposition {
         Moved::Fired,
     );
     Disposition::Consumed
+}
+
+#[cfg(test)]
+mod tests {
+    //! Arrival entitlement, programming certification, and sticky failures.
+
+    use super::*;
+
+    #[test]
+    fn a_stray_is_consumed_even_when_the_timer_has_been_retaken() {
+        let timer = HostTimer::new();
+        timer.stray.store(true, Ordering::Release);
+        timer.held.store(true, Ordering::Release);
+        assert!(timer.claims_arrival());
+        assert!(!timer.stray.load(Ordering::Acquire));
+        timer.held.store(false, Ordering::Release);
+        assert!(!timer.claims_arrival());
+    }
+
+    #[test]
+    fn a_released_timer_accepts_only_one_recorded_stray() {
+        let timer = HostTimer::new();
+        assert!(!timer.claims_arrival());
+        timer.stray.store(true, Ordering::Release);
+        assert!(timer.claims_arrival());
+        assert!(!timer.claims_arrival());
+    }
+
+    #[test]
+    fn a_failed_reload_does_not_certify_an_arm() {
+        let software = Software::stopped();
+        let rate = Frequency::from_hz(1_000_000_000).unwrap();
+        let timer = Counting {
+            timer: &software,
+            now: 100,
+            rates: Rates {
+                timestamp: rate,
+                timer: rate,
+            },
+        };
+        let mut armed = None;
+        assert_eq!(arm(&timer, &mut armed, 200, 100), Ok(()));
+        assert_eq!(armed, Some(200));
+        timer
+            .configure(None, HardwareMode::Deadline, Divisor::By1)
+            .unwrap();
+        assert_eq!(
+            arm(&timer, &mut armed, 300, 200),
+            Err(ApicError::WrongTimerMode)
+        );
+        assert_eq!(armed, None);
+    }
+
+    #[test]
+    fn a_programming_failure_survives_ownership_changes() {
+        let timer = HostTimer::new();
+        assert_eq!(timer.check(), Ok(()));
+        timer.failed.store(true, Ordering::Release);
+        for held in [true, false, true] {
+            timer.held.store(held, Ordering::Release);
+            assert_eq!(timer.check(), Err(VlapicError::TimerFailed));
+        }
+    }
+
+    #[test]
+    fn restore_failure_retains_the_only_countdown_until_programming_succeeds() {
+        let host = HostTimer::new();
+        let rate = Frequency::from_hz(1_000_000_000).unwrap();
+        let rates = Rates {
+            timestamp: rate,
+            timer: rate,
+        };
+        let guest = Software::captured(
+            Captured {
+                mode: HardwareMode::OneShot,
+                delivery: Some(Vector::new(0xEF)),
+                divisor: Divisor::By1,
+                initial: 100,
+                remaining: 75,
+                deadline: 0,
+            },
+            100,
+            rates,
+        );
+        let mut kept = Some(Held {
+            deadlines: Appointments::default(),
+            guest,
+            rates,
+            armed: None,
+            waiting: false,
+        });
+        host.held.store(true, Ordering::Release);
+        assert_eq!(
+            finish_release(&mut kept, &host, Err(ApicError::WrongTimerMode)),
+            Err(ApicError::WrongTimerMode)
+        );
+        assert!(host.held());
+        assert_eq!(kept.as_ref().unwrap().guest.remaining(100, rates), 75);
+        assert_eq!(finish_release(&mut kept, &host, Ok(())), Ok(()));
+        assert!(kept.is_none());
+        assert!(!host.held());
+    }
+}
+
+#[cfg(all(test, not(feature = "no-crash")))]
+mod watchdog_tests {
+    //! A capture cannot wait for the timer it interrupted.
+
+    use super::HostTimer;
+
+    #[test]
+    fn a_busy_timer_is_unavailable_instead_of_waited_for() {
+        let timer = HostTimer::new();
+        let held = timer.kept.lock();
+        assert!(timer.watchdog().deadlines.is_none());
+        drop(held);
+        let sampled = timer.watchdog();
+        assert!(!sampled.held);
+        let deadlines = sampled.deadlines.unwrap();
+        assert!(
+            deadlines
+                .host
+                .iter()
+                .all(|(_, deadline)| deadline.is_none())
+        );
+        assert_eq!(deadlines.guest_next, None);
+    }
 }

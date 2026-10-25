@@ -115,6 +115,8 @@ mod lifecycle;
 mod machine;
 mod priority;
 mod registers;
+#[cfg(not(feature = "no-crash"))]
+pub mod trace;
 
 use cpu::CpuError;
 use descriptors::DescriptorError;
@@ -134,7 +136,8 @@ pub use crate::{
         msr::{apic_enabled, claims, intercepted, read_msr, write_msr},
     },
     hardware::timer::{
-        HostSource, adjust_deadline, host_deadline_due, retry_external, set_host_deadline,
+        HostSource, adjust_deadline, check_timer, host_deadline_due, retry_external,
+        set_host_deadline,
     },
     lifecycle::{
         arrival::{arrived, suppressed},
@@ -156,6 +159,11 @@ pub use crate::{
     },
     priority::Priority,
     registers::{Nomination, StartupPage},
+};
+#[cfg(not(feature = "no-crash"))]
+pub use crate::{
+    hardware::timer::{WatchdogDeadlines, WatchdogTimer},
+    machine::snapshot::{WatchdogStatus, watchdog_status},
 };
 
 /// Why the emulated controllers could not be set up or driven.
@@ -187,6 +195,10 @@ pub enum VlapicError {
     /// timestamp counter is not known.
     #[error("this processor's timer cannot keep a deadline of the host's")]
     NoHostDeadline,
+    /// The host could not program the timer and must not resume the guest on
+    /// state that no longer matches its controller.
+    #[error("internal LAPIC timer programming failed; guest execution cannot safely resume")]
+    TimerFailed,
     /// The guest should take a general protection fault for what it asked.
     #[error("the guest's access to its controller is not one the architecture allows")]
     Fault,

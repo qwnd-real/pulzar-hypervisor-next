@@ -155,6 +155,23 @@ impl Pending {
         }
     }
 
+    /// Copies the software delivery state at an exit-loop safe point.
+    ///
+    /// This is not called by an interrupt handler: the caller owns `Pending`
+    /// and publishes the result into the vCPU's atomic crash observations.
+    #[cfg(not(feature = "no-crash"))]
+    #[must_use]
+    pub fn watchdog(&self, software_gif: Option<bool>) -> vcpu::watchdog::Injection {
+        vcpu::watchdog::Injection {
+            nmis: self.nmi,
+            nmi_blocked: self.nmi_blocked,
+            interrupted: self
+                .interrupted
+                .map_or(Event::none(), |pending| pending.event),
+            software_gif,
+        }
+    }
+
     /// Takes back an event whose delivery an intercept interrupted.
     ///
     /// The first thing an exit path does, before the exit is answered and

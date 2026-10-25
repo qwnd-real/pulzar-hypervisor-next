@@ -73,6 +73,8 @@ mod registers;
 mod service;
 mod switch;
 mod vcpu;
+#[cfg(not(feature = "no-crash"))]
+pub mod watchdog;
 pub mod xstate;
 
 use thiserror::Error;

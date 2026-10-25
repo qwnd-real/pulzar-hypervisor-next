@@ -111,6 +111,17 @@ pub(super) struct Software {
 }
 
 impl Software {
+    /// Copies the private keeper state without catching up or consuming expiry.
+    #[cfg(not(feature = "no-crash"))]
+    pub(super) fn recorded(&self, now: u64, rates: Rates) -> Recorded {
+        Recorded {
+            origin: self.origin.get(),
+            initial: self.initial.get(),
+            deadline: self.deadline.get(),
+            remaining: self.remaining(now, rates),
+        }
+    }
+
     /// A timer that counts nothing and delivers nothing.
     pub(super) const fn stopped() -> Self {
         Self {
@@ -321,6 +332,19 @@ impl Software {
         self.deadline.set(deadline);
         Ok(())
     }
+}
+
+/// Non-mutating private keeper state for a diagnostic record.
+#[cfg(not(feature = "no-crash"))]
+pub(super) struct Recorded {
+    /// Physical timestamp at the start of the current count.
+    pub(super) origin: Option<u64>,
+    /// Captured or emulated reload count, distinct from the guest shadow.
+    pub(super) initial: u32,
+    /// Physical-domain deadline, zero when stopped.
+    pub(super) deadline: u64,
+    /// Remaining count at the observation.
+    pub(super) remaining: u32,
 }
 
 /// What the real timer held for the guest when the host took it.

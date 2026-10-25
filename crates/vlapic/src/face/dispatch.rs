@@ -103,11 +103,13 @@ pub(crate) fn read(vlapic: &Vlapic, register: Register) -> u32 {
 /// sending an interrupt, reprogramming real hardware — so that the faces above
 /// can report it without knowing what any register means.
 pub(crate) fn write(vlapic: &Vlapic, register: Register, value: u32) -> Written {
+    #[cfg(not(feature = "no-crash"))]
+    let before = timer::writing(vlapic, register, value);
     // Any write may let through an interrupt something held back — the task
     // priority lowered, one in service retired, the controller enabled — and
     // what counts that is cheaper than telling which writes can.
     vlapic.heard();
-    match register {
+    let written = match register {
         Register::TASK_PRIORITY => {
             vlapic.set_task_priority(value);
             Written::Nothing
@@ -197,7 +199,12 @@ pub(crate) fn write(vlapic: &Vlapic, register: Register, value: u32) -> Written 
             }
         }
         other => write_indexed(vlapic, other, value),
+    };
+    #[cfg(not(feature = "no-crash"))]
+    if let Some(before) = before {
+        timer::written(vlapic, before);
     }
+    written
 }
 
 /// The registers that are one of several of a kind: a slot of a bank, or a
@@ -461,10 +468,8 @@ fn perform(vlapic: &Vlapic, written: Written) {
             );
         }
         Written::Timer => {
-            // Whether hardware ended up agreeing with the guest's entry is
-            // reported where it is discovered, naming the entry and what the
-            // controller refused. There is nothing to add here and nothing to
-            // undo: the guest's write has succeeded either way.
+            // A host programming failure is latched by the backend and stops
+            // guest re-entry. It is not an architectural fault of this write.
             let _agreed = timer::reprogram(vlapic);
         }
         // The one write that starts a counting timer. What it delivers and in
@@ -472,10 +477,8 @@ fn perform(vlapic: &Vlapic, written: Written) {
         // does not reconfigure anything — reconfiguring here is what would move
         // the phase of a periodic tick on every unrelated write.
         //
-        // As above, the answer is not consulted: a count the controller would not
-        // take is said once by the timer itself, naming what was refused, and the
-        // guest's write has architecturally succeeded — there is no bit in any
-        // register the architecture defines for a timer that did not start.
+        // The backend retains a programming failure until the exit loop stops;
+        // this valid guest write must not instead inject a guest #GP.
         Written::TimerStarted => {
             let _started = timer::reload(vlapic);
         }

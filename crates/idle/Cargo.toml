@@ -18,5 +18,9 @@ svm = { workspace = true }
 thiserror = { workspace = true }
 x86_64 = { workspace = true }
 
+[features]
+# Keeps feature-gated runtime types identical across dependency paths.
+no-crash = ["memory/no-crash"]
+
 [lints]
 workspace = true

@@ -115,10 +115,17 @@ impl Vlapic {
             // field it is entitled to and writes it back has asked for nothing
             // to happen, and nothing does.
             self.base.store(next.bits(), Ordering::Release);
+            #[cfg(not(feature = "no-crash"))]
+            if current.bits() != next.bits() {
+                self.record_base(current, next);
+            }
             return Ok(Transition::Unchanged);
         }
         if resets(from, to) {
-            return Ok(self.switched_off(next));
+            let transition = self.switched_off(next);
+            #[cfg(not(feature = "no-crash"))]
+            self.record_base(current, next);
+            return Ok(transition);
         }
         self.base.store(next.bits(), Ordering::Release);
         if to == Mode::X2Apic {
@@ -129,7 +136,32 @@ impl Vlapic {
             self.logical_destination.store(0, Ordering::Release);
             self.store_command(Command::from_bits(self.command().low().into()));
         }
+        #[cfg(not(feature = "no-crash"))]
+        self.record_base(current, next);
         Ok(Transition::Preserved)
+    }
+
+    /// Records a completed base transition independently of later ring churn.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_base(&self, old: ApicBase, new: ApicBase) {
+        use crate::trace::{Event, Kind, Sticky};
+
+        self.record(
+            Event::new(
+                Kind::ApicBase,
+                [
+                    Some(old.bits()),
+                    Some(new.bits()),
+                    Some(self.epoch()),
+                    Some(u64::from(self.timer_initial())),
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            )
+            .retain(Sticky::ApicBase),
+        );
     }
 
     /// Switches the controller off, which is the one transition that throws the

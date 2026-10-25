@@ -12,12 +12,16 @@ apic = { workspace = true }
 clock = { workspace = true }
 # Whether the image reports a stop at all.
 config = { workspace = true }
+# Report and packet integrity in the paged QR transport.
+crc = { workspace = true }
 # Which processor this is, and how many there are.
 cpu = { workspace = true }
 # Claiming the non-maskable vector, and the halt every processor ends in.
 descriptors = { workspace = true }
 # The screens the report is drawn on, and drawing it.
 display = { workspace = true }
+# Non-blocking validation of stack memory before a diagnostic scan.
+paging = { workspace = true }
 # The time stamp each flight record carries.
 processor = { workspace = true }
 # The report, line by line, for a machine that has a serial port after all.
@@ -30,8 +34,14 @@ svm = { workspace = true }
 thiserror = { workspace = true }
 # The virtual processor whose entries and exits are recorded.
 vcpu = { workspace = true }
+# Lock-free reads of IsRunning and the virtual request bank.
+vlapic = { workspace = true }
 # Masking interrupts, and reading where a processor is.
 x86_64 = { workspace = true }
+
+[features]
+# Removes the watchdog and its observations from the dependent runtime crates.
+no-crash = ["apic/no-crash", "config/no-crash", "vcpu/no-crash", "vlapic/no-crash"]
 
 [lints]
 workspace = true

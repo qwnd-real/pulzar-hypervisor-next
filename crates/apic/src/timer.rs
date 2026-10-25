@@ -143,7 +143,8 @@ impl Divisor {
     ///
     /// Bit 2 of the field is not used, so the three meaningful bits are 0, 1
     /// and 3 — which is why the values below look nothing like the ratios.
-    const fn bits(self) -> u32 {
+    #[must_use]
+    pub const fn bits(self) -> u32 {
         match self {
             Self::By1 => 0b1011,
             Self::By2 => 0b0000,

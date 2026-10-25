@@ -213,9 +213,14 @@ pub(crate) fn write(
         // write is what would let a `WRMSR` the architecture discards go on to
         // re-arm a timer.
         if vlapic.timer_mode() != Some(TimerMode::Deadline) {
+            #[cfg(not(feature = "no-crash"))]
+            timer::deadline_input(vlapic, value, tsc_offset, None);
             return Ok(Written::Nothing);
         }
-        return Ok(Written::TimerDeadline(physical_deadline(value, tsc_offset)));
+        let physical = timer::physical_deadline(value, tsc_offset, processor::timestamp());
+        #[cfg(not(feature = "no-crash"))]
+        timer::deadline_input(vlapic, value, tsc_offset, Some(physical));
+        return Ok(Written::TimerDeadline(physical));
     }
     let model = vlapic.model();
     let (register, access) = addressable(vlapic.mode(), model, index)?;
@@ -261,17 +266,6 @@ const fn guest_deadline(physical: u64, offset: u64) -> u64 {
         0
     } else {
         physical.wrapping_add(offset)
-    }
-}
-
-/// Translates a guest deadline into the timestamp domain physical hardware
-/// compares against.
-const fn physical_deadline(guest: u64, offset: u64) -> u64 {
-    if guest == 0 {
-        0
-    } else {
-        let physical = guest.wrapping_sub(offset);
-        if physical == 0 { 1 } else { physical }
     }
 }
 
@@ -392,10 +386,10 @@ mod tests {
 
     use super::{
         Access, ApicBase, Command, Fault, addressable, claims, guest_deadline, intercepted,
-        physical_deadline, reserved,
+        reserved,
     };
     use crate::{
-        hardware::model,
+        hardware::{model, timer::physical_deadline},
         registers::{base::Mode, lvt::Entry},
     };
 
@@ -607,19 +601,25 @@ mod tests {
 
     #[test]
     fn deadline_translation_preserves_disarmed_timers() {
-        assert_eq!(physical_deadline(0, 0x1234), 0);
-        assert_eq!(guest_deadline(0, 0x1234), 0);
+        for offset in [0, 0x1234, u64::MAX] {
+            for now in [0, 100, u64::MAX] {
+                assert_eq!(physical_deadline(0, offset, now), 0);
+                assert_eq!(guest_deadline(0, offset), 0);
+            }
+        }
     }
 
     #[test]
     fn deadline_translation_round_trips_with_wrapping_offsets() {
-        for (deadline, offset) in [
-            (1, 0),
-            (0x1234_5678_9ABC_DEF0, 0x1111_2222_3333_4444),
-            (u64::MAX, u64::MAX - 7),
+        for (deadline, offset, now) in [
+            (1, 0, 0),
+            (0x1234_5678_9ABC_DEF0, 0x1111_2222_3333_4444, 100),
+            (u64::MAX, u64::MAX - 7, 1),
+            (200, u64::MAX - 49, 100),
+            (u64::MAX - 49, 50, 100),
         ] {
             assert_eq!(
-                guest_deadline(physical_deadline(deadline, offset), offset),
+                guest_deadline(physical_deadline(deadline, offset, now), offset),
                 deadline
             );
         }
@@ -627,6 +627,31 @@ mod tests {
 
     #[test]
     fn an_armed_guest_deadline_never_becomes_the_physical_disarm_value() {
-        assert_eq!(physical_deadline(0x1234, 0x1234), 1);
+        assert_eq!(physical_deadline(0x1234, 0x1234, 0), 1);
+        assert_eq!(physical_deadline(0x1234, 0x1234, 100), 1);
+        assert_ne!(physical_deadline(u64::MAX - 49, u64::MAX - 49, 100), 0);
+    }
+
+    #[test]
+    fn a_nonzero_guest_deadline_in_the_past_is_due_not_far_future() {
+        for (guest, offset, now) in [
+            (200, 300, 100),
+            (300, 300, 100),
+            (350, 300, 100),
+            (400, 300, 100),
+            (99, 0, 100),
+            (100, 0, 100),
+            (40, u64::MAX - 49, 100),
+            (50, u64::MAX - 49, 100),
+        ] {
+            assert_eq!(physical_deadline(guest, offset, now), 1);
+        }
+    }
+
+    #[test]
+    fn future_deadlines_are_translated_without_saturating_wrapped_offsets() {
+        assert_eq!(physical_deadline(401, 300, 100), 101);
+        assert_eq!(physical_deadline(200, u64::MAX - 49, 100), 250);
+        assert_eq!(physical_deadline(u64::MAX - 49, 50, 100), u64::MAX - 99);
     }
 }

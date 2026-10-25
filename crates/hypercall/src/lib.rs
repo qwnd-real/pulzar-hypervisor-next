@@ -65,6 +65,8 @@ use core::{
     slice,
 };
 
+#[cfg(not(feature = "no-crash"))]
+pub use crate::issue::hang;
 pub use crate::{
     apic::{
         ABSENT, ApicDump, Avic, AvicFlags, BANK_SLOTS, DebtKind, Emulated, EmulatedFlags, Header,
@@ -260,6 +262,12 @@ impl Command {
     /// refuses it the same way. No buffer: the buffer arguments are zero.
     pub const STOP: Self = Self(17);
 
+    /// Spins the calling processor in the host with CLI, until its parent's
+    /// watchdog captures it. Only trusted-guest images with crash reporting
+    /// and a calibrated watchdog accept this destructive test.
+    #[cfg(not(feature = "no-crash"))]
+    pub const HANG: Self = Self(18);
+
     /// The command a code names, or `None` for one this interface does not
     /// define.
     #[must_use]
@@ -282,6 +290,8 @@ impl Command {
             code if code == Self::NTOS_TRACK.0 => Some(Self::NTOS_TRACK),
             code if code == Self::NTOS_UNTRACK.0 => Some(Self::NTOS_UNTRACK),
             code if code == Self::STOP.0 => Some(Self::STOP),
+            #[cfg(not(feature = "no-crash"))]
+            code if code == Self::HANG.0 => Some(Self::HANG),
             _ => None,
         }
     }
@@ -338,6 +348,8 @@ impl Command {
     #[must_use]
     pub const fn bytes(self) -> u64 {
         match self {
+            #[cfg(not(feature = "no-crash"))]
+            Self::HANG => 0,
             Self::XHCI_ENUMERATE => size_of::<XhciList>() as u64,
             Self::XHCI_INJECT => size_of::<InjectResult>() as u64,
             Self::XHCI_DUMP => size_of::<XhciDump>() as u64,
@@ -772,6 +784,8 @@ mod tests {
             (Command::WRITE_GVA, 0),
             (Command::TRANSLATE_GVA, 0),
             (Command::STOP, 0),
+            #[cfg(not(feature = "no-crash"))]
+            (Command::HANG, 0),
         ] {
             assert_eq!(command.word(), word(SELECTOR, VERSION, command.code()));
             assert_eq!(Command::from_code(command.code()), Some(command));
@@ -962,7 +976,11 @@ mod tests {
 
     #[test]
     fn a_code_this_interface_does_not_have_is_refused() {
-        for code in [0, Command::STOP.code() + 1, u16::MAX] {
+        #[cfg(not(feature = "no-crash"))]
+        let first_unknown = Command::HANG.code() + 1;
+        #[cfg(feature = "no-crash")]
+        let first_unknown = Command::STOP.code() + 1;
+        for code in [0, first_unknown, u16::MAX] {
             assert_eq!(
                 decode(word(SELECTOR, VERSION, code), buffer(0x1_0000, u64::MAX)),
                 Decoded::Refused(Status::UnknownCommand),

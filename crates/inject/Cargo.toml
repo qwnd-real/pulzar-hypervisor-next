@@ -22,5 +22,9 @@ vlapic = { workspace = true }
 # kind of breakpoint each address register is.
 x86_64 = { workspace = true }
 
+[features]
+# Removes the software-injection observation used by the watchdog.
+no-crash = ["vcpu/no-crash", "vlapic/no-crash"]
+
 [lints]
 workspace = true

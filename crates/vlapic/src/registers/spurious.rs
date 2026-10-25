@@ -35,6 +35,8 @@ impl Vlapic {
     /// A disabled controller stops accepting; it does not retract what it has
     /// already taken.
     pub(crate) fn set_spurious(&self, value: u32) -> bool {
+        #[cfg(not(feature = "no-crash"))]
+        let old = self.spurious();
         let was = self.software_enabled();
         self.spurious
             .store(value & SPURIOUS_WRITABLE, Ordering::Release);
@@ -43,6 +45,27 @@ impl Vlapic {
             for entry in &self.lvt {
                 entry.fetch_or(MASKED, Ordering::AcqRel);
             }
+        }
+        #[cfg(not(feature = "no-crash"))]
+        {
+            use crate::trace::{Event, Kind, Sticky};
+
+            self.record(
+                Event::new(
+                    Kind::Spurious,
+                    [
+                        Some(u64::from(old)),
+                        Some(u64::from(value)),
+                        Some(u64::from(self.spurious())),
+                        Some(u64::from(disabled)),
+                        Some(u64::from(self.timer_initial())),
+                        None,
+                        None,
+                        None,
+                    ],
+                )
+                .retain(Sticky::Spurious),
+            );
         }
         disabled
     }

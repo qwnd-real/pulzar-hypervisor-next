@@ -15,7 +15,7 @@
 //! nothing announced and only the processor knew whether a store ended the
 //! wait — [`Wait::over`] is what says the request ended of itself.
 
-use core::cell::Cell;
+use core::{cell::Cell, fmt};
 
 use svm::permissions::IoWidth;
 use x86_64::instructions::interrupts;
@@ -24,11 +24,12 @@ use crate::{monitor::Watch, native};
 
 /// One of the guest's requests to sleep, made in its place, watching a line
 /// that lives for `'watch` where it is a monitored wait.
-#[derive(Debug)]
 pub struct Wait<'watch> {
     how: How<'watch>,
     woke: Cell<bool>,
     read: Cell<Option<u32>>,
+    #[cfg(not(feature = "no-crash"))]
+    before_port: Option<&'watch dyn Fn()>,
 }
 
 impl<'watch> Wait<'watch> {
@@ -63,12 +64,26 @@ impl<'watch> Wait<'watch> {
         Self::of(How::Port { port, width })
     }
 
+    /// Observes a port wait only after its complete final readiness check
+    /// returned false, with host interrupts masked and immediately before IN.
+    ///
+    /// The observer must leave interrupt masks and sleep policy unchanged.
+    /// Other kinds of wait never invoke it, and wrappers need not forward it.
+    #[cfg(not(feature = "no-crash"))]
+    #[must_use]
+    pub fn before_port(mut self, observe: &'watch dyn Fn()) -> Self {
+        self.before_port = Some(observe);
+        self
+    }
+
     /// The request `how`, not yet made.
     const fn of(how: How<'watch>) -> Self {
         Self {
             how,
             woke: Cell::new(false),
             read: Cell::new(None),
+            #[cfg(not(feature = "no-crash"))]
+            before_port: None,
         }
     }
 
@@ -130,17 +145,29 @@ impl<'watch> Wait<'watch> {
                 }
             }
             How::Port { port, width } => {
-                if ready() {
+                let read = port_attempt(
+                    ready,
+                    || {
+                        #[cfg(not(feature = "no-crash"))]
+                        if let Some(observe) = self.before_port {
+                            observe();
+                        }
+                    },
+                    || {
+                        #[cfg(not(feature = "no-crash"))]
+                        interrupts::disable();
+                        // SAFETY: interrupts are masked here, independently
+                        // of the observer. Every source has a handler;
+                        // firmware identified this port as an idle-state
+                        // entry, read at the width the guest requested.
+                        unsafe { native::read_and_unmask(*port, *width) }
+                    },
+                );
+                let Some(read) = read else {
                     interrupts::enable();
                     return;
-                }
-                // SAFETY: interrupts are masked, as `read_and_unmask` needs,
-                // and every source has a handler. The port is one the
-                // machine's firmware names as entering an idle state, read at
-                // the width the guest read it, which is the guest's own
-                // request.
-                self.read
-                    .set(Some(unsafe { native::read_and_unmask(*port, *width) }));
+                };
+                self.read.set(Some(read));
             }
         }
         self.woke.set(true);
@@ -202,6 +229,33 @@ impl<'watch> Wait<'watch> {
     }
 }
 
+impl fmt::Debug for Wait<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = out.debug_struct("Wait");
+        debug
+            .field("how", &self.how)
+            .field("woke", &self.woke)
+            .field("read", &self.read);
+        #[cfg(not(feature = "no-crash"))]
+        debug.field("before_port", &self.before_port.is_some());
+        debug.finish()
+    }
+}
+
+/// The complete ready check may include work after the guest wake test.
+/// No observation is published unless every part has permitted the port read.
+fn port_attempt(
+    ready: impl FnOnce() -> bool,
+    observe: impl FnOnce(),
+    enter: impl FnOnce() -> u32,
+) -> Option<u32> {
+    if ready() {
+        return None;
+    }
+    observe();
+    Some(enter())
+}
+
 /// What a [`Wait`] is.
 #[derive(Debug)]
 enum How<'watch> {
@@ -226,4 +280,48 @@ enum How<'watch> {
         /// How wide the read is.
         width: IoWidth,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    //! A late work veto cannot leave a false pre-IN observation.
+
+    use core::cell::Cell;
+
+    use super::port_attempt;
+
+    #[test]
+    fn observation_follows_the_complete_ready_check_and_precedes_the_port_once() {
+        for trailing_work in [false, true] {
+            let step = Cell::new(0);
+            let observed = Cell::new(0);
+            let result = port_attempt(
+                || {
+                    assert_eq!(step.replace(1), 0);
+                    let guest_wakeable = false;
+                    guest_wakeable || {
+                        assert_eq!(step.replace(2), 1);
+                        trailing_work
+                    }
+                },
+                || {
+                    assert_eq!(step.replace(3), 2);
+                    observed.set(observed.get() + 1);
+                },
+                || {
+                    assert_eq!(step.replace(4), 3);
+                    0x12
+                },
+            );
+            if trailing_work {
+                assert_eq!(result, None);
+                assert_eq!(observed.get(), 0);
+                assert_eq!(step.get(), 2);
+            } else {
+                assert_eq!(result, Some(0x12));
+                assert_eq!(observed.get(), 1);
+                assert_eq!(step.get(), 4);
+            }
+        }
+    }
 }

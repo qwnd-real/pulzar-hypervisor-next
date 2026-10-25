@@ -72,6 +72,8 @@ use crate::{
 /// with one.
 pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
     let mode = from.mode();
+    #[cfg(not(feature = "no-crash"))]
+    record_sent(from, command, mode);
     let Some(delivery) = command.delivery(mode) else {
         // Lowest priority is the one reserved encoding worth telling apart in the
         // log: x2APIC removed it, so a guest that asks for one in that face has
@@ -133,9 +135,11 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
         // meant for one of the set, and the next one is entitled to it.
         Delivery::LowestPriority => {
             let named = targets(from, lapics, command);
-            if !candidates(named, command.vector())
-                .any(|target| accept(from, target, delivery, command.vector(), command.trigger()))
-            {
+            if !candidates(named, command.vector()).any(|target| {
+                #[cfg(not(feature = "no-crash"))]
+                record_target(from, target, command);
+                accept(from, target, delivery, command.vector(), command.trigger())
+            }) {
                 // Every processor the command named refused it, or it named none
                 // that was accepting. Nothing has it, and the architecture's
                 // nearest report is the one for a message nobody accepted.
@@ -150,6 +154,8 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
             // sender is owed is decided from all of the answers together.
             let mut named = Named::default();
             for target in targets(from, lapics, command) {
+                #[cfg(not(feature = "no-crash"))]
+                record_target(from, target, command);
                 let taken = accept(from, target, delivery, command.vector(), command.trigger());
                 named.offered(target.index() == from.index(), taken);
             }
@@ -170,17 +176,23 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
         // accepted by none, which the sender is told as it is of a fixed one.
         Delivery::NonMaskable => {
             to_each(from, targets(from, lapics, command), |target| {
+                #[cfg(not(feature = "no-crash"))]
+                record_target(from, target, command);
                 raise(from, target);
             });
         }
         Delivery::Init => {
             to_each(from, targets(from, lapics, command), |target| {
+                #[cfg(not(feature = "no-crash"))]
+                record_target(from, target, command);
                 initialize(from, target);
             });
         }
         Delivery::Startup => {
             let page = StartupPage::new(command.vector().number());
             to_each(from, targets(from, lapics, command), |target| {
+                #[cfg(not(feature = "no-crash"))]
+                record_target(from, target, command);
                 start(from, target, page);
             });
         }
@@ -207,6 +219,53 @@ pub(crate) fn send(from: &Vlapic, lapics: &[Vlapic], command: Command) {
             }
         }
     }
+}
+
+/// Records a raw software-routed command before any validation or target
+/// selection.
+#[cfg(not(feature = "no-crash"))]
+fn record_sent(from: &Vlapic, command: Command, mode: Mode) {
+    use crate::trace::{Event, Kind, Sticky};
+
+    let mut event = Event::new(
+        Kind::IpiSend,
+        [
+            Some(command.bits()),
+            Some(mode as u64),
+            Some(u64::from(from.apic_id().get())),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    )
+    .retain(Sticky::IpiSent);
+    event.source = Some(from.index().into());
+    from.record(event);
+}
+
+/// Records the actual selected recipient, not every arbitration scan candidate.
+#[cfg(not(feature = "no-crash"))]
+fn record_target(from: &Vlapic, target: &Vlapic, command: Command) {
+    use crate::trace::{Event, Kind};
+
+    target.record(
+        Event::new(
+            Kind::IpiTarget,
+            [
+                Some(command.bits()),
+                Some(u64::from(from.apic_id().get())),
+                Some(u64::from(target.apic_id().get())),
+                Some(target.epoch()),
+                Some(u64::from(ownership::owns(target))),
+                None,
+                None,
+                None,
+            ],
+        )
+        .between(from.index(), target.index()),
+    );
 }
 
 /// Performs `deliver` on every processor in `named`, and records against the
@@ -283,11 +342,32 @@ fn accept(
     vector: Vector,
     trigger: Trigger,
 ) -> bool {
+    #[cfg(not(feature = "no-crash"))]
+    let before = (target.epoch(), target.requests(vector));
     if !ownership::owns(target) {
+        #[cfg(not(feature = "no-crash"))]
+        record_acceptance(
+            from,
+            target,
+            delivery,
+            (vector, trigger),
+            before,
+            crate::trace::Outcome::Unowned,
+        );
         refused(from, target, delivery);
         return false;
     }
-    match target.accept(vector, trigger) {
+    let accepted = target.accept(vector, trigger);
+    #[cfg(not(feature = "no-crash"))]
+    record_acceptance(
+        from,
+        target,
+        delivery,
+        (vector, trigger),
+        before,
+        crate::trace::Outcome::accepted(accepted),
+    );
+    match accepted {
         // It is in the target's register page now, and the target may not be
         // looking at it.
         Accepted::Requested | Accepted::Coalesced => {
@@ -324,14 +404,14 @@ fn accept(
             );
             false
         }
-        // Not one of those: the interrupt was not recorded anywhere, so nothing
-        // will deliver it and nothing will report it but this.
+        // A stable publication was not confirmed. A bit may already be set;
+        // withdrawing it could clear another sender's coalesced request.
         Accepted::Resetting => {
             target.diagnostics().dropped();
             if from.diagnostics().say(Report::Resetting) {
                 warn!(
-                    "vlapic: {} offered {vector} to {}, whose register file was being reset, and \
-                     it was not delivered",
+                    "vlapic: {} offered {vector} to {}, whose register file was being reset; \
+                     publication is uncertain and a request bit may be present",
                     from.index(),
                     target.index()
                 );
@@ -339,6 +419,44 @@ fn accept(
             false
         }
     }
+}
+
+/// Records the sender's outcome and target samples before any wake attempt.
+#[cfg(not(feature = "no-crash"))]
+fn record_acceptance(
+    from: &Vlapic,
+    target: &Vlapic,
+    delivery: Delivery,
+    interrupt: (Vector, Trigger),
+    before: (u64, bool),
+    outcome: crate::trace::Outcome,
+) {
+    use crate::trace::{Event, Kind, Outcome, Sticky};
+
+    let (vector, trigger) = interrupt;
+    target.record(
+        Event::new(
+            Kind::IpiAcceptance,
+            [
+                Some(u64::from(vector.number())),
+                Some(delivery as u64),
+                Some(u64::from(trigger == Trigger::Level)),
+                Some(outcome as u64),
+                Some(u64::from(before.1)),
+                Some(u64::from(target.requests(vector))),
+                Some(before.0),
+                Some(target.epoch()),
+            ],
+        )
+        .between(from.index(), target.index())
+        .retain(
+            if matches!(outcome, Outcome::Requested | Outcome::Coalesced) {
+                Sticky::IpiReceived
+            } else {
+                Sticky::IpiRefused
+            },
+        ),
+    );
 }
 
 /// Gives one processor a non-maskable interrupt, and makes sure it notices.
@@ -349,16 +467,50 @@ fn accept(
 /// nobody accepted.
 fn raise(from: &Vlapic, target: &Vlapic) {
     if !ownership::owns(target) {
+        #[cfg(not(feature = "no-crash"))]
+        record_nmi_outcome(from, target, crate::trace::Outcome::Unowned);
         refused(from, target, Delivery::NonMaskable);
         return;
     }
     if target.mode() == Mode::Disabled {
+        #[cfg(not(feature = "no-crash"))]
+        record_nmi_outcome(from, target, crate::trace::Outcome::Refused);
         target.diagnostics().declined();
         error::noticed(from, Errors::SEND_ACCEPT);
         return;
     }
     target.raise_nmi();
+    #[cfg(not(feature = "no-crash"))]
+    record_nmi_outcome(from, target, crate::trace::Outcome::Success);
     nudge(from, target);
+}
+
+/// Records the sender of an NMI without inventing a maskable-vector request.
+#[cfg(not(feature = "no-crash"))]
+fn record_nmi_outcome(from: &Vlapic, target: &Vlapic, outcome: crate::trace::Outcome) {
+    use crate::trace::{Event, Kind, NmiOperation, Outcome, Sticky};
+
+    target.record(
+        Event::new(
+            Kind::Nmi,
+            [
+                Some(NmiOperation::Queued as u64),
+                None,
+                Some(u64::from(target.watchdog_nmis())),
+                Some(outcome as u64),
+                None,
+                None,
+                None,
+                None,
+            ],
+        )
+        .between(from.index(), target.index())
+        .retain(if outcome == Outcome::Success {
+            Sticky::IpiReceived
+        } else {
+            Sticky::IpiRefused
+        }),
+    );
 }
 
 /// Records that a message could not be given to a processor this hypervisor

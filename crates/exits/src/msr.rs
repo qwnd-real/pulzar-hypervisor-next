@@ -482,8 +482,7 @@ fn rebase_timestamp(
     new_offset: u64,
     new_adjust: u64,
 ) -> Result<(), TimestampError> {
-    let adjustment = offset_adjustment(vcpu.tsc_offset(), new_offset);
-    vlapic::adjust_deadline(adjustment).map_err(TimestampError::Controller)?;
+    vlapic::adjust_deadline(vcpu.tsc_offset(), new_offset).map_err(TimestampError::Controller)?;
     vcpu.set_tsc_offset(new_offset);
     vcpu.set_tsc_adjust(new_adjust);
     Ok(())

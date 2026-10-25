@@ -84,6 +84,31 @@ usb = { workspace = true, features = ["test-support"] }
 xhci = { workspace = true, features = ["test-support"] }
 
 [features]
+# Removes every watchdog hook, including the deliberate hang hypercall.
+no-crash = [
+    "apic/no-crash",
+    "avic/no-crash",
+    "config/no-crash",
+    "crash/no-crash",
+    "dimm/no-crash",
+    "emulate/no-crash",
+    "ethernet/no-crash",
+    "hypercall/no-crash",
+    "idle/no-crash",
+    "inject/no-crash",
+    "memory/no-crash",
+    "nested/no-crash",
+    "npt/no-crash",
+    "ntos/no-crash",
+    "nvme/no-crash",
+    "partition/no-crash",
+    "pmu/no-crash",
+    "vcpu/no-crash",
+    "vlapic/no-crash",
+    "vtpm?/no-crash",
+    "xhci?/no-crash",
+]
+
 # Gives the TPM of the hypervisor's own the guest's halts and waits, and the
 # slices of its time the TPM's scheduler asks for at the end of an exit.
 vtpm = ["dep:vtpm"]

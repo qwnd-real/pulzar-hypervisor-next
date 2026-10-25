@@ -80,12 +80,16 @@ impl Vlapic {
     /// target's store of that flag and its read of this one, and a weaker
     /// ordering lets both sides miss.
     pub(crate) fn raise_nmi(&self) {
-        let _ = self
+        let result = self
             .nmi
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 (count < 2).then(|| count + 1)
             });
         self.summoned();
+        #[cfg(not(feature = "no-crash"))]
+        self.record_nmi(crate::trace::NmiOperation::Queued, result);
+        #[cfg(feature = "no-crash")]
+        let _ = result;
     }
 
     /// Counts a message that asks for this processor back — see
@@ -115,6 +119,12 @@ impl Vlapic {
         self.nmi.load(Ordering::SeqCst) != 0
     }
 
+    /// Queued NMIs, including those blocked from delivery; consumes nothing.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) fn watchdog_nmis(&self) -> u8 {
+        self.nmi.load(Ordering::Acquire)
+    }
+
     /// Takes the outstanding non-maskable interrupt, if there is one.
     ///
     /// Sequentially consistent on both halves of the update, for the same
@@ -129,11 +139,16 @@ impl Vlapic {
     /// because the model is what the argument is written against, and it
     /// costs nothing here.
     pub(crate) fn take_nmi(&self) -> bool {
-        self.nmi
+        let result = self
+            .nmi
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 (count != 0).then(|| count - 1)
-            })
-            .is_ok()
+            });
+        #[cfg(not(feature = "no-crash"))]
+        if result.is_ok() {
+            self.record_nmi(crate::trace::NmiOperation::Consumed, result);
+        }
+        result.is_ok()
     }
 
     /// Discards the non-maskable interrupts this processor's guest was owed.
@@ -155,7 +170,38 @@ impl Vlapic {
     /// [`Vlapic::raise_nmi`] while the processor is inside a reset it is in
     /// no position to wait for.
     pub(crate) fn discard_nmi(&self) {
+        #[cfg(not(feature = "no-crash"))]
+        let before = self.nmi.load(Ordering::Acquire);
         self.nmi.store(0, Ordering::SeqCst);
+        #[cfg(not(feature = "no-crash"))]
+        self.record_nmi(crate::trace::NmiOperation::Discarded, Ok(before));
+    }
+
+    /// Records queue changes, not empty polls on every guest entry.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_nmi(&self, operation: crate::trace::NmiOperation, result: Result<u8, u8>) {
+        use crate::trace::{Event, Kind, Outcome};
+
+        let before = match result {
+            Ok(count) | Err(count) => count,
+        };
+        self.record(Event::new(
+            Kind::Nmi,
+            [
+                Some(operation as u64),
+                Some(u64::from(before)),
+                Some(u64::from(self.nmi.load(Ordering::Acquire))),
+                Some(if result.is_ok() {
+                    Outcome::Success
+                } else {
+                    Outcome::Coalesced
+                } as u64),
+                None,
+                None,
+                None,
+                None,
+            ],
+        ));
     }
 
     /// Whether this hypervisor runs the processor this controller belongs to.

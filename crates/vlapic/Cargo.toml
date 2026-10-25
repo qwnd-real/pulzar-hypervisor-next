@@ -29,5 +29,16 @@ x86_64 = { workspace = true }
 [dev-dependencies]
 proptest = { workspace = true }
 
+[features]
+# Removes interrupt-time watchdog diagnostics.
+no-crash = [
+    "apic/no-crash",
+    "avic/no-crash",
+    "emulate/no-crash",
+    "ipi/no-crash",
+    "snapshot/no-crash",
+    "vcpu/no-crash",
+]
+
 [lints]
 workspace = true

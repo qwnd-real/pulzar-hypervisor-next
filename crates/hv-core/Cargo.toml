@@ -128,7 +128,26 @@ no-avic = ["config/no-avic"]
 # Leaves the crash report out, for the image with nothing on the guest's path
 # but the guest: no entry or exit is recorded, no screen is taken over at a
 # stop, and a guest's triple fault resets the machine.
-no-crash = ["config/no-crash"]
+no-crash = [
+    "apic/no-crash",
+    "avic/no-crash",
+    "config/no-crash",
+    "crash/no-crash",
+    "dimm/no-crash",
+    "emulate/no-crash",
+    "exits/no-crash",
+    "idle/no-crash",
+    "ipi/no-crash",
+    "nested/no-crash",
+    "npt/no-crash",
+    "partition/no-crash",
+    "pmu/no-crash",
+    "snapshot/no-crash",
+    "vcpu/no-crash",
+    "vlapic/no-crash",
+    "vtpm?/no-crash",
+    "xhci?/no-crash",
+]
 
 [lints]
 workspace = true

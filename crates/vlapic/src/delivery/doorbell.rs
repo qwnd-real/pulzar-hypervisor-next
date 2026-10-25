@@ -93,9 +93,36 @@ pub(crate) fn publish(doorbell: ipi::Ipi) {
 /// other is [`nudge`]d. The sender needs neither for itself.
 pub(crate) fn notify(from: &Vlapic, target: &Vlapic) {
     if target.index() == from.index() {
+        #[cfg(not(feature = "no-crash"))]
+        record_wake(
+            from,
+            target,
+            crate::trace::Wake::SameProcessor,
+            0,
+            Some((crate::trace::Outcome::Skipped, true, None)),
+        );
         return;
     }
-    if crate::acceleration::ring(target) {
+    #[cfg(not(feature = "no-crash"))]
+    record_wake(from, target, crate::trace::Wake::Avic, 1, None);
+    let rung = crate::acceleration::ring(target);
+    #[cfg(not(feature = "no-crash"))]
+    record_wake(
+        from,
+        target,
+        crate::trace::Wake::Avic,
+        1,
+        Some((
+            if rung {
+                crate::trace::Outcome::Success
+            } else {
+                crate::trace::Outcome::Skipped
+            },
+            rung,
+            None,
+        )),
+    );
+    if rung {
         from.diagnostics().rung();
         return;
     }
@@ -128,6 +155,18 @@ pub(crate) fn notify(from: &Vlapic, target: &Vlapic) {
 /// is said in the log, where the host's failures belong.
 pub(super) fn nudge(from: &Vlapic, target: &Vlapic) {
     if target.index() == from.index() || !target.away() {
+        #[cfg(not(feature = "no-crash"))]
+        record_wake(
+            from,
+            target,
+            if target.index() == from.index() {
+                crate::trace::Wake::SameProcessor
+            } else {
+                crate::trace::Wake::AlreadyPresent
+            },
+            0,
+            Some((crate::trace::Outcome::Skipped, true, None)),
+        );
         return;
     }
     interrupt(from, target);
@@ -151,9 +190,41 @@ pub(super) fn nudge(from: &Vlapic, target: &Vlapic) {
 /// [`VlapicError::NotInstalled`] before the doorbell was published, or
 /// whatever sending it reported.
 pub(crate) fn rouse() -> Result<(), VlapicError> {
-    let doorbell = DOORBELL.get().ok_or(VlapicError::NotInstalled)?;
-    doorbell.send_self(RING)?;
-    Ok(())
+    #[cfg(not(feature = "no-crash"))]
+    let controller = crate::machine::current().ok();
+    #[cfg(not(feature = "no-crash"))]
+    if let Some(controller) = controller {
+        record_wake(
+            controller,
+            controller,
+            crate::trace::Wake::SelfDoorbell,
+            1,
+            None,
+        );
+    }
+    let result = DOORBELL
+        .get()
+        .ok_or(VlapicError::NotInstalled)
+        .and_then(|doorbell| doorbell.send_self(RING).map_err(VlapicError::from));
+    #[cfg(not(feature = "no-crash"))]
+    if let Some(controller) = controller {
+        record_wake(
+            controller,
+            controller,
+            crate::trace::Wake::SelfDoorbell,
+            1,
+            Some((
+                if result.is_ok() {
+                    crate::trace::Outcome::Success
+                } else {
+                    crate::trace::Outcome::Failed
+                },
+                true,
+                result.err(),
+            )),
+        );
+    }
+    result
 }
 
 /// Sends the doorbell interrupt to `target`, retrying the one failure a retry
@@ -165,10 +236,38 @@ pub(crate) fn rouse() -> Result<(), VlapicError> {
 /// looking.
 pub(crate) fn interrupt(from: &Vlapic, target: &Vlapic) {
     for attempt in 0..DOORBELL_ATTEMPTS {
+        #[cfg(not(feature = "no-crash"))]
+        record_wake(from, target, crate::trace::Wake::Host, attempt + 1, None);
         let error = match doorbell(target.index()) {
-            Ok(()) => return,
+            Ok(()) => {
+                #[cfg(not(feature = "no-crash"))]
+                record_wake(
+                    from,
+                    target,
+                    crate::trace::Wake::Host,
+                    attempt + 1,
+                    Some((crate::trace::Outcome::Success, true, None)),
+                );
+                return;
+            }
             Err(error) => error,
         };
+        #[cfg(not(feature = "no-crash"))]
+        record_wake(
+            from,
+            target,
+            crate::trace::Wake::Host,
+            attempt + 1,
+            Some((
+                if worth_retrying(error) {
+                    crate::trace::Outcome::Retryable
+                } else {
+                    crate::trace::Outcome::Failed
+                },
+                attempt + 1 == DOORBELL_ATTEMPTS || !worth_retrying(error),
+                Some(error),
+            )),
+        );
         if attempt + 1 == DOORBELL_ATTEMPTS || !worth_retrying(error) {
             // Once per target. The failures a retry cannot cure are facts about
             // the machine, so they are the same fact on every message — and a
@@ -189,6 +288,62 @@ pub(crate) fn interrupt(from: &Vlapic, target: &Vlapic) {
             target.index()
         );
     }
+}
+
+/// Records a wake attempt or its result; the physical table is only sampled.
+#[cfg(not(feature = "no-crash"))]
+fn record_wake(
+    from: &Vlapic,
+    target: &Vlapic,
+    mechanism: crate::trace::Wake,
+    attempt: u32,
+    result: Option<(crate::trace::Outcome, bool, Option<VlapicError>)>,
+) {
+    use crate::trace::{Event, Kind, Outcome, Sticky, WakeError};
+
+    let physical = avic::machine()
+        .and_then(|machine| {
+            usize::try_from(target.apic_id().get())
+                .ok()
+                .and_then(|index| machine.physical_entry(index))
+        })
+        .map(svm::avic::PhysicalApicEntry::into_bits);
+    let mut event = if let Some((outcome, terminal, error)) = result {
+        Event::new(
+            Kind::WakeResult,
+            [
+                Some(mechanism as u64),
+                Some(u64::from(attempt)),
+                Some(outcome as u64),
+                Some(u64::from(terminal)),
+                Some(u64::from(target.away())),
+                physical,
+                Some(error.map_or(WakeError::None, WakeError::of) as u64),
+                None,
+            ],
+        )
+    } else {
+        Event::new(
+            Kind::WakeAttempt,
+            [
+                Some(mechanism as u64),
+                Some(u64::from(attempt)),
+                Some(u64::from(target.away())),
+                physical,
+                Some(u64::from(target.apic_id().get())),
+                None,
+                None,
+                None,
+            ],
+        )
+    }
+    .between(from.index(), target.index());
+    if result.is_some_and(|(outcome, terminal, _)| {
+        terminal && matches!(outcome, Outcome::Failed | Outcome::Retryable)
+    }) {
+        event = event.retain(Sticky::WakeFailure);
+    }
+    target.record(event);
 }
 
 /// Whether another attempt at a doorbell could answer differently.
@@ -228,10 +383,33 @@ const RING: NonZeroU64 = NonZeroU64::MIN;
 
 /// What runs on a processor a doorbell was sent to.
 ///
-/// Deliberately empty. Ringing it has already done the only thing it was for —
-/// the guest has left, and the exit loop consults the controller on its way
-/// back in.
-fn rung(_: ipi::Request) {}
+/// Ringing it has already forced the guest to leave. The diagnostic records
+/// that arrival without attributing a coalesced mailbox to a particular sender.
+fn rung(request: ipi::Request) {
+    #[cfg(feature = "no-crash")]
+    let _ = request;
+    #[cfg(not(feature = "no-crash"))]
+    if let Ok(target) = crate::machine::current() {
+        use crate::trace::{Event, Kind, Sticky};
+
+        target.record(
+            Event::new(
+                Kind::WakeHandler,
+                [
+                    Some(u64::from(request.vector().number())),
+                    Some(request.payload().map_or(0, NonZeroU64::get)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ],
+            )
+            .retain(Sticky::WakeHandler),
+        );
+    }
+}
 
 /// How two outstanding doorbells become one.
 ///

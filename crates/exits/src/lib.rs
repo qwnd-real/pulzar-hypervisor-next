@@ -186,6 +186,8 @@ impl RunHandler for Exits {
         if flow == Flow::Leave {
             self.cancel_variable();
         }
+        #[cfg(not(feature = "no-crash"))]
+        self.record_watchdog(vcpu);
         // Last, after both event commitment and the final block selection.
         if pmu::ENABLED && flow == Flow::Resume {
             let svme = self
@@ -211,6 +213,8 @@ impl RunHandler for Exits {
         if pmu::ENABLED {
             pmu::exited();
         }
+        #[cfg(not(feature = "no-crash"))]
+        self.record_watchdog(vcpu);
         if config::CRASH
             && let Some(station) = self.station
         {
@@ -338,6 +342,10 @@ impl Exits {
             // happen, and spinning on that would burn a core for the life of the
             // machine.
             while !self.startable(vcpu)? {
+                #[cfg(not(feature = "no-crash"))]
+                if let Some(watchdog) = vcpu.watchdog() {
+                    watchdog.set_state(vcpu::watchdog::State::Held);
+                }
                 tpm::present(false);
                 usb::present(false);
                 vlapic::hold()?;
@@ -822,6 +830,9 @@ impl Exits {
     )]
     #[inline(never)]
     fn enter(&mut self, vcpu: &mut Vcpu) -> Flow {
+        if let Err(error) = vlapic::check_timer() {
+            self.stop(vcpu, Cause::Stopped(&error));
+        }
         if self.interrupts.shutdown() {
             self.stop(vcpu, Cause::DeliveryShutdown);
         }
@@ -1009,6 +1020,9 @@ impl Exits {
                 trace!("exits: an interrupt from the legacy pin waits for the next exit: {error}");
             }
         }
+        if let Err(error) = vlapic::check_timer() {
+            self.stop(vcpu, Cause::Stopped(&error));
+        }
         // Where a change to the guest's memory made on another processor is
         // honoured: this processor says it is going into the guest, and is told
         // whether anything has been made stricter since it was last in there — in
@@ -1076,8 +1090,18 @@ impl Exits {
     /// order that keeps a wake from being lost — and resumes it with whatever
     /// that was.
     fn sleep(&self, vcpu: &mut Vcpu, asleep: Asleep) -> Flow {
+        #[cfg(not(feature = "no-crash"))]
+        self.record_watchdog(vcpu);
         asleep.sleep(vcpu, |vcpu, breaks| self.wakeable(vcpu, breaks));
         Flow::Resume
+    }
+
+    /// Publishes state owned by this exit loop without exposing it to an NMI.
+    #[cfg(not(feature = "no-crash"))]
+    fn record_watchdog(&self, vcpu: &Vcpu) {
+        if let Some(watchdog) = vcpu.watchdog() {
+            watchdog.injection(self.interrupts.watchdog(self.software_gif()));
+        }
     }
 
     /// How many far control transfers of the processor the guest believes it

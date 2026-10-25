@@ -167,8 +167,14 @@ impl Service {
         }
         let here = host.snapshot();
         self.block.set_snapshot(here);
+        #[cfg(not(feature = "no-crash"))]
+        let previous = on.watchdog().map(crate::watchdog::Progress::state);
 
         loop {
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = on.watchdog() {
+                watchdog.set_state(crate::watchdog::State::Preparing);
+            }
             // SAFETY: `Host::install` enabled SVM on this processor. VMRUN
             // restores GIF on the successful path; the early return below
             // restores it explicitly.
@@ -177,6 +183,10 @@ impl Service {
                 // SAFETY: GIF was cleared immediately above and no VMRUN has
                 // occurred to restore it.
                 unsafe { switch::enable_global_interrupts() };
+                #[cfg(not(feature = "no-crash"))]
+                if let Some((watchdog, previous)) = on.watchdog().zip(previous) {
+                    watchdog.set_state(previous);
+                }
                 return Ok(());
             }
             let cached = self.entered_on == Some(here) && !self.soiled;
@@ -187,6 +197,11 @@ impl Service {
             };
             self.entered_on = Some(here);
             self.soiled = false;
+
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = on.watchdog() {
+                watchdog.entering(&self.watched(), None);
+            }
 
             // SAFETY: the block was checked above and only `skip` has edited it
             // since without being checked again, which moves nothing but the
@@ -202,6 +217,18 @@ impl Service {
             // guarantees this hypervisor may run.
             unsafe { switch::enter(&mut self.block, self.phys) };
 
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = on.watchdog() {
+                watchdog.exited(&self.watched(), None);
+            }
+            // SAFETY: the switch restored the host's registers and left GIF
+            // clear; the exit observations are now safe for its NMI to read.
+            unsafe { switch::enable_global_interrupts() };
+            #[cfg(not(feature = "no-crash"))]
+            if let Some(watchdog) = on.watchdog() {
+                watchdog.resumed();
+            }
+
             if self.control().exit_code == ExitCode::INVALID {
                 // No guest instruction ran, so resuming would produce this exit
                 // again forever.
@@ -211,6 +238,10 @@ impl Service {
                 ));
             }
             if callback(self, RunPhase::Exit) == Flow::Leave {
+                #[cfg(not(feature = "no-crash"))]
+                if let Some((watchdog, previous)) = on.watchdog().zip(previous) {
+                    watchdog.set_state(previous);
+                }
                 return Ok(());
             }
         }
@@ -223,6 +254,17 @@ impl Service {
         // block exists, and the processor writes it only while `run` holds the
         // block exclusively.
         unsafe { self.vmcb.as_ref() }
+    }
+
+    /// The service's block, while only this processor can borrow it.
+    #[cfg(not(feature = "no-crash"))]
+    fn watched(&self) -> crate::watchdog::Run<'_> {
+        crate::watchdog::Run {
+            level: crate::watchdog::Level::Service,
+            physical: self.phys,
+            control: self.control(),
+            save: self.save(),
+        }
     }
 
     /// The control block, for editing, leaving it to the caller to say what

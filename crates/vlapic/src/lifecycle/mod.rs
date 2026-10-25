@@ -41,7 +41,8 @@ pub fn settle() -> Result<settle::Resumption, VlapicError> {
 ///
 /// # Errors
 ///
-/// As [`crate::read_msr`].
+/// As [`crate::read_msr`], or [`VlapicError::TimerFailed`] if the host's
+/// timer failed before or during the wait.
 pub fn hold() -> Result<(), VlapicError> {
     let vlapic = current()?;
     // Said before the message is looked for, and the reason is the whole of why
@@ -49,9 +50,9 @@ pub fn hold() -> Result<(), VlapicError> {
     // message the test below finds, and a test that misses the message is one
     // the sender's doorbell wakes.
     vlapic.set_away(true);
-    descriptors::wait_until(|| vlapic.startup().signalled());
+    descriptors::wait_until(|| crate::check_timer().is_err() || vlapic.startup().signalled());
     vlapic.set_away(false);
-    Ok(())
+    crate::check_timer()
 }
 
 /// Drops the INIT this processor's guest has been sent and this processor has

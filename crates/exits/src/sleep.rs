@@ -110,7 +110,24 @@ impl Asleep {
     /// asked has something to be woken for, by the interrupts each sleep
     /// names — and gives a read the value its port returned.
     pub(crate) fn sleep(self, vcpu: &mut Vcpu, wakeable: impl Fn(&Vcpu, Breaks) -> bool) {
+        #[cfg(not(feature = "no-crash"))]
+        if let Some(watchdog) = vcpu.watchdog() {
+            use vcpu::watchdog::State;
+            watchdog.set_state(match self {
+                Self::Halt => State::Halt,
+                Self::Monitor { .. }
+                    if processor::features().contains(processor::Features::MONITORX) =>
+                {
+                    State::MonitorX
+                }
+                Self::Monitor { .. } => State::Monitor,
+                Self::Port { .. } => State::Port,
+            });
+        }
         let read = {
+            let vcpu = &*vcpu;
+            #[cfg(not(feature = "no-crash"))]
+            let before_port = || crash::watchdog::record_pre_port(vcpu);
             let (wait, breaks) = match &self {
                 Self::Halt => (Wait::halt(), Breaks::Admitted),
                 Self::Monitor {
@@ -121,10 +138,15 @@ impl Asleep {
                 } => (Wait::monitor(watch, *hints, *until), *breaks),
                 Self::Port { port, width } => (Wait::port(*port, *width), Breaks::Any),
             };
-            let vcpu = &*vcpu;
+            #[cfg(not(feature = "no-crash"))]
+            let wait = wait.before_port(&before_port);
             sleep(vcpu, &wait, || wakeable(vcpu, breaks));
             wait.read()
         };
+        #[cfg(not(feature = "no-crash"))]
+        if let Some(watchdog) = vcpu.watchdog() {
+            watchdog.set_state(vcpu::watchdog::State::Exit);
+        }
         if let Self::Port { width, .. } = self {
             // A read answered before the processor slept reads what ACPI has
             // every read of an idle state's register return: zeroes.
@@ -264,12 +286,18 @@ pub(crate) fn port(vcpu: &mut Vcpu, deliver: &mut impl Deliver) -> Option<Asleep
 /// controllers' tick the time in between, in the images that have them.
 fn sleep(vcpu: &Vcpu, wait: &Wait<'_>, wakeable: impl Fn() -> bool) {
     let _ = vlapic::avic_absent();
-    let over = || wait.over() || wakeable();
+    // An internal timer failure must reach the exit loop's fail-stop check,
+    // not leave this processor asleep waiting for the failed timer.
+    let over = || vlapic::check_timer().is_err() || wait.over() || wakeable();
     if over() {
         return;
     }
     let _ = vlapic::set_away(true);
     let kept = keep_bound(wait);
+    if wait.deadline().is_some() && !wait.bounded() && !kept {
+        let _ = vlapic::set_away(false);
+        return;
+    }
     trace!("exits: the guest sleeps with nothing to take; sleeping in its place");
     usb::halt(vcpu, wait, &over);
     if kept {
@@ -293,8 +321,8 @@ fn keep_bound(wait: &Wait<'_>) -> bool {
         Err(error) => {
             if !UNBOUNDED.swap(true, Ordering::Relaxed) {
                 warn!(
-                    "exits: a monitored wait cannot be bounded on this machine, and ends only at \
-                     what wakes it: {error}"
+                    "exits: a monitored wait cannot be bounded on this machine, so it returns \
+                     without sleeping: {error}"
                 );
             }
             false

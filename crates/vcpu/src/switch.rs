@@ -162,14 +162,19 @@ impl Block {
     pub(crate) const fn set_vmrun_target(&mut self, target: PhysAddr) {
         self.vmrun_target = target.as_u64();
     }
+
+    /// The actual physical operand of the next VMRUN, for crash observations.
+    #[cfg(not(feature = "no-crash"))]
+    pub(crate) const fn vmrun_target(&self) -> PhysAddr {
+        PhysAddr::new_truncate(self.vmrun_target)
+    }
 }
 
 /// Runs the guest the block's target describes until it exits.
 ///
 /// Returns when the guest has stopped and the host's state is back, with the
-/// global interrupt flag set — so a physical interrupt that arrived while the
-/// guest was running has already been delivered to the host's own handler by
-/// the time this returns.
+/// global interrupt flag still clear. The caller publishes its exit
+/// observations and then restores delivery with [`enable_global_interrupts`].
 ///
 /// # Safety
 ///
@@ -290,12 +295,6 @@ pub(crate) unsafe fn enter(block: &mut Block, primary: PhysAddr) {
             "mov rax, [rax + {SNAPSHOT}]",
             "vmload rax",
 
-            // Everything the guest left behind is now recorded, so an interrupt
-            // arriving here can be taken safely — and one that caused this exit
-            // is taken here, on the host's own descriptor table, with the host's
-            // task register and GS base already restored one instruction ago.
-            "stgi",
-
             "pop rbx",
             "pop rbp",
 
@@ -347,15 +346,16 @@ pub(crate) unsafe fn disable_global_interrupts() {
     unsafe { core::arch::asm!("clgi", options(nostack, preserves_flags)) };
 }
 
-/// Restores delivery of physical interrupts after an aborted guest entry.
+/// Restores delivery after an aborted entry or a completed world switch.
 ///
 /// # Safety
 ///
-/// SVM must be enabled on this processor, and the caller must have cleared GIF
-/// on the same processor without an intervening `VMRUN` restoring it.
+/// SVM must be enabled on this processor, GIF must be clear, and all host
+/// registers must be restored. Either an aborted entry or a completed
+/// [`enter`] establishes this state.
 pub(crate) unsafe fn enable_global_interrupts() {
-    // SAFETY: the caller guarantees SVM is enabled and GIF was cleared on this
-    // processor for an entry which is no longer going to execute.
+    // SAFETY: the caller guarantees SVM is enabled, GIF is clear and the host
+    // is ready to take interrupts on this processor.
     // Memory clobbering prevents interrupt-visible stores moving past STGI.
     unsafe { core::arch::asm!("stgi", options(nostack, preserves_flags)) };
 }

@@ -54,7 +54,24 @@ pub(crate) fn compose(
     census: Census,
 ) -> fmt::Result {
     writeln!(out, "pulzar stopped: {cause}")?;
+    #[cfg(not(feature = "no-crash"))]
+    crate::watchdog::report(out, cause)?;
     machine(out, me, census)?;
+    #[cfg(not(feature = "no-crash"))]
+    crate::watchdog::census(out)?;
+    #[cfg(not(feature = "no-crash"))]
+    vlapic::trace::schema(out)?;
+    #[cfg(not(feature = "no-crash"))]
+    if let Cause::Watchdog { child, .. } = cause
+        && let Some(victim) = stations().and_then(|stations| stations.get(*child))
+    {
+        writeln!(
+            out,
+            "-- watchdog victim cpu {child}: full retained flight history"
+        )?;
+        records(out, victim, crate::flight::DEPTH)?;
+        history(out, *child)?;
+    }
     let own = me.and_then(|me| stations()?.get(me));
     if let Some(station) = own {
         station.read_note(|note| {
@@ -71,7 +88,35 @@ pub(crate) fn compose(
         writeln!(out, "-- round trips, newest first")?;
         records(out, station, OWN_RECORDS)?;
     }
-    others(out, me)
+    others(out, me)?;
+    #[cfg(not(feature = "no-crash"))]
+    if let Some(stations) = stations() {
+        for index in 0..stations.len() {
+            if matches!(cause, Cause::Watchdog { child, .. } if *child == index) {
+                continue;
+            }
+            history(out, index)?;
+        }
+    }
+    Ok(())
+}
+
+/// Prints the bounded transition record, including explicit losses and
+/// provenance.
+#[cfg(not(feature = "no-crash"))]
+fn history(out: &mut impl Write, index: usize) -> fmt::Result {
+    let snapshot = cpu::roster()
+        .ok()
+        .and_then(|roster| roster.entries().get(index))
+        .and_then(|entry| vlapic::trace::snapshot(entry.index()));
+    writeln!(
+        out,
+        "-- cpu {index}: timer/IPI transitions, not an instruction trace"
+    )?;
+    match snapshot {
+        Some(snapshot) => write!(out, "{snapshot}"),
+        None => writeln!(out, "unavailable"),
+    }
 }
 
 /// Which processor stopped the machine, and how the others took it.
@@ -293,6 +338,13 @@ fn records(out: &mut impl Write, station: &Station, count: usize) -> fmt::Result
 /// One round trip: which block, the exit, where, what was being delivered and
 /// injected, and how many ticks before the newest it ended.
 fn round_trip(out: &mut impl Write, record: &Record, before: u64) -> fmt::Result {
+    if !record.coherent {
+        return writeln!(
+            out,
+            "#{} partial/overwritten; fields not decoded",
+            record.sequence
+        );
+    }
     write!(
         out,
         "#{} b{} {} rip {:#x} i1 {:#x} i2 {:#x}",
@@ -329,6 +381,13 @@ fn others(out: &mut impl Write, me: Option<usize>) -> fmt::Result {
         write!(out, "-- cpu {index} ")?;
         if station.frozen() {
             let (rip, rsp) = station.frozen_at();
+            #[cfg(not(feature = "no-crash"))]
+            writeln!(
+                out,
+                "frozen at {} on {rsp:#x}",
+                crate::watchdog::Address(rip)
+            )?;
+            #[cfg(feature = "no-crash")]
             writeln!(out, "frozen at {rip:#x} on {rsp:#x}")?;
         } else {
             writeln!(out, "did not freeze")?;

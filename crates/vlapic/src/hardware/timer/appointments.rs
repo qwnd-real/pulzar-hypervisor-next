@@ -21,6 +21,10 @@ pub enum HostSource {
 }
 
 impl HostSource {
+    /// Every source, in the order the watchdog prints outstanding deadlines.
+    #[cfg(not(feature = "no-crash"))]
+    pub const ALL: [Self; Self::COUNT] = [Self::Vtpm, Self::Xhci, Self::External, Self::Wait];
+
     /// How many sources there are.
     const COUNT: usize = 4;
 
@@ -43,9 +47,18 @@ pub(super) struct Appointments {
 }
 
 impl Appointments {
-    /// Sets `source`'s deadline, or takes it off.
-    pub(super) const fn set(&mut self, source: HostSource, deadline: Option<u64>) {
+    /// A source's outstanding physical-TSC deadline, without consuming it.
+    #[cfg(not(feature = "no-crash"))]
+    pub(super) const fn watchdog_deadline(&self, source: HostSource) -> Option<u64> {
+        self.at[source.index()]
+    }
+
+    /// Sets `source`'s deadline, returning notifications earned before the
+    /// replacement. Only an unexpired appointment can be cancelled.
+    pub(super) fn set(&mut self, source: HostSource, deadline: Option<u64>, now: u64) -> u8 {
+        let passed = self.pass(now);
         self.at[source.index()] = deadline;
+        passed
     }
 
     /// The first of the deadlines.
@@ -88,20 +101,20 @@ mod tests {
     #[test]
     fn the_earliest_of_two_is_counted_towards() {
         let mut deadlines = Appointments::default();
-        deadlines.set(HostSource::Vtpm, Some(500));
-        deadlines.set(HostSource::Xhci, Some(300));
+        deadlines.set(HostSource::Vtpm, Some(500), 0);
+        deadlines.set(HostSource::Xhci, Some(300), 0);
         assert_eq!(deadlines.earliest(), Some(300));
-        deadlines.set(HostSource::Xhci, None);
+        deadlines.set(HostSource::Xhci, None, 0);
         assert_eq!(deadlines.earliest(), Some(500));
-        deadlines.set(HostSource::Vtpm, None);
+        deadlines.set(HostSource::Vtpm, None, 0);
         assert_eq!(deadlines.earliest(), None);
     }
 
     #[test]
     fn only_the_source_whose_deadline_passed_is_told() {
         let mut deadlines = Appointments::default();
-        deadlines.set(HostSource::Vtpm, Some(500));
-        deadlines.set(HostSource::Xhci, Some(300));
+        deadlines.set(HostSource::Vtpm, Some(500), 0);
+        deadlines.set(HostSource::Xhci, Some(300), 0);
         assert_eq!(deadlines.pass(299), 0);
         assert_eq!(deadlines.pass(300), HostSource::Xhci.bit());
         assert_eq!(deadlines.earliest(), Some(500));
@@ -113,9 +126,9 @@ mod tests {
     #[test]
     fn setting_a_source_again_replaces_its_deadline_only() {
         let mut deadlines = Appointments::default();
-        deadlines.set(HostSource::Vtpm, Some(500));
-        deadlines.set(HostSource::Xhci, Some(300));
-        deadlines.set(HostSource::Xhci, Some(700));
+        deadlines.set(HostSource::Vtpm, Some(500), 0);
+        deadlines.set(HostSource::Xhci, Some(300), 0);
+        deadlines.set(HostSource::Xhci, Some(700), 0);
         assert_eq!(deadlines.earliest(), Some(500));
         assert_eq!(deadlines.pass(600), HostSource::Vtpm.bit());
         assert_eq!(deadlines.pass(700), HostSource::Xhci.bit());
@@ -125,6 +138,44 @@ mod tests {
     fn bits_are_distinct() {
         let all = SOURCES.iter().fold(0, |all, source| all | source.bit());
         assert_eq!(all.count_ones() as usize, HostSource::COUNT);
+    }
+
+    #[test]
+    fn replacing_or_cancelling_an_elapsed_deadline_preserves_its_notification() {
+        for replacement in [None, Some(900)] {
+            let mut deadlines = Appointments::default();
+            deadlines.set(HostSource::Wait, Some(500), 0);
+            deadlines.set(HostSource::External, Some(700), 0);
+            assert_eq!(
+                deadlines.set(HostSource::Wait, replacement, 500),
+                HostSource::Wait.bit()
+            );
+            assert_eq!(deadlines.pass(500), 0);
+            assert_eq!(deadlines.pass(700), HostSource::External.bit());
+            assert_eq!(
+                deadlines.pass(900),
+                if replacement.is_some() {
+                    HostSource::Wait.bit()
+                } else {
+                    0
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn replacement_publishes_all_elapsed_sources_but_not_unexpired_ones() {
+        let mut deadlines = Appointments::default();
+        deadlines.set(HostSource::Vtpm, Some(100), 0);
+        deadlines.set(HostSource::Xhci, Some(200), 0);
+        deadlines.set(HostSource::External, Some(300), 0);
+        assert_eq!(
+            deadlines.set(HostSource::Wait, Some(400), 200),
+            HostSource::Vtpm.bit() | HostSource::Xhci.bit()
+        );
+        assert_eq!(deadlines.earliest(), Some(300));
+        assert_eq!(deadlines.set(HostSource::External, None, 299), 0);
+        assert_eq!(deadlines.earliest(), Some(400));
     }
 
     mod props {
@@ -159,7 +210,14 @@ mod tests {
                 for step in steps {
                     match step {
                         Step::Set(source, at) => {
-                            deadlines.set(SOURCES[source], at);
+                            let mut expected = 0;
+                            for (index, old) in model.iter_mut().enumerate() {
+                                if *old == Some(0) {
+                                    *old = None;
+                                    expected |= SOURCES[index].bit();
+                                }
+                            }
+                            prop_assert_eq!(deadlines.set(SOURCES[source], at, 0), expected);
                             model[source] = at;
                         }
                         Step::Pass(now) => {
