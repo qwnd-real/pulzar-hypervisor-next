@@ -9,7 +9,6 @@ use super::{Controller, Deliver, Phase};
 use crate::{
     DmaSpace,
     backend::{Arena, Registers},
-    config::{ConfigAccess, Signalling},
     layout::{DeviceContext, EndpointContext, EndpointId, EndpointState, SlotContext},
     mouse::emulate::Virtual,
     ring::RingMemory,
@@ -30,8 +29,6 @@ pub struct Summary {
     pub interrupters: u16,
     /// Interrupters whose Event Ring the layer shadows.
     pub shadowed: u16,
-    /// How the function signals its interrupts.
-    pub signalling: Signalling,
     /// Endpoints the layer emulates.
     pub emulated: u8,
 }
@@ -127,7 +124,7 @@ pub enum Item<'a> {
     Endpoint(Endpoint),
 }
 
-impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D> {
+impl<R: Registers, A: Arena, D: Deliver> Controller<R, A, D> {
     /// What the controller is, as it stands.
     pub fn summary(&self) -> Summary {
         let state = self.state.lock();
@@ -152,7 +149,6 @@ impl<R: Registers, A: Arena, C: ConfigAccess, D: Deliver> Controller<R, A, C, D>
                     .count(),
             )
             .unwrap_or(u16::MAX),
-            signalling: state.signalling,
             emulated: state.mice.emulated(),
         }
     }

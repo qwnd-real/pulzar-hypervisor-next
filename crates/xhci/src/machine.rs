@@ -12,7 +12,7 @@
 //!   if it is free, and the guest's memory is reached without the address
 //!   space's lock.
 
-mod function;
+mod messages;
 mod pages;
 mod time;
 
@@ -28,7 +28,7 @@ use log::{info, warn};
 use partition::Partition;
 use spin::Once;
 
-pub use self::function::{Function, Messages};
+pub use self::messages::Messages;
 use self::{
     pages::Pages,
     time::{Processors, Ticker, Time},
@@ -47,7 +47,7 @@ use crate::{
 };
 
 /// A controller of the machine, as the layer runs it.
-pub type Taken = Controller<Hc, DmaArena, Function, Messages>;
+pub type Taken = Controller<Hc, DmaArena, Messages>;
 
 /// Controllers the layer takes over at most.
 pub const CONTROLLERS: usize = 8;
@@ -83,7 +83,7 @@ impl Adopted {
 
     /// Whether the layer answers the guest's accesses to its pages.
     fn answering(&self) -> bool {
-        self.answering.load(Ordering::Acquire) && !self.controller.detached()
+        self.answering.load(Ordering::Acquire)
     }
 }
 
@@ -321,16 +321,9 @@ fn adopt(
     .map_err(|error| left(Stage::Arena, error))?;
     // Nothing in the machine's description says whether an IOMMU translates
     // the controller's accesses, so none is assumed.
-    let controller = takeover::take_over(
-        registers,
-        arena,
-        Function::new(function),
-        Messages,
-        false,
-        |nanos| {
-            let _ = clock::sleep_micros(nanos.div_ceil(1000));
-        },
-    )
+    let controller = takeover::take_over(registers, arena, Messages, false, |nanos| {
+        let _ = clock::sleep_micros(nanos.div_ceil(1000));
+    })
     .map_err(|refused| left(Stage::Halt, refusal(refused.reason)))?;
     let adopted: &'static Adopted = Box::leak(Box::new(Adopted {
         controller,
@@ -421,7 +414,7 @@ fn seed(adopted: &Adopted, table: pci::msi::Region) {
 
 /// A controller as an arrival asks about it, its events in the guest's
 /// memory.
-type Asked<'a> = Bound<'a, Hc, DmaArena, Function, Messages, Identity<'a>>;
+type Asked<'a> = Bound<'a, Hc, DmaArena, Messages, Identity<'a>>;
 
 /// The controllers as an arrival asks about them, by number.
 struct Arrivals<'a>(heapless::Vec<(u16, Asked<'a>), CONTROLLERS>);

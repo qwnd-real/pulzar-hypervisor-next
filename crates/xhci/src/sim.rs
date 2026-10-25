@@ -61,9 +61,11 @@ mod transparency;
 pub(crate) use self::{
     config::{SimConfig, SimKnobs},
     device::Device,
+    driver::DriverApi,
     mmio::{Mmio, Width},
     reader::EventReader,
     shadowed::Shadowed,
+    signal::Signal,
 };
 
 /// Nanoseconds of virtual time.

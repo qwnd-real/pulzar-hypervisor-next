@@ -33,7 +33,7 @@ impl<A: Arena> State<A> {
         }
     }
 
-    /// The guest reset the controller, or the function lost its state: the
+    /// The guest reset the controller: the
     /// shadow goes, the virtual registers return to their initial values, and
     /// everything comes back as the guest programs the controller again
     /// (xHCI §4.2, §5.4.1).

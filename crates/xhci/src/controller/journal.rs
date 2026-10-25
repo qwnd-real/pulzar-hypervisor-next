@@ -35,11 +35,8 @@ pub enum Kind {
     /// events are shadowed.
     Arrival = 4,
     /// The layer made interrupter `a`'s interrupt: the value is 1 if it
-    /// wrote the message, 2 if a mask held it back, 3 if the function does
-    /// not signal by MSI-X.
+    /// wrote the message, 2 if an MSI-X entry mask held it back.
     Message = 5,
-    /// The function's configuration space changed: `a` is the change.
-    Config = 6,
     /// The layer stopped the controller: `a` is the line that did.
     FailStop = 7,
     /// The guest reset the controller.

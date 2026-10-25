@@ -443,15 +443,3 @@ fn interrupts_for_events_the_guest_is_not_shown_are_consumed() {
     }
     assert!(consumed > 0);
 }
-
-/// A guest that masks the function in configuration space, which nothing tells
-/// the layer of, may have handed the vector to another device: an interrupt on
-/// it is forwarded however little the layer thinks the guest is due.
-#[test]
-fn nothing_is_consumed_while_the_function_may_be_masked() {
-    let config = SimConfig::default();
-    let host = Shadowed::classified(&config).with_injection(Injection::new(3));
-    host.mask_function_in_config(true);
-    let (_, layered) = run(host, Scenario::Reports);
-    assert_eq!(layered.suppressed(), 0);
-}

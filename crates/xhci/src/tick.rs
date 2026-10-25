@@ -13,11 +13,9 @@
 //!   progress and hidden events do not pile up. Every millisecond while events
 //!   were found in the last few sweeps, every eight otherwise.
 //! - *Timers* is whatever a controller says falls due at a moment: a moderation
-//!   interval ending, a message held back by a mask looked at again, a copy
-//!   that waited for the controller written, a command of the layer's own that
-//!   took too long.
-//! - *Watchdog* is the slow look at what nothing tells the layer of: the
-//!   function's configuration space, and a controller that halted by itself.
+//!   interval ending, a copy that waited for the controller written, a command
+//!   of the layer's own that took too long.
+//! - *Watchdog* notices a controller that halted by itself or finished reset.
 //! - *Emit* serves the endpoints the layer emulates: the reports they owe the
 //!   guest, at most every millisecond, from the moment a controller says one
 //!   has something to send.
@@ -73,8 +71,7 @@ pub struct Standing {
     /// Some interrupter's events wait for a sweep, no interrupt of the
     /// guest's being there to fetch them.
     pub sweep: bool,
-    /// The controller is in a phase that has to be looked at: its
-    /// configuration space, and whether it halted.
+    /// The controller is in a phase whose halt or reset needs to be observed.
     pub watch: bool,
     /// The first moment the controller has something to do at by itself.
     pub timers: Option<Nanos>,

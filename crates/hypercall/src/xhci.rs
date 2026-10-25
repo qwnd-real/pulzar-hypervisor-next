@@ -178,7 +178,8 @@ pub struct ControllerRecord {
     pub device: u32,
     /// Where it is in its life, as [`ControllerPhase`] numbers it.
     pub phase: u32,
-    /// How it signals its interrupts, as [`Signalling`] numbers it.
+    /// The layer's interrupt mechanism, as [`Signalling`] numbers it.
+    /// This is not a live observation of PCI configuration.
     pub signalling: u32,
     /// Its root hub ports.
     pub ports: u32,
@@ -986,6 +987,7 @@ pub struct ControllerDump {
     /// How many of `journal` hold a note, which come first.
     pub journal_count: u32,
     /// Its counters, in the order [`COUNTER_NAMES`] names them.
+    /// Retired PCI counters occupy their original slots and are always zero.
     pub counters: [u64; CONTROLLER_COUNTERS],
     /// Its last notes, the oldest first.
     pub journal: [JournalEntry; JOURNAL_ENTRIES],
@@ -1048,11 +1050,11 @@ pub const COUNTER_NAMES: [&str; CONTROLLER_COUNTERS] = [
     "slots not observed",
     "context copies deferred",
     "own commands timed out",
-    "configuration changes",
+    "configuration changes (not observed)",
     "fail-stops",
-    "registers moved, controller let go",
-    "bus mastering lost while running",
-    "power lost",
+    "registers moved (not observed)",
+    "bus mastering lost (not observed)",
+    "power lost (not observed)",
     "legacy starts",
     "messages made",
     "messages held by a mask",

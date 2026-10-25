@@ -20,15 +20,8 @@ const PAGE: u64 = 4096;
 fn repeated_segment_allocation_failure_preserves_quarantine_and_reuses_the_table() {
     let host = Shadowed::new(&SimConfig::default());
     let geometry = *host.layer().registers().geometry();
-    let baseline = host.layer().state.lock().baseline;
     let mut chunk = Chunk::new();
-    let mut state = State::new(
-        geometry,
-        0,
-        chunk.arena(&geometry),
-        &Snapshot::default(),
-        baseline,
-    );
+    let mut state = State::new(geometry, 0, chunk.arena(&geometry), &Snapshot::default());
     // Command 0 already owns a retired allocation. Discard must reserve a
     // different number, which cannot stand for that command's completion.
     state.next_command = 1;

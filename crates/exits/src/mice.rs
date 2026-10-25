@@ -75,7 +75,6 @@ mod layer {
         hid::{Axis, Buttons, Motion},
     };
     use xhci::{
-        config,
         controller::{
             Census, Phase,
             describe::{self, Item},
@@ -142,7 +141,7 @@ mod layer {
                     vendor: function.map_or(0, |function| u32::from(function.vendor())),
                     device: function.map_or(0, |function| u32::from(function.device())),
                     phase: phase(summary.phase) as u32,
-                    signalling: signalling(summary.signalling) as u32,
+                    signalling: Signalling::MsiX as u32,
                     ports: u32::from(summary.ports),
                     slots: u32::from(summary.slots),
                     slots_in_use: u32::from(summary.slots_in_use),
@@ -215,15 +214,6 @@ mod layer {
             Phase::Resetting => ControllerPhase::Resetting,
             Phase::FailStopped => ControllerPhase::FailStopped,
             Phase::Legacy => ControllerPhase::Legacy,
-        }
-    }
-
-    /// How a controller signals, as the records number it.
-    const fn signalling(signalling: config::Signalling) -> Signalling {
-        match signalling {
-            config::Signalling::Pin => Signalling::Pin,
-            config::Signalling::Msi => Signalling::Msi,
-            config::Signalling::MsiX => Signalling::MsiX,
         }
     }
 
@@ -307,26 +297,53 @@ mod layer {
 
     /// A controller's counters, in the order the dump carries them.
     fn counters(census: &Census) -> [u64; CONTROLLER_COUNTERS] {
+        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        // Retired PCI counters keep their ABI positions, always zero.
         [
-            &census.commands,
-            &census.forwarded,
-            &census.hidden,
-            &census.full,
-            &census.ignored,
-            &census.unobserved,
-            &census.deferred,
-            &census.timeouts,
-            &census.config_changes,
-            &census.fail_stops,
-            &census.detached,
-            &census.lost_mastery,
-            &census.power_lost,
-            &census.legacy,
-            &census.messages,
-            &census.held,
-            &census.unsupported,
+            read(&census.commands),
+            read(&census.forwarded),
+            read(&census.hidden),
+            read(&census.full),
+            read(&census.ignored),
+            read(&census.unobserved),
+            read(&census.deferred),
+            read(&census.timeouts),
+            0,
+            read(&census.fail_stops),
+            0,
+            0,
+            0,
+            read(&census.legacy),
+            read(&census.messages),
+            read(&census.held),
+            read(&census.unsupported),
         ]
-        .map(|counter| counter.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn controller_counters_preserve_the_retired_pci_slots() {
+        let census = Census::default();
+        for (counter, value) in [
+            (&census.commands, 1),
+            (&census.forwarded, 2),
+            (&census.hidden, 3),
+            (&census.full, 4),
+            (&census.ignored, 5),
+            (&census.unobserved, 6),
+            (&census.deferred, 7),
+            (&census.timeouts, 8),
+            (&census.fail_stops, 10),
+            (&census.legacy, 14),
+            (&census.messages, 15),
+            (&census.held, 16),
+            (&census.unsupported, 17),
+        ] {
+            counter.store(value, Ordering::Relaxed);
+        }
+        assert_eq!(
+            counters(&census),
+            [1, 2, 3, 4, 5, 6, 7, 8, 0, 10, 0, 0, 0, 14, 15, 16, 17]
+        );
     }
 
     /// The step of a takeover as the dump numbers it.

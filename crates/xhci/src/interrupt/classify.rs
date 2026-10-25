@@ -8,7 +8,7 @@
 //! — or for events it is not due an interrupt for yet — and it is consumed,
 //! provided every doubt is settled: that each interrupter is the one the
 //! message names, that the controller did raise an interrupt since the layer
-//! last looked, and that the function would write the message at all.
+//! last looked. PCI configuration gates are not observed.
 
 use super::route::Routes;
 use crate::controller::Nanos;
@@ -36,10 +36,6 @@ pub trait Candidate {
     /// Moves the events of interrupter `interrupter`, if the controller's lock
     /// is free, at `now`.
     fn arrive(&self, interrupter: u16, now: Nanos) -> Arrival;
-
-    /// Whether the function would write the message of an unmasked entry now,
-    /// read from its configuration space.
-    fn gate_open(&self) -> bool;
 }
 
 /// The controllers, by the number their routes name them with.
@@ -75,8 +71,6 @@ pub struct Outcome {
     pub trusted: bool,
     /// The controller had raised an interrupt.
     pub asserted: bool,
-    /// The function would write the message.
-    pub gate_open: bool,
 }
 
 /// What becomes of an arrival, given what every interrupter that can have
@@ -96,11 +90,7 @@ pub fn decide(outcomes: &[Outcome], unknown: bool) -> Verdict {
         return Verdict::NotOurs;
     }
     let settled = |outcome: &Outcome| {
-        !outcome.carried
-            && !outcome.contended
-            && outcome.trusted
-            && outcome.asserted
-            && outcome.gate_open
+        !outcome.carried && !outcome.contended && outcome.trusted && outcome.asserted
     };
     if !unknown && outcomes.iter().all(settled) {
         Verdict::Suppress
@@ -137,7 +127,6 @@ pub fn classify(
             contended: arrival.contended,
             trusted: route.confirmed && arrival.shadowed,
             asserted,
-            gate_open: controller.gate_open(),
         };
         if outcomes.push(outcome).is_err() {
             unknown = true;
@@ -164,12 +153,11 @@ mod tests {
 
     /// All sixteen outcomes.
     fn outcomes() -> impl Iterator<Item = Outcome> {
-        (0..32_u8).map(|bits| Outcome {
+        (0..16_u8).map(|bits| Outcome {
             carried: bits % 2 == 1,
             contended: bits / 2 % 2 == 1,
             trusted: bits / 4 % 2 == 1,
             asserted: bits / 8 % 2 == 1,
-            gate_open: bits / 16 % 2 == 1,
         })
     }
 
@@ -187,7 +175,6 @@ mod tests {
             contended: false,
             trusted: true,
             asserted: true,
-            gate_open: true,
         };
         assert_eq!(decide(&[settled], false), Verdict::Suppress);
         assert_eq!(decide(&[settled, settled], false), Verdict::Suppress);
@@ -209,10 +196,6 @@ mod tests {
                 asserted: false,
                 ..settled
             },
-            Outcome {
-                gate_open: false,
-                ..settled
-            },
         ] {
             assert_eq!(decide(&[doubt], false), Verdict::Forward, "{doubt:?}");
             assert_eq!(decide(&[settled, doubt], false), Verdict::Forward);
@@ -225,11 +208,7 @@ mod tests {
         for first in outcomes() {
             for second in outcomes() {
                 let expected = [first, second].iter().all(|outcome| {
-                    !outcome.carried
-                        && !outcome.contended
-                        && outcome.trusted
-                        && outcome.asserted
-                        && outcome.gate_open
+                    !outcome.carried && !outcome.contended && outcome.trusted && outcome.asserted
                 });
                 let verdict = decide(&[first, second], false);
                 assert_eq!(
@@ -246,16 +225,14 @@ mod tests {
     struct Fake {
         arrival: Arrival,
         asserted: bool,
-        gate_open: bool,
         asked: RefCell<Vec<&'static str>>,
     }
 
     impl Fake {
-        fn new(arrival: Arrival, asserted: bool, gate_open: bool) -> Self {
+        fn new(arrival: Arrival, asserted: bool) -> Self {
             Self {
                 arrival,
                 asserted,
-                gate_open,
                 asked: RefCell::new(Vec::new()),
             }
         }
@@ -270,11 +247,6 @@ mod tests {
         fn arrive(&self, _: u16, _: Nanos) -> Arrival {
             self.asked.borrow_mut().push("arrive");
             self.arrival
-        }
-
-        fn gate_open(&self) -> bool {
-            self.asked.borrow_mut().push("gate");
-            self.gate_open
         }
     }
 
@@ -298,7 +270,7 @@ mod tests {
     fn a_vector_no_route_names_touches_no_controller() {
         let routes = Routes::new(Box::new(Four));
         routes.program(0, 0, Some(physical(1, 0x41)));
-        let machine = Machine(vec![Fake::new(QUIET, true, true)]);
+        let machine = Machine(vec![Fake::new(QUIET, true)]);
         assert_eq!(classify(&routes, &machine, 1, 0x42, 0), Verdict::NotOurs);
         assert_eq!(classify(&routes, &machine, 0, 0x41, 0), Verdict::NotOurs);
         assert!(machine.0[0].asked.borrow().is_empty());
@@ -308,9 +280,9 @@ mod tests {
     fn the_flag_is_read_before_the_events_are_moved() {
         let routes = Routes::new(Box::new(Four));
         routes.program(0, 0, Some(physical(1, 0x41)));
-        let machine = Machine(vec![Fake::new(QUIET, true, true)]);
+        let machine = Machine(vec![Fake::new(QUIET, true)]);
         assert_eq!(classify(&routes, &machine, 1, 0x41, 0), Verdict::Suppress);
-        assert_eq!(*machine.0[0].asked.borrow(), ["asserted", "arrive", "gate"]);
+        assert_eq!(*machine.0[0].asked.borrow(), ["asserted", "arrive"]);
     }
 
     #[test]
@@ -322,13 +294,10 @@ mod tests {
             carried: true,
             ..QUIET
         };
-        let machine = Machine(vec![
-            Fake::new(carried, true, true),
-            Fake::new(QUIET, true, true),
-        ]);
+        let machine = Machine(vec![Fake::new(carried, true), Fake::new(QUIET, true)]);
         assert_eq!(classify(&routes, &machine, 1, 0x41, 0), Verdict::Forward);
         for fake in &machine.0 {
-            assert_eq!(*fake.asked.borrow(), ["asserted", "arrive", "gate"]);
+            assert_eq!(*fake.asked.borrow(), ["asserted", "arrive"]);
         }
     }
 
@@ -336,26 +305,24 @@ mod tests {
     fn what_the_layer_cannot_vouch_for_is_forwarded() {
         let routes = Routes::new(Box::new(Four));
         routes.program(0, 0, Some(physical(1, 0x41)));
-        let verdict = |arrival, asserted, gate_open| {
-            let machine = Machine(vec![Fake::new(arrival, asserted, gate_open)]);
+        let verdict = |arrival, asserted| {
+            let machine = Machine(vec![Fake::new(arrival, asserted)]);
             classify(&routes, &machine, 1, 0x41, 0)
         };
-        assert_eq!(verdict(QUIET, true, true), Verdict::Suppress);
+        assert_eq!(verdict(QUIET, true), Verdict::Suppress);
         // The controller's events are not shadowed (it was handed back to the
-        // guest), it raised nothing, or the function is masked.
+        // guest), or it raised nothing.
         assert_eq!(
             verdict(
                 Arrival {
                     shadowed: false,
                     ..QUIET
                 },
-                true,
                 true
             ),
             Verdict::Forward
         );
-        assert_eq!(verdict(QUIET, false, true), Verdict::Forward);
-        assert_eq!(verdict(QUIET, true, false), Verdict::Forward);
+        assert_eq!(verdict(QUIET, false), Verdict::Forward);
         // A contended arrival is forwarded: the lock was held, so nothing
         // was looked at, and whoever holds it may be the only one that knows
         // whether the guest is due this interrupt.
@@ -365,7 +332,6 @@ mod tests {
                     contended: true,
                     ..QUIET
                 },
-                true,
                 true
             ),
             Verdict::Forward
@@ -376,7 +342,7 @@ mod tests {
     fn an_unconfirmed_route_is_never_suppressed() {
         let routes = Routes::new(Box::new(Four));
         routes.program(0, 0, Some(physical(0xFF, 0x41)));
-        let machine = Machine(vec![Fake::new(QUIET, true, true)]);
+        let machine = Machine(vec![Fake::new(QUIET, true)]);
         assert_eq!(classify(&routes, &machine, 2, 0x41, 0), Verdict::Forward);
     }
 
@@ -394,26 +360,25 @@ mod tests {
         #[test]
         fn a_consumed_arrival_has_every_candidate_settled(
             outcomes in proptest::collection::vec(
-                (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()),
+                (any::<bool>(), any::<bool>(), any::<bool>(), any::<bool>()),
                 0..6,
             ),
             unknown in any::<bool>(),
         ) {
             let outcomes: Vec<Outcome> = outcomes
                 .into_iter()
-                .map(|(carried, contended, trusted, asserted, gate_open)| Outcome {
+                .map(|(carried, contended, trusted, asserted)| Outcome {
                     carried,
                     contended,
                     trusted,
                     asserted,
-                    gate_open,
-                })
+                    })
                 .collect();
             if decide(&outcomes, unknown) == Verdict::Suppress {
                 prop_assert!(!unknown && !outcomes.is_empty());
                 for outcome in outcomes {
                     prop_assert!(!outcome.carried && !outcome.contended);
-                    prop_assert!(outcome.trusted && outcome.asserted && outcome.gate_open);
+                    prop_assert!(outcome.trusted && outcome.asserted);
                 }
             }
         }

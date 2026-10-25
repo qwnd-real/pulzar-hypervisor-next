@@ -31,7 +31,6 @@ use crate::{
     DmaError, DmaSpace, Iova,
     arena::{ArenaError, Class, Quiescence},
     backend::{Arena, Registers},
-    config::{ConfigAccess, ConfigSnapshot, Signalling},
     controller::{Bound, Controller, Deliver},
     hc::{Capabilities, Geometry, HcError},
     interrupt::{Candidate, Controllers, Message, Reach, Roster, Routes, Verdict, classify},
@@ -423,39 +422,6 @@ impl Arena for TestArena {
     }
 }
 
-/// A function's configuration space as the simulator has it: it signals by
-/// MSI-X, and the guest can mask the function or change how it signals.
-#[derive(Clone)]
-pub(crate) struct Space {
-    /// The MSI-X Function Mask.
-    masked: Rc<Cell<bool>>,
-    /// How the function signals.
-    signalling: Rc<Cell<Signalling>>,
-}
-
-impl Space {
-    /// A function that signals by MSI-X, unmasked.
-    fn new() -> Self {
-        Self {
-            masked: Rc::new(Cell::new(false)),
-            signalling: Rc::new(Cell::new(Signalling::MsiX)),
-        }
-    }
-}
-
-impl ConfigAccess for Space {
-    fn snapshot(&self) -> ConfigSnapshot {
-        ConfigSnapshot {
-            bar: 0,
-            memory_space: true,
-            bus_master: true,
-            powered: true,
-            signalling: self.signalling.get(),
-            function_masked: self.masked.get(),
-        }
-    }
-}
-
 /// The machine's processors: identifier `n` is processor `n`, for four of them.
 pub(crate) struct Processors;
 
@@ -466,7 +432,7 @@ impl Roster for Processors {
 }
 
 /// The one controller, as an interrupt that arrived asks about it.
-struct One<'a>(Bound<'a, SimRegisters, TestArena, Space, Sink, TestMemory>);
+struct One<'a>(Bound<'a, SimRegisters, TestArena, Sink, TestMemory>);
 
 impl Controllers for One<'_> {
     fn controller(&self, id: u16) -> Option<&dyn Candidate> {
@@ -493,7 +459,7 @@ impl Deliver for Sink {
 }
 
 /// The layer in front of a simulated controller.
-pub(crate) type Layered = Controller<SimRegisters, TestArena, Space, Sink>;
+pub(crate) type Layered = Controller<SimRegisters, TestArena, Sink>;
 
 /// Commands of the layer's own a [`Shadowed`] host places among the guest's
 /// as it goes, to show that they stay out of sight.
@@ -535,8 +501,6 @@ pub(crate) struct Shadowed {
     deliveries: Rc<RefCell<Vec<Delivery>>>,
     /// Commands of the layer's own to place, if any.
     injection: Option<Injection>,
-    /// The function's configuration space, which the guest can change.
-    space: Space,
     /// The routes, if the controller's own interrupts are classified; else
     /// they only make the layer look at its rings.
     routes: Option<Arc<Routes>>,
@@ -571,11 +535,9 @@ impl Shadowed {
         };
         let deliveries = Rc::new(RefCell::new(Vec::new()));
         let arena = TestArena::new(Arc::clone(&memory));
-        let space = Space::new();
         let layer = take_over(
             registers,
             arena,
-            space.clone(),
             Sink(Rc::clone(&deliveries)),
             false,
             |_| {},
@@ -592,7 +554,6 @@ impl Shadowed {
             next: HEAP,
             deliveries,
             injection: None,
-            space,
             routes: None,
             suppressed: Cell::new(0),
             scheduled: None,
@@ -674,21 +635,8 @@ impl Shadowed {
 
     /// The guest writes the MSI-X Function Mask.
     pub(crate) fn mask_function(&self, masked: bool) {
-        self.space.masked.set(masked);
         self.hc().mask_msix_function(masked);
         self.settle();
-    }
-
-    /// The MSI-X Function Mask is set in configuration space alone, and the
-    /// function goes on writing messages: the guest has handed the vector
-    /// to something else.
-    pub(crate) fn mask_function_in_config(&self, masked: bool) {
-        self.space.masked.set(masked);
-    }
-
-    /// The guest changes how the function signals.
-    pub(crate) fn signal_by(&self, signalling: Signalling) {
-        self.space.signalling.set(signalling);
     }
 
     /// The same, placing commands of the layer's own among the guest's as

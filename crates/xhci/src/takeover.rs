@@ -10,7 +10,6 @@ use thiserror::Error;
 
 use crate::{
     backend::{Arena, Registers},
-    config::ConfigAccess,
     controller::{
         Controller, Deliver, Nanos, SNAPSHOT_INTERRUPTERS, Snapshot, State,
         events::Registers as InterrupterRegisters,
@@ -54,8 +53,8 @@ pub struct Refused<R, A> {
 }
 
 /// Takes over the controller `registers` reach, with `arena` for the memory
-/// of the layer's own, `config` its configuration space and `deliver` where
-/// the guest's interrupts go. `wait` lets the given nanoseconds pass, while a
+/// of the layer's own and `deliver` where the guest's interrupts go.
+/// `wait` lets the given nanoseconds pass, while a
 /// running controller halts. `iommu` says that an IOMMU translates the
 /// controller's accesses, which the layer's memory may then not be reachable
 /// through: the takeover goes on, and says so.
@@ -64,14 +63,13 @@ pub struct Refused<R, A> {
 ///
 /// [`Refused`], with the registers and the arena, if the controller is not
 /// ready, reports an internal error, or runs and does not halt.
-pub fn take_over<R: Registers, A: Arena, C: ConfigAccess, D: Deliver>(
+pub fn take_over<R: Registers, A: Arena, D: Deliver>(
     registers: R,
     arena: A,
-    config: C,
     deliver: D,
     iommu: bool,
     mut wait: impl FnMut(Nanos),
-) -> Result<Controller<R, A, C, D>, Refused<R, A>> {
+) -> Result<Controller<R, A, D>, Refused<R, A>> {
     let refuse = |reason, registers, arena| {
         log::warn!("xhci: a controller is left alone: {reason}");
         Err(Refused {
@@ -117,7 +115,6 @@ pub fn take_over<R: Registers, A: Arena, C: ConfigAccess, D: Deliver>(
         }
     }
     let erst_max = registers.capabilities().structural2.erst_max();
-    let baseline = config.snapshot();
-    let state = State::new(geometry, erst_max, arena, &snapshot, baseline);
-    Ok(Controller::assemble(registers, config, deliver, state))
+    let state = State::new(geometry, erst_max, arena, &snapshot);
+    Ok(Controller::assemble(registers, deliver, state))
 }

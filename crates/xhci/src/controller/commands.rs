@@ -122,7 +122,6 @@ impl<A: Arena> State<A> {
         half: Option<Half>,
         value: u64,
     ) {
-        self.check_config(cx);
         let old = self.virt.crcr;
         let written = self
             .virt
@@ -250,7 +249,6 @@ impl<A: Arena> State<A> {
     /// The guest rings the Host Controller doorbell: its ring runs, unless the
     /// controller is halted (xHCI Table 5-24), and its commands are copied.
     pub(super) fn ring_commands<G: DmaSpace>(&mut self, cx: &Cx<'_, G>) {
-        self.check_config(cx);
         if !self.shadowing() {
             return;
         }

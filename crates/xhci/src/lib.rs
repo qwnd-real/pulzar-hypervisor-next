@@ -6,6 +6,11 @@
 //! of its own among the guest's, and keep them out of sight, while the guest
 //! believes it is driving the controller directly.
 //!
+//! The layer follows MMIO at the boot-discovered base and intercepts the
+//! MSI-X table. It neither probes nor follows runtime PCI configuration:
+//! changes to power, decoding, bus mastering, BARs or interrupt mode are not
+//! virtualized.
+//!
 //! # Invariants
 //!
 //! - Every address a controller is given to read or write is one the hypervisor
@@ -22,7 +27,6 @@ extern crate std;
 
 pub mod arena;
 pub mod backend;
-pub mod config;
 pub mod controller;
 pub mod device;
 pub mod hc;

@@ -81,7 +81,6 @@ use spin::Once;
 use thiserror::Error;
 use x86_64::PhysAddr;
 
-use crate::header::Command;
 pub use crate::{
     access::{Aperture, legacy_transaction},
     address::{Address, Bus, Offset, Segment},
@@ -405,60 +404,6 @@ fn collect(acpi: &Acpi) -> Vec<Aperture> {
         kept.push(aperture);
     }
     kept
-}
-
-/// What a function's configuration space says now of what its driver changes
-/// after the survey.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Live {
-    /// The command register.
-    pub command: Command,
-    /// The power state, 0 for D0; 0 for a function that cannot be put in
-    /// another.
-    pub power_state: u8,
-    /// The first two base address registers as they read, flag bits and all.
-    pub base: [u32; 2],
-    /// Whether MSI is on.
-    pub msi: bool,
-    /// Whether MSI-X is on.
-    pub msi_x: bool,
-    /// Whether MSI-X masks every vector at the function level.
-    pub msi_x_masked: bool,
-}
-
-/// Reads again what `function`'s driver may have changed since the survey:
-/// decoding, bus mastering, power state, where its first registers are, and
-/// how it signals its interrupts.
-///
-/// Reads alone, so it may be called at any time, from an interrupt handler
-/// too.
-///
-/// # Errors
-///
-/// As [`read_u8`].
-pub fn live(function: &Function) -> Result<Live, PciError> {
-    let config = function.config()?;
-    let capabilities = function.capabilities();
-    let msi_x = capabilities
-        .msi_x()
-        .map(|at| msi::msi_x_state(&config, at))
-        .transpose()?;
-    Ok(Live {
-        command: Command::from_bits(config.u16(header::COMMAND)?),
-        power_state: capabilities
-            .power_management()
-            .map(|at| capability::power_state(&config, at))
-            .transpose()?
-            .unwrap_or_default(),
-        base: [config.u32(header::BARS)?, config.u32(header::BARS.plus(4))?],
-        msi: capabilities
-            .msi()
-            .map(|at| msi::msi_on(&config, at))
-            .transpose()?
-            .unwrap_or_default(),
-        msi_x: msi_x.is_some_and(|(on, _)| on),
-        msi_x_masked: msi_x.is_some_and(|(_, masked)| masked),
-    })
 }
 
 /// The survey, once it has run.

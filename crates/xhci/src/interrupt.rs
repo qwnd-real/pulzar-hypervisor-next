@@ -12,21 +12,18 @@
 //!
 //! # Only MSI-X
 //!
-//! The controller's message table is the only way of signalling that is
-//! supported. A function that signals by the `INTx` pin or by MSI is left to
-//! the hardware: the interrupts it raises reach the guest as they are, none is
-//! consumed, and none is made. Such a guest sees no interrupt for an event the
-//! layer moved without one of the controller's own, and a driver that waits for
-//! one waits for the next. This is counted and said once; it is deferred, not
-//! solved.
+//! The intercepted MSI-X table supplies messages and per-entry masks. PCI
+//! configuration is not read: MSI/MSI-X enable bits, the function mask and
+//! changes to the `INTx` mode do not alter the layer's decisions. MSI and
+//! pin delivery are not emulated.
 //!
 //! # Invariants
 //!
 //! - An interrupt is consumed only if every interrupter that could have raised
 //!   it is confirmed to have raised it and to be the layer's own business: its
-//!   handler-busy flag was set, the function is not masked, and its pump found
-//!   nothing the guest is owed now. Everything doubtful is forwarded; a
-//!   spurious interrupt costs a handler run, a lost one costs the driver.
+//!   handler-busy flag was set and its pump found nothing the guest is owed
+//!   now. Everything doubtful is forwarded; a spurious interrupt costs a
+//!   handler run, a lost one costs the driver.
 //! - The route table is read from an interrupt handler and never waits: a
 //!   writer publishes a route before the vector names it, and withdraws the
 //!   vector before the route.

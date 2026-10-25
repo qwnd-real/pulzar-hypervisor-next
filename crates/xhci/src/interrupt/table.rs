@@ -69,11 +69,6 @@ impl Held {
         core::array::from_fn(|word| self.0[word].swap(0, Ordering::AcqRel))
     }
 
-    /// Whether a message waits.
-    pub(crate) fn any(&self) -> bool {
-        self.0.iter().any(|word| word.load(Ordering::Acquire) != 0)
-    }
-
     /// Forgets what waited.
     pub(crate) fn clear(&self) {
         let _ = self.take_all();
@@ -116,12 +111,15 @@ impl MsixTable {
     /// The message of entry `index`, and whether the entry is masked.
     pub(crate) fn message(&self, index: u16) -> Option<(Message, bool)> {
         let entry = self.entries.get(usize::from(index))?;
+        // Unmasking publishes the guest's preceding address and data writes.
+        // Acquire it before reading the payload, including a held retry.
+        let masked = entry.masked.load(Ordering::Acquire);
         Some((
             Message {
                 address: entry.address.load(Ordering::Acquire),
                 data: entry.data.load(Ordering::Acquire),
             },
-            entry.masked.load(Ordering::Acquire),
+            masked,
         ))
     }
 
@@ -166,7 +164,7 @@ impl MsixTable {
 
 #[cfg(test)]
 mod tests {
-    use super::{Held, MsixTable, Written};
+    use super::{Held, MsixTable, WORDS, Written};
     use crate::{interrupt::Message, mmio::Width};
 
     #[test]
@@ -240,19 +238,18 @@ mod tests {
     #[test]
     fn a_held_message_is_taken_once() {
         let held = Held::default();
-        assert!(!held.any());
+        assert_eq!(held.take_all(), [0; WORDS]);
         held.hold(0);
         held.hold(70);
         held.hold(1023);
-        assert!(held.any());
         assert!(held.take(70));
         assert!(!held.take(70));
         let all = held.take_all();
         assert_eq!(all[0], 1);
         assert_eq!(all[15], u64::MAX / 2 + 1);
-        assert!(!held.any());
+        assert_eq!(held.take_all(), [0; WORDS]);
         held.hold(5);
         held.clear();
-        assert!(!held.any());
+        assert_eq!(held.take_all(), [0; WORDS]);
     }
 }

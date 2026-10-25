@@ -115,7 +115,9 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use descriptors::Vector;
 use log::{trace, warn};
 use processor::SvmFeatures;
-use svm::{CleanBits, Event, EventKind, control::InterruptControl, intercept::Intercepts1};
+use svm::{
+    CleanBits, ControlArea, Event, EventKind, control::InterruptControl, intercept::Intercepts1,
+};
 use vcpu::{BlockId, Vcpu};
 use vlapic::{Nomination, Priority};
 use x86_64::registers::{
@@ -180,23 +182,7 @@ impl Pending {
     /// because it is not a new interrupt competing on priority — it is one the
     /// guest had already been given and was part-way through taking.
     pub fn harvest(&mut self, vcpu: &mut Vcpu, next_rip: Option<u64>) {
-        let event = vcpu.primary_control().exit_interrupt_info;
-        if !event.valid() {
-            return;
-        }
-        // A non-maskable interrupt interrupted mid-delivery is owed back as one
-        // rather than as an event, so that it goes through the blocking rules
-        // the rest of this type keeps.
-        if event.kind() == EventKind::Nmi {
-            self.raise_nmi();
-            trace!("inject: an nmi delivery was interrupted; it stays owed");
-            return;
-        }
-        if self.interrupted.is_some() {
-            warn!("inject: replacing an interrupted event with a newer interrupted event");
-        }
-        self.interrupted = Some(Interrupted { event, next_rip });
-        trace!("inject: took back an interrupted {event:?}");
+        self.capture(vcpu.primary_control().exit_interrupt_info, next_rip);
     }
 
     /// Whether replaying this interrupted event needs its following address.
@@ -416,6 +402,20 @@ impl Pending {
         injected
     }
 
+    /// Records the event whose delivery the processor reported as interrupted.
+    fn capture(&mut self, event: Event, next_rip: Option<u64>) {
+        if !event.valid() {
+            return;
+        }
+        // An interrupted NMI resumes the same delivery, not a new one. Replay
+        // must bypass the blocking that holds new NMIs until the handler's IRET.
+        if self.interrupted.is_some() {
+            warn!("inject: replacing an interrupted event with a newer interrupted event");
+        }
+        self.interrupted = Some(Interrupted { event, next_rip });
+        trace!("inject: took back an interrupted {event:?}");
+    }
+
     /// Which of the things owed goes in, in the order the architecture
     /// requires, with the guest's global interrupt flag read as [`gif`] reads
     /// it with `software_gif`.
@@ -425,19 +425,11 @@ impl Pending {
         candidate: Option<Vector>,
         software_gif: Option<bool>,
     ) -> Injected {
-        // An injection field that still holds a valid event means the last
-        // entry never happened — the processor refused the control block, or
-        // the exit came before delivery. Overwriting it would lose that event.
-        if vcpu.primary_control().event_injection.valid() {
-            trace!("inject: the injection field still holds a valid event; nothing new goes in");
-            return Injected::Nothing;
-        }
-        // Ahead of everything, because this is not a new event: the guest was
-        // already taking it.
-        if let Some(interrupted) = self.interrupted.take() {
-            interrupted.inject(vcpu);
-            trace!("inject: requeued interrupted {:?}", interrupted.event);
-            return Injected::Requeued;
+        if let Some(injected) = self.replay(vcpu.primary_control_mut()) {
+            if injected == Injected::Requeued {
+                vcpu.soil_block(BlockId::Primary, CleanBits::INTERRUPT);
+            }
+            return injected;
         }
         if self.nmi != 0 && !gif(vcpu, software_gif) {
             return self.post_nmi(vcpu);
@@ -461,6 +453,24 @@ impl Pending {
             }
             None => Injected::Nothing,
         }
+    }
+
+    /// Keeps a prepared event or restores an interrupted one before selecting
+    /// any new event. `None` allows selection to continue.
+    fn replay(&mut self, control: &mut ControlArea) -> Option<Injected> {
+        // An injection field that still holds a valid event means the last
+        // entry never happened — the processor refused the control block, or
+        // the exit came before delivery. Overwriting it would lose that event.
+        if control.event_injection.valid() {
+            trace!("inject: the injection field still holds a valid event; nothing new goes in");
+            return Some(Injected::Nothing);
+        }
+        // Ahead of everything, because this is not a new event: the guest was
+        // already taking it.
+        let interrupted = self.interrupted.take()?;
+        interrupted.inject(control);
+        trace!("inject: requeued interrupted {:?}", interrupted.event);
+        Some(Injected::Requeued)
     }
 
     /// Hands an owed non-maskable interrupt to the processor to deliver once
@@ -642,11 +652,11 @@ struct Interrupted {
 
 impl Interrupted {
     /// Restores the event and the following address software delivery needs.
-    fn inject(self, vcpu: &mut Vcpu) {
+    fn inject(self, control: &mut ControlArea) {
         if let Some(next_rip) = self.next_rip {
-            vcpu.primary_control_mut().next_rip = next_rip;
+            control.next_rip = next_rip;
         }
-        Pending::inject(vcpu, self.event);
+        control.event_injection = self.event;
     }
 }
 
@@ -711,7 +721,7 @@ enum ExceptionClass {
 const fn exception_class(vector: Vector) -> ExceptionClass {
     match vector.number() {
         14 => ExceptionClass::PageFault,
-        0 | 10 | 11 | 12 | 13 => ExceptionClass::Contributory,
+        0 | 10 | 11 | 12 | 13 | 21 | 29 | 30 => ExceptionClass::Contributory,
         _ => ExceptionClass::Benign,
     }
 }
@@ -998,11 +1008,164 @@ const INTERRUPT_FLAG: u64 = 1 << 9;
 
 #[cfg(test)]
 mod tests {
+    //! Event capture and replay, NMI blocking, and exception-combination
+    //! classes.
+
     use descriptors::Vector;
     use processor::SvmFeatures;
-    use svm::{Event, control::InterruptControl};
+    use svm::{ControlArea, Event, control::InterruptControl, intercept::Intercepts1};
 
-    use super::{Blocking, Combined, ExceptionClass, combine_exceptions, exception_class, flag};
+    use super::{
+        Blocking, Combined, ExceptionClass, Injected, Pending, combine_exceptions, exception_class,
+        flag,
+    };
+
+    /// Every exception that contributes to double-fault combination.
+    const CONTRIBUTORY: [Vector; 8] = [
+        Vector::new(0),
+        Vector::new(10),
+        Vector::new(11),
+        Vector::new(12),
+        Vector::GENERAL_PROTECTION,
+        Vector::new(21),
+        Vector::new(29),
+        Vector::SECURITY,
+    ];
+
+    /// Page faults have their own asymmetric combination rule.
+    const PAGE_FAULT: Vector = Vector::new(14);
+
+    /// The hypervisor injection exception is benign, unlike #VC and #SX.
+    const HYPERVISOR_INJECTION: Vector = Vector::new(28);
+
+    #[test]
+    fn interrupted_nmi_replays_while_software_blocked() {
+        let mut pending = Pending {
+            blocking: Blocking::Iret,
+            nmi_blocked: true,
+            ..Pending::new()
+        };
+        // A second NMI is owed independently of the delivery being resumed.
+        pending.raise_nmi();
+        let mut control = ControlArea::zeroed();
+        control.intercept_1 = Intercepts1::IRET;
+        control.interrupt_state = control.interrupt_state.with_interrupt_shadow(true);
+        control.interrupt_control = InterruptControl::new().with_virtual_gif_enable(true);
+
+        pending.capture(Event::nmi(), None);
+        assert_eq!(pending.replay(&mut control), Some(Injected::Requeued));
+        assert_eq!(control.event_injection, Event::nmi());
+        assert!(pending.interrupted.is_none());
+        assert_eq!(
+            pending.nmi, 1,
+            "replay must not consume or duplicate a new NMI"
+        );
+        assert!(
+            pending.nmi_blocked,
+            "only the handler's return ends blocking"
+        );
+        assert!(control.intercept_1.contains(Intercepts1::IRET));
+        assert!(control.interrupt_state.interrupt_shadow());
+        assert!(!control.interrupt_control.virtual_gif());
+    }
+
+    #[test]
+    fn interrupted_nmi_survives_repeated_delivery_exits() {
+        for blocking in [Blocking::Iret, Blocking::Virtual] {
+            let mut pending = Pending {
+                blocking,
+                nmi_blocked: blocking == Blocking::Iret,
+                ..Pending::new()
+            };
+            pending.raise_nmi();
+            let mut control = ControlArea::zeroed();
+            control.interrupt_control =
+                InterruptControl::new().with_virtual_nmi_enable(blocking == Blocking::Virtual);
+            let interrupts = control.interrupt_control;
+
+            for _ in 0..3 {
+                // A further exit during delivery clears EVENTINJ and reports
+                // the NMI again, with hardware vNMI blocking clear.
+                control.event_injection = Event::none();
+                control.exit_interrupt_info = Event::nmi();
+                pending.capture(control.exit_interrupt_info, None);
+                assert_eq!(pending.replay(&mut control), Some(Injected::Requeued));
+                assert_eq!(control.event_injection, Event::nmi());
+                assert_eq!(pending.nmi, 1);
+                assert_eq!(pending.nmi_blocked, blocking == Blocking::Iret);
+                assert_eq!(control.interrupt_control, interrupts);
+            }
+
+            // A successful delivery leaves no event to replay on the next exit.
+            control.event_injection = Event::none();
+            control.exit_interrupt_info = Event::none();
+            pending.capture(control.exit_interrupt_info, None);
+            assert_eq!(pending.replay(&mut control), None);
+            assert_eq!(pending.nmi, 1);
+            assert_eq!(pending.nmi_blocked, blocking == Blocking::Iret);
+        }
+    }
+
+    #[test]
+    fn prepared_event_defers_interrupted_nmi_without_consuming_it() {
+        let mut pending = Pending {
+            blocking: Blocking::Iret,
+            nmi_blocked: true,
+            ..Pending::new()
+        };
+        let mut control = ControlArea::zeroed();
+        let prepared = Event::exception(Vector::GENERAL_PROTECTION);
+        control.event_injection = prepared;
+        pending.capture(Event::nmi(), None);
+
+        assert_eq!(pending.replay(&mut control), Some(Injected::Nothing));
+        assert_eq!(control.event_injection, prepared);
+        assert_eq!(
+            pending.interrupted.map(|interrupted| interrupted.event),
+            Some(Event::nmi())
+        );
+        assert_eq!(pending.nmi, 0);
+        assert!(pending.nmi_blocked);
+
+        control.event_injection = Event::none();
+        assert_eq!(pending.replay(&mut control), Some(Injected::Requeued));
+        assert_eq!(control.event_injection, Event::nmi());
+        assert!(pending.interrupted.is_none());
+        assert!(pending.nmi_blocked);
+    }
+
+    #[test]
+    fn invalid_exit_event_does_not_replace_an_interrupted_nmi() {
+        let mut pending = Pending::new();
+        let mut control = ControlArea::zeroed();
+        pending.capture(Event::nmi(), None);
+        pending.capture(Event::exception(PAGE_FAULT).with_valid(false), Some(0));
+        assert_eq!(pending.replay(&mut control), Some(Injected::Requeued));
+        assert_eq!(control.event_injection, Event::nmi());
+        assert_eq!(pending.nmi, 0);
+    }
+
+    #[test]
+    fn interrupted_event_replay_preserves_event_and_next_rip() {
+        let vector = Vector::FIRST_EXTERNAL;
+        for (event, next_rip) in [
+            (Event::interrupt(vector), None),
+            (Event::software(vector), Some(0)),
+            (Event::software(vector), Some(0x1002)),
+            (Event::exception(Vector::GENERAL_PROTECTION), None),
+            (Event::nmi(), None),
+        ] {
+            let mut pending = Pending::new();
+            let mut control = ControlArea::zeroed();
+            control.next_rip = 0x2000;
+            pending.capture(event, next_rip);
+            assert_eq!(pending.replay(&mut control), Some(Injected::Requeued));
+            assert_eq!(control.event_injection, event);
+            assert_eq!(control.next_rip, next_rip.unwrap_or(0x2000));
+            assert!(pending.interrupted.is_none());
+            assert_eq!(pending.nmi, 0);
+        }
+    }
 
     #[test]
     fn the_global_interrupt_flag_is_the_blocks_wherever_the_block_keeps_one() {
@@ -1031,24 +1194,86 @@ mod tests {
 
     #[test]
     fn exception_classes_match_double_fault_rules() {
-        assert_eq!(
-            exception_class(Vector::new(13)),
-            ExceptionClass::Contributory
-        );
-        assert_eq!(exception_class(Vector::new(14)), ExceptionClass::PageFault);
-        assert_eq!(exception_class(Vector::new(6)), ExceptionClass::Benign);
+        for (vectors, class) in [
+            (CONTRIBUTORY.as_slice(), ExceptionClass::Contributory),
+            ([PAGE_FAULT].as_slice(), ExceptionClass::PageFault),
+            (
+                [
+                    Vector::DEBUG,
+                    Vector::NON_MASKABLE,
+                    Vector::new(3),
+                    Vector::new(4),
+                    Vector::new(5),
+                    Vector::INVALID_OPCODE,
+                    Vector::new(7),
+                    Vector::new(16),
+                    Vector::new(17),
+                    Vector::MACHINE_CHECK,
+                    Vector::new(19),
+                    HYPERVISOR_INJECTION,
+                ]
+                .as_slice(),
+                ExceptionClass::Benign,
+            ),
+        ] {
+            for &vector in vectors {
+                assert_eq!(exception_class(vector), class, "{vector:?}");
+            }
+        }
     }
 
     #[test]
     fn contributory_faults_combine_into_double_fault() {
-        let combined = combine_exceptions(
-            Event::exception(Vector::new(13)),
-            Event::exception(Vector::new(11)),
-        );
-        assert!(matches!(
-            combined,
-            Combined::Event(event) if event.vector() == Vector::DOUBLE_FAULT
-        ));
+        for first in CONTRIBUTORY {
+            for second in CONTRIBUTORY {
+                assert_eq!(
+                    combine_exceptions(Event::exception(first), Event::exception(second)),
+                    Combined::Event(Event::exception_with_code(Vector::DOUBLE_FAULT, 0)),
+                    "{first:?} followed by {second:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn page_fault_followed_by_non_benign_fault_combines_into_double_fault() {
+        for second in CONTRIBUTORY.into_iter().chain([PAGE_FAULT]) {
+            assert_eq!(
+                combine_exceptions(Event::exception(PAGE_FAULT), Event::exception(second)),
+                Combined::Event(Event::exception_with_code(Vector::DOUBLE_FAULT, 0)),
+                "{second:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contributory_fault_followed_by_page_fault_does_not_combine() {
+        let page_fault = Event::exception(PAGE_FAULT);
+        for first in CONTRIBUTORY {
+            assert_eq!(
+                combine_exceptions(Event::exception(first), page_fault),
+                Combined::Event(page_fault),
+                "{first:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hypervisor_injection_exception_remains_benign() {
+        let benign = Event::exception(HYPERVISOR_INJECTION);
+        for vector in CONTRIBUTORY.into_iter().chain([PAGE_FAULT]) {
+            let exception = Event::exception(vector);
+            assert_eq!(
+                combine_exceptions(benign, exception),
+                Combined::Event(exception),
+                "{vector:?}"
+            );
+            assert_eq!(
+                combine_exceptions(exception, benign),
+                Combined::Event(benign),
+                "{vector:?}"
+            );
+        }
     }
 
     #[test]

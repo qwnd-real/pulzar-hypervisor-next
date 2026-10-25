@@ -18,7 +18,6 @@ use super::{
 };
 use crate::{
     backend::Registers,
-    config::Signalling,
     controller::{Census, events::MADE},
     interrupt::{Message, Route, Routes},
     layout::{
@@ -187,8 +186,8 @@ fn a_message_the_mask_holds_back_is_written_once_when_it_lifts() {
     host.layer().owe(1, now);
     assert!(messages(&mut host).is_empty());
     assert_eq!(count(&census(&host).held), 1);
-    // The layer looks again while it waits.
-    assert_eq!(host.layer().next_deadline(now), Some(now + 1_000_000));
+    // Only an intercepted table write releases it; no polling is armed.
+    assert_eq!(host.layer().next_deadline(now), None);
     host.wait(3_000_000);
     assert!(messages(&mut host).is_empty());
     // Unmasking writes the message the guest programmed, once.
@@ -205,37 +204,31 @@ fn a_message_the_mask_holds_back_is_written_once_when_it_lifts() {
 }
 
 #[test]
-fn a_message_held_by_the_function_mask_is_written_when_the_layer_next_looks() {
+fn the_function_mask_neither_gates_layer_messages_nor_arms_configuration_polls() {
     let mut host = Shadowed::classified(&SimConfig::default());
     host.mask_function(true);
     host.layer().owe(0, host.hc().now());
-    assert!(messages(&mut host).is_empty());
+    assert_eq!(messages(&mut host), [(0, MESSAGE.0, MESSAGE.1)]);
+    assert_eq!(host.layer().next_deadline(host.hc().now()), None);
     host.wait(5_000_000);
     assert!(messages(&mut host).is_empty());
-    // Still masked, the next look is a poll away, not already past.
-    let now = host.hc().now();
-    assert!(host.layer().next_deadline(now).is_some_and(|due| due > now));
     host.mask_function(false);
     host.wait(2_000_000);
-    assert_eq!(messages(&mut host), [(0, MESSAGE.0, MESSAGE.1)]);
-    host.wait(5_000_000);
     assert!(messages(&mut host).is_empty());
+    assert_eq!(count(&census(&host).held), 0);
 }
 
 #[test]
-fn a_function_that_does_not_signal_by_msix_is_given_nothing_made() {
+fn hardware_signalling_changes_do_not_gate_the_layers_msix_messages() {
     let mut host = Shadowed::classified(&SimConfig::default());
-    for signalling in [Signalling::Pin, Signalling::Msi] {
-        host.signal_by(signalling);
-        host.layer().owe(0, host.hc().now());
-        assert!(messages(&mut host).is_empty());
-    }
-    assert_eq!(count(&census(&host).unsupported), 2);
+    host.hc().use_pin();
+    host.layer().owe(0, host.hc().now());
+    assert_eq!(messages(&mut host), [(0, MESSAGE.0, MESSAGE.1)]);
+    host.hc().use_msix();
+    host.layer().owe(0, host.hc().now());
+    assert_eq!(messages(&mut host), [(0, MESSAGE.0, MESSAGE.1)]);
+    assert_eq!(count(&census(&host).unsupported), 0);
     assert_eq!(count(&census(&host).held), 0);
-    // Nothing waits for it to change back.
-    host.signal_by(Signalling::MsiX);
-    host.wait(5_000_000);
-    assert!(messages(&mut host).is_empty());
 }
 
 #[test]
@@ -457,7 +450,7 @@ fn late_route_binding_preserves_the_remaining_counter() {
 }
 
 #[test]
-fn changing_the_signalling_mechanism_preserves_hardware_moderation() {
+fn the_watchdog_preserves_hardware_moderation_without_reading_pci_state() {
     let mut linux =
         Linux::new(Shadowed::scheduled(&SimConfig::default())).expect("a started controller");
     let host = linux.api_mut();
@@ -470,22 +463,20 @@ fn changing_the_signalling_mechanism_preserves_hardware_moderation() {
         Width::Dword,
         u64::from(moderation.into_bits()),
     );
-    for signalling in [Signalling::Pin, Signalling::Msi] {
-        host.signal_by(signalling);
-        host.layer()
-            .tick(host.memory(), host.now(), Duties::WATCHDOG);
-        assert_eq!(
-            hardware_moderation(host).into_bits(),
-            moderation.into_bits()
-        );
-        host.signal_by(Signalling::MsiX);
-        host.layer()
-            .tick(host.memory(), host.now(), Duties::WATCHDOG);
-        assert_eq!(
-            hardware_moderation(host).into_bits(),
-            moderation.into_bits()
-        );
-    }
+    host.hc().use_pin();
+    host.layer()
+        .tick(host.memory(), host.now(), Duties::WATCHDOG);
+    assert_eq!(
+        hardware_moderation(host).into_bits(),
+        moderation.into_bits()
+    );
+    host.hc().use_msix();
+    host.layer()
+        .tick(host.memory(), host.now(), Duties::WATCHDOG);
+    assert_eq!(
+        hardware_moderation(host).into_bits(),
+        moderation.into_bits()
+    );
 }
 
 #[test]
@@ -665,11 +656,9 @@ fn a_delayed_arrival_sets_one_window_from_the_guests_interrupt() {
 }
 
 #[test]
-fn a_stalled_guest_ring_deasserts_the_pin_while_hardware_stays_busy() {
+fn a_stalled_guest_ring_keeps_hardware_busy_without_asserting_the_pin() {
     let mut linux = Linux::new(Shadowed::new(&SimConfig::default())).expect("a started controller");
     let host = linux.api_mut();
-    host.signal_by(Signalling::Pin);
-    host.hc().use_pin();
     host.layer()
         .tick(host.memory(), host.now(), Duties::WATCHDOG);
     let primary = InterrupterTarget::default();
@@ -700,14 +689,12 @@ fn a_stalled_guest_ring_deasserts_the_pin_while_hardware_stays_busy() {
             .unwrap()
             .interrupt_pending()
     );
-    let pin = host.hc().take_deliveries();
+    let deliveries = host.hc().take_deliveries();
+    assert!(!deliveries.is_empty());
     assert!(
-        pin.iter()
-            .any(|delivery| delivery.signal == Signal::Pin { asserted: true })
-    );
-    assert_eq!(
-        pin.last().map(|delivery| delivery.signal),
-        Some(Signal::Pin { asserted: false })
+        deliveries
+            .iter()
+            .all(|delivery| matches!(delivery.signal, Signal::Message { .. }))
     );
     host.hc().advance(20 * MS);
     host.layer().tick(host.memory(), host.now(), Duties::SWEEP);

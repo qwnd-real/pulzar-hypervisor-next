@@ -19,7 +19,6 @@ use crate::{
     DmaSpace, Iova,
     arena::{Class, Quiescence},
     backend::Arena,
-    config::Signalling,
     layout::{
         CommandCompletionEventTrb, CompletionCode, EventRingDequeuePointer,
         EventRingDequeuePointerWrite, EventRingSegmentTableBaseAddress, EventRingSegmentTableEntry,
@@ -320,7 +319,6 @@ impl<A: Arena> State<A> {
     ) {
         let slot = usize::from(index.get());
         let addressing_64 = self.geometry.addressing_64;
-        let pin = self.signalling == Signalling::Pin;
         let Some(interrupter) = self.interrupters.get_mut(slot) else {
             return;
         };
@@ -330,12 +328,6 @@ impl<A: Arena> State<A> {
                 let enabled = interrupter.flags.contains(Flags::IE);
                 if written.interrupt_pending() {
                     interrupter.flags.remove(Flags::IP);
-                    if pin {
-                        // The moderation counter loads as the guest clears IP
-                        // (xHCI Table 5-39).
-                        interrupter.expiry =
-                            cx.now + Nanos::from(interrupter.interval) * MODERATION_TICK;
-                    }
                 }
                 interrupter.flags.set(Flags::IE, written.interrupt_enable());
                 if !interrupter.flags.contains(Flags::IE) {
@@ -345,12 +337,11 @@ impl<A: Arena> State<A> {
                 let controller = InterrupterManagementWrite::new()
                     .with_rsvdp(written.rsvdp())
                     .with_interrupt_enable(interrupter.flags.contains(Flags::IE))
-                    .with_interrupt_pending(pin && written.interrupt_pending());
+                    .with_interrupt_pending(false);
                 let _ = cx.hc.set_iman(index, controller);
                 if interrupter.flags.contains(Flags::IE) && !enabled {
                     self.maybe_interrupt(cx, slot);
                 }
-                self.check_config(cx);
             }
             InterrupterRegister::Moderation => {
                 let written = InterrupterModeration::from_bits(low(value));
@@ -380,7 +371,6 @@ impl<A: Arena> State<A> {
                 {
                     interrupter.erstba = written;
                     self.build_shadow(cx, slot);
-                    self.check_config(cx);
                 }
             }
             InterrupterRegister::Dequeue(half) => self.write_erdp(cx, slot, half, value),
@@ -770,16 +760,6 @@ impl<A: Arena> State<A> {
         if moved > 0 || (asserted && clear) {
             self.write_dequeue(cx, slot, index, clear);
         }
-        if (moved > 0 || asserted) && self.signalling == Signalling::Pin && slot == 0 {
-            // The pin follows IP, independently of EHB (xHCI §4.17.3).
-            // Deassert it even while exhausted deferred space keeps EHB set.
-            let _ = cx.hc.set_iman(
-                index,
-                InterrupterManagementWrite::new()
-                    .with_interrupt_enable(self.interrupters[slot].flags.contains(Flags::IE))
-                    .with_interrupt_pending(true),
-            );
-        }
         self.copy_deferred(cx, false);
         self.look_for_mice(cx);
     }
@@ -1012,7 +992,6 @@ impl<A: Arena> State<A> {
     /// enabled and the moderation counter is 0.
     pub(crate) fn maybe_interrupt<G>(&mut self, cx: &Cx<'_, G>, slot: usize) {
         let enabled = self.virt.usbcmd.interrupter_enable();
-        let message = self.signalling != Signalling::Pin;
         let Some(interrupter) = self.interrupters.get_mut(slot) else {
             return;
         };
@@ -1037,10 +1016,8 @@ impl<A: Arena> State<A> {
         if rose {
             self.virt.status.set_event_interrupt(true);
         }
-        if message {
-            // A message clears IP once it is written (xHCI §4.17.5).
-            interrupter.flags.remove(Flags::IP);
-        }
+        // A message clears IP once it is written (xHCI §4.17.5).
+        interrupter.flags.remove(Flags::IP);
         if let Ok(index) = u16::try_from(slot) {
             self.owed.set(index);
         }
