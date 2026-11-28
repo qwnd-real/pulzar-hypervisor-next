@@ -1,4 +1,0 @@
-0x3f3c1 T # DR7 low byte zero: no breakpoints
-0x3f40c T # TF clear
-0x3f3e9 F
-0x3f4da F # LMA set
