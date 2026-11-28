@@ -3,12 +3,6 @@
 A type-1 hypervisor for AMD machines, booted from UEFI, that slides underneath
 the firmware and runs the operating system it boots as its guest.
 
-Pulzar is not a virtual machine manager. There is no VM to create, no machine
-model to configure and no guest OS to install for it: firmware boots the
-hypervisor, the hypervisor resumes that same firmware as a guest, and the
-operating system boots normally on the hardware it expects. Windows and Linux
-run unmodified, at native speed, on the machine's own devices.
-
 Everything the guest does is passed through to the hardware. Pulzar steps in
 only where the guest must not see the machine as it is — to hide the
 hypervisor's memory, to virtualize the virtualization extension itself, to
@@ -205,13 +199,6 @@ crates/
 tools/                       programs run inside the guest
 third_party/                 uACPI, ms-tpm-20-ref, Intel cryptography (submodules)
 ```
-
-## Status
-
-Experimental. There is no installer and no configuration file: the spoofing
-seed is compiled in, one guest runs at a time, and there is no snapshot,
-migration or management interface. Windows 11 and Linux guests boot, including
-a guest hypervisor such as Hyper-V running as a guest of its own.
 
 ## License
 
